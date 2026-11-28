@@ -34,6 +34,8 @@ const (
 // Only failures reaching the end of the text count as incomplete, so errors
 // earlier in the entry are reported immediately.
 func ClassifyKashInput(text string) KashInput {
+	// The prompt's first line is top level; leading space there is accidental.
+	text = strings.TrimLeft(text, " \t")
 	if strings.TrimSpace(text) == "" {
 		return KashComplete
 	}

@@ -153,7 +153,9 @@ func runInteractive(run *sessionRun, in io.Reader) int {
 		// Entries, builtins included, are numbered in typed order.
 		entries++
 		name := "<kash:" + strconv.Itoa(entries) + ">"
-		if status, stop = repl.runEntry(name, entry.Text, entry.Text, entry.Background); stop {
+		// The prompt's first line is top level; leading space there is accidental.
+		text := strings.TrimLeft(entry.Text, " \t")
+		if status, stop = repl.runEntry(name, text, text, entry.Background); stop {
 			repl.end()
 			return status
 		}

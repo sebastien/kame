@@ -14,6 +14,9 @@ func TestKashInteractiveInputClassification(t *testing.T) {
 	cases := []kashInputCase{
 		{"", script.KashComplete},
 		{"echo hello", script.KashComplete},
+		{"  echo hello", script.KashComplete},
+		{"\techo (map", script.KashOpen},
+		{"  def greet name", script.KashBlock},
 		{"let x = (uppercase \"a\")", script.KashComplete},
 		{"echo (map", script.KashOpen},
 		{"let x = (map", script.KashOpen},

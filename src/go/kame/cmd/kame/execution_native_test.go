@@ -457,6 +457,26 @@ func TestNativeInteractiveKashSession(t *testing.T) {
 	}
 }
 
+// An entry's first line is top level, so accidental leading space before it
+// does not open a block.
+func TestNativeInteractiveKashLeadingSpace(t *testing.T) {
+	t.Setenv("KASH_INIT", "")
+	directory := t.TempDir()
+	entries := strings.Join([]string{
+		"  echo (map",
+		"  uppercase [\"a\", \"b\"])",
+		"  def greet name",
+		"\techo hi $name",
+		"",
+		"  (greet \"bob\")",
+	}, "\n") + "\n"
+	var out, errOut bytes.Buffer
+	status := runNativeCLIIn(t, directory, []string{"do", "run", "-i"}, strings.NewReader(entries), &out, &errOut)
+	if status != 0 || out.String() != "A B\nhi bob\n" {
+		t.Fatalf("leading space: status=%d out=%q err=%q", status, out.String(), errOut.String())
+	}
+}
+
 // Entry contracts: comments are accepted, += is rejected without effects, a
 // partial block at end of input runs, end of input reports the last entry's
 // status, and -i cannot also read source from stdin.
