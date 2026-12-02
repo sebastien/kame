@@ -39,6 +39,19 @@ jobs:
         run: make check test-examples
       - name: Build native and WebAssembly artifacts
         run: make dist-native dist-wasm wasm-check
+      - name: Run compiled CLI and selected native/WASM conformance
+        if: runner.os == 'Linux'
+        env:
+          KAME_TEST_PREBUILT: ${{ github.workspace }}
+          KAME_TEST_SKIP_BUILD: 1
+          KAME_TEST_WASM_WRAPPER: ${{ github.workspace }}/dist/kame.js
+        run: |
+          make test-go
+          cc -std=c11 -Wall -Wextra -Werror -fsyntax-only tests/wasm/test-wasm-header.c
+          bash tests/harness.sh \
+            tests/T031-01-runtime-resource-protocols.sh \
+            tests/T038-03-lib-text-json.sh \
+            tests/T010-32-wasm-embedding-js.sh
       - name: Verify native compiler identity
         run: bash tests/native/test-toolchain.sh
       - name: Verify native-to-WASM digest reuse

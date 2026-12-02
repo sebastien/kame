@@ -3,13 +3,13 @@ package examplescheck
 import (
 	"io"
 	"kame/core"
-	"kame/examples/engine"
 	"testing"
+
+	"github.com/sebastien/kame/examples/engine"
 )
 
 // TestBuildExample exercises backward demand propagation, forward value
-// propagation, subscription, and a rebuild end to end. nil fails the
-// test on any leaked value, node, edge, or event.
+// propagation, subscription, and a rebuild end to end.
 func TestBuildExample(t *testing.T) {
 	b := examples.NewBuild(nil)
 	report := b.Run(io.Discard)

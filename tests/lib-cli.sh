@@ -25,10 +25,6 @@ CLI_BIN="${CLI_BIN:-$CLI_ROOT/build/kame.debug}"
 KAME="$CLI_BIN"
 export CLI_BIN KAME
 
-# Variable: CLI_SOURCES
-# Directories whose changes require a rebuild of CLI_BIN.
-CLI_SOURCES=("$CLI_ROOT/src/go/kame/cli" "$CLI_ROOT/src/go/kame/cmd" "$CLI_ROOT/src/go/kame/core" "$CLI_ROOT/src/go/kame/diagnostic" "$CLI_ROOT/src/go/kame/host" "$CLI_ROOT/src/go/kame/lang" "$CLI_ROOT/src/go/kame/operations" "$CLI_ROOT/src/go/kame/program" "$CLI_ROOT/src/go/kame/ownership")
-
 # Variable: CLI_OUT, CLI_ERR, CLI_STATUS
 # Captures from the most recent cli_run invocation.
 CLI_OUT=""
@@ -59,30 +55,19 @@ function cli_require_tools {
 }
 
 # Function: cli_sources_newer BINARY
-# Reports success (0) when a production source is newer than BINARY. Unit
-# packages and Go-only test files do not participate in the native executable.
+# Reports success (0) when a native build input is newer than BINARY.
 function cli_sources_newer {
 	local binary="$1"
-	local dir
-	for dir in "${CLI_SOURCES[@]}"; do
-		if [ ! -d "$dir" ]; then
-			continue
-		fi
-		if [ -n "$(find "$dir" -type f ! -path '*/test/*' ! -name '*_test.go' -newer "$binary" -print -quit 2>/dev/null)" ]; then
-			return 0
-		fi
-	done
-	local module
-	for module in "$CLI_ROOT/src/go/kame/go.mod" "$CLI_ROOT/src/go/kame/go.sum"; do
-		if [ -e "$module" ] && [ "$module" -nt "$binary" ]; then
-			return 0
-		fi
-	done
-	return 1
+	[ ! -x "$binary" ] || [ ! -f "$CLI_ROOT/src/go/third_party/readline/go.mod" ] || [ -n "$(
+		find "$CLI_ROOT"/{Makefile,Kamefile,VERSION,.gitdeps,src/go/kame,deps/readline} \
+			-type f -newer "$binary" ! -name version_generated.go \
+			\( -name '*.go' -o -name go.mod -o -name go.sum -o -name foreign_bash.sh \
+				-o -name Makefile -o -name Kamefile -o -name VERSION -o -name .gitdeps \) -print -quit 2>/dev/null
+	)" ]
 }
 
 # Function: cli_build
-# Builds the debug CLI once per suite; a no-op when the binary is current.
+# Asks the build graph for the default CLI; custom paths use a direct build.
 function cli_build {
 	if [ "${KAME_TEST_PREBUILT:-}" = "$CLI_ROOT" ]; then
 		[ -x "$CLI_BIN" ] || { test-fail "CLI binary missing: $CLI_BIN"; exit 1; }
@@ -92,7 +77,7 @@ function cli_build {
 		test-fail "the 'go' toolchain is not available"
 		exit 1
 	fi
-	if [ -x "$CLI_BIN" ] && ! cli_sources_newer "$CLI_BIN"; then
+	if [ "$CLI_BIN" != "$CLI_ROOT/build/kame.debug" ] && ! cli_sources_newer "$CLI_BIN"; then
 		test_log_message "CLI binary is current: $(test-relpath "$CLI_BIN")"
 		return 0
 	fi
@@ -107,19 +92,16 @@ function cli_build {
 	# Serialize concurrent suite runs; the build takes ~25s.
 	if ! (
 		flock -x 9 || exit 1
-		if [ -x "$CLI_BIN" ] && ! cli_sources_newer "$CLI_BIN"; then
-			exit 0
-		fi
 		if [ "$CLI_BIN" = "$CLI_ROOT/build/kame.debug" ]; then
 			make -C "$CLI_ROOT" build/kame.debug >&2 || exit 1
-		else
+		elif cli_sources_newer "$CLI_BIN"; then
 			# Kame owns version_generated.go; the debug build above refreshes it itself.
 			make -s -C "$CLI_ROOT" version-source >&2 || exit 1
 			cd "$CLI_ROOT/src/go/kame" || exit 1
 			if [[ "$CLI_BIN" == *.sanitize ]]; then
-				CGO_ENABLED=0 go build -gcflags=all=-d=checkptr=2 -o "$CLI_BIN" ./cmd/kame >&2 || exit 1
+				CGO_ENABLED=0 go build -gcflags=all=-d=checkptr=2 -ldflags '-X main.artifactMode=sanitize' -o "$CLI_BIN" ./cmd/kame >&2 || exit 1
 			else
-				CGO_ENABLED=0 go build -o "$CLI_BIN" ./cmd/kame >&2 || exit 1
+				CGO_ENABLED=0 go build -ldflags '-X main.artifactMode=debug' -o "$CLI_BIN" ./cmd/kame >&2 || exit 1
 			fi
 		fi
 	) 9>"$lock" 2>"$build_log"; then

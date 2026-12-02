@@ -27,7 +27,7 @@ func WriteAST(out io.Writer, lang string, name string, text string) int {
 	enc := newASTEncoder(out, label, name)
 	failed := false
 	if lang == "expr" {
-		result := expr.Parse(mem.System, name, text)
+		result := rule.ParseExpression(mem.System, name, text)
 		enc.expr(result.Expr)
 		failed = enc.diagnostics(result.Diagnostics)
 		result.Free()
@@ -59,8 +59,7 @@ func WriteAST(out io.Writer, lang string, name string, text string) int {
 		enc.Null()
 		failed = enc.diagnostics([]source.Diagnostic{{Code: "OPT_VALUE_INVALID", Severity: source.Error, Message: "invalid language: " + lang}})
 	}
-	enc.finish()
-	if enc.err() != nil {
+	if enc.finish() != nil {
 		return 1
 	}
 	if failed {
@@ -97,8 +96,15 @@ func (e *astEncoder) Int(value int64)     { e.enc.Int(value) }
 func (e *astEncoder) Float(value float64) { e.enc.Float(value) }
 func (e *astEncoder) Bool(value bool)     { e.enc.Bool(value) }
 func (e *astEncoder) Null()               { e.enc.Null() }
-func (e *astEncoder) finish()             { e.EndObject(); e.enc.Flush(); io.WriteString(e.out, "\n") }
-func (e *astEncoder) err() error          { return e.enc.Err() }
+func (e *astEncoder) finish() error {
+	e.EndObject()
+	e.enc.Flush()
+	if err := e.enc.Err(); err != nil {
+		return err
+	}
+	_, err := io.WriteString(e.out, "\n")
+	return err
+}
 
 func (e *astEncoder) span(s source.Span) {
 	e.BeginObject()

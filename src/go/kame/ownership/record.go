@@ -27,14 +27,11 @@ func (r *record) free(a mem.Allocator) {
 	mem.FreeString(a, r.Batch)
 }
 
-func putText(a mem.Allocator, data []byte, text string) []byte {
+func putText(data []byte, text string) []byte {
 	for i := 0; i < 8; i++ {
 		data = append(data, byte(uint64(len(text))>>uint(i*8)))
 	}
-	for i := range text {
-		data = append(data, text[i])
-	}
-	return data
+	return append(data, text...)
 }
 
 func (s *Store) encode(r *record) []byte {
@@ -47,9 +44,9 @@ func (s *Store) encode(r *record) []byte {
 	if r.Accepted {
 		data[132] = 1
 	}
-	data = putText(s.Alloc, data, r.Path)
-	data = putText(s.Alloc, data, r.Producer)
-	data = putText(s.Alloc, data, r.Batch)
+	data = putText(data, r.Path)
+	data = putText(data, r.Producer)
+	data = putText(data, r.Batch)
 	checksum := hash(data)
 	for i := range checksum.Digest {
 		data = append(data, checksum.Digest[i])

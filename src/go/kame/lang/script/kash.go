@@ -4,6 +4,7 @@ import (
 	"kame/internal/mem"
 	"kame/lang/definition"
 	"kame/lang/expr"
+	"kame/lang/rule"
 	"kame/lang/source"
 	"slices"
 	"strings"
@@ -26,6 +27,7 @@ func ParseKashRuleBody(a mem.Allocator, name string, text string) *Script {
 func parseKashText(a mem.Allocator, name string, text string, ruleBody, interactive bool) *Script {
 	s := mem.Alloc[Script](a)
 	s.Alloc, s.Source, s.RuleBody = a, source.New(a, name, text), ruleBody
+	s.Source.RuleValues = rule.ParseValue
 	parseKash(s, 0, interactive)
 	return s
 }

@@ -6,6 +6,7 @@ import (
 	"kame/diagnostic"
 	"kame/internal/mem"
 	"kame/lang/expr"
+	"kame/lang/rule"
 	"kame/lang/source"
 )
 
@@ -41,7 +42,7 @@ func (c *Context) EvalText(text string) Result {
 		return failure(c.Run, "KASH_PREDICATE_EFFECT", c.Span, "stream predicates require pure, nonblocking computations")
 	}
 	const name = "<eval>"
-	parsed := expr.Parse(c.Run, name, text)
+	parsed := rule.ParseExpression(c.Run, name, text)
 	defer parsed.Free()
 	if len(parsed.Diagnostics) != 0 {
 		d := parsed.Diagnostics[0]

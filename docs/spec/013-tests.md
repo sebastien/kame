@@ -164,10 +164,9 @@ human stdout/stderr, never the append-only result log or exit codes.
   compiler-bound mode. Shared generated source is target-independent; switching
   mode alone does not change its bytes or timestamp. Artifact tests verify real
   binaries and unchanged Kame file-output timestamps.
-- `cli_build` builds the default debug binary through `make
-  build/kame.debug` only when it is missing or older than tracked sources,
-  under a `flock` guard shared by concurrent runs. A caller-selected `CLI_BIN`
-  uses the equivalent direct build.
+- Outside prebuilt runs, `cli_build` asks `make build/kame.debug` to check the
+  default debug binary under a `flock` guard shared by concurrent runs.
+  A caller-selected `CLI_BIN` uses the equivalent direct build when stale.
 - Every invocation runs with a controlled environment (`LC_ALL=C`, `TZ=UTC`,
   `HOME=$TEST_PATH`, no leaked `TMPDIR`) and a `timeout` safety bound.
 - `CDPATH` is unset so `cd` cannot pollute captured output.

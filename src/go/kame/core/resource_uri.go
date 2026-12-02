@@ -7,8 +7,7 @@ import (
 	"unicode/utf8"
 )
 
-// ResourceURI is a canonical protocol identity. Its strings belong to the
-// allocator that parsed it and are released by Free.
+// ResourceURI is a canonical protocol identity with Go-owned text.
 type ResourceURI struct {
 	Alloc     mem.Allocator
 	Scheme    string
@@ -26,8 +25,8 @@ func (u *ResourceURI) Free() {
 	*u = ResourceURI{}
 }
 
-// Canonical returns the normalized URI string using the supplied allocator.
-func (u *ResourceURI) Canonical(a mem.Allocator) string {
+// Canonical returns the normalized URI string.
+func (u *ResourceURI) Canonical(_ mem.Allocator) string {
 	if u == nil || u.Scheme == "" {
 		return ""
 	}
@@ -48,9 +47,7 @@ func (u *ResourceURI) Canonical(a mem.Allocator) string {
 			out.WriteByte(b)
 		}
 	}
-	text := cloneResourceURIText(a, out.String())
-	out.Reset()
-	return text
+	return out.String()
 }
 
 // ResourceURIResult carries either a canonical URI or the byte offset of an
@@ -136,14 +133,14 @@ func ParseResourceURI(a mem.Allocator, text string) ResourceURIResult {
 	if !decoded.OK {
 		return resourceURIError("invalid percent escape or UTF-8 path", pathStart+decoded.ErrorOffset)
 	}
-	normalized := normalizeURIPath(a, decoded.Text)
+	normalized := normalizeURIPath(decoded.Text)
 	mem.FreeString(a, decoded.Text)
 	if !normalized.OK {
 		return resourceURIError("resource URI path escapes its root", pathStart+normalized.ErrorOffset)
 	}
 	result := ResourceURI{Alloc: a}
-	result.Scheme = cloneResourceURIText(a, scheme)
-	result.Authority = cloneResourceURIText(a, authority)
+	result.Scheme = strings.Clone(scheme)
+	result.Authority = strings.Clone(authority)
 	result.Path = normalized.Text
 	return ResourceURIResult{URI: result}
 }
@@ -190,9 +187,8 @@ func decodeURIPath(a mem.Allocator, input string) uriPathResult {
 		mem.FreeSlice(a, buffer)
 		return uriPathResult{ErrorOffset: 0}
 	}
-	decoded := string(buffer[:count])
 	// The returned string owns a copy; release the temporary decode buffer.
-	decoded = cloneResourceURIText(a, decoded)
+	decoded := string(buffer[:count])
 	mem.FreeSlice(a, buffer)
 	return uriPathResult{Text: decoded, OK: true}
 }
@@ -215,7 +211,7 @@ func uriHex(b byte) uriHexResult {
 	return uriHexResult{}
 }
 
-func normalizeURIPath(a mem.Allocator, input string) uriPathResult {
+func normalizeURIPath(input string) uriPathResult {
 	if len(input) == 0 || input[0] != '/' {
 		return uriPathResult{ErrorOffset: 0}
 	}
@@ -228,13 +224,11 @@ func normalizeURIPath(a mem.Allocator, input string) uriPathResult {
 		segment := input[start:i]
 		if segment == ".." {
 			if len(segments) == 0 {
-				mem.FreeSlice(nil, segments)
 				return uriPathResult{ErrorOffset: start}
 			}
-			mem.FreeString(a, segments[len(segments)-1])
 			segments = segments[:len(segments)-1]
 		} else if segment != "" && segment != "." {
-			segments = append(segments, cloneResourceURIText(a, segment))
+			segments = append(segments, segment)
 		}
 		start = i + 1
 	}
@@ -246,20 +240,5 @@ func normalizeURIPath(a mem.Allocator, input string) uriPathResult {
 		}
 		out.WriteString(segments[i])
 	}
-	canonical := cloneResourceURIText(a, out.String())
-	out.Reset()
-	for i := range segments {
-		mem.FreeString(a, segments[i])
-	}
-	mem.FreeSlice(nil, segments)
-	return uriPathResult{Text: canonical, OK: true}
-}
-
-func cloneResourceURIText(a mem.Allocator, text string) string {
-	if text == "" {
-		return ""
-	}
-	bytes := mem.AllocSlice[byte](a, len(text), len(text))
-	copy(bytes, text)
-	return string(bytes)
+	return uriPathResult{Text: out.String(), OK: true}
 }

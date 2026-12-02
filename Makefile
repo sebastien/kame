@@ -130,9 +130,14 @@ Makefile: ;
 #| 	:
 #| elif [ -f src/go/kame/go.mod ] && command -v "$go" >/dev/null 2>&1; then
 #| 	# Kame's own checkout always builds itself from its sources.
+#| 	if [ ! -f src/go/third_party/readline/go.mod ]; then
+#| 		echo 'kame: missing deps/readline; check out the .gitdeps pin (see docs/ref-contributing.md#prerequisites-and-first-build)' >&2
+#| 		exit 1
+#| 	fi
 #| 	kame=$home/source/kame
-#| 	if [ ! -x "$kame" ] || [ -n "$(find VERSION src/go/kame -newer "$kame" \
-#| 		\( -name '*.go' -o -name go.mod -o -name go.sum -o -name VERSION \) \
+#| 	if [ ! -x "$kame" ] || [ -n "$(find Makefile VERSION .gitdeps src/go/kame deps/readline -newer "$kame" \
+#| 		\( -name '*.go' -o -name go.mod -o -name go.sum -o -name foreign_bash.sh \
+#| 			-o -name Makefile -o -name VERSION -o -name .gitdeps \) \
 #| 		! -name version_generated.go 2>/dev/null | head -n 1)" ]; then
 #| 		root=$(pwd)
 #| 		mkdir -p "$home/source"

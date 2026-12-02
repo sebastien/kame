@@ -192,13 +192,8 @@ func NewResource(a mem.Allocator, kind ResourceKind, name string) Value {
 }
 
 // NewPattern returns a pattern value carrying its canonical text.
-func NewPattern(a mem.Allocator, text string) Value {
-	if len(text) == 0 {
-		return Value{Kind: Pattern}
-	}
-	b := mem.AllocSlice[byte](a, len(text), len(text))
-	copy(b, []byte(text))
-	return Value{Kind: Pattern, Text: string(b)}
+func NewPattern(_ mem.Allocator, text string) Value {
+	return Value{Kind: Pattern, Text: strings.Clone(text)}
 }
 
 func (v *Value) Clone(a mem.Allocator) Value {

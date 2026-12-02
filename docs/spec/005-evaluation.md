@@ -655,12 +655,14 @@ that `??` recovers; invalid indexes are `SEL_INDEX_INVALID`.
 ## Interpolation
 
 `${EXPR}` segments in strings and path atoms and `@{EXPR}` segments in
-templates and foreign-shell recipes evaluate in source order, in value context, and concatenate into an owned
-string or path. Scalars and paths render as text. Lists, records and other
-non-scalars are `EXPR_INVALID` unless an explicit operation (`join`, `json`,
-`fmt`) renders them. `nil` renders as an empty string. Interpolation never
-applies escaping or quoting implicitly. Rule-context names resolve against the
-nearest rule frame and `args` against the nearest call frame.
+templates and foreign-shell recipes evaluate in source order, in value
+context. Kame strings use the display conversion in `055` §12.1. Path atoms
+and document templates use their own destination checks (`004`, `016`).
+Document interpolation rejects unsupported values with `EXPR_INVALID` unless
+an explicit operation (`join`, `json`, `fmt`) renders them. `nil` renders as
+empty text. Interpolation does not implicitly quote for the shell. Rule-context
+names resolve against the nearest rule frame and `args` against the nearest
+call frame.
 
 ## Dynamic Dependencies
 

@@ -35,6 +35,23 @@ func TestEarlyPresentationDoesNotEmitStreamRecords(t *testing.T) {
 	}
 }
 
+func TestKashAliasStreamsRunLifecycle(t *testing.T) {
+	for _, command := range [][]string{{"do", "kash"}, {"do", "run", "--lang", "kash"}} {
+		var out, errOut bytes.Buffer
+		args := append(command, "--json", "-c", "(nop nil)")
+		if status := runNativeCLI(t, args, strings.NewReader(""), &out, &errOut); status != 0 || errOut.Len() != 0 {
+			t.Fatalf("%v: status=%d stderr=%q", args, status, errOut.String())
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		for i, want := range map[int]string{0: "invocation-started", len(lines) - 1: "summary"} {
+			var record struct{ Type, Command string }
+			if len(lines) < 3 || json.Unmarshal([]byte(lines[i]), &record) != nil || record.Type != want || record.Command != "run" {
+				t.Fatalf("%v: missing %s in %s", args, want, out.String())
+			}
+		}
+	}
+}
+
 func TestDiagnosticBacktraceUsesRetainedAuthoredSource(t *testing.T) {
 	directory := t.TempDir()
 	text := "bad = (first 1)\n"

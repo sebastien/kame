@@ -27,6 +27,28 @@ assert.equal(typeof Kame.create, 'function');
 assert.equal(typeof KameProgram, 'function');
 const kame = await Kame.create();
 assert.equal(typeof kame.module.exports.kame_wasm_next_request_id, 'function');
+// Distinct reactors in one client share its host; independent clients do not.
+const resource = '(resource "mem://embedding/isolation.txt")';
+const memoryOptions = { grants: [
+  { capability: 'read', names: ['mem://embedding/'] },
+  { capability: 'write', names: ['mem://embedding/'] },
+] };
+const peer = await Kame.create();
+const writer = await kame.compile('');
+try {
+  const mine = await kame.compile('');
+  const theirs = await peer.compile('');
+  await writer.evaluate(`(write! ${resource} "first")`, memoryOptions);
+  assert.equal(await mine.evaluate(`(text (read ${resource}))`, memoryOptions), '"first"');
+  assert.equal(await theirs.evaluate(`(exists? ${resource})`, memoryOptions), 'false');
+  await theirs.evaluate(`(write! ${resource} "second")`, memoryOptions);
+  assert.equal(await mine.evaluate(`(text (read ${resource}))`, memoryOptions), '"first"');
+  assert.equal(await theirs.evaluate(`(text (read ${resource}))`, memoryOptions), '"second"');
+  await mine.dispose();
+} finally {
+  await writer.dispose();
+  await peer.dispose();
+}
 // Spec038: direct Kash keeps commands and embedded expressions distinct.
 const kashSource = 'printf "%s" (str "two " "words")\n(nop {value: 1})\n';
 for (const source of [kashSource, await kame.format('kash', kashSource)]) {

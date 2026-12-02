@@ -157,7 +157,7 @@ func resourceKindName(kind core.ResourceKind) string {
 func encodeValue(a mem.Allocator, e *json.Encoder, value core.Value) {
 	e.BeginObject()
 	e.Str("kind")
-	e.Str(valueKind(value.Kind))
+	e.Str(core.KindName(value.Kind))
 	if value.Kind == core.Bool {
 		e.Str("data")
 		e.Bool(value.Bool)
@@ -203,46 +203,6 @@ func encodeValue(a mem.Allocator, e *json.Encoder, value core.Value) {
 		encodeResourceKey(e, value.Resource)
 	}
 	e.EndObject()
-}
-
-func valueKind(kind core.Kind) string {
-	if kind == core.Nil {
-		return "nil"
-	}
-	if kind == core.Bool {
-		return "bool"
-	}
-	if kind == core.Int {
-		return "int"
-	}
-	if kind == core.Float {
-		return "float"
-	}
-	if kind == core.String {
-		return "string"
-	}
-	if kind == core.Symbol {
-		return "symbol"
-	}
-	if kind == core.Stream {
-		return "stream"
-	}
-	if kind == core.Bytes {
-		return "bytes"
-	}
-	if kind == core.List {
-		return "list"
-	}
-	if kind == core.Record {
-		return "record"
-	}
-	if kind == core.Callable {
-		return "callable"
-	}
-	if kind == core.Resource {
-		return "resource"
-	}
-	return "pattern"
 }
 
 func WriteJSONDiagnostic(out io.Writer, d diagnostic.Diagnostic) {

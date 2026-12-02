@@ -85,6 +85,7 @@ func inspectKashRuleBody(a mem.Allocator, authored *source.Source, r *rule.Rule,
 	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
 	s := mem.Alloc[Script](a)
 	s.Source = source.Borrow(a, authored.Name, text)
+	s.Source.RuleValues = rule.ParseValue
 	s.Source.StructuralIndent = text[lineStart:start]
 	s.Alloc, s.Kash, s.RuleBody, s.BorrowedSource, s.start = a, true, true, true, lineStart
 	p := kashParser{Script: s, Pos: start, RuleBody: true}

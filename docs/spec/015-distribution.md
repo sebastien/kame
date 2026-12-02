@@ -53,7 +53,10 @@ and signs them; missing files, symlinks or unexpected release assets are errors.
 
 Every launcher download is checked against `SHA256SUMS`. Before trusting it,
 the launcher verifies `SHA256SUMS.sig` with an operator-configured trusted
-Ed25519 public key, then verifies the provenance and selected asset digests.
+Ed25519 public key, then verifies `VERSION`, provenance, and selected asset
+digests. On install and reuse, the authenticated `VERSION` must match the
+selected version. An older cache without this file must fetch and verify it
+before offline reuse is possible.
 Source launchers accept `KAME_RELEASE_PUBKEY_B64_OVERRIDE`; release signing uses
 `KAME_RELEASE_PUBLIC_KEY` and `KAME_RELEASE_SIGNING_KEY`. Keys are not committed.
 A checksum without a verified signature does not authorize execution.

@@ -31,15 +31,21 @@ func declarationHead(text string) (Kind, int, bool) {
 
 // ParseDeclaration parses a keyword-led rule and its body, retaining source spans.
 func ParseDeclaration(a mem.Allocator, s *source.Source, start, end int) Part {
-	p := parser{a: a, s: s, start: start, end: end, deferRecipeDiagnostics: true}
+	composed := *s
+	composed.RuleValues = ParseValue
+	p := parser{a: a, s: &composed, start: start, end: end, deferRecipeDiagnostics: true}
 	return Part{Rule: p.declaration(), Diagnostics: p.diags}
 }
 
-func init() {
-	expr.ParseRuleValue = parseRuleValue
+// ParseExpression parses an expression in the full Kame value grammar.
+func ParseExpression(a mem.Allocator, name, text string) *expr.Result {
+	s := source.New(a, name, text)
+	s.RuleValues = ParseValue
+	return expr.ParseSource(a, s)
 }
 
-func parseRuleValue(a mem.Allocator, s *source.Source, start int, delimited bool) (*expr.RuleSyntax, int, []source.Diagnostic) {
+// ParseValue parses a declaration used as an expression operand.
+func ParseValue(a mem.Allocator, s *source.Source, start int, delimited bool) (*expr.RuleSyntax, int, []source.Diagnostic) {
 	bounded := *s
 	end := len(s.Text)
 	if delimited {

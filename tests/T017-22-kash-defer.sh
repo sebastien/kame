@@ -51,7 +51,7 @@ for backend in native wasm; do
 	if [ ! -e "$work/forbidden" ]; then test-ok "$backend dry-run has no deferred effects"; else test-fail "$backend dry-run cleanup ran"; fi
 	test-step "$backend cleanup after denied capabilities retains only original authority"
 	status=0
-	"${runner[@]}" do run -C "$work" --allow-write -l kash -c 'defer (write! ./cleaned "yes"); (env "KAME_DEFER_DENIED")' >"$work/out" 2>"$work/err" || status=$?
+	"${runner[@]}" do run -C "$work" --no-default-grants --allow-write -l kash -c 'defer (write! ./cleaned "yes"); (env "KAME_DEFER_DENIED")' >"$work/out" 2>"$work/err" || status=$?
 	if [ "$status" = 1 ] && grep -q CAP_DENIED "$work/err" && [ "$(cat "$work/cleaned")" = yes ]; then test-ok "$backend denial still finalizes"; else test-fail "$backend denial skipped cleanup"; cat "$work/err"; fi
 	test-step "$backend background work joins before successful cleanup"
 	check backgroundcleanup 'defer printf cleanup; sh -c "sleep .05; printf background" &'

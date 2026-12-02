@@ -177,10 +177,12 @@ run_limited() {
 copy_tree() {
 	local destination=$1
 	mkdir -p "$destination" || return 1
+	[ -f "$source/deps/readline/go.mod" ] || { warn 'source is missing the readline checkout pinned in .gitdeps'; return 1; }
 	{
 		git -C "$source" ls-files -z
 		git -C "$source" ls-files -z --others --exclude-standard
-	} | tar --null -T - -cf - | tar -xf - -C "$destination" || return 1
+	} | tar -C "$source" --null -T - -cf - | tar -xf - -C "$destination" || return 1
+	tar -C "$source" --exclude='deps/readline/.git' -cf - deps/readline | tar -xf - -C "$destination"
 }
 
 npm_latest() {

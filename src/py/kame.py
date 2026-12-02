@@ -263,7 +263,11 @@ class KameProgram(_ProcessOwner):
         args = ["do", "run"]
         if jobs is not None:
             args.extend(["--jobs", str(jobs)])
-        args.extend(["--json", "--lang", self.language, "-f", self._source_path, *selected])
+        args.extend(["--json", "--lang", self.language, "-f", self._source_path])
+        if self.language == "km":
+            args.extend(f"--entry={target}" for target in selected)
+        else:
+            args.extend(selected)
         output = await self._run(args, grants=grants)
         events = [json.loads(line) for line in output.splitlines() if line.strip()]
         results = [{"target": target, "value": next((event.get("value") for event in reversed(events) if event.get("target") == target and "value" in event), None)} for target in selected]

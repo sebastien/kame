@@ -162,7 +162,7 @@ if wildcard ./input/* == [./input/a.c, ./input/b.h, ./input/link, ./input/litera
 ''')
     results = run(['do', 'list', '--json', '-C', str(kinds)])
     assert json.loads(results.stdout) == ['all-ok', 'dirs-ok', 'excluded-ok', 'files-ok', 'literal-ok', 'mask-ok']
-    run(['do', 'list', '-C', str(kinds), '--allow-run'], code='CAP_DENIED')
+    run(['do', 'list', '-C', str(kinds), '--no-default-grants', '--allow-run'], code='CAP_DENIED')
     (kinds / 'overlap.km').write_text('if count (wildcard :+dir ./input/{stem:*}.o) >= 0\n'
                                       '\tgenerate (rule ./input/generated.o = "forbidden")\n')
     overlap = run(['do', 'plan', '-C', str(kinds), '-f', 'overlap.km', './input/generated.o'], code='DISCOVERY_OVERLAP')
@@ -235,10 +235,11 @@ if wildcard ./input/* == [./input/a.c, ./input/b.h, ./input/link, ./input/litera
         'include ./a*.km\n', 'include "a\\x00b"\n',
         'include path\n', 'include (str "./" "a.km")\n',
         'include "${path}"\n', 'include ./${path}\n',
-        'if false\n\tinclude path\n']
+        'if false\n\tinclude (\n']
     for text in invalid:
         (project / 'invalid.km').write_text(text)
-        run(['-f', 'invalid.km'], code='PARSE_ERR')
+        result = run(['-f', 'invalid.km'], code='PARSE_ERR')
+        assert 'invalid.km:' in result.stderr, (text, result.stderr)
     # Predicates have no host authority; registration failures precede effects.
     for predicate, code in [('(sh! "touch forbidden")', 'CAP_DENIED'), ('(read "forbidden")', 'CAP_DENIED'), ('(out! "forbidden")', 'PHASE_INVALID')]:
         (project / 'unsafe.km').write_text(f'if {predicate}\n\tinclude ./included.km\ntask chosen\n\ttouch should-not-run\n')

@@ -32,6 +32,7 @@ func ParseFragment(a mem.Allocator, original *source.Source, lang string, start 
 	s.Source = mem.Alloc[source.Source](a)
 	*s.Source = *original
 	s.Source.Text = original.Text[:end]
+	s.Source.RuleValues = rule.ParseValue
 	if lang == "kash" {
 		parseKash(s, start, false)
 		return s

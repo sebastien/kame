@@ -27,6 +27,8 @@ for backend in native wasm; do
 	check '"{\"a\":[true,null],\"z\":2}"' '(json {z: 2, a: [true, nil]})'
 	check 'true' '(parse-json (json {z: 2, a: [true, nil]})) == {a: [true, nil], z: 2}'
 	check 'true' '(parse-json (json "a\n\t\\\"")) == "a\n\t\\\""'
+	check 'étrue' 'eq? (out! "é") "é"'
+	check '["é"]true' 'eq? (out! ["é"]) "[\"é\"]"'
 	# Optimized float formatting uses the SDK's wide-integer arithmetic builtins.
 	check '"[5e-324,2.2250738585072014e-308,1.7976931348623157e+308]"' '(json (parse-json "[5e-324,2.2250738585072014e-308,1.7976931348623157e308]"))'
 	check '"[9223372036854775807,-9223372036854775808,1.8446744073709552e+19]"' '(json (parse-json "[9223372036854775807,-9223372036854775808,18446744073709551615]"))'

@@ -27,7 +27,7 @@ cases = [
     ('expr', f'f {long} x y z w', f'f {long} x y z w'),
     ('expr', f'f x [first, {long},last,]', f'f x [\n\tfirst\n\t{long}\n\tlast\n]'),
     ('expr', f'(if (ready? {long}) then yes elif other then nil else no)',
-     f'(if (\n\tready?\n\t\t{long}\n) then yes\n\telif other then nil\n\telse no\n)'),
+     f'(\n\tif (\n\t\tready?\n\t\t\t{long}\n\t) then\n\t\tyes\n\telif other then\n\t\tnil\n\telse\n\t\tno\n)'),
     ('expr', f'if condition then {long} else no', f'if condition then {long} else no'),
     ('expr', f'(x rest...=>f {long} x)', f'(x rest... =>\n\tf\n\t\t{long}\n\t\tx\n)'),
     ('expr', f'[first,{long},last]', f'[\n\tfirst\n\t{long}\n\tlast\n]'),

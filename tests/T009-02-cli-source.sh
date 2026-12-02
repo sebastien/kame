@@ -138,6 +138,9 @@ cli_run -- -c '(nop nil)' -f explicit/make.km where
 cli_expect_status 1
 cli_expect_stderr_contains CAP_DENIED
 cli_run -- --allow-read=. -f explicit/make.km where
+cli_expect_status 0
+cli_expect_stdout $'make.km\n'
+cli_run -- --no-default-grants --allow-read=. -f explicit/make.km where
 cli_expect_status 1
 cli_expect_stderr_contains CAP_DENIED
 

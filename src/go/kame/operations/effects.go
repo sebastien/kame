@@ -21,9 +21,7 @@ func effect(c *eval.Context, kind eval.EffectKind, v []core.Value) eval.Result {
 		if v[i].Kind == core.Bytes {
 			c.Emit(kind, v[i].Bytes)
 			if c.Phase == eval.EvaluatePhase {
-				for j := range v[i].Bytes {
-					output = append(output, v[i].Bytes[j])
-				}
+				output = append(output, v[i].Bytes...)
 				hasBytes = true
 			}
 			continue
@@ -35,9 +33,7 @@ func effect(c *eval.Context, kind eval.EffectKind, v []core.Value) eval.Result {
 		}
 		c.Emit(kind, []byte(text))
 		if c.Phase == eval.EvaluatePhase {
-			for j := range text {
-				output = append(output, text[j])
-			}
+			output = append(output, text...)
 		}
 		mem.FreeString(c.Run, text)
 	}

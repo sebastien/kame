@@ -236,7 +236,8 @@ release_lock() {
 ensure_manifest() {
 	if [ -f "$cache/SHA256SUMS" ] && [ -f "$cache/SHA256SUMS.sig" ]; then
 		verify_signature "$cache/SHA256SUMS" "$cache/SHA256SUMS.sig" || die "release manifest signature is invalid"
-		verify_provenance
+		verify_release_metadata "$cache" VERSION
+		verify_release_metadata "$cache" PROVENANCE.json
 		return 0
 	fi
 	[ "${KAME_NO_DOWNLOAD:-0}" = "1" ] && die "missing SHA256SUMS (download disabled)"
@@ -250,33 +251,32 @@ ensure_manifest() {
 		rm -rf "$staging"
 		die "release manifest signature is invalid"
 	}
-	mv "$staging/SHA256SUMS" "$cache/SHA256SUMS"
-	mv "$staging/SHA256SUMS.sig" "$cache/SHA256SUMS.sig"
+	if ! verify_release_metadata "$staging" VERSION || ! verify_release_metadata "$staging" PROVENANCE.json; then
+		rm -rf "$staging"
+		exit 1
+	fi
+	mv "$staging/VERSION" "$staging/PROVENANCE.json" "$staging/SHA256SUMS" "$staging/SHA256SUMS.sig" "$cache/"
 	rmdir "$staging"
-	verify_provenance
 }
 
-verify_provenance() {
-	staging="$cache/.provenance.$$"
-	rm -rf "$staging"
-	mkdir -p "$staging"
-	if [ -f "$cache/PROVENANCE.json" ]; then
-		cp "$cache/PROVENANCE.json" "$staging/PROVENANCE.json"
-	else
-		[ "${KAME_NO_DOWNLOAD:-0}" != "1" ] || { rm -rf "$staging"; die "missing cached PROVENANCE.json (download disabled)"; }
-		fetch "${release_base}PROVENANCE.json" "$staging/PROVENANCE.json"
+verify_release_metadata() (
+	directory=$1
+	asset=$2
+	path=$directory/$asset
+	hex=$(manifest_entry "$directory/SHA256SUMS" "$asset") || die "missing manifest entry: $asset"
+	if [ ! -f "$path" ]; then
+		[ "${KAME_NO_DOWNLOAD:-0}" != "1" ] || die "missing cached $asset (download disabled)"
+		temporary="$directory/.$asset.$$"
+		trap 'rm -f "$temporary"' EXIT
+		fetch "${release_base}$asset" "$temporary"
+		path=$temporary
 	fi
-	hex=$(manifest_entry "$cache/SHA256SUMS" "PROVENANCE.json") || {
-		rm -rf "$staging"
-		die "missing manifest entry: PROVENANCE.json"
-	}
-	verify "$staging/PROVENANCE.json" "$hex" || {
-		rm -rf "$staging"
-		die "checksum mismatch: PROVENANCE.json"
-	}
-	if [ ! -f "$cache/PROVENANCE.json" ]; then mv "$staging/PROVENANCE.json" "$cache/PROVENANCE.json"; fi
-	rm -rf "$staging"
-}
+	verify "$path" "$hex" || die "checksum mismatch: $asset"
+	if [ "$asset" = VERSION ] && [ "$(cat "$path")" != "$version" ]; then
+		die "signed VERSION does not match requested release: $version"
+	fi
+	if [ "$path" != "$directory/$asset" ]; then mv "$path" "$directory/$asset"; fi
+)
 
 install_wasm() {
 	ensure_manifest

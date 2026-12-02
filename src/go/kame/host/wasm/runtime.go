@@ -10,6 +10,7 @@ import (
 	"kame/internal/mem"
 	"kame/lang/eval"
 	"kame/lang/expr"
+	"kame/lang/rule"
 	"kame/lang/script"
 	"kame/operations"
 	"kame/program"
@@ -181,7 +182,7 @@ func (r *Runtime) RequestExpression(text string) PureResult {
 		a := runtimeAllocator(r)
 		return PureResult{Code: pureText(a, "PHASE_INVALID"), Message: pureText(a, "runtime already has an active expression")}
 	}
-	parsed := expr.Parse(r.Alloc, "<wasm-expr>", text)
+	parsed := rule.ParseExpression(r.Alloc, "<wasm-expr>", text)
 	if len(parsed.Diagnostics) != 0 || parsed.Expr == nil {
 		parsed.Free()
 		return PureResult{Code: pureText(r.Alloc, "PARSE_ERR"), Message: pureText(r.Alloc, "expected one valid expression")}

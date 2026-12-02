@@ -6,6 +6,8 @@ source; a **watch** keeps a build session alive until explicitly closed.
 
 JavaScript runs the Go WASI reactor with Node host services. Python is
 an asynchronous subprocess client for the CLI, not a Python WASM binding.
+Each JavaScript client owns its `mem://` resources, shared by that client's
+programs and operations but not by other clients.
 Compilation validates source; it does not build targets. Definitions are lazy.
 
 ## JavaScript: source checkout

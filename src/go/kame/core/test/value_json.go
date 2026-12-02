@@ -1,6 +1,7 @@
 package corecheck
 
 import (
+	"encoding/json"
 	"kame/core"
 	"kame/internal/mem"
 	"kame/internal/testing"
@@ -43,6 +44,7 @@ func TestPresentationValueJSONPolicy(t *testing.T) {
 		{Kind: core.Record, Record: []core.RecordField{{Key: string(invalid), Value: core.Value{Kind: core.Int, Int: 1}}}},
 		{Kind: core.Bytes, Bytes: []byte("text")},
 	}
+	want := []string{`"�"`, `{"�":1}`, `"text"`}
 	for i := range values {
 		var data []byte
 		if core.ValueJSON(a, values[i], &data) {
@@ -50,8 +52,8 @@ func TestPresentationValueJSONPolicy(t *testing.T) {
 		}
 		mem.FreeSlice(nil, data)
 		data = nil
-		if !core.PresentationValueJSON(a, values[i], &data) {
-			t.Error("presentation JSON rejected its documented string/byte policy")
+		if !core.PresentationValueJSON(a, values[i], &data) || !json.Valid(data) || string(data) != want[i] {
+			t.Errorf("presentation JSON = %q, want %s", data, want[i])
 		}
 		mem.FreeSlice(nil, data)
 	}

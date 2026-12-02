@@ -1,4 +1,4 @@
-module kame/examples/engine
+module github.com/sebastien/kame/examples/engine
 
 go 1.26.0
 

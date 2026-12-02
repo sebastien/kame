@@ -219,9 +219,7 @@ func recordBytes(r *cacheRecord) []byte {
 	out = append(out, 'R')
 	out = append(out, cacheFormat)
 	out = appendU64(out, uint64(len(r.Identity)))
-	for i := range r.Identity {
-		out = append(out, r.Identity[i])
-	}
+	out = append(out, r.Identity...)
 	for i := range r.Fingerprint {
 		out = append(out, r.Fingerprint[i])
 	}

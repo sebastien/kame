@@ -4,6 +4,7 @@ import (
 	"kame/internal/mem"
 	"path"
 	"slices"
+	"strings"
 )
 
 type Root struct {
@@ -13,7 +14,7 @@ type Root struct {
 }
 
 type Engine struct {
-	Alloc mem.Allocator
+	Alloc Allocator
 	// CanRun optionally limits dispatch without preventing dependency validation.
 	CanRun        func(*Node) bool
 	nodes         []*Node
@@ -67,16 +68,16 @@ type nodeIndexEntry struct {
 	node *Node
 }
 
-func NewEngine(a mem.Allocator) *Engine {
+func NewEngine(a Allocator) *Engine {
 	e := mem.Alloc[Engine](a)
 	e.Alloc = a
 	return e
 }
 
-func canonicalName(a mem.Allocator, key ResourceKey) (string, bool) {
+func canonicalName(_ mem.Allocator, key ResourceKey) (string, bool) {
 	if key.Kind == ResourceFile {
 		if IsResourceURIName(key.Name) {
-			return cloneResourceURIText(a, key.Name), true
+			return strings.Clone(key.Name), true
 		}
 		return path.Clean(key.Name), true
 	}

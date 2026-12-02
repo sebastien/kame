@@ -139,7 +139,7 @@ func stringValue(a mem.Allocator, v core.Value, quoted bool) (string, bool) {
 
 func quote(b *strings.Builder, value string) {
 	b.WriteByte('"')
-	for i := range value {
+	for i := 0; i < len(value); i++ {
 		if value[i] == '"' || value[i] == '\\' {
 			b.WriteByte('\\')
 		}

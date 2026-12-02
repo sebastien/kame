@@ -20,7 +20,11 @@ const (
 // Producer never mutates a node directly. Its context is valid only for its call.
 type Producer func(*EngineContext, int64) ProducerResult
 
-type ContextFree func(mem.Allocator, any)
+// Allocator is the allocator type used by engine constructors and callbacks.
+// Callers can pass nil to NewEngine to use the default.
+type Allocator = mem.Allocator
+
+type ContextFree func(Allocator, any)
 
 type Completion struct {
 	NodeID     int64
@@ -81,30 +85,20 @@ func (c *EngineContext) HasDependency(key ResourceKey) bool {
 // execution uses it before cancelling invocation-owned asynchronous work.
 func (c *EngineContext) ForgetDependency(key ResourceKey) {
 	n := c.node
-	c.engine.changes++
-	for i := range n.Dynamic {
-		d := n.Dynamic[i]
-		if d.Key.Kind != key.Kind || d.Key.Name != key.Name {
-			continue
-		}
-		n.Dynamic = slices.Delete(n.Dynamic, i, i+1)
-		for j := range n.Observed {
-			if n.Observed[j] == d {
-				copy(n.Observed[j:], n.Observed[j+1:])
-				n.Observed = n.Observed[:len(n.Observed)-1]
-				break
-			}
-		}
-		for j := range n.OrderOnly {
-			if n.OrderOnly[j] == d {
-				copy(n.OrderOnly[j:], n.OrderOnly[j+1:])
-				n.OrderOnly = n.OrderOnly[:len(n.OrderOnly)-1]
-				break
-			}
-		}
-		c.engine.unlinkDependency(n, d, false)
+	d := c.engine.find(key)
+	i := slices.Index(n.Dynamic, d)
+	if i < 0 {
 		return
 	}
+	c.engine.changes++
+	n.Dynamic = slices.Delete(n.Dynamic, i, i+1)
+	if j := slices.Index(n.Observed, d); j >= 0 {
+		n.Observed = slices.Delete(n.Observed, j, j+1)
+	}
+	if j := slices.Index(n.OrderOnly, d); j >= 0 {
+		n.OrderOnly = slices.Delete(n.OrderOnly, j, j+1)
+	}
+	c.engine.unlinkDependency(n, d, false)
 }
 
 // OrderDependency schedules a hard prerequisite without consuming its contents.
@@ -219,8 +213,8 @@ func (c *EngineContext) Completion() Completion { return c.completion }
 
 func (c *EngineContext) Context() any { return c.node.Context }
 
-func (c *EngineContext) Allocator() mem.Allocator { return c.engine.Alloc }
-func (c *EngineContext) NodeID() int64            { return c.node.ID }
+func (c *EngineContext) Allocator() Allocator { return c.engine.Alloc }
+func (c *EngineContext) NodeID() int64        { return c.node.ID }
 
 // RetainRoot pins the demanding generation for invocation-owned handles.
 func (c *EngineContext) RetainRoot() *Root { return c.engine.RequestRoot(c.node) }

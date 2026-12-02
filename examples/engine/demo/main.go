@@ -2,8 +2,9 @@
 package main
 
 import (
-	"kame/examples/engine"
 	"os"
+
+	"github.com/sebastien/kame/examples/engine"
 )
 
 func main() {

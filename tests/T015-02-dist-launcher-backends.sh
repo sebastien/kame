@@ -85,6 +85,37 @@ else
 	test-fail "missing manifest entry: status=$status err=$(cat "$root/err")"
 fi
 
+test-step "a valid signature for a different release fails on install and offline reuse"
+if KAME_VERSION=9.9.8 KAME_RELEASE_URL="file://$good" KAME_HOME="$root/wrong-cache" \
+	KAME_BACKEND=wasm "$launcher" x >"$root/out" 2>"$root/err"; then
+	test-fail "launcher accepted the wrong signed release"
+elif grep -q 'signed VERSION does not match' "$root/err" &&
+	[ ! -e "$root/wrong-cache/9.9.8/SHA256SUMS" ] && [ ! -s "$root/out" ]; then
+	test-ok "wrong release is rejected before installation"
+else
+	test-fail "wrong release install: $(cat "$root/err")"
+fi
+cp -R "$root/broken-cache/9.9.9" "$root/broken-cache/9.9.8"
+if KAME_VERSION=9.9.8 KAME_HOME="$root/broken-cache" KAME_BACKEND=wasm KAME_NO_DOWNLOAD=1 \
+	"$launcher" x >"$root/out" 2>"$root/err"; then
+	test-fail "launcher reused the wrong signed release"
+elif grep -q 'signed VERSION does not match' "$root/err" && [ ! -s "$root/out" ]; then
+	test-ok "offline reuse still verifies the pinned version"
+else
+	test-fail "wrong cached release: $(cat "$root/err")"
+fi
+
+test-step "an existing cache acquires authenticated VERSION before going offline"
+rm "$root/broken-cache/9.9.9/VERSION"
+if out="$(KAME_RELEASE_URL="file://$broken" KAME_HOME="$root/broken-cache" KAME_BACKEND=wasm "$launcher" refresh)" &&
+	[ "$out" = "wasm:refresh" ] &&
+	out="$(KAME_HOME="$root/broken-cache" KAME_BACKEND=wasm KAME_NO_DOWNLOAD=1 "$launcher" offline)" &&
+	[ "$out" = "wasm:offline" ]; then
+	test-ok "older cache refreshes VERSION and supports verified offline reuse"
+else
+	test-fail "cache VERSION refresh or offline reuse failed: $out"
+fi
+
 test-step "KAME_NO_DOWNLOAD fails when the artifact is absent"
 set +e
 KAME_RELEASE_URL="file://$good" KAME_HOME="$root/nodl-cache" KAME_BACKEND=wasm KAME_NO_DOWNLOAD=1 "$launcher" x >"$root/out" 2>"$root/err"

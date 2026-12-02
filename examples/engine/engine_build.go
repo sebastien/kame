@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"kame/core"
-	"kame/internal/mem"
 	"strconv"
 )
 
@@ -34,23 +33,17 @@ func inputFile(name string) core.ResourceKey {
 // deriveState is the opaque producer context: a run counter and the transform
 // each node applies to the current values of its dependencies.
 type deriveState struct {
-	Alloc mem.Allocator
+	Alloc core.Allocator
 	Kind  deriveKind
 	Runs  int64
 }
 
-func newDerive(a mem.Allocator, kind deriveKind) *deriveState {
-	s := mem.Alloc[deriveState](a)
-	s.Alloc, s.Kind = a, kind
-	return s
-}
-
-func freeDerive(a mem.Allocator, context any) {
-	mem.Free(a, context.(*deriveState))
+func newDerive(a core.Allocator, kind deriveKind) *deriveState {
+	return &deriveState{Alloc: a, Kind: kind}
 }
 
 // stringList owns a fresh immutable list of strings.
-func stringList(a mem.Allocator, texts []string) core.Value {
+func stringList(a core.Allocator, texts []string) core.Value {
 	items := make([]core.Value, len(texts))
 	for i := range texts {
 		items[i] = core.NewString(a, texts[i])
@@ -59,7 +52,6 @@ func stringList(a mem.Allocator, texts []string) core.Value {
 	for i := range items {
 		items[i].Free(a)
 	}
-	mem.FreeSlice(a, items)
 	return value
 }
 
@@ -131,15 +123,14 @@ type Build struct {
 	Default *core.Node
 }
 
-func NewBuild(a mem.Allocator) *Build {
+func NewBuild(a core.Allocator) *Build {
 	e := core.NewEngine(a)
-	b := mem.Alloc[Build](a)
-	b.Engine = e
-	b.Source = e.AddOwned(inputFile("src"), sourceProducer, newDerive(a, 0), freeDerive)
-	b.Files = e.AddOwned(definition("SOURCE_FILES"), deriveProducer, newDerive(a, deriveFiles), freeDerive)
-	b.Count = e.AddOwned(definition("FILE_COUNT"), deriveProducer, newDerive(a, deriveCount), freeDerive)
-	b.Bundle = e.AddOwned(definition("bundle"), deriveProducer, newDerive(a, deriveBundle), freeDerive)
-	b.Default = e.AddOwned(core.ResourceKey{Kind: core.ResourceTarget, Name: "default"}, deriveProducer, newDerive(a, deriveDefault), freeDerive)
+	b := &Build{Engine: e}
+	b.Source = e.Add(inputFile("src"), sourceProducer, newDerive(a, 0))
+	b.Files = e.Add(definition("SOURCE_FILES"), deriveProducer, newDerive(a, deriveFiles))
+	b.Count = e.Add(definition("FILE_COUNT"), deriveProducer, newDerive(a, deriveCount))
+	b.Bundle = e.Add(definition("bundle"), deriveProducer, newDerive(a, deriveBundle))
+	b.Default = e.Add(core.ResourceKey{Kind: core.ResourceTarget, Name: "default"}, deriveProducer, newDerive(a, deriveDefault))
 	e.AddStatic(b.Files, b.Source)
 	e.AddStatic(b.Count, b.Files)
 	e.AddStatic(b.Bundle, b.Files)
@@ -149,9 +140,8 @@ func NewBuild(a mem.Allocator) *Build {
 }
 
 func (b *Build) Free() {
-	a := b.Engine.Alloc
 	b.Engine.Free()
-	mem.Free(a, b)
+	*b = Build{}
 }
 
 func recordField(record core.Value, key string) core.Value {

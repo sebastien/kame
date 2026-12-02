@@ -104,6 +104,13 @@ enum kame_wasm_request_kind {
   KAME_WASM_REQUEST_PROCESS_OPERANDS = 33,
   KAME_WASM_REQUEST_PROCESS_POLICIES = 34,
   KAME_WASM_REQUEST_PROCESS_LOSSY = 35,
+  KAME_WASM_REQUEST_PROCESS_ORDER = 36,
+  KAME_WASM_REQUEST_PROCESS_FAILURE_POLICY = 37,
+  KAME_WASM_REQUEST_PROCESS_EACH = 38,
+  KAME_WASM_REQUEST_LOAD_SOURCE = 42,
+  KAME_WASM_REQUEST_DIRECTORY_CHECK = 43,
+  KAME_WASM_REQUEST_PROCESS_SIGNAL = 44,
+  KAME_WASM_REQUEST_DECLARATION_FILES = 45,
   /* Bounded I/O exchange with an evaluator-owned process stage. */
   KAME_WASM_REQUEST_PROCESS_STAGE_IO = 46,
   /* Same path payload and completion as EXPAND_GLOB; skip implicit dot paths. */
@@ -211,6 +218,9 @@ uint32_t kame_wasm_source_compile(uint64_t instance, uint32_t source,
  * unset or empty name keeps the "<wasm-source>" default. */
 uint32_t kame_wasm_set_source_name(uint64_t instance, uint32_t name,
                                    uint32_t name_len);
+/* Optional: configure composed build sources before preparing targets. */
+uint32_t kame_wasm_set_build_sources(uint64_t instance, uint32_t data,
+                                    uint32_t length);
 uint32_t kame_wasm_expression_request(uint64_t instance, uint32_t source,
                                       uint32_t source_len, uint32_t dst,
                                       uint32_t dst_len, uint32_t out_len);
@@ -305,6 +315,11 @@ uint32_t kame_wasm_request_detach(uint64_t instance, uint64_t request);
 uint32_t kame_wasm_request_attach(uint64_t instance, uint64_t request);
 uint32_t kame_wasm_process_started_request(uint64_t instance, uint64_t request);
 uint32_t kame_wasm_process_exited_request(uint64_t instance, uint64_t request);
+/* Bytes the runtime retains per output stream; UINT32_MAX means unavailable. */
+uint32_t kame_wasm_process_retain_limit(uint64_t instance, uint64_t request);
+/* Report a JSON process topology snapshot for a live request. */
+uint32_t kame_wasm_process_snapshot(uint64_t instance, uint64_t request,
+                                   uint32_t data, uint32_t length);
 int32_t kame_wasm_stream_item(uint64_t instance, uint64_t request, int32_t node, uint32_t data, uint32_t length);
 uint32_t kame_wasm_process_stream_request(uint64_t instance, uint64_t request,
                                          uint32_t stderr, uint32_t data, uint32_t data_len);

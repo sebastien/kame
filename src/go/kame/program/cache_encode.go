@@ -114,9 +114,7 @@ func (e *cacheEncoder) appendText(value string) bool {
 	}
 	e.writeByte(5)
 	e.writeU64(uint64(len(value)))
-	for i := range value {
-		e.writeByte(value[i])
-	}
+	e.buf = append(e.buf, value...)
 	return true
 }
 
@@ -126,9 +124,7 @@ func (e *cacheEncoder) appendBytes(value []byte) bool {
 	}
 	e.writeByte(6)
 	e.writeU64(uint64(len(value)))
-	for i := range value {
-		e.writeByte(value[i])
-	}
+	e.buf = append(e.buf, value...)
 	return true
 }
 
@@ -136,9 +132,7 @@ func (e *cacheEncoder) writeRaw(value string) bool {
 	if !e.reserve(len(value)) {
 		return false
 	}
-	for i := range value {
-		e.writeByte(value[i])
-	}
+	e.buf = append(e.buf, value...)
 	return true
 }
 

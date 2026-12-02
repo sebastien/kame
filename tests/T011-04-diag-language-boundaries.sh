@@ -33,7 +33,12 @@ for backend in native wasm; do
 		done
 	}
 	test-step "$backend reference versus call recovery"
-	reject EXPR_INVALID '${f ()}' do run --lang expr -c '((f => "${f}") (() => "ok"))'
+	reject EXPR_INVALID '@{f ()}' do render --comment plain -c $'@let f = (() => "ok")\n@{f}'
+	if [ "$("${runner[@]}" do render --comment plain -c $'@let f = (() => "ok")\n@{f ()}')" = ok ]; then
+		test-ok "$backend explicit invocation renders the callable result"
+	else
+		test-fail "$backend explicit invocation did not render the callable result"
+	fi
 	reject EXPR_INVALID 'not callable' do run --lang expr -c '((name => "${name ()}") "ok")'
 	reject PARSE_ERR 'expected' do run --lang expr -c '"${(str "x"}"'
 	reject PARSE_ERR 'expected' do run --lang expr -c '"${name'

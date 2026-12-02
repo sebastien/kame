@@ -17,9 +17,8 @@ const (
 )
 
 // PresentationValueJSON encodes values for human-facing output. Unlike ValueJSON,
-// it preserves record order, accepts UTF-8 bytes as strings, and passes ordinary
-// string/key bytes to the encoder without UTF-8 validation. It is not a canonical
-// serialization or a strict JSON-value validator. Failure leaves out unchanged.
+// it preserves record order, accepts UTF-8 bytes as strings, and replaces invalid
+// UTF-8 in strings and field names. Failure leaves out unchanged.
 func PresentationValueJSON(a mem.Allocator, value Value, out *[]byte) bool {
 	return valueJSON(a, value, out, jsonPresentation)
 }
@@ -44,14 +43,15 @@ func valueJSON(a mem.Allocator, value Value, out *[]byte, mode valueJSONMode) bo
 	var builder strings.Builder
 	e := json.NewEncoder(&builder)
 	if !encodeValueJSON(a, &e, value, 0, mode) {
-		builder.Reset()
 		return false
 	}
 	e.Flush()
+	if e.Err() != nil {
+		return false
+	}
 	text := builder.String()
 	data := mem.AllocSlice[byte](a, len(text), len(text))
 	copy(data, text)
-	builder.Reset()
 	*out = data
 	return true
 }
@@ -82,10 +82,13 @@ func encodeValueJSON(a mem.Allocator, e *json.Encoder, value Value, depth int, m
 			e.Float(value.Float)
 		}
 	case String:
-		if mode != jsonPresentation && !utf8.Valid([]byte(value.Text)) {
+		text := value.Text
+		if mode == jsonPresentation {
+			text = strings.ToValidUTF8(text, "\uFFFD")
+		} else if !utf8.ValidString(text) {
 			return false
 		}
-		e.Str(value.Text)
+		e.Str(text)
 	case Symbol, Path:
 		if mode != jsonLiteral || !utf8.ValidString(value.Text) {
 			return false
@@ -121,10 +124,13 @@ func encodeValueJSON(a mem.Allocator, e *json.Encoder, value Value, depth int, m
 		}
 		e.BeginObject()
 		for _, i := range order {
-			if mode != jsonPresentation && !utf8.Valid([]byte(value.Record[i].Key)) {
+			key := value.Record[i].Key
+			if mode == jsonPresentation {
+				key = strings.ToValidUTF8(key, "\uFFFD")
+			} else if !utf8.ValidString(key) {
 				return false
 			}
-			e.Str(value.Record[i].Key)
+			e.Str(key)
 			if !encodeValueJSON(a, e, value.Record[i].Value, depth+1, mode) {
 				return false
 			}

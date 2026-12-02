@@ -116,10 +116,9 @@ func Register(a mem.Allocator, registry *eval.Registry, declarations []Plugin) b
 			descriptor.Operation, descriptor.OperationVersion = copyText(a, op.Name), copyText(a, op.Version)
 			descriptor.MinArity, descriptor.MaxArity = op.MinArity, op.MaxArity
 			descriptor.MaxRequestBytes, descriptor.MaxResponseBytes, descriptor.TimeoutMS = maxRequest, maxResponse, timeout
-			// NUL is rejected in each component, so version pairs cannot collide.
-			version := copyText(a, p.Version+"\x00"+op.Version)
+			// The registry keys by operation name; bind its version to the provider.
+			version := p.Name + "\x00" + p.Version + "\x00" + op.Version
 			added := registry.Add(eval.Operation{Name: op.Name, Call: invoke, Context: descriptor, FreeContext: freeRegistration, MinArity: op.MinArity, MaxArity: op.MaxArity, Capabilities: op.Capabilities, Version: version})
-			mem.FreeString(a, version)
 			if !added {
 				freeRegistration(a, descriptor)
 				return false

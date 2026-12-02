@@ -138,6 +138,7 @@ type parser struct {
 
 func ParseRule(a mem.Allocator, name string, text string) *Result {
 	p := parser{a: a, s: source.New(a, name, text), end: len(text)}
+	p.s.RuleValues = ParseValue
 	r := p.declaration()
 	if start, end := trim(text, r.Span.End, len(text)); start < end && len(p.diags) == 0 {
 		p.error(start, end, "expected a single declaration")

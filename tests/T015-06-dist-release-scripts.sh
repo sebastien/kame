@@ -179,7 +179,8 @@ release\ upload*)
 	while [ "$#" -gt 0 ] && [ "$1" != --repo ]; do
 		[ -f "$1" ] || exit 1
 		name=${1##*/}
-		if [ "$MOCK_MODE" != missing_asset ] || [ "$name" != kame.wasm ]; then
+		if [ "$MOCK_MODE:$name" != missing_asset:kame.wasm ] &&
+			[ "$MOCK_MODE:$name" != missing_signature:SHA256SUMS.sig ]; then
 			printf '%s\n' "$name" >>"$MOCK_ASSETS"
 		fi
 		shift
@@ -414,12 +415,17 @@ else
 	test-fail "default release notes: status=$status err=$(cat "$TMPDIR/err")"
 fi
 
-test-step "failed creation and missing runtime never publish"
-for mode in create_failure missing_asset; do
+test-step "failed creation and missing runtime or signature never publish"
+for mode in create_failure missing_asset missing_signature; do
 	MOCK_MODE=$mode
 	run_release
 	if [ "$status" = 1 ] && ! grep -Eq '^(gh release edit|npm (view|publish)) ' "$MOCK_LOG"; then
-		test-ok "$mode leaves publication blocked"
+		if [ "$mode" = missing_signature ] &&
+			! grep -Fq 'manifest asset missing from release: SHA256SUMS.sig' "$TMPDIR/err"; then
+			test-fail "publication did not specifically report the missing signature"
+		else
+			test-ok "$mode leaves publication blocked"
+		fi
 	else
 		test-fail "$mode: status=$status err=$(cat "$TMPDIR/err")"
 	fi

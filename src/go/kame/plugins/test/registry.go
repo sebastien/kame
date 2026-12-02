@@ -17,8 +17,8 @@ func TestRegisterAddsVersionedOperations(t *testing.T) {
 		t.Error("valid plugin operation was not registered")
 	}
 	key := registry.TaskKey(a, "task", "example-run")
-	if !key.OK || key.Key.Kind != core.ResourceTask || key.Key.Name != "task\x00example-run\x002\x003" {
-		t.Error("plugin and operation versions were not included in operation identity")
+	if !key.OK || key.Key.Kind != core.ResourceTask || key.Key.Name != "task\x00example-run\x00example\x002\x003" {
+		t.Error("plugin name and both versions were not included in operation identity")
 	}
 	key.Key.Free(a)
 	registry.Free()

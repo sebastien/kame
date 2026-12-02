@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Enforce the Go WASI reactor import boundary.
+// Check the Go WASI import boundary and public C declaration coverage.
 import { readFile } from 'node:fs/promises';
 import process, { argv, stderr, stdout } from 'node:process';
 
@@ -30,4 +30,13 @@ if (imports.some(entry => entry.module !== 'wasi_snapshot_preview1' || entry.kin
 }
 
 const exports = WebAssembly.Module.exports(module);
+const header = await readFile(new URL('../../src/c/wasm/kame_wasm.h', import.meta.url), 'utf8');
+const declarations = new Set([...header.matchAll(/\b(?:u?int(?:32|64)_t|void)\s+(kame_wasm_\w+)\s*\(/g)].map(match => match[1]));
+const functions = new Set(exports.filter(entry => entry.kind === 'function' && entry.name.startsWith('kame_wasm_')).map(entry => entry.name));
+const missing = [...functions].filter(name => !declarations.has(name));
+const extra = [...declarations].filter(name => !functions.has(name));
+if (missing.length || extra.length) {
+  stderr.write(`wasm-header: missing declarations: ${missing.join(', ') || 'none'}; declarations without exports: ${extra.join(', ') || 'none'}\n`);
+  process.exit(1);
+}
 stdout.write(`wasm-imports: ${wasmPath} has only Go runtime WASI imports and exports ${exports.length} symbols\n`);

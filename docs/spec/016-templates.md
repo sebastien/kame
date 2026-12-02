@@ -60,7 +60,7 @@ without invoking it; `@{version ()}` calls a zero-argument function. Tool
 references use the qualified spelling, `@{x/NAME}`, with resolution and tracking
 from `007-library.md`.
 
-Interpolation renders strings, numbers, booleans, symbols, and paths as text,
+Document interpolation renders strings, numbers, booleans, symbols, and paths as text,
 and `nil` as empty text. Lists, records, `Bytes`, and callables are
 `EXPR_INVALID` unless an explicit operation such as `join`, `json`, `fmt`, or
 `text` renders them; the diagnostic names the actual value kind and, for a
@@ -68,8 +68,9 @@ callable, suggests an explicit call. Interpolation never applies HTML escaping,
 shell quoting, or source quoting.
 
 Strings, document templates, foreign-shell recipes, rule headers, and path
-atoms share this interpolation boundary. Their context, value conversion, and
-phase restrictions remain distinct. The end of an interpolation is found by the
+atoms share expression syntax, not value conversion. Kame strings follow
+`055` §12.1; path and rule destinations apply their own checks.
+The end of an interpolation is found by the
 expression parser, which balances nested strings, records, lists, groups, and
 captures; it is never found by text matching. Escapes and raw regions keep
 interpolation literal.

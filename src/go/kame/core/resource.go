@@ -1,6 +1,9 @@
 package core
 
-import "kame/internal/mem"
+import (
+	"kame/internal/mem"
+	"strings"
+)
 
 type ResourceKind int
 
@@ -24,13 +27,8 @@ type ResourceKey struct {
 	Name string
 }
 
-func NewResourceKey(a mem.Allocator, kind ResourceKind, name string) ResourceKey {
-	if name == "" {
-		return ResourceKey{Kind: kind}
-	}
-	b := mem.AllocSlice[byte](a, len(name), len(name))
-	copy(b, []byte(name))
-	return ResourceKey{Kind: kind, Name: string(b)}
+func NewResourceKey(_ mem.Allocator, kind ResourceKind, name string) ResourceKey {
+	return ResourceKey{Kind: kind, Name: strings.Clone(name)}
 }
 
 func (k *ResourceKey) Clone(a mem.Allocator) ResourceKey {

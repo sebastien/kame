@@ -35,12 +35,33 @@ type Diagnostic struct {
 
 // Source owns its name and UTF-8 text until Free.
 type Source struct {
-	Name string
-	Text string
+	// RuleValues is set by a grammar that composes rule declarations with values.
+	RuleValues func(mem.Allocator, *Source, int, bool) (*RuleSyntax, int, []Diagnostic)
+	Name       string
+	Text       string
 	// Expanded text combines authored include segments and is not a file excerpt.
 	Expanded bool
 	// StructuralIndent belongs to an enclosing recipe, outside nested literals.
 	StructuralIndent string
+}
+
+// RuleSyntax retains an opaque declaration without making source or expression
+// parsing depend on the rule package.
+type RuleSyntax struct {
+	Declaration any
+	Alloc       mem.Allocator
+	Release     func(mem.Allocator, any)
+	Format      func(mem.Allocator, any) string
+	References  int
+}
+
+func (s *RuleSyntax) Retain() { s.References++ }
+
+func (s *RuleSyntax) Free() {
+	s.References--
+	if s.References == 0 {
+		s.Release(s.Alloc, s.Declaration)
+	}
 }
 
 func clone(a mem.Allocator, text string) string {

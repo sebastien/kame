@@ -6,6 +6,7 @@ import (
 	"kame/internal/mem"
 	"kame/lang/eval"
 	"kame/lang/expr"
+	"kame/lang/rule"
 	"kame/lang/script"
 	"kame/operations"
 )
@@ -77,7 +78,7 @@ func EvaluateSourcePure(a mem.Allocator, source string, text string) PureResult 
 	if len(parsed.Diagnostics) != 0 {
 		return parseFailure(a, parsed)
 	}
-	parsedExpression := expr.Parse(a, "<wasm-expr>", text)
+	parsedExpression := rule.ParseExpression(a, "<wasm-expr>", text)
 	if len(parsedExpression.Diagnostics) != 0 || parsedExpression.Expr == nil {
 		code, message := "PARSE_ERR", "expected one valid expression"
 		start, end := 0, 0

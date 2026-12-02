@@ -293,15 +293,18 @@ are a separate streaming syntax and are never converted to or from value pipes.
 mode = if release? then "-O2" else "-O0"
 ```
 
-An `if` expression expands only inside an open delimiter. The expanded form
-keeps `if CONDITION then RESULT` on the opening line and starts each
-`elif CONDITION then RESULT` and the `else RESULT` part on its own line, one tab
-deeper:
+An `if` expression expands only inside an open delimiter. In an expanded
+parenthesized expression, branch headers are one tab deeper than the opening
+parenthesis, and each result is indented one tab deeper than its header:
 
 ```kame
-output = (if valid-page? page then page-output page
-	elif draft? page then nil
-	else fail! "Invalid page: ${page.name}"
+output = (
+	if valid-page? page then
+		page-output page
+	elif draft? page then
+		nil
+	else
+		fail! "Invalid page: ${page.name}"
 )
 ```
 

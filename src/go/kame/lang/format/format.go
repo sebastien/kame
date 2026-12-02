@@ -5,6 +5,7 @@ package format
 import (
 	"kame/internal/mem"
 	"kame/lang/expr"
+	"kame/lang/rule"
 	"kame/lang/script"
 	"kame/lang/source"
 	"kame/lang/template"
@@ -38,7 +39,7 @@ func SourceWithComment(a mem.Allocator, lang string, name string, text string, i
 		indent = string(indentBuf)
 	}
 	if lang == "expr" {
-		result := expr.Parse(a, name, text)
+		result := rule.ParseExpression(a, name, text)
 		if len(result.Diagnostics) != 0 {
 			out := diagnosticResult(a, result.Diagnostics[0].Code, result.Diagnostics[0].Message, result.Diagnostics[0].Span)
 			result.Free()

@@ -25,6 +25,8 @@ def release-manifest directory version revision public_key signing_key source_di
 	for name in RELEASE_ASSETS
 		if (not (regular-file? (joinpath directory name)))
 			(fail! "missing release asset: ${name}")
+	if (ne? (strip (text (read (joinpath directory "VERSION")))) version)
+		(fail! "release VERSION does not match ${version}")
 	let public_der = (capture! {stdout: true} "openssl" "pkey" "-pubin" "-in" public_key "-outform" "DER")
 	let signing_der = (capture! {stdout: true} "openssl" "pkey" "-in" signing_key "-pubout" "-outform" "DER")
 	if (ne? public_der.stdout signing_der.stdout)
@@ -147,12 +149,12 @@ def release-publish root repo notes_file public_key signing_key
 		let notes = (join "" [(if blank? notes_file then "" else str (text (read notes_file)) "\n\n"), (release-usage name version slug tag)])
 		let generated = (if (blank? notes_file) then ["--generate-notes"] else [])
 		gh release create $tag --draft --target $revision --title "Kame ${version}" --notes $notes $...generated --repo $slug
-		let assets = (map (asset => (joinpath release_dir asset)) (sorted (release-entries release_dir)))
+		let expected = (sorted (concat RELEASE_ASSETS RELEASE_METADATA))
+		let assets = (map (asset => (joinpath release_dir asset)) expected)
 		gh release upload $tag $...assets --repo $slug
-		# Every signed manifest asset must be attached before publishing.
+		# Require the payloads and the metadata needed to verify them.
 		let attached = (split "\n" (strip (release-text (capture! {stdout: true} "gh" "release" "view" tag "--json" "assets" "--jq" ".assets[].name" "--repo" slug))))
-		let signed = (map (entry => (last (split " " entry))) (filter (entry => (not (blank? entry))) (split "\n" (text (read (joinpath release_dir "SHA256SUMS"))))))
-		let missing = (filter (asset => (not (in? asset attached))) signed)
+		let missing = (filter (asset => (not (in? asset attached))) expected)
 		for asset in missing
 			(release-warn "manifest asset missing from release: ${asset}")
 		if (not (empty? missing))

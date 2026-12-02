@@ -53,11 +53,16 @@ def configured primary alias = if blank? primary then alias else primary
 
 KAME_VERSION_SOURCE = ./src/go/kame/cmd/kame/version_generated.go
 KAME_SOURCES = files ./src/go/kame/**/*.go
+READLINE_SOURCES = files ./deps/readline/**/*.go
 KAME_INPUTS = concat [
     ./src/go/kame/go.mod,
     ./src/go/kame/go.sum,
+    ./src/go/kame/host/posix/foreign_bash.sh,
+    ./.gitdeps,
+    ./deps/readline/go.mod,
+    ./deps/readline/go.sum,
     ./Kamefile,
-] (filter-out KAME_VERSION_SOURCE KAME_SOURCES)
+] (filter-out KAME_VERSION_SOURCE KAME_SOURCES) READLINE_SOURCES
 
 # The WASI reactor and its runtime are built by the standard Go toolchain.
 WASM_SOURCES = files ./src/go/kame/**/*.go
@@ -447,7 +452,7 @@ task test-sanitize : ./src/go/kame/cmd/kame/version_generated.go test-native-lif
 	cwd: $KAME_DIR CGO_ENABLED: "0" GOCACHE: (abspath ./build/go-cache) go test -gcflags "all=-d=checkptr=2" ./...
 	cwd: ./examples/engine CGO_ENABLED: "0" GOCACHE: (abspath ./build/go-cache) go test -gcflags "all=-d=checkptr=2" ./...
 
-task test-leaks : ./build/kame.sanitize dist-wasm ./dist/kame ${RELEASE_BINARIES} ./dist/kame-windows-x64.zip test-native-lifecycle test-native-host
+task test-leaks : ./build/kame.debug ./build/kame.sanitize dist-wasm ./dist/kame ${RELEASE_BINARIES} ./dist/kame-windows-x64.zip test-native-lifecycle test-native-host
 	let leak_scripts = (filter-out ./tests/T013-03-meta-binary.sh (files ./tests/T*.sh))
 	cwd: $KAME_DIR CGO_ENABLED: "0" KAME_NATIVE_FORMAT_TEST_BINARY: (abspath ./build/kame.sanitize) KAME_NATIVE_CLI_TEST_BINARY: (abspath ./build/kame.sanitize) go test -gcflags "all=-d=checkptr=2" ./cmd/kame
 	cwd: $KAME_DIR CGO_ENABLED: "0" GOCACHE: (abspath ./build/go-cache) go test -gcflags "all=-d=checkptr=2" ./...
@@ -456,7 +461,7 @@ task test-leaks : ./build/kame.sanitize dist-wasm ./dist/kame ${RELEASE_BINARIES
 
 task wasm-portable : wasm
 
-task wasm-check : wasm ./tests/wasm/go-reactor.mjs ./tests/wasm/check-imports.mjs
+task wasm-check : wasm ./tests/wasm/go-reactor.mjs ./tests/wasm/check-imports.mjs ./src/c/wasm/kame_wasm.h
 	node ./tests/wasm/check-imports.mjs ./build/wasm/kame.wasm
 	node ./tests/wasm/go-reactor.mjs ./build/wasm/kame.wasm
 

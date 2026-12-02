@@ -90,8 +90,12 @@ for backend in native wasm; do
 	status=0
 	"${runner[@]}" do run --lang expr -C "$project" -c 'files ./journal/*' >"$project/value" 2>"$project/error" || status=$?
 	if [ "$status" = 1 ] && grep -q CAP_DENIED "$project/error"; then test-ok "$backend reached glob enforces read grant"; else test-fail "$backend unauthorized glob read"; fi
-	"${runner[@]}" do run --lang kash --allow-run -C "$project" -c 'printf "%s" ./journal/*' >"$project/value"
-	if [ "$(cat "$project/value")" = './journal/*' ]; then test-ok "$backend raw Kash glob word stays literal"; else test-fail "$backend raw Kash word expanded"; fi
+	"${runner[@]}" do run --lang kash --allow-run -C "$project" -c 'printf "%s\n" ./journal/* "./journal/*"' >"$project/value"
+	if [ "$(cat "$project/value")" = $'./journal/a\n./journal/b\n./journal/star*\n./journal/*' ]; then
+		test-ok "$backend unquoted Kash glob expands and quoted glob stays literal"
+	else
+		test-fail "$backend Kash glob expansion: $(cat "$project/value")"
+	fi
 	for sample in '(subst (pattern "{name:*}.c") 1 "hello.c")|"1"' '(subst (pattern "{*}.c") false "a.c")|"false"' '(subst (pattern "{*}.c") -2.5 "a.c")|"-2.5"' '(subst (pattern "{*}.c") 1 "a.h")|"a.h"' '(map (subst (pattern "{*}.c") true) ["a.c", "b.c"])|["true", "true"]' '(subst (pattern "{name:*}.c") (pattern "{name}.o") "hello.c")|"hello.o"'; do
 		expression="${sample%|*}"
 		expected="${sample##*|}"

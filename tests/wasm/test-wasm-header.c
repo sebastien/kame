@@ -19,3 +19,10 @@ _Static_assert(KAME_WASM_REQUEST_OUTPUT_CONTENT == 29, "output-content request")
 _Static_assert(KAME_WASM_REQUEST_LSTAT == 30, "lstat request");
 _Static_assert(KAME_WASM_REQUEST_READLINK == 31, "readlink request");
 _Static_assert(KAME_WASM_REQUEST_PUBLISH_FILE == 39, "no-clobber publication request");
+_Static_assert(KAME_WASM_REQUEST_PROCESS_ORDER == 36, "ordered process graph");
+_Static_assert(KAME_WASM_REQUEST_PROCESS_FAILURE_POLICY == 37, "process graph failure collection");
+_Static_assert(KAME_WASM_REQUEST_PROCESS_EACH == 38, "per-record process");
+_Static_assert(KAME_WASM_REQUEST_LOAD_SOURCE == 42, "source loading");
+_Static_assert(KAME_WASM_REQUEST_DIRECTORY_CHECK == 43, "directory probe");
+_Static_assert(KAME_WASM_REQUEST_PROCESS_SIGNAL == 44, "process signal");
+_Static_assert(KAME_WASM_REQUEST_DECLARATION_FILES == 45, "declaration discovery");

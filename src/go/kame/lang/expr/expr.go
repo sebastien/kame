@@ -138,26 +138,7 @@ type LetBinding struct{ Start int }
 
 // RuleSyntax is shared by copies of an expression. The rule parser owns the
 // concrete declaration type.
-type RuleSyntax struct {
-	Declaration any
-	Alloc       mem.Allocator
-	Release     func(mem.Allocator, any)
-	Format      func(mem.Allocator, any) string
-	References  int
-}
-
-func (syntax *RuleSyntax) Retain() { syntax.References++ }
-
-func (syntax *RuleSyntax) Free() {
-	syntax.References--
-	if syntax.References == 0 {
-		syntax.Release(syntax.Alloc, syntax.Declaration)
-	}
-}
-
-// ParseRuleValue is installed by the rule grammar, which also uses the value
-// grammar to parse declaration headers.
-var ParseRuleValue func(mem.Allocator, *source.Source, int, bool) (*RuleSyntax, int, []source.Diagnostic)
+type RuleSyntax = source.RuleSyntax
 
 type Expr struct {
 	PathGlob   bool // The path contains authored glob syntax outside groups.
@@ -362,7 +343,12 @@ type parser struct {
 }
 
 func Parse(a mem.Allocator, name string, text string) *Result {
-	p := parser{a: a, s: source.New(a, name, text)}
+	return ParseSource(a, source.New(a, name, text))
+}
+
+// ParseSource parses an expression and takes ownership of its source.
+func ParseSource(a mem.Allocator, s *source.Source) *Result {
+	p := parser{a: a, s: s}
 	p.skipSpace()
 	e := p.valueExpression()
 	p.skipSpace()
@@ -440,9 +426,9 @@ func ParseTemplateLoopSource(a mem.Allocator, s *source.Source, start, end int) 
 // ParsePostfixRange reads one operand and leaves any following expression
 // unconsumed. Grouped operands can contain complete value expressions.
 func ParsePostfixRange(a mem.Allocator, s *source.Source, start int, end int) Prefix {
-	bounded := source.Borrow(a, s.Name, s.Text[:end])
-	defer mem.Free(a, bounded)
-	p := parser{a: a, s: bounded, pos: start, indent: s.StructuralIndent}
+	bounded := *s
+	bounded.Text = s.Text[:end]
+	p := parser{a: a, s: &bounded, pos: start, indent: s.StructuralIndent}
 	e := p.expression()
 	if len(p.diags) == 0 {
 		p.checkPlaceholders(e)
@@ -467,9 +453,9 @@ func parseRange(a mem.Allocator, s *source.Source, start int, end int, indent st
 	if indent == "" {
 		indent = s.StructuralIndent
 	}
-	bounded := source.Borrow(a, s.Name, s.Text[:end])
-	defer mem.Free(a, bounded)
-	p := parser{a: a, s: bounded, pos: start, indent: indent, implicitPathReferences: implicitPathReferences}
+	bounded := *s
+	bounded.Text = s.Text[:end]
+	p := parser{a: a, s: &bounded, pos: start, indent: indent, implicitPathReferences: implicitPathReferences}
 	p.skipSpace()
 	e := p.valueExpression()
 	p.skipSpace()
@@ -1040,7 +1026,7 @@ func (p *parser) atom() *Expr {
 		case "match":
 			return p.match(start)
 		case "rule", "task", "service":
-			if ParseRuleValue != nil {
+			if p.s.RuleValues != nil {
 				e := p.node(RuleValue, start)
 				e.RuleSyntax = p.parseRuleValue(start)
 				e.Span.End = p.pos
@@ -1073,7 +1059,7 @@ func (p *parser) atom() *Expr {
 }
 
 func (p *parser) parseRuleValue(start int) *RuleSyntax {
-	syntax, end, diagnostics := ParseRuleValue(p.a, p.s, start, p.valueLayout != valueLine)
+	syntax, end, diagnostics := p.s.RuleValues(p.a, p.s, start, p.valueLayout != valueLine)
 	for _, d := range diagnostics {
 		p.diags = append(p.diags, d)
 	}

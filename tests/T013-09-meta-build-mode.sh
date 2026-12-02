@@ -11,6 +11,19 @@ if [ ! -x "$CLI_ROOT/dist/kame" ] || cli_sources_newer "$CLI_ROOT/dist/kame"; th
  make -C "$CLI_ROOT" dist/kame > "$TMPDIR/release-build.log" 2>&1
 fi
 
+test-step "native artifacts depend on the embedded bridge and pinned module sources"
+for artifact in ./build/kame.debug ./dist/kame; do
+ if (cd "$CLI_ROOT" && "$CLI_ROOT/build/kame.debug" do plan --json "$artifact") |
+  jq -e '[.resources[].display] | contains([
+    "./src/go/kame/host/posix/foreign_bash.sh",
+    "./.gitdeps", "./deps/readline/go.mod", "./deps/readline/readline.go"
+  ])' >/dev/null; then
+  test-ok "$artifact tracks native compiler inputs"
+ else
+  test-fail "$artifact does not track all native compiler inputs"
+ fi
+done
+
 test-step "debug and release artifacts report independent modes"
 "$CLI_ROOT/build/kame.debug" --version > "$TMPDIR/debug-version"
 "$CLI_ROOT/dist/kame" --version > "$TMPDIR/release-version"

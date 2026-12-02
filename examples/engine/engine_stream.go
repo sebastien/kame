@@ -4,22 +4,15 @@ import (
 	"fmt"
 	"io"
 	"kame/core"
-	"kame/internal/mem"
 )
 
 // logState drives a context source that emits a batch, blocks on host work,
 // then emits a nested batch from the host completion.
 type logState struct {
-	Alloc     mem.Allocator
+	Alloc     core.Allocator
 	Phase     int
 	Linked    core.Value
 	HasLinked bool
-}
-
-func newLogState(a mem.Allocator) *logState {
-	s := mem.Alloc[logState](a)
-	s.Alloc = a
-	return s
 }
 
 func freeLogState(source *core.Source) {
@@ -27,7 +20,6 @@ func freeLogState(source *core.Source) {
 	if s.HasLinked {
 		s.Linked.Free(s.Alloc)
 	}
-	mem.Free(s.Alloc, s)
 }
 
 func logPoll(c *core.EngineContext, source *core.Source, out *core.Atom) core.PollResult {
@@ -70,19 +62,7 @@ func logPoll(c *core.EngineContext, source *core.Source, out *core.Atom) core.Po
 // burstState drives a hot source that publishes more values than a subscriber
 // queue can hold.
 type burstState struct {
-	Alloc mem.Allocator
-	Next  int64
-}
-
-func newBurstState(a mem.Allocator) *burstState {
-	s := mem.Alloc[burstState](a)
-	s.Alloc = a
-	return s
-}
-
-func freeBurstState(source *core.Source) {
-	s := source.State.(*burstState)
-	mem.Free(s.Alloc, s)
+	Next int64
 }
 
 func burstPoll(c *core.EngineContext, source *core.Source, out *core.Atom) core.PollResult {
@@ -98,7 +78,6 @@ func burstPoll(c *core.EngineContext, source *core.Source, out *core.Atom) core.
 
 // fixture is the producer context that attaches one source to a node.
 type fixture struct {
-	Alloc  mem.Allocator
 	Source *core.Source
 	Runs   int64
 }
@@ -114,12 +93,11 @@ func attachProducer(c *core.EngineContext, nodeID int64) core.ProducerResult {
 	return core.ProducerActive
 }
 
-func freeFixture(a mem.Allocator, context any) {
+func freeFixture(a core.Allocator, context any) {
 	f := context.(*fixture)
 	if f.Source != nil {
 		core.FreeSource(a, f.Source)
 	}
-	mem.Free(a, f)
 }
 
 type Stream struct {
@@ -128,25 +106,19 @@ type Stream struct {
 	Burst  *core.Node
 }
 
-func NewStream(a mem.Allocator) *Stream {
+func NewStream(a core.Allocator) *Stream {
 	e := core.NewEngine(a)
-	s := mem.Alloc[Stream](a)
-	s.Engine = e
-	logs := mem.Alloc[fixture](a)
-	logs.Alloc = a
-	logs.Source = core.NewSource(a, logPoll, freeLogState, newLogState(a))
+	s := &Stream{Engine: e}
+	logs := &fixture{Source: core.NewSource(a, logPoll, freeLogState, &logState{Alloc: a})}
 	s.Logs = e.AddOwned(core.ResourceKey{Kind: core.ResourceService, Name: "build-log"}, attachProducer, logs, freeFixture)
-	burst := mem.Alloc[fixture](a)
-	burst.Alloc = a
-	burst.Source = core.NewSource(a, burstPoll, freeBurstState, newBurstState(a))
+	burst := &fixture{Source: core.NewSource(a, burstPoll, nil, &burstState{})}
 	s.Burst = e.AddOwned(core.ResourceKey{Kind: core.ResourceDefinition, Name: "burst"}, attachProducer, burst, freeFixture)
 	return s
 }
 
 func (s *Stream) Free() {
-	a := s.Engine.Alloc
 	s.Engine.Free()
-	mem.Free(a, s)
+	*s = Stream{}
 }
 
 type StreamReport struct {
@@ -161,7 +133,7 @@ func (r StreamReport) OK() bool {
 	return r.Batches && r.Terminal && r.HostResumed && r.Coalesced
 }
 
-func freeEvent(a mem.Allocator, event core.Event) {
+func freeEvent(a core.Allocator, event core.Event) {
 	if event.HasValue() {
 		event.Value.Free(a)
 	}

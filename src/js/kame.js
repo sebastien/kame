@@ -35,9 +35,6 @@ const cleanupChildren = new WeakSet();
 const invocationCancellations = new Set();
 const invocationDisposals = new Set();
 const activeCacheLocks = new Set();
-const memoryResourceFiles = new Map();
-const memoryResourceDirectories = new Set();
-let memoryResourceClock = 0n;
 let interruptedStatus = 0;
 
 function installSignals() {
@@ -1175,27 +1172,18 @@ function isMemoryResource(name) { return name.startsWith('mem://'); }
 function isFileResource(name) { return name.startsWith('file://'); }
 function filesystemPath(name) { return isFileResource(name) ? fileURLToPath(name) : name; }
 
-function memoryResourceExists(name) {
-  if (memoryResourceFiles.has(name) || memoryResourceDirectories.has(name)) return true;
+function memoryResourceDirectory(memory, name) {
+  if (memory.directories.has(name)) return true;
   let prefix = name;
   if (!prefix.endsWith('/')) prefix += '/';
-  for (const path of memoryResourceFiles.keys()) if (path.startsWith(prefix)) return true;
-  for (const path of memoryResourceDirectories) if (path.startsWith(prefix)) return true;
+  for (const path of memory.files.keys()) if (path.startsWith(prefix)) return true;
+  for (const path of memory.directories) if (path.startsWith(prefix)) return true;
   return false;
 }
 
-function memoryResourceDirectory(name) {
-  if (memoryResourceDirectories.has(name)) return true;
-  let prefix = name;
-  if (!prefix.endsWith('/')) prefix += '/';
-  for (const path of memoryResourceFiles.keys()) if (path.startsWith(prefix)) return true;
-  for (const path of memoryResourceDirectories) if (path.startsWith(prefix)) return true;
-  return false;
-}
-
-function readResource(name) {
+function readResource(memory, name) {
   if (isMemoryResource(name)) {
-    const data = memoryResourceFiles.get(name);
+    const data = memory.files.get(name);
     if (!data) throw Object.assign(new Error('memory resource does not exist'), { code: 'ENOENT' });
     return Promise.resolve(Buffer.from(data));
   }
@@ -1238,9 +1226,9 @@ async function readDigestRecord(path, identity) {
 
 // Content observations return an exact SHA-256, not a stat-based cache key.
 // Keep raw reads separate: only callers that need bytes materialize the file.
-async function resourceDigest(name, digestDirectory) {
+async function resourceDigest(memory, name, digestDirectory) {
   if (isMemoryResource(name)) {
-    const data = memoryResourceFiles.get(name);
+    const data = memory.files.get(name);
     if (!data) throw Object.assign(new Error('memory resource does not exist'), { code: 'ENOENT' });
     return { sha256: createHash('sha256').update(data).digest('hex') };
   }
@@ -1284,11 +1272,11 @@ async function resourceDigest(name, digestDirectory) {
   } finally { await file.close(); }
 }
 
-function statResource(name, options, noFollow = false) {
-	if (!isMemoryResource(name)) return (noFollow ? lstat : stat)(filesystemPath(name), options);
-  if (memoryResourceFiles.has(name)) {
-    const data = memoryResourceFiles.get(name);
-    const stamp = memoryResourceClock;
+function statResource(memory, name, options, noFollow = false) {
+  if (!isMemoryResource(name)) return (noFollow ? lstat : stat)(filesystemPath(name), options);
+  if (memory.files.has(name)) {
+    const data = memory.files.get(name);
+    const stamp = memory.clock;
     return Promise.resolve({
       size: data.byteLength,
       mode: 0o100644,
@@ -1298,20 +1286,20 @@ function statResource(name, options, noFollow = false) {
       isSymbolicLink: () => false,
     });
   }
-  if (memoryResourceDirectory(name)) {
-    return Promise.resolve({ size: 0, mode: 0o040755, mtimeNs: memoryResourceClock, isFile: () => false, isDirectory: () => true, isSymbolicLink: () => false });
+  if (memoryResourceDirectory(memory, name)) {
+    return Promise.resolve({ size: 0, mode: 0o040755, mtimeNs: memory.clock, isFile: () => false, isDirectory: () => true, isSymbolicLink: () => false });
   }
   throw Object.assign(new Error('memory resource does not exist'), { code: 'ENOENT' });
 }
 
-function resourceExists(name) {
-  if (isMemoryResource(name)) return memoryResourceExists(name);
+function resourceExists(memory, name) {
+  if (isMemoryResource(name)) return memory.files.has(name) || memoryResourceDirectory(memory, name);
   return existsSync(filesystemPath(name));
 }
 
-function resourceWildcard(pattern, command = false) {
+function resourceWildcard(memory, pattern, command = false) {
   if (isMemoryResource(pattern)) {
-    const matches = [...new Set([...memoryResourceFiles.keys(), ...memoryResourceDirectories])]
+    const matches = [...new Set([...memory.files.keys(), ...memory.directories])]
       .filter((name) => matchSegments(pattern, 0, name, 0));
     return matches.sort(comparePathBytes);
   }
@@ -1338,13 +1326,13 @@ function declarationScan(payload) {
     : { pattern: payload, kinds: 1 };
 }
 
-async function declarationFiles(pattern, kinds) {
-  const candidates = resourceWildcard(pattern);
+async function declarationFiles(memory, pattern, kinds) {
+  const candidates = resourceWildcard(memory, pattern);
   if (kinds === 15) return candidates;
   const files = [];
   for (const name of candidates) {
     try {
-      const info = await statResource(name, undefined, true);
+      const info = await statResource(memory, name, undefined, true);
       const kind = info.isSymbolicLink() ? 4 : info.isDirectory() ? 2 : info.isFile() ? 1 : 8;
       if (kinds & kind) files.push(name);
     } catch (error) {
@@ -1354,13 +1342,13 @@ async function declarationFiles(pattern, kinds) {
   return files;
 }
 
-function writeResource(name, data) {
+function writeResource(memory, name, data) {
   if (isMemoryResource(name)) {
-    memoryResourceClock++;
-    memoryResourceFiles.set(name, Buffer.from(data));
+    memory.clock++;
+    memory.files.set(name, Buffer.from(data));
     let parent = name.slice(0, name.lastIndexOf('/'));
     while (parent.startsWith('mem://') && parent.length >= 'mem://x'.length) {
-      memoryResourceDirectories.add(parent);
+      memory.directories.add(parent);
       const slash = parent.lastIndexOf('/');
       if (slash <= parent.indexOf('://') + 2) break;
       parent = parent.slice(0, slash);
@@ -1518,10 +1506,11 @@ const REQUIRED_EXPORTS = [
 ];
 
 class Module {
-  constructor(exports, path, compiled) {
+  constructor(exports, path, compiled, resources) {
     this.exports = exports;
     this.path = path;
     this.compiled = compiled;
+    this.resources = resources;
     this.scratchBuffers = new Map();
     this.cacheLeases = new Map();
     this.processGroups = new Map();
@@ -1535,14 +1524,16 @@ class Module {
     } catch (error) {
       throw Object.assign(new Error(`cannot read ${path}: ${error.message}`), { code: 'FS_ERR' });
     }
-    return Module.instantiate(path, await WebAssembly.compile(bytes));
+    const resources = { files: new Map(), directories: new Set(), clock: 0n };
+    return Module.instantiate(path, await WebAssembly.compile(bytes), resources);
   }
 
   fresh() {
-    return Module.instantiate(this.path, this.compiled);
+    // Fresh reactors for one client still use the client's resource host.
+    return Module.instantiate(this.path, this.compiled, this.resources);
   }
 
-  static async instantiate(path, compiled) {
+  static async instantiate(path, compiled, resources) {
     let wasi;
     const imports = {};
     if (WebAssembly.Module.imports(compiled).some(entry => entry.module === 'wasi_snapshot_preview1')) {
@@ -1571,7 +1562,7 @@ class Module {
     const missing = REQUIRED_EXPORTS.filter((name) => !(name in exports));
     if (missing.length !== 0) throw Object.assign(new Error(`WASM ABI is incomplete: missing ${missing.join(', ')}`), { code: 'FEATURE_UNSUP' });
     if (exports.kame_wasm_abi_version() !== 1) throw Object.assign(new Error('unsupported WASM ABI schema'), { code: 'FEATURE_UNSUP' });
-    return new Module(exports, path, compiled);
+    return new Module(exports, path, compiled, resources);
   }
 
   abiInfo() {
@@ -2017,7 +2008,7 @@ class Module {
       if (kind === 27 && !grants.read) return this.deny(instance, request, 'read');
       if (kind === 29) {
         try {
-          if ((await statResource(payload, undefined, true)).isSymbolicLink()) {
+          if ((await statResource(this.resources, payload, undefined, true)).isSymbolicLink()) {
             const bytes = await readlink(filesystemPath(payload), { encoding: 'buffer' });
             if (bytes.length >= 65536) throw new Error('link target too large');
             const target = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
@@ -2028,11 +2019,11 @@ class Module {
         }
       }
       let info;
-      try { info = await statResource(payload); }
+      try { info = await statResource(this.resources, payload); }
       catch (error) {
         if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return this.exports.kame_wasm_complete_nil(instance, request);
         if (kind === 27) {
-          try { if ((await statResource(payload, undefined, true)).isSymbolicLink()) return this.completeJSON(instance, request, false); } catch {}
+          try { if ((await statResource(this.resources, payload, undefined, true)).isSymbolicLink()) return this.completeJSON(instance, request, false); } catch {}
         }
         return this.completeFailure(instance, request, 'FS_ERR', 'cannot stat file');
       }
@@ -2040,11 +2031,11 @@ class Module {
       // The host supplies content identity, never a freshness decision. Hash
       // bounded chunks instead of copying executables into the instance heap.
       let digest;
-      try { digest = await resourceDigest(payload, context.digestDirectory); }
+      try { digest = await resourceDigest(this.resources, payload, context.digestDirectory); }
       catch { return this.completeJSON(instance, request, true); }
       return this.completeJSON(instance, request, digest);
     }
-    if (kind === 19) return this.completeJSON(instance, request, resourceExists(payload));
+    if (kind === 19) return this.completeJSON(instance, request, resourceExists(this.resources, payload));
     if (kind === 18) {
       // The engine shares this observation; a new request is revalidation.
       const resolved = resolveTool(payload);
@@ -2057,7 +2048,7 @@ class Module {
         const sources = kind === 42 && context.registeringDeclarations ? context.declarationSources : undefined;
         let read = sources?.get(payload);
         if (!read) {
-          read = readResource(payload);
+          read = readResource(this.resources, payload);
           sources?.set(payload, read);
         }
         const bytes = await read;
@@ -2072,7 +2063,7 @@ class Module {
     if (kind === 5 || kind === 30) {
       if (!grants.read) return this.deny(instance, request, 'read');
       try {
-        const info = await statResource(payload, undefined, kind === 30);
+        const info = await statResource(this.resources, payload, undefined, kind === 30);
         const result = { name: payload, size: info.size, mode: info.mode, dir: info.isDirectory() };
         if (kind === 30) { result.link = info.isSymbolicLink(); result.regular = info.isFile(); }
         return this.completeJSON(instance, request, result);
@@ -2082,7 +2073,7 @@ class Module {
     }
     if (kind === 43) {
       let directory = false;
-      try { directory = (await statResource(payload)).isDirectory(); } catch {}
+      try { directory = (await statResource(this.resources, payload)).isDirectory(); } catch {}
       return this.completeJSON(instance, request, directory);
     }
     if (kind === 31) {
@@ -2101,7 +2092,7 @@ class Module {
       if (!Array.isArray(paths) || paths.some((name) => typeof name !== 'string' || name.includes('\0'))) return this.completeFailure(instance, request, 'HOST_FAIL', 'invalid file metadata paths');
       const times = [];
       for (const name of paths) {
-        try { times.push((await statResource(name, { bigint: true })).mtimeNs.toString()); }
+        try { times.push((await statResource(this.resources, name, { bigint: true })).mtimeNs.toString()); }
         catch { times.push(null); }
       }
       return this.completeJSON(instance, request, times);
@@ -2109,7 +2100,7 @@ class Module {
     if (kind === 7 || kind === 17) {
       if (kind === 7 && !grants.read) return this.deny(instance, request, 'read');
       try {
-        await statResource(payload);
+        await statResource(this.resources, payload);
         return this.completeJSON(instance, request, true);
       } catch (error) {
         if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return this.completeJSON(instance, request, false);
@@ -2118,7 +2109,7 @@ class Module {
     }
     if (kind === 6 || kind === 48) {
       if (!grants.read) return this.deny(instance, request, 'read');
-      try { return this.completeJSON(instance, request, resourceWildcard(payload, kind === 48)); }
+      try { return this.completeJSON(instance, request, resourceWildcard(this.resources, payload, kind === 48)); }
       catch { return this.completeFailure(instance, request, 'FS_ERR', 'cannot traverse wildcard path'); }
     }
     if (kind === 45) {
@@ -2127,7 +2118,7 @@ class Module {
         let snapshot = context.declarationScans?.get(payload);
         if (!snapshot) {
           const { pattern, kinds } = declarationScan(payload);
-          snapshot = declarationFiles(pattern, kinds);
+          snapshot = declarationFiles(this.resources, pattern, kinds);
           context.declarationScans?.set(payload, snapshot);
         }
         return this.completeJSON(instance, request, await snapshot);
@@ -2163,7 +2154,7 @@ class Module {
     if (kind === 2) {
       if (!grants.write) return this.deny(instance, request);
       try {
-        await writeResource(payload, data);
+        await writeResource(this.resources, payload, data);
         return this.exports.kame_wasm_complete_nil(instance, request);
       } catch (error) {
         return this.completeFailure(instance, request, 'FS_ERR', `cannot write file: ${error.message}`);
@@ -3188,7 +3179,7 @@ class Module {
 
   async declarationFingerprint(watch, record) {
     const scan = isMemoryResource(record.scan) || isFileResource(record.scan) ? record.scan : resolve(record.directory, record.scan);
-    const candidates = await declarationFiles(scan, record.kindMask);
+    const candidates = await declarationFiles(this.resources, scan, record.kindMask);
     const instance = watch?.instance ?? this.exports.kame_wasm_instance_create();
     if (instance === 0n) throw new Error('cannot allocate declaration fingerprint instance');
     try {
@@ -5555,18 +5546,18 @@ function catPlainJSON(typed, depth = 0) {
   }
 }
 
-async function watchFingerprint(kind, name, metadata = false) {
+async function watchFingerprint(memory, kind, name, metadata = false) {
   if (kind === 'glob') {
     try {
       const digest = createHash('sha256');
-      for (const path of resourceWildcard(name)) digest.update(path).update('\0');
+      for (const path of resourceWildcard(memory, name)) digest.update(path).update('\0');
       return digest.digest('hex');
     } catch { return 'unavailable'; }
   }
   let content = 'not-file';
   try {
-    if ((await statResource(name)).isFile()) {
-      const digest = await resourceDigest(name);
+    if ((await statResource(memory, name)).isFile()) {
+      const digest = await resourceDigest(memory, name);
       if (digest) content = digest.sha256;
     }
   } catch (error) {
@@ -5576,7 +5567,7 @@ async function watchFingerprint(kind, name, metadata = false) {
   const views = [content];
   for (const noFollow of [false, true]) {
     try {
-      const info = await statResource(name, undefined, noFollow);
+      const info = await statResource(memory, name, undefined, noFollow);
       views.push({ size: info.size, mode: info.mode, dir: info.isDirectory(), link: noFollow && info.isSymbolicLink() });
     } catch (error) { views.push(`error:${error.code ?? error.message}`); }
   }
@@ -5595,7 +5586,7 @@ async function watchProbe(name) {
   const views = [];
   for (const noFollow of [false, true]) {
     try {
-      const info = await statResource(name, { bigint: true }, noFollow);
+      const info = await (noFollow ? lstat : stat)(filesystemPath(name), { bigint: true });
       views.push([info.dev, info.ino, info.mode, info.size, info.mtimeNs, info.ctimeNs].map(String));
     } catch (error) {
       if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') return null;
@@ -5607,7 +5598,7 @@ async function watchProbe(name) {
 
 async function scanWatchFingerprint(record, module, watch) {
   if (record.kind === 'declaration-source') {
-    const stamp = await watchFingerprint('file', record.name);
+    const stamp = await watchFingerprint(module.resources, 'file', record.name);
     return stamp === 'not-file' || stamp.startsWith('error:') ? 'unavailable' : stamp;
   }
   if (record.kind === 'discovery') {
@@ -5615,13 +5606,13 @@ async function scanWatchFingerprint(record, module, watch) {
     catch { return 'unavailable'; }
   }
   if (record.scan !== undefined) {
-    try { return module.watchGlobFingerprint(watch, record.name, resourceWildcard(record.scan, record.commandGlob)); }
+    try { return module.watchGlobFingerprint(watch, record.name, resourceWildcard(module.resources, record.scan, record.commandGlob)); }
     catch { return 'unavailable'; }
   }
-  if (record.source || record.kind !== 'file') return watchFingerprint(record.kind, record.name, record.metadata);
+  if (record.sourceFile || record.kind !== 'file') return watchFingerprint(module.resources, record.kind, record.name, record.metadata);
   const probe = await watchProbe(record.name);
   if (probe !== null && probe === record.probe && record.probeMetadata === !!record.metadata) return record.stamp;
-  const stamp = await watchFingerprint(record.kind, record.name, record.metadata);
+  const stamp = await watchFingerprint(module.resources, record.kind, record.name, record.metadata);
   const after = await watchProbe(record.name);
   record.probe = probe !== null && probe === after ? probe : null;
   record.probeMetadata = !!record.metadata;
@@ -5781,9 +5772,9 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
   const seedSources = async () => {
     for (const name of watchedSources) {
       const key = watchKey('file', name);
-      if (!fingerprints.get(key)?.source) {
+      if (!fingerprints.get(key)?.sourceFile) {
         notifications.changed();
-        fingerprints.set(key, { kind: 'file', name, stamp: await watchFingerprint('file', name), source: true });
+        fingerprints.set(key, { kind: 'file', name, stamp: await watchFingerprint(module.resources, 'file', name), sourceFile: true });
       }
     }
   };
@@ -5823,7 +5814,7 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
       // Failed loads retain attempted paths for repair. A successful load
       // replaces them before runtime inputs claim any formerly included file.
       for (const [key, record] of fingerprints) {
-        if (record.source && !watchedSources.has(record.name)) { fingerprints.delete(key); notifications.changed(); }
+        if (record.sourceFile && !watchedSources.has(record.name)) { fingerprints.delete(key); notifications.changed(); }
       }
       await syncWatchResources(snapshot);
       return true;
@@ -5855,12 +5846,12 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
       if (!tracked || tracked.stamp === null) {
         notifications.changed();
         const stamp = resource.metadata ? 'unobserved' : resource.missing === true ? 'missing' : resource.signature ?? await scanWatchFingerprint(resource, module, watch);
-        if (!tracked) fingerprints.set(key, { ...resource, stamp, source: false });
+        if (!tracked) fingerprints.set(key, { ...resource, stamp });
         else tracked.stamp = stamp;
       }
     }
     for (const [key, record] of fingerprints) {
-      if (!record.source && !isDeclarationWatchResource(record.kind) && !active.has(key)) { fingerprints.delete(key); notifications.changed(); }
+      if (!record.sourceFile && !isDeclarationWatchResource(record.kind) && !active.has(key)) { fingerprints.delete(key); notifications.changed(); }
     }
   };
   const shouldScan = (now) => notifications.dirty || now - lastScan >= (notifications.complete ? 10000 : 200);
@@ -5911,14 +5902,14 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
           const stamp = await scanWatchFingerprint(record, module, watch);
           if (record.stamp === null) { record.stamp = stamp; continue; }
           if (stamp !== record.stamp) {
-            if (active && busy && !record.source && record.kind === 'file') {
+            if (active && busy && !record.sourceFile && record.kind === 'file') {
               module.invalidateWatch(watch, [{ kind: record.kind, name: record.name, observedOnly: true }]);
             }
             clearDashboard();
             if (!jsonMode) stderr.write(`info watch: change queued: ${record.pattern ?? record.name}\n`);
             record.stamp = stamp;
             pending.set(key, { kind: record.kind, name: record.name, pattern: record.pattern });
-            if (record.source) pending.set(`source\0${record.name}`, { kind: 'source', name: record.name });
+            if (record.sourceFile) pending.set(`source\0${record.name}`, { kind: 'source', name: record.name });
             lastChange = now;
           }
         }
@@ -5951,7 +5942,7 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
           active = false;
         }
         if (sourceChanged || !active) {
-          if (sourceChanged) fingerprints = new Map([...fingerprints].filter(([, record]) => record.source || isDeclarationWatchResource(record.kind)));
+          if (sourceChanged) fingerprints = new Map([...fingerprints].filter(([, record]) => record.sourceFile || isDeclarationWatchResource(record.kind)));
           reported = new Set();
           pending.clear();
           active = await compile();

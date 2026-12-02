@@ -46,14 +46,19 @@ src/go/kame/cmd/kame/         CLI executable
 ```
 
 The module root is `src/go/kame` (module `kame`). `docs/` and `tests/` remain
-at the repository root. `examples/` is a separate module (`kame/examples`) that
-consumes the module through a local `replace` directive, so the examples
-compile against the same packages an external caller would import.
+at the repository root. `examples/engine/` is a separate module
+(`github.com/sebastien/kame/examples/engine`) that consumes `kame` through a
+local `replace` directive. Its module path is outside the `kame` import prefix,
+so it can only use packages available to an external caller.
 
 Kash process grammar lives in `lang/expr` because it and expressions are mutually
 recursive. `lang/script` composes Kash statements and control flow; `lang/eval`
 evaluates them and submits process requests. There is no separate `lang/kash`
 package.
+
+`expr.Parse` parses standalone expressions without rule declarations. The
+full value grammar is selected explicitly by `rule.ParseExpression` and by
+script parsing; importing `lang/rule` does not change another parser call.
 
 Packages named `utils` or `tools` require at least two concrete consumers.
 

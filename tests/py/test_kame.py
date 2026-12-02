@@ -48,6 +48,13 @@ class KameClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(invocation[2:4], ["--jobs", "2"])
         self.assertTrue(any(event["type"] == "target-completed" for event in built["events"]))
 
+    async def test_build_targets_that_look_like_sources(self):
+        program = await self.client.compile('answer = 42\nrule ./output.km = "written"\n')
+        built = await program.build(["answer", "./output.km"], grants={"write": ["."]})
+        self.assertEqual([result["target"] for result in built["results"]], ["answer", "./output.km"])
+        self.assertEqual(built["results"][0]["value"]["data"], 42)
+        self.assertEqual((self.root / "output.km").read_text(), "written")
+
     async def test_grants_are_forwarded(self):
         (self.root / "data.txt").write_text("readable", encoding="utf-8")
         with self.assertRaises(KameError):
@@ -161,11 +168,21 @@ class KameClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.root / 'output').read_text(), 'watched bytes')
         self.assertFalse(Path(program._tempdir, 'output').exists())
         await watch.close()
-        denied = await self.client.compile('rule ./denied = read "./data.txt"\n', name='denied.km')
-        watch = await denied.watch('./denied', grants={'write': ['.']})
+        inherited = await self.client.compile('rule ./inherited = read "./data.txt"\n', name='inherited.km')
+        watch = await inherited.watch('./inherited', grants={'write': ['.']})
         while True:
             event = await asyncio.wait_for(watch.__anext__(), timeout=5)
-            if event['type'] == 'target-failed':
+            if event['type'] in ('target-completed', 'target-failed'):
+                self.assertEqual(event['type'], 'target-completed')
+                break
+        self.assertEqual((self.root / 'inherited').read_text(), 'watched bytes')
+        await watch.close()
+        denied = await self.client.compile('rule ./denied = read "./data.txt"\n', name='denied.km')
+        watch = await denied.watch('./denied', grants={'read': ['./other.txt'], 'write': ['.']})
+        while True:
+            event = await asyncio.wait_for(watch.__anext__(), timeout=5)
+            if event['type'] in ('target-completed', 'target-failed'):
+                self.assertEqual(event['type'], 'target-failed')
                 self.assertEqual(event['diagnostic']['code'], 'CAP_DENIED')
                 break
         self.assertFalse((self.root / 'denied').exists())

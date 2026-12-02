@@ -3,6 +3,7 @@ package diagnostic
 
 import (
 	"kame/internal/mem"
+	"strings"
 )
 
 type Severity int
@@ -145,11 +146,6 @@ func (d *Diagnostic) Free(_ mem.Allocator) {
 	*d = Diagnostic{}
 }
 
-func clone(a mem.Allocator, text string) string {
-	if len(text) == 0 {
-		return ""
-	}
-	b := mem.AllocSlice[byte](a, len(text), len(text))
-	copy(b, []byte(text))
-	return string(b)
+func clone(_ mem.Allocator, text string) string {
+	return strings.Clone(text)
 }
