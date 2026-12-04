@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -27,7 +28,10 @@ func historyFixture(t *testing.T) (*replHistory, string) {
 }
 
 func historyClone(h *replHistory) *replHistory {
-	return &replHistory{path: h.path, maxAge: h.maxAge, maxBytes: h.maxBytes, now: h.now, out: &bytes.Buffer{}}
+	return &replHistory{
+		path: h.path, maxAge: h.maxAge, maxBytes: h.maxBytes, now: h.now, out: &bytes.Buffer{},
+		session: historySession{PID: h.session.PID + 1, Started: h.now().UTC()},
+	}
 }
 
 func TestHistorySecrets(t *testing.T) {
@@ -238,8 +242,8 @@ func TestHistoryScopeAndQuota(t *testing.T) {
 		t.Fatal("symlinked cwd was not canonicalized")
 	}
 	h.refresh(other)
-	if h.Len() != 0 {
-		t.Fatal("local recall crossed scopes")
+	if got, _ := h.GetLine(0); h.Len() != 1 || got != "cd ../other" {
+		t.Fatal("local recall lost the session's entry after changing directory")
 	}
 	h.record("echo other")
 	h.command("history -g", &bytes.Buffer{}, &bytes.Buffer{})
@@ -247,7 +251,7 @@ func TestHistoryScopeAndQuota(t *testing.T) {
 		t.Fatal("global recall did not combine scopes")
 	}
 	h.command("history --local", &bytes.Buffer{}, &bytes.Buffer{})
-	if h.Len() != 1 {
+	if h.Len() != 2 {
 		t.Fatal("local view was not restored")
 	}
 	// Exactly one encoded entry fits in each scope. A new record must evict
@@ -264,6 +268,57 @@ func TestHistoryScopeAndQuota(t *testing.T) {
 	if len(h.entries) != before {
 		t.Fatal("oversized input evicted existing records")
 	}
+}
+
+func TestHistorySessionFirst(t *testing.T) {
+	h, root := historyFixture(t)
+	other := filepath.Join(root, "other")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := h.session.Started
+	h.now = func() time.Time { return now }
+	previous := historyClone(h)
+	previous.session = historySession{PID: h.session.PID, Started: now.Add(-time.Hour)}
+	now = now.Add(-time.Minute)
+	previous.refresh(root)
+	previous.record("echo repeated")
+	legacy := previous.entries[0]
+	legacy.ID = fmt.Sprintf("%032x", 1)
+	legacy.Time = now.Add(-time.Second)
+	legacy.Text, legacy.Session = "echo legacy", historySession{}
+	if err := previous.update(&legacy, ""); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Second)
+	previous.refresh(other)
+	previous.record("echo old-other")
+
+	now = h.session.Started
+	concurrent := historyClone(h)
+	concurrent.refresh(root)
+	concurrent.record("echo concurrent") // exactly at the cutoff
+	now = now.Add(time.Second)
+	h.refresh(root)
+	h.record("echo repeated") // repeating the old entry must record a new one
+	now = now.Add(time.Second)
+	h.refresh(other)
+	h.record("echo this-session")
+	check := func(want ...string) {
+		t.Helper()
+		if got := h.Dump().([]string); !slices.Equal(got, want) {
+			t.Fatalf("history view (oldest first): got %q, want %q", got, want)
+		}
+	}
+	check("echo old-other", "echo repeated", "echo this-session")
+	h.refresh(root)
+	check("echo legacy", "echo repeated", "echo repeated", "echo this-session")
+	if got := h.pickItems()[0].Text; got != "echo this-session" {
+		t.Fatalf("picker first entry: %q", got)
+	}
+	h.command("history -g", &bytes.Buffer{}, &bytes.Buffer{})
+	check("echo legacy", "echo repeated", "echo old-other", "echo concurrent",
+		"echo repeated", "echo this-session")
 }
 
 func TestHistoryQuotaIndependentScopes(t *testing.T) {

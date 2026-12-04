@@ -376,8 +376,10 @@ An interactive-only alias declaration in an ordinary script reports
   and cleanup runs. The exit status is the last entry's status or `N`.
 - SIGHUP and SIGTERM cancel/reap owned jobs and run cleanup, including when
   waiting at the prompt; exit status is `128 + signal`.
-- History recalls up to 1000 entries in the current repository scope (nearest
-  `.git`/`.jj` root), or CWD outside repositories. Ctrl-X h toggles local/global
+- History recalls up to 1000 entries. Local recall starts with this session's
+  commands across directories, then goes back to commands from before the
+  session started in the current repository (nearest `.git`/`.jj` root), or
+  current directory outside repositories. Ctrl-X h toggles local/global
   recall without changing input; `history` lists the current view with hints,
   and `history -l|--local` or `history -g|--global` selects and lists a view.
   `history clear local|global` deletes retained entries. Ctrl-X r opens the

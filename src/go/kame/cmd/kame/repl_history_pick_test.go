@@ -11,7 +11,7 @@ import (
 
 func TestHistoryPickItems(t *testing.T) {
 	h, root := historyFixture(t)
-	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.Local)
+	now := h.session.Started
 	h.now = func() time.Time { return now }
 	h.record("echo one")
 	now = now.Add(time.Minute)

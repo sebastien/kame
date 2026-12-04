@@ -920,7 +920,9 @@ directory `/`, executable `*`, symlink `@`, FIFO `|`, socket `=`, device `#`.
 Type colours are disabled by `NO_COLOR` or `TERM=dumb`; only a directory's
 usual trailing slash is included in inserted paths, not the extra type marks.
 Entries are syntax-highlighted, with unknown commands in red; `NO_COLOR`
-disables it. History defaults to repository/CWD-local recall, 15-day retention,
+disables it. Local history recalls this session's commands across directories,
+then commands from before the session started in the current repository or,
+outside a repository, the current directory. Retention defaults to 15 days
 and 1 MiB per scope. Ctrl-X h toggles local/global recall; `history` lists the
 current view with hints, `history -l|--local` or `history -g|--global` selects
 and lists a view, and `history clear local|global` deletes entries. Ctrl-X r

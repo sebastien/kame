@@ -26,12 +26,18 @@ type historyScope struct {
 	Kind string `json:"kind"`
 }
 
+type historySession struct {
+	PID     int       `json:"pid"`
+	Started time.Time `json:"started"`
+}
+
 type historyEntry struct {
-	ID    string       `json:"id"`
-	Time  time.Time    `json:"time"`
-	Text  string       `json:"text"`
-	CWD   string       `json:"cwd"`
-	Scope historyScope `json:"scope"`
+	ID      string         `json:"id"`
+	Time    time.Time      `json:"time"`
+	Text    string         `json:"text"`
+	CWD     string         `json:"cwd"`
+	Scope   historyScope   `json:"scope"`
+	Session historySession `json:"session,omitzero"`
 }
 
 type historySnapshot struct {
@@ -53,6 +59,7 @@ type replHistory struct {
 	expireAt time.Time
 	cwd      string
 	scope    historyScope
+	session  historySession
 	now      func() time.Time
 	out      io.Writer
 	options  *replOptions
@@ -90,7 +97,10 @@ func (h *replHistory) setScope(global bool) {
 }
 
 func loadReplHistory() *replHistory {
-	h := &replHistory{maxAge: 15 * 24 * time.Hour, maxBytes: 1 << 20, now: time.Now, out: os.Stderr}
+	h := &replHistory{
+		maxAge: 15 * 24 * time.Hour, maxBytes: 1 << 20, now: time.Now, out: os.Stderr,
+		session: historySession{PID: os.Getpid(), Started: time.Now().UTC()},
+	}
 	if path, set := os.LookupEnv("KASH_HISTORY"); set {
 		h.path, h.disabled = path, path == ""
 	} else {
@@ -185,8 +195,10 @@ func (h *replHistory) selectView() {
 	if h.disabled {
 		return
 	}
+	// The store is chronological: fallback entries precede every session entry.
 	for _, entry := range h.entries {
-		if h.global || h.scope.Root != "" && entry.Scope == h.scope {
+		if h.global || entry.Session == h.session ||
+			h.scope.Root != "" && entry.Scope == h.scope && entry.Time.Before(h.session.Started) {
 			h.view = append(h.view, entry)
 		}
 	}
@@ -212,6 +224,8 @@ func historyEligible(text string) bool {
 func (h *replHistory) valid(entry historyEntry, now time.Time) bool {
 	id, err := hex.DecodeString(entry.ID)
 	return err == nil && len(id) == 16 && !entry.Time.IsZero() &&
+		(entry.Session == (historySession{}) ||
+			entry.Session.PID > 0 && !entry.Session.Started.IsZero() && !entry.Time.Before(entry.Session.Started)) &&
 		h.current(entry, now) && historyEligible(entry.Text) &&
 		filepath.IsAbs(entry.CWD) && filepath.Clean(entry.CWD) == entry.CWD &&
 		filepath.IsAbs(entry.Scope.Root) && filepath.Clean(entry.Scope.Root) == entry.Scope.Root &&
@@ -281,7 +295,10 @@ func (h *replHistory) record(text string) {
 		h.warning("cannot generate entry identity; entry not recorded")
 		return
 	}
-	entry := historyEntry{ID: hex.EncodeToString(id[:]), Time: h.now().UTC(), Text: text, CWD: h.cwd, Scope: h.scope}
+	entry := historyEntry{
+		ID: hex.EncodeToString(id[:]), Time: h.now().UTC(), Text: text,
+		CWD: h.cwd, Scope: h.scope, Session: h.session,
+	}
 	if len(historyRecord(entry)) > h.maxBytes {
 		return
 	}
@@ -303,7 +320,7 @@ func (h *replHistory) merge(entries []historyEntry, entry historyEntry) []histor
 
 func (h *replHistory) add(entries []historyEntry, entry historyEntry) []historyEntry {
 	for i := len(entries) - 1; i >= 0; i-- {
-		if entries[i].Scope == entry.Scope {
+		if entries[i].Scope == entry.Scope && entries[i].Session == entry.Session {
 			if entries[i].Text == entry.Text {
 				return entries
 			}
@@ -547,7 +564,7 @@ func (h *replHistory) command(text string, out, errOut io.Writer) (bool, int) {
 			fmt.Fprintln(errOut, "history: expected [-l|--local|-g|--global] or clear local|global")
 			return true, 1
 		}
-		h.selectView()
+		h.refresh(h.cwd)
 		h.list(out)
 		return true, 0
 	}

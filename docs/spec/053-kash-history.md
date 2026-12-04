@@ -1,5 +1,5 @@
 ---
-revision: 2
+revision: 3
 ---
 
 # Kash history
@@ -20,9 +20,11 @@ erasure from physical media.
 ## Entries and scopes
 
 An entry contains a unique identity, UTC submission timestamp, complete authored
-command text, canonical absolute submission CWD, and canonical scope root and
-kind. Multi-line input is one entry. Capture context before executing the entry:
-a command that changes directory belongs to the directory it was submitted in.
+command text, canonical absolute submission CWD, canonical scope root and kind,
+and the submitting Kash session's PID and UTC start time. The pair distinguishes
+sessions even when a PID is reused. Multi-line input is one entry. Capture
+context before executing the entry: a command that changes directory belongs
+to the directory it was submitted in.
 Do not persist expanded variables, captured output, or execution results.
 
 The owning scope is determined at submission:
@@ -43,10 +45,14 @@ Entries are not reassigned when directories move or repository markers change.
 
 ## Recall views
 
-The default view is `local`: entries owned by the current repository/CWD scope.
+The default view is `local`. Recall starts with this session's retained entries,
+newest first, across all directories visited by the session. After those,
+recall continues with retained entries in the current repository/CWD scope whose
+submission timestamps are strictly before this session started, newest first.
 Recompute the current scope before each prompt, so directory changes immediately
-affect recall. `global` is the chronological union of all retained scopes; it
-does not create copies or a separate global persistence scope.
+affect the fallback. Other sessions' entries submitted at or after this session
+started are available in `global`, the chronological union of all retained
+scopes. Global recall does not create copies or a separate persistence scope.
 
 `history` lists the selected view, oldest first. Its first line reports the
 view and, in the local view, the current scope root; it ends with hints for the
@@ -79,10 +85,11 @@ Alt-G in `INPUTRC`, select `set keymap isearch` and bind
 The editor retains at most 1000 recent eligible entries in the selected view.
 This is an in-memory recall bound, separate from persistence quotas.
 
-Refresh the store before each prompt and view change. Other sessions' additions,
-expiration, and deletions become visible at that boundary; live updates while
-editing are not required. Recheck eligibility before presenting a recalled
-entry, including while a prompt remains open beyond the retention deadline.
+Refresh the store before each prompt and view change. Other sessions' additions
+become visible in the global view at that boundary; expiration and deletions
+apply to both views. Live updates while editing are not required. Recheck
+eligibility before presenting a recalled entry, including while a prompt remains
+open beyond the retention deadline.
 Already authored or recalled text in the editing buffer is not erased.
 
 ## Eligibility and secrets
@@ -98,8 +105,8 @@ or persistent storage. Execution success is irrelevant. Do not record:
 - entries rejected by secret detection.
 
 Trim trailing submission whitespace, but preserve meaningful authored whitespace
-and newlines. Suppress consecutive identical eligible entries within the owning
-scope, without refreshing the older entry's timestamp.
+and newlines. Suppress consecutive identical eligible entries within the same
+session and owning scope, without refreshing the older entry's timestamp.
 
 Secret detection examines the entire entry, including quoted text, comments,
 and multi-line bodies, without evaluating it or launching processes. A match
@@ -219,7 +226,8 @@ Legacy untimestamped history is discarded, not imported with a fabricated
 timestamp. Replace it under the store lock with an empty versioned store and
 emit one value-free migration notice. Do not keep a backup. An unknown future
 format must disable persistence with a warning, not be mistaken for legacy
-history and destroyed.
+history and destroyed. Existing timestamped records without session metadata
+remain eligible for local fallback and global recall.
 
 ## Acceptance criteria
 
@@ -237,8 +245,9 @@ history and destroyed.
   obey the configured byte budget.
 - Repository, worktree, co-located Git/Jujutsu, nested repository, symlinked CWD,
   and non-repository scope selection follow the rules above.
-- A submitted `cd` belongs to its original scope. The next prompt uses its new
-  scope. Local/global navigation and search honor the selected view.
+- A submitted `cd` belongs to its original scope. The next prompt keeps the
+  session's entries and uses the new scope for pre-session fallback. Local and
+  global navigation, search, and picking honor the selected view.
 - Concurrent writers preserve accepted additions without duplicating identities;
   clearing, expiration, and filtering cannot be undone by a stale session.
 - Faults during locking and replacement do not publish partial data, disclose
