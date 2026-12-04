@@ -137,7 +137,7 @@ func TestWildcardUnionPreservesFirstPathProvenance(t *testing.T) {
 	r := p.EvaluateWith(document.Expr, &context)
 	if r.Waiting || r.Diagnostic.Code != "" || len(r.Value.List) != 3 {
 		t.Error("literal union failed")
-	} else if r.Value.List[0].Text != "./a" || r.Value.List[1].Text != "./path/*" || r.Value.List[1].GlobPattern != "./path/\\*" || r.Value.List[2].Text != "./z" {
+	} else if r.Value.List[0].Text != "./a" || r.Value.List[1].Text != "./path/*" || r.Value.List[1].GlobPattern() != "./path/\\*" || r.Value.List[2].Text != "./z" {
 		t.Error("union lost sorted order or first duplicate's provenance")
 	}
 	r.Free(a)

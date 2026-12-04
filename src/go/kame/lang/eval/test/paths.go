@@ -39,13 +39,15 @@ func TestInterpolatedPathsValidateTextAndRetainGlobProvenance(t *testing.T) {
 		}
 		r := p.Evaluate(a, e.Expr, p.Scope)
 		if i == 0 {
-			if r.Diagnostic.Code != "" || r.Value.Text != "./a *?[\\]/file.txt" || r.Value.GlobPattern != "./a \\*\\?\\[\\\\]/file.txt" {
+			if r.Diagnostic.Code != "" || r.Value.Text != "./a *?[\\]/file.txt" || r.Value.GlobPattern() != "./a \\*\\?\\[\\\\]/file.txt" {
 				t.Error("dynamic glob bytes lost literal provenance")
 			}
 			copy := r.Value.Clone(a)
-			if copy.GlobPattern != r.Value.GlobPattern || core.ValueSignature(copy).Equal(core.ValueSignature(core.Value{Kind: core.String, Text: copy.Text})) {
+			plain := core.NewPath(a, copy.Text)
+			if copy.GlobPattern() != r.Value.GlobPattern() || core.ValueSignature(copy).Equal(core.ValueSignature(plain)) {
 				t.Error("path clone or signature lost glob provenance")
 			}
+			plain.Free(a)
 			copy.Free(a)
 		} else if i == 1 {
 			if r.Diagnostic.Code != "" || r.Value.Text != "../two words/file" {

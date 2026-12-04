@@ -393,7 +393,7 @@ func (e *cacheEncoder) appendValue(value core.Value) {
 	if value.Kind == core.Path {
 		e.appendByte(12)
 		e.appendText(value.Text)
-		e.appendText(value.GlobPattern)
+		e.appendText(value.GlobPattern())
 		return
 	}
 	if value.Kind == core.PathPattern || value.Kind == core.PathTemplate {

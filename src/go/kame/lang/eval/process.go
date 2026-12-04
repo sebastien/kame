@@ -730,7 +730,7 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 		if !typedArgs && (len(state.Argv) == 0 || state.Argv[0].Text == "") {
 			return failure(c.Run, "EXPR_INVALID", stage.Span, "expected nonempty executable")
 		}
-		if !typedArgs && state.Argv[0].ToolName == "" && strings.IndexByte(state.Argv[0].Text, '/') >= 0 {
+		if !typedArgs && state.Argv[0].ToolName() == "" && strings.IndexByte(state.Argv[0].Text, '/') >= 0 {
 			resolved := canonicalPath(state.Alloc, cwd, state.Argv[0].Text)
 			state.Argv[0].Free(state.Alloc)
 			state.Argv[0] = core.Value{Kind: core.String, Text: resolved}
@@ -743,7 +743,7 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 			}
 		}
 		if !typedArgs && !p.DryRun {
-			toolName := state.Argv[0].ToolName
+			toolName := state.Argv[0].ToolName()
 			if toolName == "" {
 				toolName = state.Argv[0].Text
 			}
@@ -1273,8 +1273,10 @@ func appendArgument(state *captureState, value core.Value) bool {
 		return false
 	}
 	argument := core.Value{Kind: core.String, Text: text}
-	if len(state.Argv) == 0 && value.ToolName != "" {
-		argument.ToolName = owned(state.Alloc, value.ToolName)
+	if len(state.Argv) == 0 {
+		if name := value.ToolName(); name != "" {
+			argument = argument.WithToolName(name)
+		}
 	}
 	state.Argv = append(state.Argv, argument)
 	return true

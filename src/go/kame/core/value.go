@@ -94,22 +94,26 @@ type CallableMetadata struct {
 	Signature Signature
 }
 
+// textMetadata holds immutable provenance shared by value clones.
+type textMetadata struct {
+	toolName    string
+	globPattern string
+}
+
 // Value is immutable after publication. Its referenced storage is owned by the
 // allocator passed to its constructor or Clone and must be released with Free.
+// Immutable metadata can share Go-owned storage with other values.
 type Value struct {
-	Kind  Kind
-	Bool  bool
-	Int   int64
-	Float float64
-	Text  string
-	// ToolName retains executable lookup provenance on resolved string values.
-	ToolName string
-	// GlobPattern preserves literal interpolation bytes when used by wildcard.
-	GlobPattern string
-	Bytes       []byte
-	List        []Value
-	Record      []RecordField
-	Callable    any
+	Kind         Kind
+	Bool         bool
+	Int          int64
+	Float        float64
+	Text         string
+	textMetadata *textMetadata
+	Bytes        []byte
+	List         []Value
+	Record       []RecordField
+	Callable     any
 	// CallableMetadata is nil for ordinary lexical closures.
 	CallableMetadata *CallableMetadata
 	// Process is an opaque invocation-scoped handle, never serialized. Completed
@@ -165,9 +169,38 @@ func NewPath(a mem.Allocator, text string) Value {
 	return value
 }
 
+// NewPathWithGlob retains the escaped spelling of a path for wildcard matching.
+func NewPathWithGlob(a mem.Allocator, text, pattern string) Value {
+	value := NewPath(a, text)
+	value.textMetadata = &textMetadata{globPattern: pattern}
+	return value
+}
+
 // IsPathText reports whether a path operation can consume the value's text.
 // Plain strings remain accepted by existing filesystem operation contracts.
 func (v Value) IsPathText() bool { return v.Kind == Path || v.Kind == String }
+
+// WithToolName attaches the executable lookup name to a resolved string.
+func (v Value) WithToolName(name string) Value {
+	v.textMetadata = &textMetadata{toolName: name}
+	return v
+}
+
+// ToolName returns the executable lookup name, if retained.
+func (v Value) ToolName() string {
+	if v.textMetadata == nil {
+		return ""
+	}
+	return v.textMetadata.toolName
+}
+
+// GlobPattern returns the escaped spelling of a path, if retained.
+func (v Value) GlobPattern() string {
+	if v.Kind != Path || v.textMetadata == nil {
+		return ""
+	}
+	return v.textMetadata.globPattern
+}
 
 func NewBytes(a mem.Allocator, data []byte) Value {
 	b := slices.Clone(data)
@@ -214,8 +247,7 @@ func (v *Value) Clone(a mem.Allocator) Value {
 	case String, Symbol, Path, PathPattern, PathTemplate:
 		copy = NewString(a, v.Text)
 		copy.Kind = v.Kind
-		copy.ToolName = NewString(a, v.ToolName).Text
-		copy.GlobPattern = NewString(a, v.GlobPattern).Text
+		copy.textMetadata = v.textMetadata
 	case Bytes:
 		copy = NewBytes(a, v.Bytes)
 	case List:
@@ -344,8 +376,6 @@ func (v *Value) Free(a mem.Allocator) {
 		}
 	case String, Symbol, Path, PathPattern, PathTemplate:
 		mem.FreeString(a, v.Text)
-		mem.FreeString(a, v.ToolName)
-		mem.FreeString(a, v.GlobPattern)
 	case Bytes:
 		mem.FreeSlice(nil, v.Bytes)
 	case List:

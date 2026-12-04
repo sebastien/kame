@@ -24,9 +24,7 @@ func (p *Program) pathExpression(scope *Scope, expression *expr.Expr, c *Context
 		var text, pattern strings.Builder
 		expr.AppendPathText(&text, expression.Text, false)
 		expr.AppendPathText(&pattern, expression.Text, true)
-		value := core.NewPath(c.Run, text.String())
-		value.GlobPattern = owned(c.Run, pattern.String())
-		return Result{Value: value}
+		return Result{Value: core.NewPathWithGlob(c.Run, text.String(), pattern.String())}
 	}
 	return Result{Value: core.NewPath(c.Run, expression.Text)}
 }
@@ -125,7 +123,5 @@ func (p *Program) pathValue(scope *Scope, expression *expr.Expr, c *Context) Res
 		value.Kind = core.PathPattern
 		return Result{Value: value}
 	}
-	value := core.NewPath(c.Run, name)
-	value.GlobPattern = owned(c.Run, pattern.String())
-	return Result{Value: value}
+	return Result{Value: core.NewPathWithGlob(c.Run, name, pattern.String())}
 }

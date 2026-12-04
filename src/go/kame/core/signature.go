@@ -192,9 +192,9 @@ func (s *Digest) value(v Value, depth int) bool {
 		s.Uint64(n)
 	case String, Symbol, Pattern, Path, PathPattern, PathTemplate:
 		s.Text(v.Text)
-		if v.IsPathText() && v.GlobPattern != "" {
+		if pattern := v.GlobPattern(); pattern != "" {
 			s.Text("glob-pattern")
-			s.Text(v.GlobPattern)
+			s.Text(pattern)
 		}
 	case Bytes:
 		s.Uint64(uint64(len(v.Bytes)))

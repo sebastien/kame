@@ -93,6 +93,6 @@ func (c *Context) trackedToolPath(name string, span source.Span) Result {
 		c.Value(file)
 	}
 	value := current.Value.Clone(c.Run)
-	value.ToolName = core.NewString(c.Run, name).Text
-	return Result{Value: value}
+	// The lookup name may be a substring of the source file.
+	return Result{Value: value.WithToolName(strings.Clone(name))}
 }
