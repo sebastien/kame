@@ -29,7 +29,7 @@ type callbackState struct {
 	Alloc          mem.Allocator
 	Index          int
 	Values         []core.Value
-	Keys           []string // record fields kept, in order, for record results
+	Fields         []core.RecordField
 	Accumulator    core.Value
 	HasAccumulator bool
 	Tracked        bool
@@ -49,6 +49,13 @@ func freeCallbackState(a mem.Allocator, value any) {
 		state.Values[i].Free(a)
 	}
 	mem.FreeSlice(nil, state.Values)
+	for i := range state.Fields {
+		field := &state.Fields[i]
+		mem.FreeString(a, field.Key)
+		eval.ReleaseCallable(a, &field.Value)
+		field.Value.Free(a)
+	}
+	mem.FreeSlice(nil, state.Fields)
 	eval.FreeEffects(a, state.Effects)
 	for i := range state.WritePaths {
 		mem.FreeString(a, state.WritePaths[i])
@@ -114,13 +121,9 @@ func finishCallback(c *eval.Context, state *callbackState) core.Value {
 	return result
 }
 
-// finishRecordCallback builds a record from the kept field names and values.
 func finishRecordCallback(c *eval.Context, state *callbackState) core.Value {
-	fields := make([]core.RecordField, len(state.Values))
-	for i := range state.Values {
-		fields[i] = core.RecordField{Key: state.Keys[i], Value: state.Values[i]}
-	}
-	state.Values = nil
+	fields := slices.Clip(state.Fields)
+	state.Fields = nil
 	discardCallback(c, state)
 	return core.Value{Kind: core.Record, Record: fields}
 }
@@ -161,11 +164,10 @@ func transform(c *eval.Context, s any, v []core.Value, flatten bool) eval.Result
 	defer discardArgCallables(c, v)
 	state := callbackProgress(c)
 	length := collectionLength(v[1])
-	if !flatten && state.Values == nil {
+	if record && state.Fields == nil {
+		state.Fields = make([]core.RecordField, 0, length)
+	} else if !flatten && !record && state.Values == nil {
 		state.Values = make([]core.Value, 0, length)
-		if record {
-			state.Keys = make([]string, 0, length)
-		}
 	}
 	for state.Index < length {
 		item, key := collectionItem(v[1], state.Index)
@@ -192,11 +194,10 @@ func transform(c *eval.Context, s any, v []core.Value, flatten bool) eval.Result
 				state.Values = append(state.Values, result.Value.List[j].Clone(c.Run))
 			}
 			result.Value.Free(c.Run)
+		} else if record {
+			state.Fields = append(state.Fields, core.RecordField{Key: strings.Clone(key.Text), Value: result.Value})
 		} else {
 			state.Values = append(state.Values, result.Value)
-			if record {
-				state.Keys = append(state.Keys, strings.Clone(key.Text))
-			}
 		}
 		rememberCallbackEffects(c, state, effects, paths)
 		state.Index++
@@ -266,9 +267,10 @@ func filter(c *eval.Context, s any, v []core.Value, invert bool) eval.Result {
 			rememberCallbackEffects(c, state, effects, paths)
 		}
 		if keep != invert {
-			state.Values = append(state.Values, c.BorrowValue(item))
 			if record {
-				state.Keys = append(state.Keys, strings.Clone(key.Text))
+				state.Fields = append(state.Fields, core.RecordField{Key: strings.Clone(key.Text), Value: c.BorrowValue(item)})
+			} else {
+				state.Values = append(state.Values, c.BorrowValue(item))
 			}
 		}
 		state.Index++
@@ -329,7 +331,15 @@ func opReduce(c *eval.Context, s any, v []core.Value) eval.Result {
 }
 func opConcat(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
-	var out []core.Value
+	length := 0
+	for i := range v {
+		if v[i].Kind == core.List {
+			length += len(v[i].List)
+		} else {
+			length++
+		}
+	}
+	out := make([]core.Value, 0, length)
 	for i := range v {
 		if v[i].Kind == core.List {
 			for j := range v[i].List {
@@ -339,9 +349,7 @@ func opConcat(c *eval.Context, s any, v []core.Value) eval.Result {
 			out = append(out, v[i].Clone(c.Run))
 		}
 	}
-	result := core.NewList(c.Run, out)
-	freeValues(c, out)
-	return eval.Result{Value: result}
+	return eval.Result{Value: core.Value{Kind: core.List, List: out}}
 }
 func opSlice(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s

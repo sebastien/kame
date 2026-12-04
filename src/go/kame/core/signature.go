@@ -203,10 +203,10 @@ func (s *Digest) value(v Value, depth int) bool {
 		s.Uint64(uint64(v.Resource.Kind))
 		s.Text(v.Resource.Name)
 	case Callable:
-		if v.CallableSignature == nil || v.CallableSignature.Mode != SignatureContent {
+		if v.CallableMetadata == nil || v.CallableMetadata.Signature.Mode != SignatureContent {
 			return false
 		}
-		s.Write(v.CallableSignature.Digest[:])
+		s.Write(v.CallableMetadata.Signature.Digest[:])
 	case Module:
 		if v.Module == nil || v.Module.Signature.Mode != SignatureContent {
 			return false

@@ -92,9 +92,10 @@ func TestValueSignaturesAreCanonicalAndTyped(t *testing.T) {
 	}
 	identity := core.ContentSignature([]byte("global Kash body"))
 	other := core.ContentSignature([]byte("different body"))
-	callable := core.Value{Kind: core.Callable, CallableSignature: &identity}
+	callable := core.Value{Kind: core.Callable, CallableMetadata: &core.CallableMetadata{Signature: identity}}
 	copy := callable.Clone(a)
-	if !core.ValueSignature(callable).Equal(core.ValueSignature(copy)) || core.ValueSignature(callable).Equal(core.ValueSignature(core.Value{Kind: core.Callable, CallableSignature: &other})) {
+	different := core.Value{Kind: core.Callable, CallableMetadata: &core.CallableMetadata{Signature: other}}
+	if copy.CallableMetadata != callable.CallableMetadata || !core.ValueSignature(callable).Equal(core.ValueSignature(copy)) || core.ValueSignature(callable).Equal(core.ValueSignature(different)) {
 		t.Error("stable callable identity was not preserved")
 	}
 	copy.Free(a)

@@ -53,7 +53,7 @@ func writeInterpolationText(a mem.Allocator, out *strings.Builder, value core.Va
 		mem.FreeString(a, text)
 		return
 	}
-	if value.Kind == core.Callable && value.CallableOwner == nil {
+	if value.Kind == core.Callable && !value.IsOwnedCallable() {
 		out.WriteString("<callable>")
 		return
 	}

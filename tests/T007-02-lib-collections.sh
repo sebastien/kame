@@ -44,6 +44,17 @@ evaluates 'filter (value key => key == "b") {a: 1, b: 2, c: 3}' '{b: 2}'
 evaluates 'filter-out 2 {a: 1, b: 2}' '{a: 1}'
 diag 'flatmap (value => [value]) {a: 1}' 'EXPR_INVALID'
 
+test-step "record callbacks preserve completed fields across suspension"
+cli_run -- do run --lang expr --allow-run -c 'map (value => line $(printf "%s\n" $value)) {a: "one", b: "two"}'
+cli_expect_status 0 "record map resumes"
+cli_expect_stdout '{a: "one", b: "two"}' "record map preserves fields"
+cli_expect_stderr_empty
+cli_run -- do run --lang expr --allow-run -c 'filter (value => eq? "keep" (line $(printf "%s\n" $value))) {a: "keep", b: "drop", c: "keep"}'
+cli_expect_status 0 "record filter resumes"
+cli_expect_stdout '{a: "keep", c: "keep"}' "record filter preserves selected fields"
+cli_expect_stderr_empty
+diag 'map (value => if value == 2 then (fail! "later field failed") else (ignored => value)) {a: 1, b: 2}' 'USER_ERROR'
+
 test-step "reduce passes the position to a third parameter"
 evaluates 'reduce (acc item index => concat acc [[item, index]]) [] ["a", "b"]' '[["a", 0], ["b", 1]]'
 evaluates 'reduce (acc item => str acc item) ["a", "b"]' '"ab"'
@@ -68,6 +79,8 @@ test-step "concat appends lists and scalars"
 evaluates 'concat [1, 2] 3' '[1, 2, 3]'
 evaluates 'concat [1] [2, 3]' '[1, 2, 3]'
 evaluates 'concat "a" "b"' '["a", "b"]'
+evaluates 'concat ()' '[]'
+evaluates '((x => map (f => f ()) (concat [(unused... => x)] (unused... => 2))) 1)' '[1, 2]'
 
 test-step "slice uses half-open bounds"
 evaluates 'slice 1 3 [1, 2, 3, 4]' '[2, 3]'

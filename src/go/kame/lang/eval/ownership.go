@@ -58,8 +58,7 @@ type Function struct {
 	AST     *expr.Expr
 	// PayloadAlloc owns native state and cloned ASTs, not borrowed wrappers.
 	PayloadAlloc mem.Allocator
-	Owner        *Program
-	Signature    core.Signature
+	core.CallableMetadata
 	// OperationName is the registry key for FunctionOperation, not a discriminator.
 	OperationName       string
 	Kind                FunctionKind
@@ -116,7 +115,7 @@ func borrowValueCallables(a mem.Allocator, value *core.Value) {
 	if value.Shared != nil {
 		return
 	}
-	if value.Kind == core.Callable && value.Callable != nil && value.CallableOwner == nil {
+	if value.Kind == core.Callable && value.Callable != nil && !value.IsOwnedCallable() {
 		value.Callable = borrowFunction(a, value.Callable.(*Function))
 	}
 	for i := range value.List {

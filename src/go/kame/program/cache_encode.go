@@ -342,7 +342,7 @@ func (e *cacheEncoder) appendValue(value core.Value) {
 	if e.exceeded {
 		return
 	}
-	if value.Kind == core.Callable && value.CallableOwner != nil && value.Text == "kash" {
+	if value.IsOwnedCallable() && value.Text == "kash" {
 		e.appendByte(11)
 		e.appendText("kash")
 		return

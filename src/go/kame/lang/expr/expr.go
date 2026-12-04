@@ -141,7 +141,6 @@ type LetBinding struct{ Start int }
 type RuleSyntax = source.RuleSyntax
 
 type Expr struct {
-	PathGlob   bool // The path contains authored glob syntax outside groups.
 	RuleSyntax *RuleSyntax
 	LetBinding *LetBinding // Resolved identity for lets that share a block and name.
 	// SourceOrigin is compiler loading metadata (one-based), not authored syntax.
@@ -151,9 +150,8 @@ type Expr struct {
 	// than a program-wide source table. Cloned/escaping ASTs keep it alive.
 	EntrySource   *source.Source `json:"-"`
 	CommentIndent int            // Authored Kash comment depth; comments do not close blocks.
-	// Topology and Edges are used only by prepared process graphs. Authored
+	// Edges are used only by prepared process graphs. Authored
 	// syntax retains groups and connections until graph validation/lowering.
-	Topology       bool
 	Edges          []CommandEdge
 	CommandOps     []CommandOperator
 	StreamKinds    []int
@@ -162,48 +160,51 @@ type Expr struct {
 	StreamOverflow int    // 0 block, 1 drop-new, 2 drop-old, 3 latest
 	StreamOrder    int    // 0 ready, 1 strict framed round-robin (merge only)
 	StreamFailure  int    // 0 inherited, 1 explicit fail-fast, 2 collect external exit statuses
-	Each           bool   // prepared command template: one process per framed stdin record
-	TypedCapture   bool   // capture! result: selected streams are exact bytes, not text
 	CapturePolicy  *Expr  // Lowered capture! policy word; owned by this expression
 	BufferItems    int
 	Exit           string
 	Channels       []string
-	Async          bool
-	Kash           bool
-	// AcceptExit applies terminal Kash ? to the complete process graph.
-	AcceptExit         bool
-	CommandListCapture bool
-	ActionPrefix       string
-	CommandCondition   bool
-	Kind               Kind
-	Span               source.Span
-	Text               string
-	TextOwned          bool
-	NamesOwned         bool
-	Bool               bool
-	Rest               bool
-	Juxtaposed         bool
-	Infix              string
-	Arrow              bool
-	Int                int64
-	Float              float64
-	Raw                bool
-	Verbatim           bool
-	VerbatimLen        int
-	Parts              []StringPart
-	Reference          []ReferencePart
-	Items              []*Expr
-	Fields             []Field
-	Parameters         []Parameter
+	ActionPrefix   string
+	Kind           Kind
+	Span           source.Span
+	Text           string
+	Infix          string
+	Int            int64
+	Float          float64
+	VerbatimLen    int
+	Parts          []StringPart
+	Reference      []ReferencePart
+	Items          []*Expr
+	Fields         []Field
+	Parameters     []Parameter
 	// Body holds callable expressions, or one right-associative process fallback.
 	Body         []*Expr
 	Pattern      *Pattern
 	Expansion    string
 	trivia       *expressionTrivia
 	wordSpelling []string
-	CommandGlob  bool
-	CommandHome  bool
-	ExplicitDef  bool
+
+	// Keep flags together to avoid padding between the larger fields above.
+	PathGlob           bool // The path contains authored glob syntax outside groups.
+	Topology           bool // Lowered process graph.
+	Each               bool // Prepared command template: one process per framed stdin record.
+	TypedCapture       bool // capture! returns the selected streams as bytes.
+	Async              bool
+	Kash               bool
+	AcceptExit         bool // Terminal Kash ? applies to the complete process graph.
+	CommandListCapture bool
+	CommandCondition   bool
+	TextOwned          bool
+	NamesOwned         bool
+	Bool               bool
+	Rest               bool
+	Juxtaposed         bool
+	Arrow              bool
+	Raw                bool
+	Verbatim           bool
+	CommandGlob        bool
+	CommandHome        bool
+	ExplicitDef        bool
 }
 
 type CommandEdge struct {

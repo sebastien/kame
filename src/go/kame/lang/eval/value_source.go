@@ -142,7 +142,7 @@ func writeRuntimeValue(out *strings.Builder, value core.Value) {
 	case core.Stream:
 		out.WriteString("<stream>")
 	case core.Callable:
-		if value.CallableOwner != nil {
+		if value.IsOwnedCallable() {
 			function := value.Callable.(*Function)
 			switch {
 			case function.Kind == FunctionOperation:

@@ -9,7 +9,7 @@ func (p *Program) newOperationCallable(name string) core.Value {
 	for i := range p.OperationFunctions {
 		f := p.OperationFunctions[i]
 		if f.OperationName == name {
-			return core.Value{Kind: core.Callable, Callable: f, CallableOwner: p, Text: f.OperationName}
+			return core.Value{Kind: core.Callable, Callable: f, CallableMetadata: &f.CallableMetadata, Text: f.OperationName}
 		}
 	}
 	f := mem.Alloc[Function](p.Alloc)
@@ -19,7 +19,7 @@ func (p *Program) newOperationCallable(name string) core.Value {
 		f.Arity = operation.MinArity
 	}
 	p.OperationFunctions = append(p.OperationFunctions, f)
-	return core.Value{Kind: core.Callable, Callable: f, CallableOwner: p, Text: f.OperationName}
+	return core.Value{Kind: core.Callable, Callable: f, CallableMetadata: &f.CallableMetadata, Text: f.OperationName}
 }
 
 func (p *Program) operationForCallable(f *Function) *Operation {

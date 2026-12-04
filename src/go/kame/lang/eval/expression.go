@@ -311,7 +311,7 @@ func name(scope *Scope, name string, let *expr.LetBinding, span source.Span, con
 		context.observeDefinitionSource(b.Function.Definition)
 		if b.Function.Owner != nil {
 			return Result{Value: core.Value{Kind: core.Callable, Callable: b.Function,
-				CallableOwner: b.Function.Owner, CallableSignature: &b.Function.Signature}}
+				CallableMetadata: &b.Function.CallableMetadata}}
 		}
 		// A definition can be returned from its defining let scope. Keep
 		// that scope alive until the returned value is consumed or rejected.

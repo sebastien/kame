@@ -86,6 +86,14 @@ type ModuleRef struct {
 	Signature Signature
 }
 
+// CallableMetadata is shared by values of the same immutable callable.
+type CallableMetadata struct {
+	// Owner outlives published values and engine snapshots.
+	Owner any
+	// Signature is unavailable for callables without a stable semantic identity.
+	Signature Signature
+}
+
 // Value is immutable after publication. Its referenced storage is owned by the
 // allocator passed to its constructor or Clone and must be released with Free.
 type Value struct {
@@ -102,12 +110,8 @@ type Value struct {
 	List        []Value
 	Record      []RecordField
 	Callable    any
-	// CallableOwner marks immutable invocation-owned callables. Their owner
-	// outlives engine snapshots; ordinary lexical closures remain unpublished.
-	CallableOwner any
-	// CallableSignature is present only for callables with a stable semantic identity.
-	// Its storage is owned by CallableOwner and outlives published values.
-	CallableSignature *Signature
+	// CallableMetadata is nil for ordinary lexical closures.
+	CallableMetadata *CallableMetadata
 	// Process is an opaque invocation-scoped handle, never serialized. Completed
 	// handles retain Go-owned snapshots rather than keeping execution graphs live.
 	Process any
@@ -300,7 +304,7 @@ func (v *Value) HasTransientCallable() bool {
 		return false
 	}
 	if v.Kind == Callable {
-		return v.CallableOwner == nil
+		return !v.IsOwnedCallable()
 	}
 	for i := range v.List {
 		if v.List[i].HasTransientCallable() {
@@ -313,6 +317,12 @@ func (v *Value) HasTransientCallable() bool {
 		}
 	}
 	return false
+}
+
+// IsOwnedCallable reports whether the callable can be published without a
+// per-value wrapper.
+func (v Value) IsOwnedCallable() bool {
+	return v.Kind == Callable && v.CallableMetadata != nil && v.CallableMetadata.Owner != nil
 }
 
 func (v *Value) Free(a mem.Allocator) {
