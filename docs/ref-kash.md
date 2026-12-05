@@ -258,8 +258,11 @@ Usage KDL in `$XDG_CONFIG_HOME/kash/completions/NAME.usage.kdl`. A Kame build
 in `$XDG_CACHE_HOME/kash/completions` keeps them current in the background.
 `complete --refresh NAME…` (or `--all`) builds them now, `complete --show NAME`
 prints one, and `complete --live cobra|clap PATH` lets Tab ask a Cobra or clap
-executable directly. Rules in `$XDG_CONFIG_HOME/kash/completions.km` producing
-`./user/NAME.usage.kdl` can run a tool that prints its own spec.
+executable directly. When the command resolves to the same Kame executable
+that's running Kash, it completes commands, options and project targets
+automatically. Register launchers or other binaries explicitly. Rules in
+`$XDG_CONFIG_HOME/kash/completions.km` producing `./user/NAME.usage.kdl` can
+run a tool that prints its own spec.
 See [command completion](spec/058-kash-completion.md).
 
 ```text

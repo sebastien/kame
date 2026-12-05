@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	liveBudget   = 500 * time.Millisecond
-	maxLiveBytes = 1 << 20
+	liveBudget           = 500 * time.Millisecond
+	maxLiveBytes         = 1 << 20
+	completionRequestEnv = "KAME_COMPLETE"
 )
 
 // liveCommand lists or registers live protocol executables.
@@ -55,6 +56,39 @@ func (c *completionSpecs) protocol(executable string) string {
 	return c.live[executable]
 }
 
+// selfCompletionExecutable accepts only the running binary (including links
+// to it), and returns its own path rather than launching a mutable PATH alias.
+func selfCompletionExecutable(executable string) string {
+	if executable == "" {
+		return ""
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	want, err := os.Stat(self)
+	if err != nil {
+		return ""
+	}
+	got, err := os.Stat(executable)
+	if err == nil && os.SameFile(want, got) {
+		return self
+	}
+	return ""
+}
+
+func liveCompletionCommand(executable, self string, specs *completionSpecs) (protocol, path string) {
+	if specs != nil && executable != "" {
+		if protocol := specs.protocol(executable); protocol != "" {
+			return protocol, executable
+		}
+	}
+	if self != "" {
+		return "cobra", self
+	}
+	return "", ""
+}
+
 // liveComplete asks a registered executable for candidates: Cobra's
 // __complete command or clap's COMPLETE=fish protocol. ok is false on any
 // failure, so completion falls back to the cached spec.
@@ -68,12 +102,14 @@ func liveComplete(protocol, executable, typed string, args []string, current str
 	defer cancel()
 	cmd := exec.CommandContext(run, executable)
 	cmd.Args, cmd.Dir = argv, ctx.Directory
-	cmd.Env = append(os.Environ(), "PATH="+ctx.Path)
+	cmd.Env = append(os.Environ(), "PATH="+ctx.Path, "PWD="+ctx.Directory)
 	if ctx.Home != "" {
 		cmd.Env = append(cmd.Env, "HOME="+ctx.Home)
 	}
 	if protocol == "clap" {
 		cmd.Env = append(cmd.Env, "COMPLETE=fish")
+	} else {
+		cmd.Env = append(cmd.Env, completionRequestEnv+"=1")
 	}
 	output := &limitedBuffer{limit: maxLiveBytes}
 	cmd.Stdout, cmd.SysProcAttr = output, &syscall.SysProcAttr{Setpgid: true}

@@ -254,8 +254,10 @@ func (s *replSession) refreshSpecs(text string) {
 			name = alias[0].Text
 		}
 		name = strings.TrimPrefix(name, "x/")
-		if specName.MatchString(name) && replSessionCommands[name] == "" && resolveCommand(name, ctx) {
-			names = append(names, name)
+		if specName.MatchString(name) && replSessionCommands[name] == "" {
+			if executable := resolveExecutable(name, ctx); executable != "" && selfCompletionExecutable(executable) == "" {
+				names = append(names, name)
+			}
 		}
 	}
 	s.specs.refreshUsed(names)

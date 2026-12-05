@@ -208,9 +208,6 @@ func completionCandidates(word, before string, ctx completionContext) []completi
 // commandCompletions completes the arguments of an external command from
 // its spec (spec 058). ok is false when no spec applies.
 func commandCompletions(word, before string, ctx completionContext) ([]completionCandidate, bool) {
-	if ctx.Specs == nil {
-		return nil, false
-	}
 	words, current, ok := commandWords(before + word)
 	if !ok || !strings.HasSuffix(current.raw, word) {
 		return nil, false
@@ -228,17 +225,20 @@ func commandCompletions(word, before string, ctx completionContext) ([]completio
 	var matches []usage.Candidate
 	var files usage.Files
 	live := false
+	executable := resolveExecutable(command.typed, ctx)
+	self := selfCompletionExecutable(executable)
 	if command.literal {
-		if executable := resolveExecutable(command.typed, ctx); executable != "" {
-			if protocol := ctx.Specs.protocol(executable); protocol != "" {
-				matches, files, live = liveComplete(protocol, executable, command.typed, command.args, current.text, ctx)
-				matches = slices.DeleteFunc(matches, func(m usage.Candidate) bool { return !strings.HasPrefix(m.Text, current.text) })
-			}
+		if protocol, path := liveCompletionCommand(executable, self, ctx.Specs); protocol != "" {
+			matches, files, live = liveComplete(protocol, path, command.typed, command.args, current.text, ctx)
+			matches = slices.DeleteFunc(matches, func(m usage.Candidate) bool { return !strings.HasPrefix(m.Text, current.text) })
 		}
 	}
 	if !live {
+		if ctx.Specs == nil {
+			return nil, false
+		}
 		spec, found, cached := ctx.Specs.lookup(command.name)
-		if !cached && resolveCommand(command.name, ctx) {
+		if !cached && self == "" && resolveCommand(command.name, ctx) {
 			ctx.Specs.await(command.name)
 			spec, found, _ = ctx.Specs.lookup(command.name)
 		}
@@ -261,6 +261,14 @@ func commandCompletions(word, before string, ctx completionContext) ([]completio
 	}
 	switch files {
 	case usage.AnyFiles:
+		if live && self != "" {
+			if directory := scanCompletionWords(command.args).directory; directory != "" {
+				if !filepath.IsAbs(directory) {
+					directory = filepath.Join(ctx.Directory, directory)
+				}
+				ctx.Directory = directory
+			}
+		}
 		candidates = append(candidates, completePaths(word, ctx, false)...)
 	case usage.DirFiles:
 		candidates = append(candidates, completePaths(word, ctx, true)...)
@@ -342,7 +350,7 @@ func optionHint(before string, ctx completionContext) string {
 	}
 	spec, found, _ := ctx.Specs.lookup(command.name)
 	if !found {
-		if flagPrefix && resolveCommand(command.name, ctx) {
+		if flagPrefix && selfCompletionExecutable(resolveExecutable(command.typed, ctx)) == "" && resolveCommand(command.name, ctx) {
 			ctx.Specs.refresh(command.name)
 		}
 		return ""

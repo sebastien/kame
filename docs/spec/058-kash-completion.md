@@ -1,5 +1,5 @@
 ---
-revision: 4
+revision: 5
 ---
 
 # Kash command completion
@@ -226,20 +226,36 @@ to that path, through the session directory or `PATH`, uses it:
   `EXE -- WORD ARGS PREFIX` with `COMPLETE=fish`, where `WORD` is the command
   word as typed, reading candidate lines with tab-separated descriptions.
 
+A command word resolving to the same executable file as the running Kash
+binary uses the Cobra protocol automatically, including through a symlink.
+Other binaries and launchers require explicit registration. Kash sets
+`KAME_COMPLETE=1` for the Cobra request `EXE __complete ARGS PREFIX`; without
+that opt-in, `__complete` remains an ordinary Kame target. The response lists
+the `build` and `do` grammar, option values, and the selected Kame source's
+target catalogue in a target position or as a value for `--entry`. `-f`, `-c`,
+`-C`, `--define`, `--set`, `--tool` and assignment operands are honoured as in
+`kame do list`; target names lose a leading `./` unless the typed word keeps
+it. File completion for the running binary also honours `-C`; completing the
+directory option itself starts in the session directory. Completing targets
+compiles the selected Kame program but never renders or runs recipes. A failed
+catalogue lookup, malformed reply or timeout falls back to an existing cached
+spec; automatic live completion does not generate one.
+
 Kash passes the literal argument texts as argv: no editor text, no expansion,
 and no call when an argument contains `$`, a group, a glob or `~`. The child
-runs in the session directory with the session `PATH` and `HOME`, no terminal
-and no stdin, within 500 ms and 1 MiB of output; on timeout its process group
-is killed. Candidates not starting with the typed word are dropped. A reply
-replaces the cached spec for that Tab; an error directive, malformed reply,
-failure or timeout falls back to it. Replies are not cached or logged.
+runs in the session directory with the session `PATH`, `HOME` and `PWD`, no
+terminal and no stdin, within 500 ms and 1 MiB of output; on timeout its process
+group is killed. Candidates not starting with the typed word are dropped. A
+reply replaces the cached spec for that Tab; an error directive, malformed
+reply, failure or timeout falls back to it. Replies are not cached or logged.
 
 ## Safety
 
 Candidates containing control characters are dropped, and control characters
 are removed from descriptions. Inserted candidates are escaped as Kash words,
 and a candidate can never submit the entry. Completion still evaluates no
-session definitions.
+session definitions. The kame protocol compiles the selected Kame program to
+list targets; it never renders or runs recipes.
 
 Out of scope: running fish code or bash-completion, Carapace, parsing
 `--help`, man sections other than 1 and 8, subcommands nested below the first

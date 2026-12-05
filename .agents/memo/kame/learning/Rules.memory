@@ -1,14 +1,32 @@
 ---
 identity: "agent-kame:learnings"
-agent_nodes: {run-native-cli-tests: {role: guidance, core: true, topic: testing}, pty-redraw-assertions: {role: guidance, core: true, topic: testing}, validate-composed-lexical-context: {role: guidance, core: false, topic: source-composition}, verify-inherited-environment-removal: {role: guidance, core: false, topic: testing}, register-host-process-before-async-launch: {role: guidance, core: false, topic: process-host}, verify-process-environment-freshness: {role: guidance, core: false, topic: testing}, verify-missing-module-source-observations: {role: guidance, core: false, topic: testing}, isolate-declaration-captures-in-freshness-tests: {role: guidance, core: false, topic: testing}, verify-changed-inputs-through-indirect-consumers: {role: guidance, core: false, topic: testing}, verify-suspended-declaration-registration: {role: guidance, core: false, topic: testing}, verify-command-probes-in-kash-loop-fixtures: {role: guidance, core: false, topic: testing}, drive-closed-pipe-tests-until-closure: {role: guidance, core: false, topic: testing}, verify-fairness-with-one-ready-slot: {role: guidance, core: false, topic: scheduling}, verify-borrowed-stdin-handoff-and-cancellation: {role: guidance, core: false, topic: testing}, preserve-callable-ownership-in-process-outcomes: {role: guidance, core: false, topic: evaluator-ownership}, verify-deliberate-exit-at-sync-capture-boundary: {role: guidance, core: false, topic: testing}, verify-standalone-wasm-process-evaluation: {role: guidance, core: false, topic: testing}, verify-expected-tools-besides-host-parity: {role: guidance, core: false, topic: testing}, test-absent-and-invalid-host-edge-telemetry: {role: guidance, core: false, topic: testing}, verify-quiescence-after-latest-watch-idle: {role: guidance, core: false, topic: testing}, verify-service-restart-readiness-per-generation: {role: guidance, topic: testing, core: false}, verify-prebuilt-harness-artifact-inputs: {role: guidance, topic: testing, core: false}, verify-child-output-drains-after-exit: {role: guidance, topic: process-host, core: false}, verify-pure-operation-registry-coverage: {role: guidance, topic: testing, core: false}, verify-terminal-handoff-before-cleanup: {role: guidance, topic: process-host, core: false}, pace-repl-pty-warmup-by-executed-marker: {role: guidance, topic: testing, core: false}, verify-job-limit-across-host-waits: {role: guidance, topic: scheduling, core: false}, verify-mixed-recipe-diagnostic-provenance: {role: guidance, topic: diagnostics, core: false}, preserve-do-kash-unified-runner-alias: {role: guidance, topic: cli, core: false}, keep-generator-suspension-internal: {role: guidance, topic: process-outcomes, core: false}, preserve-computed-rule-output-spellings: {role: guidance, topic: source-composition, core: false}, preserve-newline-collection-separators: {role: guidance, topic: language-syntax, core: false}, preserve-kash-setup-label-spelling: {role: guidance, topic: language-syntax, core: false}, preserve-path-pattern-subst-discovery: {role: guidance, topic: language-syntax, core: false}, isolate-repeated-cli-diagnostics: {role: guidance, core: true, topic: cli-diagnostics}, test-cross-module-computed-includes: {role: guidance, core: true, topic: testing}, test-all-interactive-hook-success-paths: {role: guidance, core: true, topic: kash-interactive}, verify-cli-grant-policy-frontends: {role: guidance, core: true, topic: testing}, verify-usage-parser-eof-at-callers: {role: guidance, core: true, topic: testing}, go-first-implementation: {role: guidance, core: true, topic: architecture}, vary-graph-depth-and-registration-order-in-performance-tests: {role: guidance, core: true, topic: performance-testing}, prove-disk-writing-freshness-workloads: {role: guidance, core: true, topic: performance-benchmarks}, keep-eval-scratch-out-of-copyable-contexts: {role: guidance, core: true, topic: evaluator}}
+agent_nodes: {run-native-cli-tests: {role: guidance, core: true, topic: testing}, pty-redraw-assertions: {role: guidance, core: true, topic: testing}, validate-composed-lexical-context: {role: guidance, core: false, topic: source-composition}, verify-inherited-environment-removal: {role: guidance, core: false, topic: testing}, register-host-process-before-async-launch: {role: guidance, core: false, topic: process-host}, verify-process-environment-freshness: {role: guidance, core: false, topic: testing}, verify-missing-module-source-observations: {role: guidance, core: false, topic: testing}, isolate-declaration-captures-in-freshness-tests: {role: guidance, core: false, topic: testing}, verify-changed-inputs-through-indirect-consumers: {role: guidance, core: false, topic: testing}, verify-suspended-declaration-registration: {role: guidance, core: false, topic: testing}, verify-command-probes-in-kash-loop-fixtures: {role: guidance, core: false, topic: testing}, drive-closed-pipe-tests-until-closure: {role: guidance, core: false, topic: testing}, verify-fairness-with-one-ready-slot: {role: guidance, core: false, topic: scheduling}, verify-borrowed-stdin-handoff-and-cancellation: {role: guidance, core: false, topic: testing}, preserve-callable-ownership-in-process-outcomes: {role: guidance, core: false, topic: evaluator-ownership}, verify-deliberate-exit-at-sync-capture-boundary: {role: guidance, core: false, topic: testing}, verify-standalone-wasm-process-evaluation: {role: guidance, core: false, topic: testing}, verify-expected-tools-besides-host-parity: {role: guidance, core: false, topic: testing}, test-absent-and-invalid-host-edge-telemetry: {role: guidance, core: false, topic: testing}, verify-quiescence-after-latest-watch-idle: {role: guidance, core: false, topic: testing}, verify-service-restart-readiness-per-generation: {role: guidance, topic: testing, core: false}, verify-prebuilt-harness-artifact-inputs: {role: guidance, topic: testing, core: false}, verify-child-output-drains-after-exit: {role: guidance, topic: process-host, core: false}, verify-pure-operation-registry-coverage: {role: guidance, topic: testing, core: false}, verify-terminal-handoff-before-cleanup: {role: guidance, topic: process-host, core: false}, pace-repl-pty-warmup-by-executed-marker: {role: guidance, topic: testing, core: false}, verify-job-limit-across-host-waits: {role: guidance, topic: scheduling, core: false}, verify-mixed-recipe-diagnostic-provenance: {role: guidance, topic: diagnostics, core: false}, preserve-do-kash-unified-runner-alias: {role: guidance, topic: cli, core: false}, keep-generator-suspension-internal: {role: guidance, topic: process-outcomes, core: false}, preserve-computed-rule-output-spellings: {role: guidance, topic: source-composition, core: false}, preserve-newline-collection-separators: {role: guidance, topic: language-syntax, core: false}, preserve-kash-setup-label-spelling: {role: guidance, topic: language-syntax, core: false}, preserve-path-pattern-subst-discovery: {role: guidance, topic: language-syntax, core: false}, isolate-repeated-cli-diagnostics: {role: guidance, core: true, topic: cli-diagnostics}, test-cross-module-computed-includes: {role: guidance, core: true, topic: testing}, test-all-interactive-hook-success-paths: {role: guidance, core: true, topic: kash-interactive}, verify-cli-grant-policy-frontends: {role: guidance, core: true, topic: testing}, verify-usage-parser-eof-at-callers: {role: guidance, core: true, topic: testing}, go-first-implementation: {role: guidance, core: true, topic: architecture}, vary-graph-depth-and-registration-order-in-performance-tests: {role: guidance, core: true, topic: performance-testing}, prove-disk-writing-freshness-workloads: {role: guidance, core: true, topic: performance-benchmarks}, keep-eval-scratch-out-of-copyable-contexts: {role: guidance, core: true, topic: evaluator}, authorize-kash-live-completion-by-file-identity: {role: guidance, core: true, topic: kash-completion}, align-kash-completion-with-dispatch-argv: {role: guidance, core: true, topic: kash-completion}, preserve-cache-fallback-on-catalogue-lookup-failure: {role: guidance, core: true, topic: kash-completion}, preserve-user-target-operands-from-protocol-interception: {role: guidance, core: true, topic: cli-compatibility}}
 created: 2026-11-16T01:50:04.405444+00:00
-updated: 2026-11-28T08:40:17.406866+00:00
+updated: 2026-12-05T21:05:49.228354+00:00
 ---
 {
   "version": 1,
   "memory": {
     "root": "root",
     "nodes": {
+      "align-kash-completion-with-dispatch-argv": {
+        "title": "Align Kash completion with dispatch argv",
+        "text": "When classifying Kash CLI grammar for completion, detect `do` using presentation-stripped argv, as the dispatcher does; do not infer it from the first operand after dropping build flags or `--`, which can diverge from dispatch semantics.",
+        "children": [],
+        "sources": [
+          "identity==\"kame:observations\" item=k-fac971bec3131fce7fda86e8a261c2bd47bc25b5fabc8a5f1c8b07f24f7af55e"
+        ],
+        "review": false
+      },
+      "authorize-kash-live-completion-by-file-identity": {
+        "title": "Authorize Kash live completion by file identity",
+        "text": "When Kash live completion considers auto-launching a command, authorize only the current binary by file identity (symlinks may resolve to it); do not treat basename equality as authorization. Require explicit registration for wrappers or other binaries, so a same-named executable cannot gain automatic execution authority.",
+        "children": [],
+        "sources": [
+          "identity==\"kame:observations\" item=k-fac971bec3131fce7fda86e8a261c2bd47bc25b5fabc8a5f1c8b07f24f7af55e"
+        ],
+        "review": false
+      },
       "drive-closed-pipe-tests-until-closure": {
         "title": "Test downstream closure while a callable writes, yields, or waits",
         "text": "When testing a callable stage whose downstream reader exits, send bounded chunks one at a time after each acknowledgement until the host reports closure or the test deadline expires. A pipe can accept an initial write while the reader is exiting. After closure, check the stage cancellation and final graph outcome.\n\nAlso test a generator that keeps yielding without writing and a generator blocked in a confirmed-started subprocess or stdin read. Schedule the stdout closure watch independently so it can wake a waiting stage. Cancel an active subprocess request and await its terminal acknowledgement before unwinding. Close borrowed readers through their existing ownership path. On native and WASM, assert aggregate success, cancelled stage outcome, and cleanup separately. Preserve structured completions for configured and topology process requests so the WASM success shortcut cannot discard per-stage outcomes.\n\nTest a consumer that closes stdin and stays alive until the generator cleans up. The Node host can detect reader closure by opening the private FIFO with O_WRONLY | O_NONBLOCK and checking for ENXIO, without writing probe bytes or changing endpoint flags. Keep names only for watched FIFOs. Remove their private directory when the graph joins or launch fails, and check for leftovers after the test.",
@@ -80,6 +98,15 @@ updated: 2026-11-28T08:40:17.406866+00:00
         "children": [],
         "sources": [
           "src/go/kame/cmd/kame/repl_terminal_linux_test.go#TestNativeInteractiveKashPersistentLatency"
+        ],
+        "review": false
+      },
+      "preserve-cache-fallback-on-catalogue-lookup-failure": {
+        "title": "Distinguish completion lookup failure from empty results",
+        "text": "When Kash completion looks up a target catalogue, preserve the distinction between lookup failure and a successful empty result; use cached fallback after failure, not merely because the successful catalogue is empty. This keeps transient lookup errors from suppressing available cached completions.",
+        "children": [],
+        "sources": [
+          "identity==\"kame:observations\" item=k-fac971bec3131fce7fda86e8a261c2bd47bc25b5fabc8a5f1c8b07f24f7af55e"
         ],
         "review": false
       },
@@ -167,6 +194,15 @@ updated: 2026-11-28T08:40:17.406866+00:00
         ],
         "review": false
       },
+      "preserve-user-target-operands-from-protocol-interception": {
+        "title": "Preserve user target operands from protocol interception",
+        "text": "When extending a CLI whose first free operand selects a user-defined target, do not reserve a formerly legal target spelling for a machine-only protocol. Require an explicit client opt-in before intercepting argv, so existing targets remain invocable by users.",
+        "children": [],
+        "sources": [
+          "identity==\"kame:observations\" item=k-983cdc6acfad0d3e54613a5f2dd9c791ce5acf411ae88a36455850e82571a3dc"
+        ],
+        "review": false
+      },
       "prove-disk-writing-freshness-workloads": {
         "title": "Prove freshness benchmark execution",
         "text": "For disk-writing freshness benchmarks, verify both exact output bytes and the exact file target-reason execute set or process-started events; target-started alone does not prove execution because fresh targets also emit it. Treat a repeated invocation as a no-op only when events confirm that no work launched. For clean self-builds, account for version_generated.go when defining the scanned source set: a minimized actual Kamefile fixture showed that putting it as an explicit normal prerequisite in a group before computing/scanning the remaining sources avoids INPUT_UNSTABLE from the generated file's appearance and yields zero work on the first repeat on both native and Node/WASM. Merely post-filtering the computed result does not remove the glob's watched membership. Preserve the earlier observed caveat that the unfixed clean self-build can rerun its compiler on the first repeat and become idle only on the next, including baseline; do not infer more than verified fixture behavior or claim full self-build timing. For piped-stdin freshness tests, use a discovered Kamefile with `kame -C DIR TARGET`, not `-f FILE` or `-c TEXT`, because run mode forces every rule.",
@@ -245,7 +281,11 @@ updated: 2026-11-28T08:40:17.406866+00:00
           "go-first-implementation",
           "vary-graph-depth-and-registration-order-in-performance-tests",
           "prove-disk-writing-freshness-workloads",
-          "keep-eval-scratch-out-of-copyable-contexts"
+          "keep-eval-scratch-out-of-copyable-contexts",
+          "authorize-kash-live-completion-by-file-identity",
+          "align-kash-completion-with-dispatch-argv",
+          "preserve-cache-fallback-on-catalogue-lookup-failure",
+          "preserve-user-target-operands-from-protocol-interception"
         ],
         "sources": [],
         "review": true

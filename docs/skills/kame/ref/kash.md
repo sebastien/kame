@@ -843,9 +843,12 @@ Tab completes external commands' subcommands, options and values from specs
 built in the background from man pages, static fish files, and Usage KDL in
 `$XDG_CONFIG_HOME/kash/completions/NAME.usage.kdl`. `complete --refresh
 NAME…|--all` rebuilds, `complete --show NAME` prints a spec, and `complete
---live cobra|clap PATH` asks that executable on each Tab. A rule producing
-`./user/NAME.usage.kdl` in `$XDG_CONFIG_HOME/kash/completions.km` runs a
-spec-printing tool once per version, e.g. `mise usage > $outputs.0`.
+--live cobra|clap PATH` asks that executable on each Tab. When the command
+resolves to the same Kame executable that's running Kash, it completes
+commands, options and project targets automatically. Register launchers or
+other binaries explicitly. A rule producing `./user/NAME.usage.kdl` in
+`$XDG_CONFIG_HOME/kash/completions.km` runs a spec-printing tool once per
+version, e.g. `mise usage > $outputs.0`.
 [Command completion](../../../spec/058-kash-completion.md)
 
 ```sh

@@ -15,6 +15,11 @@ import (
 func main() {
 	posix.InstallSignals()
 	args := os.Args[1:]
+	// Only completion clients opt in; "__complete" remains a build target
+	// during normal invocations. Check before the Kash interpreter rewrites argv.
+	if len(args) >= 2 && args[0] == "__complete" && os.Getenv(completionRequestEnv) == "1" {
+		os.Exit(runComplete(args[1:], os.Stdout))
+	}
 	executable := path.Base(os.Args[0])
 	kash := executable == "kash" || executable == "-kash"
 	if kash {
