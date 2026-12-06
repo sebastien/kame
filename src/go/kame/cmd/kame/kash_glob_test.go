@@ -20,8 +20,10 @@ func TestNativeKashCommandGlobs(t *testing.T) {
 	nativeCLIWrite(t, filepath.Join(sub, "after-cd"), "")
 	t.Setenv("HOME", dir)
 	code := `let star = "*"
+let dest = "~/example"
 printf '<%s>\n' plan-055* ./plan-055-[t]* 'plan-055*' plan-055\* ${star} prefix${star}*
 printf '<%s>\n' ~ ~/example '~/example'
+printf '<%s>\n' $dest ${dest} $dest/sub $dest/"quoted" "$dest"/quoted \~/example ~user
 def show values...
   printf '<%s>\n' $...values
 show plan-055*
@@ -38,6 +40,8 @@ printf '<%s>\n' $...matches after-*
 	path := "<" + filepath.Join(sub, "after-cd") + ">\n"
 	want := "<./plan-055 one>\n<./plan-055-two>\n<./plan-055-two>\n<plan-055*>\n<plan-055*>\n<*>\n<./prefix*one>\n" +
 		"<" + dir + ">\n<" + filepath.Join(dir, "example") + ">\n<~/example>\n" +
+		strings.Repeat("<"+filepath.Join(dir, "example")+">\n", 2) +
+		"<" + filepath.Join(dir, "example", "sub") + ">\n<" + filepath.Join(dir, "example", "quoted") + ">\n<~/example/quoted>\n<~/example>\n<~user>\n" +
 		"<./plan-055 one>\n<./plan-055-two>\n<./plan-055 one>\n<./plan-055-two>\n<./.plan-055>\n<./sub/>\n" + strings.Repeat(path, 3)
 	if status != 0 || out.String() != want || errOut.Len() != 0 {
 		t.Fatalf("status=%d stdout=%q stderr=%q, want stdout=%q", status, out.String(), errOut.String(), want)

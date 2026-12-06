@@ -248,7 +248,7 @@ func (g *inspectionGraph) writeTools(e *json.Encoder) {
 		} else {
 			for _, definition := range p.Eval.Definitions {
 				if definition.Name == producer.Plan.Target {
-					visitExpressionTools(definition.Expression, visit)
+					p.visitExpressionTools(definition.Expression, visit)
 					break
 				}
 			}
@@ -406,7 +406,7 @@ func encodeInspectionDetails(p *Program, e *json.Encoder, plan *Plan, includeToo
 		e.Str(plan.Tools[i].Name)
 		e.Str(plan.Tools[i].Path)
 	}
-	visitRecipeToolReferences(plan.Rule, func(name string, _ source.Span) {
+	p.visitRecipeToolReferences(plan.Rule, func(name string, _ source.Span) {
 		if !slices.Contains(names, name) {
 			appendUniqueString(p.Alloc, &names, name)
 			e.Str(name)

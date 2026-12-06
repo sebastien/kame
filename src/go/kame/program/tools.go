@@ -87,7 +87,7 @@ func (p *Program) collectTools(target string, shell *expr.Expr, visited *[]strin
 	plan := planned.Plan
 	defer plan.Free(p.Alloc)
 	if plan.Rule != nil {
-		visitRecipeToolReferences(plan.Rule, func(name string, span source.Span) {
+		p.visitRecipeToolReferences(plan.Rule, func(name string, span source.Span) {
 			if !hasToolUse(result.Uses, name) {
 				location := p.Eval.LocateSource(p.Parsed.Source.Name, span)
 				use := ToolUse{Name: cloneText(p.Alloc, name), Source: cloneText(p.Alloc, location.Source), Span: diagnostic.Span{Start: location.Span.Start, End: location.Span.End}, Target: cloneText(p.Alloc, target), TargetStack: cloneStrings(p.Alloc, *stack)}
@@ -150,7 +150,7 @@ func (p *Program) collectKashExpressionTools(value *expr.Expr, r *rule.Rule, tar
 		return
 	}
 	if value.Kind == expr.CommandStage {
-		word, name := literalStageTool(value)
+		word, name := p.literalStageTool(value)
 		if name != "" && !hasToolUse(result.Uses, name) {
 			start, end := kashToolOffset(r, word.Span.Start), kashToolOffset(r, word.Span.End)
 			location := p.Eval.LocateSource(p.Parsed.Source.Name, source.Span{Start: start, End: end})
@@ -171,7 +171,7 @@ func (p *Program) collectKashExpressionTools(value *expr.Expr, r *rule.Rule, tar
 	}
 }
 
-func literalStageTool(stage *expr.Expr) (*expr.Expr, string) {
+func (p *Program) literalStageTool(stage *expr.Expr) (*expr.Expr, string) {
 	for _, word := range stage.Items {
 		if word.Kind != expr.CommandWord {
 			continue
@@ -180,6 +180,13 @@ func literalStageTool(stage *expr.Expr) (*expr.Expr, string) {
 			break
 		}
 		name := word.Parts[0].Text
+		if word.CommandHome {
+			var ok bool
+			name, ok = p.expandInvocationHome(name)
+			if !ok {
+				break
+			}
+		}
 		if !stage.Kash {
 			return word, name
 		}

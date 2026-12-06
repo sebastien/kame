@@ -43,7 +43,7 @@ func (p *Program) fileCompletion(request host.Request, op string, name string) c
 		completion.Value, completion.HasValue, completion.Diagnostic = result.Value, result.HasValue, result.Diagnostic
 		return completion
 	}
-	filename := p.canonicalTarget(name, true)
+	filename := p.canonicalFilePath(name)
 	defer mem.FreeString(p.Alloc, filename)
 	if op == host.OpOutputContent {
 		info := p.Host.Lstat(filename)

@@ -86,9 +86,10 @@ instance. [Rule precedence](../../../spec/045-rule-precedence.md)
 
 Tasks and services can declare required and defaulted string arguments, as
 in `task deploy {environment} {region=us-east}`. Invoke this task with
-`kame deploy environment=production`. Defaults are literal text. These
-arguments participate in rule-instance identity and are available as recipe
-bindings.
+`kame deploy environment=production`. Defaults are text. A default or
+assignment of `~` or `~/…` is resolved against the invocation's `HOME`
+before binding. The resolved arguments participate in rule-instance identity
+and are available as recipe bindings.
 
 ## Metadata and recipes
 

@@ -19,28 +19,8 @@ func (p *Program) commandArg(word *expr.Expr, c *Context, cwd string, glob bool)
 	c.sequencedOperand = previous || pattern
 	r := p.renderCommandWord(word, c, destination, pattern)
 	c.sequencedOperand = previous
-	if r.Waiting || r.Completed || r.Diagnostic.Code != "" {
-		return r
-	}
-	if word.CommandHome && (r.Value.Text == "~" || strings.HasPrefix(r.Value.Text, "~/")) {
-		home, _ := c.Unit.EnvironmentValue(c.Environment, "HOME")
-		if !path.IsAbs(home) {
-			r.Free(c.Run)
-			return failure(c.Run, "RES_INVALID", word.Span, "tilde expansion requires an absolute HOME")
-		}
-		if pattern {
-			var literal strings.Builder
-			expr.WriteCommandPatternLiteral(&literal, home)
-			home = literal.String()
-		}
-		value := core.NewString(c.Run, strings.TrimSuffix(home, "/")+r.Value.Text[1:])
-		if value.Text == "" {
-			value.Text = "/"
-		}
-		r.Free(c.Run)
-		r.Value = value
-	}
-	if !pattern {
+	r = p.expandCommandHome(word, c, r, pattern)
+	if r.Waiting || r.Completed || r.Diagnostic.Code != "" || !pattern {
 		return r
 	}
 	defer r.Free(c.Run)
@@ -98,4 +78,17 @@ func (p *Program) commandArg(word *expr.Expr, c *Context, cwd string, glob bool)
 	}
 	slices.SortFunc(result.Value.List, func(a, b core.Value) int { return strings.Compare(a.Text, b.Text) })
 	return result
+}
+
+func (p *Program) expandCommandHome(word *expr.Expr, c *Context, r Result, pattern bool) Result {
+	if r.Waiting || r.Completed || r.Diagnostic.Code != "" ||
+		(!word.CommandHome && !word.CommandHomeValue) || !r.Value.IsPathText() || !core.HomeRelative(r.Value.Text) {
+		return r
+	}
+	text, ok := c.ExpandHomePath(r.Value.Text, pattern)
+	r.Free(c.Run)
+	if !ok {
+		return failure(c.Run, "RES_INVALID", word.Span, "tilde expansion requires an absolute HOME")
+	}
+	return Result{Value: core.NewString(c.Run, text)}
 }

@@ -9,6 +9,47 @@ import (
 )
 
 func (p *Program) pathExpression(scope *Scope, expression *expr.Expr, c *Context) Result {
+	r := p.unexpandedPath(scope, expression, c)
+	if r.Diagnostic.Code != "" || r.Waiting || r.Completed || !core.HomeRelative(r.Value.Text) {
+		return r
+	}
+	pattern := r.Value.Kind != core.Path
+	text, ok := c.ExpandHomePath(r.Value.Text, pattern)
+	if !ok {
+		r.Free(c.Run)
+		return failure(c.Run, "RES_INVALID", expression.Span, "home-relative path requires an absolute HOME")
+	}
+	kind := r.Value.Kind
+	glob := ""
+	if !pattern {
+		glob, _ = c.ExpandHomePath(r.Value.GlobPattern(), true)
+	}
+	r.Free(c.Run)
+	if !pattern {
+		r.Value = core.NewPathWithGlob(c.Run, text, glob)
+	} else {
+		r.Value = core.NewString(c.Run, text)
+		r.Value.Kind = kind
+	}
+	return r
+}
+
+// ExpandHomePath uses the effective HOME (including scoped edits), preserves
+// the suffix, and treats HOME as literal in patterns.
+func (c *Context) ExpandHomePath(name string, pattern bool) (string, bool) {
+	if !core.HomeRelative(name) {
+		return name, true
+	}
+	home := c.HomeDirectory()
+	if pattern {
+		var literal strings.Builder
+		expr.WriteCommandPatternLiteral(&literal, home)
+		home = literal.String()
+	}
+	return core.ExpandHome(name, home)
+}
+
+func (p *Program) unexpandedPath(scope *Scope, expression *expr.Expr, c *Context) Result {
 	if len(expression.Parts) != 0 {
 		return p.pathValue(scope, expression, c)
 	}

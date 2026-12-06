@@ -66,7 +66,7 @@ func (p *Program) nativeSourceCommand(graph, stage *expr.Expr, c *Context) Resul
 	if state == nil {
 		word := stage.Items[1]
 		pathWord := *word
-		pathWord.CommandGlob, pathWord.CommandHome = false, false
+		pathWord.CommandGlob, pathWord.CommandHome, pathWord.CommandHomeValue = false, false, false
 		operands := []*expr.Expr{&pathWord}
 		var arguments []*expr.Expr
 		if explicitArgs {
@@ -88,12 +88,12 @@ func (p *Program) nativeSourceCommand(graph, stage *expr.Expr, c *Context) Resul
 		if !value.IsPathText() || name == "" || strings.ContainsRune(name, 0) {
 			return failure(c.Run, "EXPR_INVALID", word.Span, "source requires a nonempty local path")
 		}
-		if rest, ok := strings.CutPrefix(name, "~/"); ok {
-			home, _ := c.Unit.EnvironmentValue(c.Environment, "HOME")
-			if !path.IsAbs(home) {
+		if strings.HasPrefix(name, "~/") {
+			var ok bool
+			name, ok = c.ExpandHomePath(name, false)
+			if !ok {
 				return failure(c.Run, "RES_INVALID", word.Span, "source requires an absolute HOME for ~/")
 			}
-			name = path.Join(home, rest)
 		}
 		filename := c.CanonicalPath(name)
 		defer mem.FreeString(c.Run, filename)

@@ -156,14 +156,15 @@ func (s *buildSource) expandSourceInclude(fileIndex int, name string, optional b
 	}
 	includeName := cloneCommandText(name)
 	if strings.HasPrefix(name, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil || !path.IsAbs(home) {
+		home, _ := (*eval.ExecutionUnit)(nil).EnvironmentValue(s.SelectionEnvironment, "HOME")
+		resolved, ok := core.ExpandHome(name, home)
+		if !ok {
 			emitDiagnostic(out, diagnostic.Diagnostic{Source: file.Name, Code: "FS_ERR", Severity: diagnostic.Error, Message: "cannot resolve the home directory for include", Span: diagnostic.Span{Start: span.Start, End: span.End}, Frames: file.Includes}, s.JSON, authored)
 			mem.FreeString(mem.System, includeName)
 			return false
 		}
 		mem.FreeString(mem.System, includeName)
-		includeName = path.Join(home, name[2:])
+		includeName = resolved
 	} else if !path.IsAbs(includeName) {
 		parent := path.Dir(file.Name)
 		resolved := path.Join(parent, includeName)

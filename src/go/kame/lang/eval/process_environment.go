@@ -14,6 +14,7 @@ const ProcessEnvironmentName = "@process-environment"
 
 const processEnvironmentPrefix = ProcessEnvironmentName + "/"
 const absentEnvironmentPrefix = "@unit-environment-absent/"
+const homePathEnvironmentName = "@home-path"
 const stageEnvironmentOverrides = "environmentOverrides" // evaluator metadata, omitted from the wire setup
 
 func IsProcessEnvironmentObservation(name string) bool {
@@ -21,7 +22,7 @@ func IsProcessEnvironmentObservation(name string) bool {
 }
 
 func IsExternalEnvironmentObservation(name string) bool {
-	return !IsProcessEnvironmentObservation(name) && !strings.HasPrefix(name, absentEnvironmentPrefix)
+	return name != homePathEnvironmentName && !IsProcessEnvironmentObservation(name) && !strings.HasPrefix(name, absentEnvironmentPrefix)
 }
 
 // EnvironmentObservationSignature revalidates the invocation inputs to a
@@ -29,6 +30,9 @@ func IsExternalEnvironmentObservation(name string) bool {
 // tracked inputs used to compute them.
 func EnvironmentObservationSignature(a mem.Allocator, name string, environment []string) core.Signature {
 	switch {
+	case name == homePathEnvironmentName:
+		home, _ := (*ExecutionUnit)(nil).EnvironmentValue(environment, "HOME")
+		return core.ValueSignature(core.Value{Kind: core.String, Text: home})
 	case name == ProcessEnvironmentName:
 		return ProcessEnvironmentSignature(a, environment)
 	case strings.HasPrefix(name, processEnvironmentPrefix):

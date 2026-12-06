@@ -570,9 +570,13 @@ before launch; use `wildcard`
 or `files` explicitly to work with an empty list. Command heads and
 redirection operands do not glob.
 
-An authored unquoted leading `~` or `~/` in a command head or argument uses
-the execution unit's `HOME`. Quoting, escaping, or substitution does not
-introduce tilde expansion. `~user` is literal.
+An authored unquoted leading `~` or `~/` in a command head, argument,
+redirection path, or `cwd:` uses the execution unit's `HOME`. A word
+beginning with an unquoted substitution, such as `$dest` or `$dest/"file"`,
+also expands a resulting `~` or `~/` prefix. Quoted leading substitutions and
+quoted or escaped tildes stay literal, as does `~user`. Expansion requires
+an absolute `HOME` and does not split the word or turn substituted bytes
+into glob syntax.
 
 ### Command position
 

@@ -16,6 +16,7 @@ func TestInterpolatedPathsValidateTextAndRetainGlobProvenance(t *testing.T) {
 	operations.Register(registry)
 	parsed := script.ParseKameFile(a, "paths.km", "")
 	p := eval.Compile(a, engine, parsed, registry)
+	p.ModuleEnvironment = []string{"HOME=/home/test"}
 	for _, tc := range []struct{ input, want string }{
 		{`./@assets/file`, `./@assets/file`},
 		{`./@\{not-a-reference\}/file`, `./@{not-a-reference}/file`},
@@ -54,7 +55,7 @@ func TestInterpolatedPathsValidateTextAndRetainGlobProvenance(t *testing.T) {
 				t.Error("explicit path root with spaces failed")
 			}
 		} else if i == 2 {
-			if r.Diagnostic.Code != "" || r.Value.Text != "~/dir/file" {
+			if r.Diagnostic.Code != "" || r.Value.Text != "/home/test/dir/file" {
 				t.Error("home-relative interpolated path failed")
 			}
 		} else if r.Diagnostic.Code != "EXPR_INVALID" {

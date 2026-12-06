@@ -204,6 +204,7 @@ type Expr struct {
 	Verbatim           bool
 	CommandGlob        bool
 	CommandHome        bool
+	CommandHomeValue   bool // The word starts with an unquoted substitution.
 	ExplicitDef        bool
 }
 

@@ -98,7 +98,10 @@ containing the paths separated by spaces. Use `$...files` to pass each path in
 its own argument. Authored unquoted `*`, `**` and character classes in arguments
 expand to separate paths in the command's working directory. No matches is an
 error. Quote or escape a wildcard to pass it literally; substitutions are never
-globbed. Unquoted leading `~` or `~/` uses the session's `HOME`.
+globbed. Unquoted leading `~` or `~/` uses `HOME` in command words,
+redirection paths, and `cwd:`. A word starting with an unquoted substitution
+can supply that prefix: `$dest` expands a string containing `~/skills`,
+while `"$dest"` passes the string as-is.
 
 An unbraced reference stops at `/`. In `$dir/file.txt`, only `dir` is
 substituted. `${EXPR}` accepts qualified names such as `${lib/name}` and calls

@@ -48,7 +48,7 @@ func (p *Program) appendOutput(value core.Value, span source.Span, outputs *[]ru
 	if (!value.IsPathText() && value.Kind != core.Pattern && value.Kind != core.PathPattern && value.Kind != core.PathTemplate) || value.Text == "" {
 		return p.outputDiagnostic(span, "EXPR_INVALID", "rule outputs require nonempty strings or patterns")
 	}
-	*outputs = append(*outputs, rule.Target{Text: cloneText(p.Alloc, value.Text), Span: span, Decoded: value.Kind == core.String})
+	*outputs = append(*outputs, rule.Target{Text: cloneText(p.Alloc, value.Text), Span: span, Decoded: value.Kind == core.String, Literal: value.Kind == core.Path})
 	return diagnostic.Diagnostic{}
 }
 

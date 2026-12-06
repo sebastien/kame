@@ -55,7 +55,7 @@ func (p *Program) Plan(target string) PlanResult {
 		mem.FreeString(p.Alloc, keyName)
 	}
 	for i := range selected.Rule.Outputs {
-		output := renderTarget(p.Alloc, selected.Rule.Outputs[i], selected.Captures)
+		output := p.renderOutputPath(selected.Rule.Outputs[i], selected.Captures)
 		plan.Outputs = append(plan.Outputs, output)
 	}
 	for i := range plan.Outputs {
@@ -118,13 +118,13 @@ func (p *Program) Plan(target string) PlanResult {
 			continue
 		}
 		if input.Kind == rule.InputTemplate {
-			text := renderInput(p.Alloc, input, selected.Captures)
+			text := p.renderStaticInput(input, selected.Captures)
 			plan.Inputs = append(plan.Inputs, text)
 			plan.StaticInputs = append(plan.StaticInputs, cloneText(p.Alloc, text))
 			plan.ResourceInputs = append(plan.ResourceInputs, PlanInput{OrderOnly: input.OrderOnly, SequenceEnd: input.SequenceEnd, Group: inputGroup, Display: cloneText(p.Alloc, text), Key: core.NewResourceKey(p.Alloc, core.ResourceTarget, text)})
 			continue
 		}
-		text := cloneText(p.Alloc, input.Text)
+		text := p.renderStaticInput(input, selected.Captures)
 		plan.Inputs = append(plan.Inputs, text)
 		plan.StaticInputs = append(plan.StaticInputs, cloneText(p.Alloc, text))
 		kind := core.ResourceTarget
@@ -307,7 +307,7 @@ func (p *Program) planInputExpression(input rule.Input, plan *Plan) diagnostic.D
 	state := planResolverState{Program: p}
 	captures := captureValues(p.Alloc, plan.Captures)
 	defer freeValues(p.Alloc, captures)
-	context := &eval.Context{Program: p.Eval, Scope: p.Eval.Scope, Run: p.Alloc, Cwd: p.Options.Directory, Source: p.Parsed.Source.Name, Grants: p.Options.Grants, Args: p.Eval.DefinitionArgs, HasArgs: p.Eval.DefinitionArgsSet, Phase: eval.PlanningPhase, ResolveDefinition: resolvePlanDefinition, ResolverState: &state, RuleFrames: []eval.RuleFrame{{Inputs: inputs, Outputs: outputs, Captures: captures}}}
+	context := &eval.Context{Program: p.Eval, Scope: p.Eval.Scope, Run: p.Alloc, Cwd: p.Options.Directory, Source: p.Parsed.Source.Name, Environment: p.Options.Environment, HasEnvironment: true, Grants: p.Options.Grants, Args: p.Eval.DefinitionArgs, HasArgs: p.Eval.DefinitionArgsSet, Phase: eval.PlanningPhase, ResolveDefinition: resolvePlanDefinition, ResolverState: &state, RuleFrames: []eval.RuleFrame{{Inputs: inputs, Outputs: outputs, Captures: captures}}}
 	scope := p.ruleScope(context, plan.Rule, plan.Captures, plan.Arguments)
 	context.Scope = scope
 	result := p.evaluateInput(input, context)
@@ -336,12 +336,9 @@ func (p *Program) planInputExpression(input rule.Input, plan *Plan) diagnostic.D
 	if result.Diagnostic.Code != "" {
 		return result.Diagnostic
 	}
-	if !appendInputValue(p.Alloc, &plan.Inputs, &plan.ResourceInputs, result.Value) {
-		result.Value.Free(p.Alloc)
-		return failure(p.Alloc, "EXPR_INVALID", "rule input expression must produce strings, resources, lists, or nil")
-	}
+	d := p.appendInputValue(&plan.Inputs, &plan.ResourceInputs, result.Value)
 	result.Value.Free(p.Alloc)
-	return diagnostic.Diagnostic{}
+	return d
 }
 
 func resolvePlanDefinition(value any, key core.ResourceKey, context *eval.Context) eval.Result {

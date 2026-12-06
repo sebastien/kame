@@ -75,12 +75,12 @@ func render(c *eval.Context, v []core.Value, include bool) eval.Result {
 		return invalidArgument(c, v, sourceIndex, "path, string or bytes")
 	}
 	if isFile && strings.HasPrefix(filePath, "~/") {
-		home, _ := c.Unit.EnvironmentValue(c.Environment, "HOME")
-		if !path.IsAbs(home) {
+		resolved, ok := c.ExpandHomePath(filePath, false)
+		if !ok {
 			discardArgCallables(c, v)
 			return styledFailure(c, "FS_ERR", "cannot resolve home directory for template")
 		}
-		filePath = path.Join(home, filePath[2:])
+		filePath = path.Clean(resolved)
 	}
 
 	style := "plain"

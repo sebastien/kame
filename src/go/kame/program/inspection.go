@@ -597,7 +597,7 @@ func (g *inspectionGraph) visit(resource, limit int) diagnostic.Diagnostic {
 	}
 	g.configuration(producer, r.Depth+1)
 	if plan.Rule != nil {
-		visitRecipeToolReferences(plan.Rule, func(name string, _ source.Span) {
+		p.visitRecipeToolReferences(plan.Rule, func(name string, _ source.Span) {
 			key := p.inspectionKey(core.ResourceTool, name)
 			id := g.resource(key, name, r.Depth+1)
 			key.Free(p.Alloc)

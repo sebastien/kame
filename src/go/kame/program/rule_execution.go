@@ -9,6 +9,7 @@ import (
 	"kame/lang/template"
 	"path"
 	"slices"
+	"strings"
 )
 
 type inputsResult struct {
@@ -178,11 +179,7 @@ func (p *Program) resolveInputs(c *core.EngineContext, entry *instance) inputsRe
 		entry = &p.Instances[index]
 		input := authored.Inputs[i]
 		if input.Kind != rule.InputExpression && input.Kind != rule.InputString && input.Kind != rule.InputWildcard {
-			if input.Kind == rule.InputTemplate {
-				inputs = append(inputs, renderInput(p.Alloc, input, entry.Captures))
-			} else {
-				inputs = append(inputs, cloneText(p.Alloc, input.Text))
-			}
+			inputs = append(inputs, p.renderStaticInput(input, entry.Captures))
 			text := inputs[len(inputs)-1]
 			kind := core.ResourceTarget
 			if input.Kind == rule.InputPath {
@@ -238,12 +235,12 @@ func (p *Program) resolveInputs(c *core.EngineContext, entry *instance) inputsRe
 			return inputsResult{Diagnostic: result.Diagnostic}
 		}
 		before := len(inputs)
-		if !appendInputValue(p.Alloc, &inputs, &resourceInputs, result.Value) {
+		if d := p.appendInputValue(&inputs, &resourceInputs, result.Value); d.Code != "" {
 			result.Value.Free(p.Alloc)
 			freeStrings(p.Alloc, inputs)
 			freeStrings(p.Alloc, dynamicInputs)
 			freePlanInputs(p.Alloc, resourceInputs, true)
-			return inputsResult{Diagnostic: failure(p.Alloc, "EXPR_INVALID", "rule input expression must produce strings, resources, lists, or nil")}
+			return inputsResult{Diagnostic: d}
 		}
 		result.Value.Free(p.Alloc)
 		for j := before; j < len(resourceInputs); j++ {
@@ -275,31 +272,40 @@ func (p *Program) resolveInputs(c *core.EngineContext, entry *instance) inputsRe
 	return inputsResult{Inputs: inputs, DynamicInputs: dynamicInputs, ResourceInputs: resourceInputs, Owned: true}
 }
 
-func appendInputValue(a mem.Allocator, inputs *[]string, resourceInputs *[]PlanInput, value core.Value) bool {
+func (p *Program) appendInputValue(inputs *[]string, resourceInputs *[]PlanInput, value core.Value) diagnostic.Diagnostic {
+	a := p.Alloc
 	if value.Kind == core.Nil {
-		return true
+		return diagnostic.Diagnostic{}
 	}
 	if value.IsPathText() || value.Kind == core.Pattern {
-		text := cloneText(a, value.Text)
+		name := value.Text
+		if strings.HasPrefix(name, "~/") {
+			var ok bool
+			name, ok = p.expandInvocationHome(name)
+			if !ok {
+				return failure(a, "RES_INVALID", "home-relative input requires an absolute HOME")
+			}
+		}
+		text := cloneText(a, name)
 		*inputs = append(*inputs, text)
 		*resourceInputs = append(*resourceInputs, PlanInput{Display: cloneText(a, text), Key: core.NewResourceKey(a, core.ResourceTarget, text)})
-		return true
+		return diagnostic.Diagnostic{}
 	}
 	if value.Kind == core.Resource {
 		text := cloneText(a, value.Resource.Name)
 		*inputs = append(*inputs, text)
 		*resourceInputs = append(*resourceInputs, PlanInput{Display: cloneText(a, text), Key: value.Resource.Clone(a)})
-		return true
+		return diagnostic.Diagnostic{}
 	}
 	if value.Kind != core.List {
-		return false
+		return failure(a, "EXPR_INVALID", "rule input expression must produce strings, resources, lists, or nil")
 	}
 	for i := range value.List {
-		if !appendInputValue(a, inputs, resourceInputs, value.List[i]) {
-			return false
+		if d := p.appendInputValue(inputs, resourceInputs, value.List[i]); d.Code != "" {
+			return d
 		}
 	}
-	return true
+	return diagnostic.Diagnostic{}
 }
 
 func cloneStrings(a mem.Allocator, values []string) []string {

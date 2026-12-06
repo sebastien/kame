@@ -176,6 +176,14 @@ whitespace or an unbalanced delimiter: `,`, `)`, `]` or `}`. Inside a path atom:
 
 Brace groups in a path atom are never record literals.
 
+A `~/` root resolves against the effective absolute `HOME` when a path atom
+is evaluated. Rule input and output paths and requested file targets resolve
+it against the invocation's `HOME`. In patterns, the home directory is
+literal text; only the suffix contributes pattern syntax. An invalid or
+missing `HOME` is an error when resolving a home-relative path. Plain string
+expressions keep their text; filesystem operations that accept path strings
+resolve `~/` when consuming those strings.
+
 ## 4. Expressions
 
 ### 4.1 Grammar

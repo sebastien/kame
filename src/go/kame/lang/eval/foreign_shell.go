@@ -158,12 +158,12 @@ func (p *Program) foreignShellCommand(graph, stage *expr.Expr, head string, c *C
 		}
 		defer mem.FreeString(c.Run, name)
 		filename := name
-		if rest, homeRelative := strings.CutPrefix(name, "~/"); homeRelative {
-			home, _ := c.Unit.EnvironmentValue(c.Environment, "HOME")
-			if !path.IsAbs(home) {
+		if strings.HasPrefix(name, "~/") {
+			var ok bool
+			filename, ok = c.ExpandHomePath(name, false)
+			if !ok {
 				return failure(c.Run, "RES_INVALID", words[2].Span, "foreign source requires an absolute HOME for ~/"), true
 			}
-			filename = path.Join(home, rest)
 		}
 		command = c.CanonicalPath(filename)
 		defer mem.FreeString(c.Run, command)

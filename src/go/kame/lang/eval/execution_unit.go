@@ -45,6 +45,29 @@ func (u *ExecutionUnit) EnvironmentValue(base []string, name string) (string, bo
 	return "", false
 }
 
+// HomeDirectory uses the active unit's edits and tracks inherited HOME for reuse.
+func (c *Context) HomeDirectory() string {
+	if home, ok := (*ExecutionUnit)(nil).EnvironmentValue(c.StageEnvironment, "HOME"); ok {
+		return home
+	}
+	if c.Unit != nil {
+		if edit, ok := c.Unit.environment["HOME"]; ok {
+			if edit.present {
+				return edit.value
+			}
+			return ""
+		}
+	}
+	base := c.Environment
+	if base == nil && !c.HasEnvironment && c.Program != nil {
+		base = c.Program.ModuleEnvironment
+	}
+	home, _ := (*ExecutionUnit)(nil).EnvironmentValue(base, "HOME")
+	c.Observe(core.ResourceKey{Kind: core.ResourceEnvironment, Name: homePathEnvironmentName},
+		core.ObservationValue, core.ValueSignature(core.Value{Kind: core.String, Text: home}))
+	return home
+}
+
 func (c *Context) commandDirectory() string {
 	if c.StageDirectory != "" {
 		return c.StageDirectory

@@ -57,13 +57,9 @@ func (p *Program) moreSpecific(narrow, broad rule.Target) bool {
 	if !a.Valid || !b.Valid {
 		return false
 	}
-	// A sentinel preserves a trailing slash or partial path segment at the capture
-	// boundary while normalizing relative and absolute prefix coordinates.
-	ap := p.canonicalTarget(a.Prefix+"__capture__", true)
-	bp := p.canonicalTarget(b.Prefix+"__capture__", true)
-	defer mem.FreeString(p.Alloc, ap)
-	defer mem.FreeString(p.Alloc, bp)
-	aPrefix, bPrefix := ap[:len(ap)-len("__capture__")], bp[:len(bp)-len("__capture__")]
+	aPrefix, bPrefix := p.canonicalPatternPrefix(a.Prefix), p.canonicalPatternPrefix(b.Prefix)
+	defer mem.FreeString(p.Alloc, aPrefix)
+	defer mem.FreeString(p.Alloc, bPrefix)
 	if !strings.HasPrefix(aPrefix, bPrefix) || !strings.HasSuffix(a.Suffix, b.Suffix) {
 		return false
 	}

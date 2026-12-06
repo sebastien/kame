@@ -105,11 +105,30 @@ func opAbspath(c *eval.Context, s any, v []core.Value) eval.Result {
 	if !ok {
 		return invalidArgument(c, v, 0, "string")
 	}
+	if strings.HasPrefix(value, "~/") {
+		value, ok = c.ExpandHomePath(value, false)
+		if !ok {
+			return ownedFailure(c.Run, "RES_INVALID", "home-relative path requires an absolute HOME")
+		}
+	}
 	if path.IsAbs(value) {
 		return eval.Result{Value: core.Value{Kind: v[0].Kind, Text: path.Clean(value)}}
 	}
 	return eval.Result{Value: core.Value{Kind: v[0].Kind, Text: path.Join(c.Cwd, value)}}
 }
+
+// mutationPath produces the operand shared by the grant check and host effect.
+func mutationPath(c *eval.Context, name string) (string, bool) {
+	if strings.HasPrefix(name, "~/") {
+		var ok bool
+		name, ok = c.ExpandHomePath(name, false)
+		if !ok {
+			return "", false
+		}
+	}
+	return c.CanonicalPath(name), true
+}
+
 func opRelpath(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	target, ok := v[1].Text, v[1].IsPathText()
@@ -119,8 +138,22 @@ func opRelpath(c *eval.Context, s any, v []core.Value) eval.Result {
 	if !v[0].IsPathText() {
 		return invalidArgument(c, v, 0, "string")
 	}
-	base := path.Join(c.Cwd, v[0].Text)
-	absolute := path.Join(c.Cwd, target)
+	base, baseOK := c.ExpandHomePath(v[0].Text, false)
+	target, targetOK := c.ExpandHomePath(target, false)
+	if !baseOK || !targetOK {
+		return ownedFailure(c.Run, "RES_INVALID", "home-relative path requires an absolute HOME")
+	}
+	if !path.IsAbs(base) {
+		base = path.Join(c.Cwd, base)
+	} else {
+		base = path.Clean(base)
+	}
+	absolute := target
+	if !path.IsAbs(target) {
+		absolute = path.Join(c.Cwd, target)
+	} else {
+		absolute = path.Clean(target)
+	}
 	defer mem.FreeString(c.Run, base)
 	defer mem.FreeString(c.Run, absolute)
 	start := commonPathPrefix(base, absolute)

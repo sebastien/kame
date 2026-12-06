@@ -876,7 +876,7 @@ func (p *parser) commandWord(allowSpread bool) *Expr {
 			pattern.WriteByte(b)
 		}
 	}
-	if allowSpread && p.s.Text[start] == '~' {
+	if p.s.Text[start] == '~' {
 		e.CommandHome = start+1 == len(p.s.Text) || p.s.Text[start+1] == '/' || descriptorBoundary(p.s.Text, start+1)
 	}
 	for p.pos < len(p.s.Text) {
@@ -919,6 +919,9 @@ func (p *parser) commandWord(allowSpread bool) *Expr {
 			p.kash = previousKash
 			if inner != nil {
 				e.Parts = append(e.Parts, StringPart{Expr: inner, Form: "(", Span: source.Span{Start: from, End: p.pos}})
+				if from == start {
+					e.CommandHomeValue = true
+				}
 			}
 			partStart = p.pos
 			if len(p.diags) != 0 {
@@ -1003,6 +1006,9 @@ func (p *parser) commandWord(allowSpread bool) *Expr {
 			}
 			if inner != nil {
 				e.Parts = append(e.Parts, StringPart{Expr: inner, Form: form, Span: source.Span{Start: from, End: p.pos}})
+				if from == start && !quoted && !spread {
+					e.CommandHomeValue = true
+				}
 			}
 			partStart = p.pos
 			if len(p.diags) != 0 {

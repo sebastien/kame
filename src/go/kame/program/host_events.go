@@ -1118,8 +1118,8 @@ func (p *Program) completeRequest(request host.Request) {
 			completion = p.fileCompletion(request, op, name)
 		}
 	} else if request.Kind == host.RequestPublishFile {
-		staged := p.canonicalTarget(host.PayloadText(request.Payload, "staged"), true)
-		destination := p.canonicalTarget(host.PayloadText(request.Payload, "destination"), true)
+		staged := p.canonicalFilePath(host.PayloadText(request.Payload, "staged"))
+		destination := p.canonicalFilePath(host.PayloadText(request.Payload, "destination"))
 		index := -1
 		for i := range p.Instances {
 			if p.Instances[i].Node.ID == request.NodeID {
@@ -1148,7 +1148,7 @@ func (p *Program) completeRequest(request host.Request) {
 		mem.FreeString(p.Alloc, staged)
 		mem.FreeString(p.Alloc, destination)
 	} else if request.Kind == host.RequestWriteFile {
-		filename := p.canonicalTarget(name, true)
+		filename := p.canonicalFilePath(name)
 		data := host.PayloadBytes(request.Payload, host.FieldData)
 		index := -1
 		for i := range p.Instances {

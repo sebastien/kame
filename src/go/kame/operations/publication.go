@@ -77,7 +77,14 @@ func opPublish(c *eval.Context, state any, values []core.Value) eval.Result {
 	if destination == "" {
 		return invalidArgument(c, values, 1, "non-empty file path or resource")
 	}
-	if !c.Allows(eval.Read, staged) || !c.Allows(eval.Write, staged) || !c.Allows(eval.Write, destination) {
+	stagedPath, stagedOK := mutationPath(c, staged)
+	defer mem.FreeString(c.Run, stagedPath)
+	destinationPath, destinationOK := mutationPath(c, destination)
+	defer mem.FreeString(c.Run, destinationPath)
+	if !stagedOK || !destinationOK {
+		return ownedFailure(c.Run, "RES_INVALID", "home-relative publication requires an absolute HOME")
+	}
+	if !c.Allows(eval.Read, stagedPath) || !c.Allows(eval.Write, stagedPath) || !c.Allows(eval.Write, destinationPath) {
 		return failure("CAP_DENIED", "publication access denied")
 	}
 	for i := range c.RuleFrames {
@@ -94,9 +101,6 @@ func opPublish(c *eval.Context, state any, values []core.Value) eval.Result {
 	if c.Program != nil && c.Program.DryRun {
 		return eval.Result{}
 	}
-	stagedPath, destinationPath := c.CanonicalPath(staged), c.CanonicalPath(destination)
-	defer mem.FreeString(c.Run, stagedPath)
-	defer mem.FreeString(c.Run, destinationPath)
 	r := publicationRequest(c, host.PublishPayload(c.Run, stagedPath, destinationPath))
 	if r.Waiting || r.Diagnostic.Code != "" {
 		return r

@@ -42,6 +42,7 @@ type Target struct {
 	Expansion    *template.String
 	// Decoded distinguishes resolved string data from authored target escapes.
 	Decoded bool
+	Literal bool // A resolved Path has no capture syntax.
 }
 type Input struct {
 	OrderOnly   bool
@@ -544,7 +545,7 @@ func ResolveOutputs(a mem.Allocator, s *source.Source, authored *Rule, outputs [
 		output := outputs[i]
 		output.SourceOrigin = authored.SourceOrigin
 		value := output.Text
-		output.Path, output.Template = explicitPath(value), hasTemplate(value)
+		output.Path, output.Template = explicitPath(value), !output.Literal && hasTemplate(value)
 		output.Kind = TargetName
 		if output.Path {
 			output.Kind = TargetPath

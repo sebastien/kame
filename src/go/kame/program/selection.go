@@ -10,19 +10,6 @@ import (
 	"strings"
 )
 
-func (p *Program) canonicalTarget(target string, file bool) string {
-	if !file {
-		return cloneText(p.Alloc, target)
-	}
-	if core.IsResourceURIName(target) {
-		return cloneText(p.Alloc, target)
-	}
-	if path.IsAbs(target) {
-		return path.Clean(target)
-	}
-	return path.Join(p.Options.Directory, target)
-}
-
 type literalProducer struct {
 	rule, output int
 }
@@ -43,6 +30,13 @@ func (p *Program) selectRule(target string) selection {
 			assignments = target[skipSpaces(target, split):]
 			target = name
 		}
+	}
+	if strings.HasPrefix(target, "~/") {
+		expanded, ok := p.expandInvocationHome(target)
+		if !ok {
+			return selection{Diagnostic: failure(p.Alloc, "RES_INVALID", "home-relative target requires an absolute HOME")}
+		}
+		target, requested = expanded, expanded
 	}
 	selectedTarget := target
 	file := isPath(target) || hasSlash(target)
@@ -75,7 +69,9 @@ func (p *Program) selectRule(target string) selection {
 				matchTarget = "./" + matchTarget
 			}
 			relativeOwned := false
-			if file && path.IsAbs(matchTarget) && !path.IsAbs(output.Text) {
+			if file && strings.HasPrefix(output.Text, "~/") {
+				matchTarget = p.homePatternSubject(output.TargetForm, matchTarget)
+			} else if file && path.IsAbs(matchTarget) && !path.IsAbs(output.Text) {
 				matchTarget = p.relativePath(matchTarget)
 				relativeOwned = true
 			}
@@ -201,7 +197,12 @@ func (p *Program) bindTargetArguments(r *rule.Rule, input string) argumentBindin
 			freeArguments(p.Alloc, bound)
 			return argumentBindingResult{Diagnostic: failure(p.Alloc, "TGT_ARGUMENT", "missing required target argument: "+r.Arguments[i].Name)}
 		}
-		bound = append(bound, ArgumentValue{Name: cloneText(p.Alloc, r.Arguments[i].Name), Value: cloneText(p.Alloc, values[i])})
+		value, ok := p.expandInvocationHome(values[i])
+		if !ok {
+			freeArguments(p.Alloc, bound)
+			return argumentBindingResult{Diagnostic: failure(p.Alloc, "TGT_ARGUMENT", "home-relative target argument requires an absolute HOME: "+r.Arguments[i].Name)}
+		}
+		bound = append(bound, ArgumentValue{Name: cloneText(p.Alloc, r.Arguments[i].Name), Value: cloneText(p.Alloc, value)})
 	}
 	return argumentBindingResult{Values: bound}
 }
@@ -286,7 +287,7 @@ func (p *Program) JoinTargetOperands(targets []string) []string {
 
 // CLI conveniences do not change the explicit path grammar in rule sources.
 func (p *Program) cliTarget(name string) string {
-	if isPath(name) || strings.HasPrefix(name, "../") || core.IsResourceURIName(name) || p.hasLogicalTarget(name) {
+	if isPath(name) || strings.HasPrefix(name, "~/") || strings.HasPrefix(name, "../") || core.IsResourceURIName(name) || p.hasLogicalTarget(name) {
 		return cloneText(p.Alloc, name)
 	}
 	if !isTargetAssignment(name) && (hasSlash(name) || strings.Contains(name, ".") || p.HasTarget("./"+name)) {

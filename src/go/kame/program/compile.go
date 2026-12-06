@@ -130,7 +130,18 @@ func compileSources(a mem.Allocator, parsed *script.Script, registry *eval.Regis
 	for i := range options.Grants {
 		grant := eval.Grant{Capability: options.Grants[i].Capability}
 		for j := range options.Grants[i].Names {
-			grant.Names = append(grant.Names, cloneText(a, options.Grants[i].Names[j]))
+			name := options.Grants[i].Names[j]
+			if grant.Capability != eval.Env {
+				var ok bool
+				name, ok = p.expandInvocationHome(name)
+				if !ok {
+					freeStrings(a, grant.Names)
+					result.Diagnostics = append(result.Diagnostics, failure(a, "RES_INVALID", "home-relative grant requires an absolute HOME"))
+					p.Free()
+					return result
+				}
+			}
+			grant.Names = append(grant.Names, cloneText(a, name))
 		}
 		p.Options.Grants = append(p.Options.Grants, grant)
 	}
@@ -444,7 +455,16 @@ func appendIncludeFrames(a mem.Allocator, d *diagnostic.Diagnostic, frames []dia
 func (p *Program) registerRule(candidate *rule.Rule) diagnostic.Diagnostic {
 	index := len(p.Rules)
 	file := candidate.Kind == rule.FileRule
+	for _, input := range candidate.Inputs {
+		if _, ok := p.expandInvocationHome(input.Text); !ok {
+			return p.outputDiagnostic(input.Span, "RES_INVALID", "home-relative input requires an absolute HOME")
+		}
+	}
 	for i, output := range candidate.Outputs {
+		if _, ok := p.expandInvocationHome(output.Text); !ok {
+			p.rollbackLiteralOutputs(candidate, i)
+			return p.outputDiagnostic(output.Span, "RES_INVALID", "home-relative output requires an absolute HOME")
+		}
 		if output.Template {
 			continue
 		}

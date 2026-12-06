@@ -42,6 +42,10 @@ expressions can also use definitions from earlier sources in the same session.
 | Record | `{name: value, enabled: true}`, or `{...defaults, name}` with a record spread and shorthand field |
 | Lambda | `(item => item + 1)`, `(() => now ())`, `(first rest... => rest)` |
 
+`~/file` resolves against an absolute `HOME`. It works in path expressions
+and rule inputs and outputs. A quoted string such as `"~/file"` keeps its
+text until it is used as a filesystem path.
+
 Use commas between items on the same line. Multiline lists and records can
 use a newline between items. The formatter uses newline separators for expanded
 lists. For a call that spans lines inside a collection, group it with

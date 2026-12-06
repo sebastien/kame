@@ -12,10 +12,10 @@ import (
 )
 
 func (p *Program) declareExpressionTools(value *expr.Expr) {
-	visitExpressionTools(value, func(name string, _ source.Span, _ bool) { p.declareTool(name) })
+	p.visitExpressionTools(value, func(name string, _ source.Span, _ bool) { p.declareTool(name) })
 }
 
-func visitExpressionTools(value *expr.Expr, visit func(name string, span source.Span, directExpansion bool)) {
+func (p *Program) visitExpressionTools(value *expr.Expr, visit func(name string, span source.Span, directExpansion bool)) {
 	if value == nil {
 		return
 	}
@@ -23,7 +23,7 @@ func visitExpressionTools(value *expr.Expr, visit func(name string, span source.
 		visit(value.Text[2:], value.Span, value.Expansion != "")
 	}
 	if value.Kind == expr.CommandStage {
-		if _, name := literalStageTool(value); name != "" {
+		if _, name := p.literalStageTool(value); name != "" {
 			visit(name, value.Span, false)
 		}
 	}
@@ -32,7 +32,7 @@ func visitExpressionTools(value *expr.Expr, visit func(name string, span source.
 		switch value.Items[0].Text {
 		case "tool":
 			if len(value.Items) == 2 {
-				visitLiteralTool(value.Items[1], visit)
+				p.visitLiteralTool(value.Items[1], visit)
 			}
 		case "run!", "capture!":
 			head := 1
@@ -43,25 +43,25 @@ func visitExpressionTools(value *expr.Expr, visit func(name string, span source.
 				head += 2
 			}
 			if head < len(value.Items) {
-				visitLiteralTool(value.Items[head], visit)
+				p.visitLiteralTool(value.Items[head], visit)
 			}
 		}
 	}
 	for i := range value.Items {
-		visitExpressionTools(value.Items[i], visit)
+		p.visitExpressionTools(value.Items[i], visit)
 	}
 	for i := range value.Body {
-		visitExpressionTools(value.Body[i], visit)
+		p.visitExpressionTools(value.Body[i], visit)
 	}
 	for i := range value.Fields {
-		visitExpressionTools(value.Fields[i].Value, visit)
+		p.visitExpressionTools(value.Fields[i].Value, visit)
 	}
 	for i := range value.Parts {
-		visitExpressionTools(value.Parts[i].Expr, visit)
+		p.visitExpressionTools(value.Parts[i].Expr, visit)
 	}
 }
 
-func visitLiteralTool(value *expr.Expr, visit func(string, source.Span, bool)) {
+func (p *Program) visitLiteralTool(value *expr.Expr, visit func(string, source.Span, bool)) {
 	switch value.Kind {
 	case expr.Symbol:
 		visit(value.Text, value.Span, false)
@@ -70,7 +70,15 @@ func visitLiteralTool(value *expr.Expr, visit func(string, source.Span, bool)) {
 			return
 		}
 		if len(value.Parts) == 0 {
-			visit(value.Text, value.Span, false)
+			name := value.Text
+			if value.Kind == expr.Path {
+				var ok bool
+				name, ok = p.expandInvocationHome(name)
+				if !ok {
+					return
+				}
+			}
+			visit(name, value.Span, false)
 			return
 		}
 		var text strings.Builder
@@ -84,7 +92,7 @@ func visitLiteralTool(value *expr.Expr, visit func(string, source.Span, bool)) {
 	}
 }
 
-func visitTemplateTools(value *template.String, visit func(string, source.Span, bool)) {
+func (p *Program) visitTemplateTools(value *template.String, visit func(string, source.Span, bool)) {
 	if value == nil {
 		return
 	}
@@ -92,34 +100,34 @@ func visitTemplateTools(value *template.String, visit func(string, source.Span, 
 		if part.Kind == template.Tool {
 			visit(part.Text, part.Span, true)
 		}
-		visitExpressionTools(part.Expr, visit)
+		p.visitExpressionTools(part.Expr, visit)
 	}
 }
 
 func (p *Program) visitRuleTools(r *rule.Rule, shell *expr.Expr, visit func(string, source.Span, bool)) {
-	visitExpressionTools(r.BodyExpression, visit)
-	visitExpressionTools(r.Metadata, visit)
+	p.visitExpressionTools(r.BodyExpression, visit)
+	p.visitExpressionTools(r.Metadata, visit)
 	for _, input := range r.Inputs {
-		visitTemplateTools(input.Template, visit)
+		p.visitTemplateTools(input.Template, visit)
 	}
 	for _, output := range r.Outputs {
-		visitTemplateTools(output.Expansion, visit)
+		p.visitTemplateTools(output.Expansion, visit)
 	}
 	if ruleSelectsKash(r, shell) {
-		p.visitKashRecipeExpressions(r, func(value *expr.Expr) { visitExpressionTools(value, visit) })
+		p.visitKashRecipeExpressions(r, func(value *expr.Expr) { p.visitExpressionTools(value, visit) })
 	}
 	if r.BodyDoc != nil {
-		visitExpressionTools(r.BodyDoc.Root, visit)
+		p.visitExpressionTools(r.BodyDoc.Root, visit)
 		return
 	}
 	for _, line := range r.Body {
-		visitTemplateTools(line.Template, visit)
+		p.visitTemplateTools(line.Template, visit)
 	}
 }
 
-func visitRecipeToolReferences(r *rule.Rule, visit func(name string, span source.Span)) {
+func (p *Program) visitRecipeToolReferences(r *rule.Rule, visit func(name string, span source.Span)) {
 	if r.BodyDoc != nil {
-		visitExpressionTools(r.BodyDoc.Root, func(name string, span source.Span, directExpansion bool) {
+		p.visitExpressionTools(r.BodyDoc.Root, func(name string, span source.Span, directExpansion bool) {
 			if directExpansion {
 				visit(name, span)
 			}

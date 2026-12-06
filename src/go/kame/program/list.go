@@ -120,6 +120,9 @@ func (p *Program) WriteTargetReport(out io.Writer, query string) {
 			continue
 		}
 		plan := p.listedTargetPlan(r, r.Outputs[0].Text, nil)
+		if plan.Rule == nil {
+			continue
+		}
 		result := p.inspectTargetListStatus(plan, nil)
 		plan.Free(p.Alloc)
 		if result.Waiting {
@@ -179,10 +182,16 @@ func listedTargetSummary(r *rule.Rule) string {
 func (p *Program) listedTargetPlan(r *rule.Rule, target string, captures []template.CaptureValue) Plan {
 	plan := Plan{Rule: r, Target: cloneText(p.Alloc, target), Captures: cloneCaptures(p.Alloc, captures), Freshness: Unknown}
 	for i := range r.Outputs {
-		plan.Outputs = append(plan.Outputs, renderTarget(p.Alloc, r.Outputs[i], captures))
+		plan.Outputs = append(plan.Outputs, p.renderOutputPath(r.Outputs[i], captures))
 	}
 	for i := range r.Arguments {
-		plan.Arguments = append(plan.Arguments, ArgumentValue{Name: cloneText(p.Alloc, r.Arguments[i].Name), Value: cloneText(p.Alloc, r.Arguments[i].Default)})
+		value, ok := p.expandInvocationHome(r.Arguments[i].Default)
+		if !ok {
+			// There is no executable default instance to look up.
+			plan.Free(p.Alloc)
+			return Plan{}
+		}
+		plan.Arguments = append(plan.Arguments, ArgumentValue{Name: cloneText(p.Alloc, r.Arguments[i].Name), Value: cloneText(p.Alloc, value)})
 	}
 	name := p.canonicalTarget(plan.Target, r.Kind == rule.FileRule)
 	if r.Kind != rule.FileRule {
@@ -196,11 +205,7 @@ func (p *Program) listedTargetPlan(r *rule.Rule, target string, captures []templ
 		if input.Kind != rule.InputName && input.Kind != rule.InputPath && input.Kind != rule.InputTemplate {
 			continue
 		}
-		text := cloneText(p.Alloc, input.Text)
-		if input.Kind == rule.InputTemplate {
-			mem.FreeString(p.Alloc, text)
-			text = renderInput(p.Alloc, input, captures)
-		}
+		text := p.renderStaticInput(input, captures)
 		plan.Inputs = append(plan.Inputs, text)
 		kind := core.ResourceTarget
 		if input.Kind == rule.InputPath {

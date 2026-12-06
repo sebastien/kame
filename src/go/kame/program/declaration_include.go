@@ -147,12 +147,13 @@ func rootedIncludePath(value core.Value) bool {
 // Resolve against the author, then check the canonical path for computed
 // operands. Literal sources use the host's source-loading policy.
 func (p *Program) resolveDeclarationIncludePath(name string, directory string, readDenied string) (string, diagnostic.Diagnostic) {
-	if suffix, homeRelative := strings.CutPrefix(name, "~/"); homeRelative {
-		home, _ := p.configuredEnvironment("HOME")
-		if !path.IsAbs(home) {
+	if strings.HasPrefix(name, "~/") {
+		var ok bool
+		name, ok = p.expandInvocationHome(name)
+		if !ok {
 			return "", failure(p.Alloc, "FS_ERR", "cannot resolve home directory for include")
 		}
-		name = path.Join(home, suffix)
+		name = path.Clean(name)
 	} else if path.IsAbs(name) {
 		name = path.Clean(name)
 	} else {

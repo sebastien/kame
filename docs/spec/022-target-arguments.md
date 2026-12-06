@@ -28,7 +28,7 @@ rules use captures. Argument names follow definition identifier rules,
 are unique within the declaration, and cannot collide with target captures or
 reserved selectors.
 
-Defaults are literal text and are not evaluated as expressions; `${…}` is not
+Defaults are text and are not evaluated as expressions; `${…}` is not
 recognized inside an argument block. Empty defaults are allowed; names and
 values cannot contain whitespace or NUL. A declaration without arguments follows
 the ordinary rule grammar of `055` §10.1.
@@ -50,10 +50,15 @@ Each kind of override takes precedence over target arguments.
 Each assignment must name an argument declared by the selected rule and may
 appear at most once. Missing required arguments, unknown names, duplicate
 assignments and malformed assignments fail before any dependency or recipe
-runs. Omitted optional arguments bind their declared literal defaults. Argument
+runs. Omitted optional arguments bind their declared defaults. Argument
 values are text; each assignment occupies one CLI operand. Values may be empty
 but cannot contain whitespace or NUL. They do not become CLI options, target
 names, or program arguments.
+
+In both defaults and assignments, `~` and `~/…` resolve against the invocation's
+absolute `HOME` before binding, including when the calling shell leaves the
+tilde untouched. Missing or non-absolute `HOME` is an argument error.
+Other values, including `~user`, bind as written.
 
 A target assignment token is consumed as an argument only when it follows a
 single explicitly selected target that declares the matching name.

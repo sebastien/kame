@@ -171,11 +171,11 @@ func (p *Program) loadImport(m *script.ModuleDeclaration, c *Context, author str
 	span := m.PathSpan
 	operand, base := m.Path, ""
 	if strings.HasPrefix(operand, "~/") {
-		home, _ := c.Unit.EnvironmentValue(c.Environment, "HOME")
-		if !path.IsAbs(home) {
+		var ok bool
+		operand, ok = c.ExpandHomePath(operand, false)
+		if !ok {
 			return failure(c.Run, "FS_ERR", span, "cannot resolve home directory for import")
 		}
-		base, operand = home, operand[2:]
 	} else if !path.IsAbs(operand) {
 		if !path.IsAbs(author) {
 			return failure(c.Run, "RES_INVALID", span, "relative import requires file-backed source")

@@ -216,6 +216,11 @@ func fileRequest(c *eval.Context, op string, value core.Value) eval.Result {
 			c.DiscardCallables(&value)
 			return c.InvalidArgument(0, "path pattern", value.Kind)
 		}
+		var ok bool
+		value.Text, ok = c.ExpandHomePath(value.Text, true)
+		if !ok {
+			return ownedFailure(c.Run, "RES_INVALID", "home-relative pattern requires an absolute HOME")
+		}
 		glob, hasGroups, ok := wildcardPatternText(c.Run, value)
 		if !ok || glob == "" {
 			return ownedFailure(c.Run, "PAT_INVALID", "invalid discovery pattern")
@@ -229,6 +234,13 @@ func fileRequest(c *eval.Context, op string, value core.Value) eval.Result {
 	} else {
 		c.DiscardCallables(&value)
 		return c.InvalidArgument(0, "string or file resource", value.Kind)
+	}
+	if op != host.OpWildcard && strings.HasPrefix(name, "~/") {
+		var ok bool
+		name, ok = c.ExpandHomePath(name, false)
+		if !ok {
+			return ownedFailure(c.Run, "RES_INVALID", "home-relative file path requires an absolute HOME")
+		}
 	}
 	// Scoped absolute cwd must reach the host as well as the graph edge. Keep
 	// boundary-relative logical names (including glob identities) host-owned.
@@ -576,6 +588,10 @@ func observeDeclarationPattern(c *eval.Context, value core.Value, position, kind
 	grouped := false
 	if value.Kind == core.PathPattern {
 		var ok bool
+		value.Text, ok = c.ExpandHomePath(value.Text, true)
+		if !ok {
+			return ownedFailure(c.Run, "RES_INVALID", "home-relative pattern requires an absolute HOME")
+		}
 		scan, grouped, ok = wildcardPatternText(c.Run, value)
 		if !ok || scan == "" {
 			mem.FreeString(c.Run, scan)
@@ -778,6 +794,11 @@ func opWrite(c *eval.Context, s any, v []core.Value) eval.Result {
 	} else {
 		return invalidArgument(c, v, 0, "string or file resource")
 	}
+	path, ok := mutationPath(c, path)
+	if !ok {
+		return ownedFailure(c.Run, "RES_INVALID", "home-relative write requires an absolute HOME")
+	}
+	defer mem.FreeString(c.Run, path)
 	if !c.Allows(eval.Write, path) {
 		return failure("CAP_DENIED", "write access denied")
 	}

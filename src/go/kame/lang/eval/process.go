@@ -448,7 +448,7 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 				}
 				before := len(c.Effects)
 				beforePaths := len(c.WritePaths)
-				r := p.commandWord(stage.Items[0], c, "redirection")
+				r := p.commandPathWord(stage.Items[0], c, "redirection")
 				if r.Waiting || r.Diagnostic.Code != "" {
 					setup.Free(state.Alloc)
 					return r
@@ -509,6 +509,9 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 				before := len(c.Effects)
 				beforePaths := len(c.WritePaths)
 				r := p.commandWord(word.Items[0], c, "setup "+word.Text+":")
+				if kind == expr.SetupCwd {
+					r = p.expandCommandHome(word.Items[0], c, r, false)
+				}
 				if r.Waiting || r.Diagnostic.Code != "" {
 					return r
 				}
@@ -602,7 +605,7 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 				}
 				before := len(c.Effects)
 				beforePaths := len(c.WritePaths)
-				r := p.commandWord(word.Items[0], c, "redirection")
+				r := p.commandPathWord(word.Items[0], c, "redirection")
 				if r.Waiting || r.Diagnostic.Code != "" {
 					return r
 				}
@@ -671,6 +674,7 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 			var r Result
 			if len(state.Argv) == 0 && head != nil {
 				r.Value = borrowValue(c.Run, *head)
+				r = p.expandCommandHome(word, c, r, false)
 			} else {
 				r = p.commandArg(word, c, state.Cwd, destination == "argument")
 			}
@@ -1284,6 +1288,10 @@ func appendArgument(state *captureState, value core.Value) bool {
 
 func (p *Program) commandWord(e *expr.Expr, c *Context, destination string) Result {
 	return p.renderCommandWord(e, c, destination, false)
+}
+
+func (p *Program) commandPathWord(e *expr.Expr, c *Context, destination string) Result {
+	return p.expandCommandHome(e, c, p.commandWord(e, c, destination), false)
 }
 
 func (p *Program) renderCommandWord(e *expr.Expr, c *Context, destination string, pattern bool) Result {

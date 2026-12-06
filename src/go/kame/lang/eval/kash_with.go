@@ -71,10 +71,14 @@ func (p *Program) kashWith(scope *Scope, e *expr.Expr, c *Context) Result {
 		c.sequencedOperand = true
 		r := p.commandWord(setup.Items[0], c, "with "+setup.Text+":")
 		c.sequencedOperand = previous
+		kind, _ := expr.ClassifySetupKey(setup.Text)
+		if kind == expr.SetupCwd {
+			r = p.expandCommandHome(setup.Items[0], c, r, false)
+		}
 		if r.Waiting || r.Completed || r.Diagnostic.Code != "" {
 			return r
 		}
-		if kind, _ := expr.ClassifySetupKey(setup.Text); kind == expr.SetupCwd {
+		if kind == expr.SetupCwd {
 			text, ok := processScalar(c.Run, r.Value)
 			r.Free(c.Run)
 			if !ok || text == "" {

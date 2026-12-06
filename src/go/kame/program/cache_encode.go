@@ -256,7 +256,8 @@ func appendFormattedRule(w manifestSink, r *rule.Rule) bool {
 }
 
 func writeIdentity(w manifestSink, entry *instance, target string) bool {
-	if !w.appendByte('L') || !w.appendByte('M') || !w.appendByte('K') || !w.appendByte('I') || !w.appendByte(1) {
+	// Old proofs can describe recipes that used a literal tilde as a directory.
+	if !w.appendByte('L') || !w.appendByte('M') || !w.appendByte('K') || !w.appendByte('I') || !w.appendByte(2) {
 		return false
 	}
 	if !w.appendText(target) || !w.appendU64(uint64(len(entry.Captures))) {

@@ -125,8 +125,3 @@ func positionalCapture(name string) (int, bool) {
 	}
 	return index, true
 }
-
-func renderInput(a mem.Allocator, input rule.Input, captures []template.CaptureValue) string {
-	target := rule.Target{Text: input.Text, Template: true, TargetForm: input.TargetForm}
-	return renderTarget(a, target, captures)
-}

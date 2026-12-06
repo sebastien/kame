@@ -93,7 +93,7 @@ func (p *Program) continueForwardEffects(c *core.EngineContext, index int) core.
 }
 
 func (p *Program) submitEffectWrite(c *core.EngineContext, name string, data []byte) {
-	name = p.canonicalTarget(name, true)
+	name = p.canonicalFilePath(name)
 	fields := []core.RecordField{{Key: host.FieldPath, Value: core.NewString(p.Alloc, name)}, {Key: host.FieldData, Value: core.NewBytes(p.Alloc, data)}}
 	mem.FreeString(p.Alloc, name)
 	payload := core.NewRecord(p.Alloc, fields)

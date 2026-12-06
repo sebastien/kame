@@ -121,7 +121,9 @@ func (g *inspectionGraph) discoverConsumers() diagnostic.Diagnostic {
 				}
 				// Use the same cwd-relative spelling as forward pattern selection.
 				name := r.Display
-				if path.IsAbs(input.Text) {
+				if strings.HasPrefix(input.Text, "~/") {
+					name = p.homePatternSubject(input.TargetForm, r.Key.Name)
+				} else if path.IsAbs(input.Text) {
 					name = r.Key.Name
 				}
 				match := input.TargetForm.MatchTarget(p.Alloc, name)
@@ -147,7 +149,7 @@ func (g *inspectionGraph) discoverConsumers() diagnostic.Diagnostic {
 						g.deferred(0, id, "pattern-captures-unbound")
 						continue
 					}
-					name := renderTarget(p.Alloc, output, captures)
+					name := p.renderOutputPath(output, captures)
 					selected := p.selectRule(name)
 					if selected.Diagnostic.Code != "" {
 						freeCaptures(p.Alloc, selected.Captures)
@@ -405,7 +407,7 @@ func (g *inspectionGraph) consumerRuleDeclaration(resource int, r *rule.Rule, ca
 	if producer == 0 {
 		plan := Plan{Rule: r, Target: cloneText(p.Alloc, g.Resources[resource-1].Request), Key: g.Resources[resource-1].Key.Clone(p.Alloc), Captures: cloneCaptures(p.Alloc, captures)}
 		for i := range r.Outputs {
-			plan.Outputs = append(plan.Outputs, renderTarget(p.Alloc, r.Outputs[i], captures))
+			plan.Outputs = append(plan.Outputs, p.renderOutputPath(r.Outputs[i], captures))
 		}
 		g.Producers = append(g.Producers, inspectionProducer{Plan: plan, Resource: resource})
 		producer = len(g.Producers)
@@ -429,11 +431,7 @@ func (g *inspectionGraph) consumerRuleDeclaration(resource int, r *rule.Rule, ca
 			}
 			continue
 		}
-		name := cloneText(p.Alloc, input.Text)
-		if input.Kind == rule.InputTemplate {
-			mem.FreeString(p.Alloc, name)
-			name = renderInput(p.Alloc, input, captures)
-		}
+		name := p.renderStaticInput(input, captures)
 		key := p.inspectionKey(core.ResourceTarget, name)
 		id := g.resource(key, name, 1)
 		key.Free(p.Alloc)
@@ -470,11 +468,7 @@ func (g *inspectionGraph) consumerPlanningInputs(resource int) {
 			d := p.planInputExpression(input, &plan)
 			d.Free(p.Alloc)
 		} else {
-			name := cloneText(p.Alloc, input.Text)
-			if input.Kind == rule.InputTemplate {
-				mem.FreeString(p.Alloc, name)
-				name = renderInput(p.Alloc, input, plan.Captures)
-			}
+			name := p.renderStaticInput(input, plan.Captures)
 			plan.Inputs = append(plan.Inputs, name)
 			plan.ResourceInputs = append(plan.ResourceInputs, PlanInput{Display: cloneText(p.Alloc, name), Key: core.NewResourceKey(p.Alloc, core.ResourceTarget, name)})
 		}

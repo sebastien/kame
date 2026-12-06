@@ -237,19 +237,14 @@ func (p *Program) loadModule(name string, c *Context, span source.Span) Result {
 			base := ""
 			var sourceDirectory string
 			if strings.HasPrefix(current.Include, "~/") {
-				home := ""
-				for _, entry := range c.Environment {
-					if value, ok := strings.CutPrefix(entry, "HOME="); ok {
-						home = value
-					}
-				}
-				if !path.IsAbs(home) {
+				var ok bool
+				current.Include, ok = c.ExpandHomePath(current.Include, false)
+				if !ok {
 					result := failure(c.Run, "FS_ERR", current.Span, "cannot resolve the home directory for include")
 					result.Diagnostic.Source = owned(c.Run, frame.Path)
 					c.ClearOperationState()
 					return result
 				}
-				base, current.Include = home, current.Include[2:]
 			} else if !path.IsAbs(current.Include) {
 				sourceDirectory = path.Dir(frame.Path)
 				base = sourceDirectory
