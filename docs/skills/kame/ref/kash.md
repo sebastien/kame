@@ -927,8 +927,13 @@ disables it. Local history recalls this session's commands across directories,
 then commands from before the session started in the current repository or,
 outside a repository, the current directory. Retention defaults to 15 days
 and 1 MiB per scope. Ctrl-X h toggles local/global recall; `history` lists the
-current view with hints, `history -l|--local` or `history -g|--global` selects
-and lists a view, and `history clear local|global` deletes entries. Ctrl-X r
+current view with stable entry IDs and `history -l|--local` or
+`history -g|--global` selects and lists a view. `history off` and `history on`
+pause and resume recording for this session. `history redact` previews possible
+secrets across all retained history without printing command text;
+`history redact --all` rescans and deletes the matches. `history redact local ID`
+deletes one entry matching local recall; `history redact global ID` can delete any
+retained entry. `history clear local|global` deletes entries in bulk. Ctrl-X r
 opens the history picker (fzf, falling back to sk). Likely
 secrets and space/tab-prefixed commands are not recorded;
 detection is best-effort. `KASH_HISTORY_MAX_AGE_DAYS`, `KASH_HISTORY_MAX_BYTES`,
@@ -937,3 +942,6 @@ or the XDG state path; explicitly empty `KASH_HISTORY` disables all history.
 Legacy history is discarded without backups. Normative details:
 [interactive Kash](../../../spec/052-kash-interactive.md) and
 [history](../../../spec/053-kash-history.md).
+
+Use `history | grep TEXT` to filter the selected view's entries, or
+`history -g | grep TEXT` to filter global entries without changing views.

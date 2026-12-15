@@ -136,7 +136,7 @@ func (p *Program) capture(e *expr.Expr, c *Context) Result {
 	}
 	r, handled, heads := p.localCommand(e, c)
 	if !handled {
-		if (len(heads.emitters) != 0 || len(heads.callables) != 0) && !e.Topology {
+		if heads.hasLocalStages() && !e.Topology {
 			c.InputClosed, c.TerminalBackground = previousInput, previousBackground
 			return p.captureTopology(e, c)
 		} else if !c.allowed(Run) && !outputOnlyGraph(e, heads) {
@@ -168,11 +168,11 @@ func (p *Program) capture(e *expr.Expr, c *Context) Result {
 }
 
 func outputOnlyGraph(e *expr.Expr, heads commandHeads) bool {
-	if len(heads.emitters) == 0 && len(heads.callables) == 0 {
+	if !heads.hasLocalStages() {
 		return false
 	}
 	for i, stage := range e.Items {
-		if (stage.Kind == expr.CommandStage && heads.emitters[i] == nil && heads.callables[i] == nil) || stage.Text == "each" {
+		if (stage.Kind == expr.CommandStage && !heads.localStage(i)) || stage.Text == "each" {
 			return false
 		}
 	}
@@ -435,7 +435,8 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 		stage := e.Items[state.Stage]
 		emitter := heads.emitters[state.Stage]
 		callable := heads.callables[state.Stage]
-		typedArgs := emitter != nil || callable != nil
+		historyScope := heads.history[state.Stage]
+		typedArgs := heads.localStage(state.Stage)
 		head := heads.typed[state.Stage]
 		commandHead := expr.CommandHead(stage)
 		if stage.Kind == expr.CommandMux {
@@ -633,7 +634,7 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 				continue
 			}
 			if typedArgs {
-				if word != commandHead {
+				if word != commandHead && historyScope == "" {
 					before, beforePaths := len(c.Effects), len(c.WritePaths)
 					r := p.commandArg(word, c, state.Cwd, true)
 					if r.Waiting || r.Completed || r.Diagnostic.Code != "" {
@@ -808,6 +809,9 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 			cwd = ""
 		}
 		setup := host.StageSetupPayload(state.Alloc, cwd, timeout, state.Environment)
+		if historyScope != "" && !p.DryRun {
+			host.ConfigureEmission(state.Alloc, &setup, []byte(p.SessionHistory(historyScope)), false)
+		}
 		if emitter != nil {
 			r := p.prepareEmittedStage(emitter, state, c, stage)
 			if r.Waiting || r.Completed || r.Diagnostic.Code != "" {
@@ -901,7 +905,7 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 		inputRoot = e.InputRoot
 	}
 	defaultInput := !c.InputClosed && !c.RecordBody && !state.Async && !e.Async && inputRoot >= 0 && state.Input == ""
-	if heads.emitters[inputRoot] != nil {
+	if heads.emits(inputRoot) {
 		defaultInput = false
 	}
 	if defaultInput && e.Topology && host.PayloadText(state.Setups[inputRoot], host.FieldInput) != "" {

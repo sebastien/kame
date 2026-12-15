@@ -11,6 +11,19 @@ type commandHeads struct {
 	typed     map[int]*core.Value
 	emitters  map[int]*Function
 	callables map[int]*core.Value
+	history   map[int]string
+}
+
+func (h commandHeads) hasLocalStages() bool {
+	return len(h.emitters) != 0 || len(h.callables) != 0 || len(h.history) != 0
+}
+
+func (h commandHeads) emits(index int) bool {
+	return h.emitters[index] != nil || h.history[index] != ""
+}
+
+func (h commandHeads) localStage(index int) bool {
+	return h.emits(index) || h.callables[index] != nil
 }
 
 // localCommand handles command heads that resolve inside the evaluator. Only
@@ -29,6 +42,30 @@ func (p *Program) localCommand(graph *expr.Expr, c *Context) (Result, bool, comm
 			imported, _ := p.findImport(head.SourceOrigin, spelling)
 			lexical := c.Scope.lookupResolved(spelling, head.LetBinding) != nil || imported != nil ||
 				p.moduleImport(head.SourceOrigin, spelling).module != nil
+			if !lexical && spelling == "history" && p.SessionHistory != nil {
+				scope := "selected"
+				for _, word := range stage.Items {
+					if word.Kind != expr.CommandWord || word == head {
+						continue
+					}
+					if scope == "selected" && literalSetupWord(word) {
+						switch word.Parts[0].Text {
+						case "-l", "--local":
+							scope = "local"
+							continue
+						case "-g", "--global":
+							scope = "global"
+							continue
+						}
+					}
+					return failure(c.Run, "EXPR_INVALID", word.Span, "history stages only support listing (history [-l|--local|-g|--global])"), true, heads
+				}
+				if heads.history == nil {
+					heads.history = make(map[int]string)
+				}
+				heads.history[index] = scope
+				continue
+			}
 			if !lexical {
 				if spelling == "source" && (len(stage.Items) < 5 || sourceArgumentSeparator(stage.Items)) {
 					return p.nativeSourceCommand(graph, stage, c), true, heads

@@ -73,6 +73,7 @@ func runInteractive(run *sessionRun, in io.Reader) int {
 		repl.stopSignals = posix.CatchJobControlSignals()
 		terminal.bind(repl)
 		repl.history = terminal.history
+		session.Program.Eval.SessionHistory = terminal.historyRows
 		repl.history.options = repl.options
 		repl.history.applyOptions()
 		for _, w := range []*io.Writer{&run.Out, &run.Err} {

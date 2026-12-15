@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/reeflective/readline"
@@ -36,10 +37,13 @@ func newLineReader(in io.Reader) lineReader {
 type editorReader struct {
 	shell   *readline.Shell
 	history *replHistory
-	prompt  string
-	right   string   // right prompt, empty for none
-	output  *os.File // replaces a non-terminal stdout while editing
-	context func() completionContext
+	// During read, background stages read history on the session goroutine.
+	// Only editor mutations overlap those reads; session commands run afterward.
+	historyMu sync.Mutex
+	prompt    string
+	right     string   // right prompt, empty for none
+	output    *os.File // replaces a non-terminal stdout while editing
+	context   func() completionContext
 	// snapshot is the session state for highlighting and option hints, taken
 	// by the session before each entry is read.
 	snapshot completionContext
@@ -140,7 +144,10 @@ func (e *editorReader) resetEditor() {
 	guarded := make(map[string]func())
 	for name, command := range e.shell.Keymap.Commands() {
 		guarded[name] = func() {
-			if e.history.expireView() {
+			e.historyMu.Lock()
+			expired := e.history.expireView()
+			e.historyMu.Unlock()
+			if expired {
 				e.clearHistoryCache()
 			}
 			command()
@@ -174,8 +181,16 @@ func (e *editorReader) toggleHistory() {
 
 func (e *editorReader) switchHistoryScope() {
 	e.clearHistoryCache()
+	e.historyMu.Lock()
+	defer e.historyMu.Unlock()
 	e.history.setScope(!e.history.global)
 	e.history.refresh(e.history.cwd)
+}
+
+func (e *editorReader) historyRows(scope string) string {
+	e.historyMu.Lock()
+	defer e.historyMu.Unlock()
+	return e.history.stageRows(scope)
 }
 
 func (e *editorReader) historyScopeLabel() string {
@@ -292,7 +307,9 @@ func (e *editorReader) ReadLine(prompt string) (string, error) {
 	}
 	// Record ourselves: readline deduplicates against the selected view and
 	// honors inputrc's append cap, neither of which is our per-scope policy.
+	e.historyMu.Lock()
 	e.history.record(line)
+	e.historyMu.Unlock()
 	// A block entry ends with the blank line that submitted it.
 	return strings.TrimRight(line, " \t\r\n"), nil
 }

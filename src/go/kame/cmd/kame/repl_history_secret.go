@@ -34,6 +34,12 @@ var (
 		return regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s/"'<>:@]+:([^\s/"'<>@]+)@`)
 	})
 	historyHeaderRE = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?i)(?:proxy-)?authorization\s*:\s*(.*)`) })
+	historyQueryURL = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>?#]+\?[^\s"'<>#]*`)
+	})
+	historyGoogleAPIKey = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\bAIza[A-Za-z0-9_-]{35}(?:[^A-Za-z0-9_-]|$)`)
+	})
 )
 
 func historySensitiveName(name string) bool {
@@ -55,6 +61,27 @@ func historyLiteral(value string) bool {
 
 func historySecret(text string) bool {
 	return historySecretDepth(text, 0)
+}
+
+// Review signals can also match intentionally public keys and URLs.
+func historySecretCandidate(text string) string {
+	if historyGoogleAPIKey().MatchString(text) {
+		return "Google API key-shaped string"
+	}
+	for _, url := range historyQueryURL().FindAllString(text, -1) {
+		_, query, _ := strings.Cut(url, "?")
+		for field := range strings.SplitSeq(query, "&") {
+			name, value, _ := strings.Cut(field, "=")
+			switch strings.ToLower(name) {
+			case "auth", "key", "sig", "signature":
+				name = "credential"
+			}
+			if historySensitiveName(name) && historyLiteral(value) {
+				return "credential-like URL query parameter"
+			}
+		}
+	}
+	return ""
 }
 
 func historySecretDepth(text string, depth int) bool {

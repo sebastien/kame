@@ -389,10 +389,17 @@ An interactive-only alias declaration in an ordinary script reports
   commands across directories, then goes back to commands from before the
   session started in the current repository (nearest `.git`/`.jj` root), or
   current directory outside repositories. Ctrl-X h toggles local/global
-  recall without changing input; `history` lists the current view with hints,
+  recall without changing input; `history` lists the current view with entry IDs,
   and `history -l|--local` or `history -g|--global` selects and lists a view.
-  `history clear local|global` deletes retained entries. Ctrl-X r opens the
-  history picker (fzf, falling back to sk).
+  Use `history | grep TEXT` to filter the entry rows; `history -g | grep TEXT`
+  searches all scopes without changing the selected recall view.
+  `history redact` previews possible secrets across all retained history
+  without printing command text. `history redact --all` rescans and deletes
+  the matches. `history redact local ID` removes one entry matching the local
+  recall scope; `history redact global ID` can remove any retained entry.
+  Both remove the shared record. `history clear local|global` deletes retained
+  entries in bulk.
+  Ctrl-X r opens the history picker (fzf, falling back to sk).
 - In Ctrl-R history search, Alt-G switches local/global without clearing the
   query. Results show when each command was submitted, in local time.
 - History defaults to 15 days and 1 MiB **per scope**, controlled by
@@ -407,9 +414,10 @@ An interactive-only alias declaration in an ordinary script reports
 - Likely secrets and space/tab-prefixed entries are excluded from history.
   Detection recognizes common token formats, private keys, password URLs,
   authorization headers, and sensitive literal assignments/options; it is
-  best-effort, not a security guarantee. Use leading whitespace or disable
-  history for sensitive commands. Deletion cannot erase external backups or
-  terminal scrollback. See [history](spec/053-kash-history.md).
+  best-effort, not a security guarantee. Use leading whitespace for one entry,
+  or `history off` and `history on` to pause and resume recording in this
+  session. Pausing does not hide your typing. Deletion cannot erase external
+  backups or terminal scrollback. See [history](spec/053-kash-history.md).
 - On a terminal, a command that exits non-zero or dies of a signal is not
   reported further: its own output and the status say what happened. `explain`
   shows the latest failure in full (source excerpt, cause, frames). Kash's own

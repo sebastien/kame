@@ -116,7 +116,11 @@ func TestHistoryCommand(t *testing.T) {
 	if handled, status := h.command("history", &out, &errOut); !handled || status != 0 {
 		t.Fatalf("bare history: handled=%v status=%d", handled, status)
 	}
-	want := "history: local " + fmt.Sprintf("%q", root) + "\necho one\necho two\n\n  history -g  show global history\n  Ctrl-R      search history\n  Ctrl-X r    pick from history\n"
+	want := fmt.Sprintf("history: local %q\nhistory: recording on\n%s  %q\n%s  %q\n\n"+
+		"  history -g  show global history\n  history redact [--all]         find or delete possible secrets\n"+
+		"  history redact local|global ID  delete one entry\n"+
+		"  Ctrl-R      search history\n  Ctrl-X r    pick from history\n",
+		root, h.entries[0].ID, "echo one", h.entries[1].ID, "echo two")
 	if out.String() != want {
 		t.Fatalf("bare history output:\n%s\nwant:\n%s", out.String(), want)
 	}
@@ -140,6 +144,95 @@ func TestHistoryCommand(t *testing.T) {
 	out.Reset()
 	if _, status := h.command("history -x", &out, &errOut); status != 1 {
 		t.Fatal("unknown history flag was accepted")
+	}
+	t.Setenv("KASH_HISTORY", "")
+	if _, status := loadReplHistory().command("history on", &out, &errOut); status == 0 {
+		t.Fatal("history on overrode disabled storage")
+	}
+}
+
+func TestHistoryRedactScopes(t *testing.T) {
+	h, root := historyFixture(t)
+	h.record("echo one")
+	h.record("echo two")
+	localID := h.entries[0].ID
+	other := historyClone(h)
+	other.refresh(t.TempDir())
+	other.record("echo three")
+	globalID := other.entries[len(other.entries)-1].ID
+
+	for _, step := range []struct {
+		args   string
+		status int
+	}{
+		{"local malformed", 1},
+		{"local " + globalID, 1},
+		{"local " + localID, 0},
+		{"global " + globalID, 0},
+	} {
+		var out, errOut bytes.Buffer
+		if handled, status := h.command("history redact "+step.args, &out, &errOut); !handled || status != step.status {
+			t.Fatalf("redact %s: handled=%v, status=%d, error=%q", step.args, handled, status, errOut.String())
+		}
+	}
+	if got := h.Dump(); !slices.Equal(got.([]string), []string{"echo two"}) {
+		t.Fatalf("local recall after redaction: %q", got)
+	}
+	// Another session had a cached copy of both entries; writing must not restore them.
+	other.record("echo four")
+	h.global = true
+	h.refresh(root)
+	if got := h.Dump(); !slices.Equal(got.([]string), []string{"echo two", "echo four"}) {
+		t.Fatalf("global recall after stale writer: %q", got)
+	}
+}
+
+func TestHistoryRedactCandidates(t *testing.T) {
+	h, root := historyFixture(t)
+	reference := `curl "https://example.test/?token=$TOKEN"`
+	ordinary := `curl 'https://example.test/?page=1'`
+	h.record(reference)
+	h.record(ordinary)
+	other := historyClone(h)
+	other.refresh(t.TempDir())
+	query := `curl 'https://example.test/?token=fixture-secret&page=1'`
+	other.record(query)
+	if len(other.view) != 1 {
+		t.Fatal("review candidate did not reach retained history")
+	}
+	id := other.view[0].ID
+	before := nativeCLIRead(h.path)
+
+	var out, errOut bytes.Buffer
+	if handled, status := h.command("history redact", &out, &errOut); !handled || status != 0 {
+		t.Fatalf("preview: %d %q", status, errOut.String())
+	}
+	preview := out.String()
+	if !strings.Contains(preview, id) || !strings.Contains(preview, "credential-like URL query parameter") ||
+		!strings.Contains(preview, "found 1 candidate") || strings.Contains(preview, "fixture-secret") ||
+		h.global || nativeCLIRead(h.path) != before {
+		t.Fatalf("unexpected preview: %q", preview)
+	}
+
+	// Bulk redaction must scan the current store, not the session's preview.
+	key := "AIza" + strings.Repeat("x", 35)
+	other.record("echo " + key)
+	out.Reset()
+	if handled, status := h.command("history redact --all", &out, &errOut); !handled || status != 0 {
+		t.Fatalf("bulk redaction: %d %q", status, errOut.String())
+	}
+	if out.String() != "history: redacted 2 candidate entries\n" || h.global {
+		t.Fatalf("unexpected bulk result: %q", out.String())
+	}
+	other.global = true
+	other.refresh(root)
+	if got := other.Dump(); !slices.Equal(got.([]string), []string{reference, ordinary}) {
+		t.Fatalf("unexpected remaining history: %q", got)
+	}
+	out.Reset()
+	if _, status := h.command("history redact --all", &out, &errOut); status != 0 ||
+		out.String() != "history: redacted 0 candidate entries\n" {
+		t.Fatalf("repeat bulk redaction: %d %q %q", status, out.String(), errOut.String())
 	}
 }
 
@@ -287,7 +380,7 @@ func TestHistorySessionFirst(t *testing.T) {
 	legacy.ID = fmt.Sprintf("%032x", 1)
 	legacy.Time = now.Add(-time.Second)
 	legacy.Text, legacy.Session = "echo legacy", historySession{}
-	if err := previous.update(&legacy, ""); err != nil {
+	if err := previous.update(&legacy, nil); err != nil {
 		t.Fatal(err)
 	}
 	now = now.Add(time.Second)
@@ -355,7 +448,7 @@ func TestHistoryConcurrentAndClear(t *testing.T) {
 			// attempt may be retried before checking the committed history.
 			deadline := time.Now().Add(3 * time.Second)
 			for {
-				err := writer.update(&entry, "")
+				err := writer.update(&entry, nil)
 				if err == nil || err.Error() != "history lock unavailable" || time.Now().After(deadline) {
 					errs <- err
 					return
@@ -389,7 +482,7 @@ func TestHistoryMergeRejectsUnvalidatedEntry(t *testing.T) {
 	h.record("echo kept")
 	entry := h.entries[0]
 	entry.Text = "TOKEN=stored-secret"
-	if err := h.update(&entry, ""); err != nil {
+	if err := h.update(&entry, nil); err != nil {
 		t.Fatal(err)
 	}
 	if len(h.entries) != 1 || h.entries[0].Text != "echo kept" {
@@ -429,7 +522,7 @@ func TestHistoryMigrationAndUnsafeStorage(t *testing.T) {
 	if err := os.Symlink(target, h.path); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.update(nil, ""); err == nil {
+	if err := h.update(nil, nil); err == nil {
 		t.Fatal("symlink target accepted")
 	}
 	data, _ = os.ReadFile(target)
@@ -543,7 +636,7 @@ func TestHistoryPrivateStorageAndFailedReplacement(t *testing.T) {
 	if err := os.Chmod(filepath.Dir(h.path), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.update(nil, ""); err == nil {
+	if err := h.update(nil, nil); err == nil {
 		t.Fatal("history accepted a publicly accessible parent directory")
 	}
 	info, _ := os.Stat(filepath.Dir(h.path))

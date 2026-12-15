@@ -28,7 +28,9 @@ type Program struct {
 	// dependency tracking, so changing PATH never invalidates running jobs.
 	SessionTool      func(any, mem.Allocator, string, string) string
 	SessionToolState any
-	ToolOverrides    []string // Borrowed invocation configuration.
+	// SessionHistory emits rows for an interactive history command stage.
+	SessionHistory func(scope string) string
+	ToolOverrides  []string // Borrowed invocation configuration.
 	// ExitBoundary is enabled only by a host runtime establishing an execution boundary.
 	ExitBoundary       bool
 	StreamStates       []*captureState

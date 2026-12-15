@@ -98,6 +98,78 @@ func TestNativeInteractiveHistoryRecordsOnlySubmittedEntries(t *testing.T) {
 	}
 }
 
+func TestNativeInteractiveHistoryPauseAndRedact(t *testing.T) {
+	h, root := historyFixture(t)
+	h.record("echo kept-before-pause")
+	id := h.entries[0].ID
+	s := startTerminalSession(t, nativeCLIBinary(t), root, []string{"KASH_HISTORY=" + h.path}, "do", "run", "-i")
+	s.waitReading()
+	submit := func(command string) {
+		before := len(s.raw())
+		s.send(command + "\r")
+		s.waitReadingAfterSubmission(before)
+	}
+	submit("history off")
+	s.waitFor("history: recording off")
+	submit("echo unrecognized-private-value")
+	submit("history")
+	s.waitFor(id + `  "echo kept-before-pause"`)
+	s.send("\x1b[A")
+	if frame := s.redraw(); !strings.Contains(frame, "kept-before-pause") || strings.Contains(frame, "unrecognized-private-value") {
+		t.Fatalf("paused history recall: %q", frame)
+	}
+	s.send("\x01\x0b")
+	submit("history redact local " + id)
+	s.send("\x1b[A")
+	if frame := s.redraw(); strings.Contains(frame, "kept-before-pause") || strings.Contains(frame, "unrecognized-private-value") {
+		t.Fatalf("redacted history recall: %q", frame)
+	}
+	submit("history on")
+	s.waitFor("history: recording on")
+	submit("echo kept-after-pause")
+	s.finish()
+
+	h.refresh(root)
+	if len(h.entries) != 1 || h.entries[0].Text != "echo kept-after-pause" {
+		t.Fatalf("unexpected entries after pause and redaction: %+v", h.entries)
+	}
+}
+
+func TestNativeInteractiveHistoryPipeline(t *testing.T) {
+	h, root := historyFixture(t)
+	h.record("echo little-local")
+	h.refresh(t.TempDir())
+	h.record("echo little-global")
+	s := startTerminalSession(t, nativeCLIBinary(t), root, []string{"KASH_HISTORY=" + h.path}, "do", "run", "-i")
+	s.waitReading()
+	check := func(command, marker string) string {
+		before := len(s.raw())
+		s.send(command + "\r")
+		s.waitFor(marker)
+		s.waitReadingAfterSubmission(before)
+		output := string(s.raw()[before:])
+		if !strings.Contains(output, marker) {
+			t.Fatalf("%q did not emit %q: %q", command, marker, output)
+		}
+		return output
+	}
+	local := check("history | grep little", `"echo little-local"`)
+	if strings.Contains(local, "little-global") || strings.Contains(local, "history: recording") {
+		t.Fatalf("unexpected local pipeline output: %q", local)
+	}
+	check("history -g | grep little", `"echo little-global"`)
+	local = check("history | grep little", `"echo little-local"`)
+	if strings.Contains(local, "little-global") {
+		t.Fatalf("global pipeline changed local recall: %q", local)
+	}
+	check("history off | grep little", "history stages only support listing")
+	check("history", "history: recording on")
+	s.send("def history ()\r  printf '%s-%s\\n' lexical history\r\r")
+	s.waitReading()
+	check("history | grep lexical", "lexical-history")
+	s.finish()
+}
+
 func TestNativeInteractiveHistorySearchScope(t *testing.T) {
 	t.Run("default", func(t *testing.T) { checkHistorySearchScope(t, "", "\x1bg") })
 	t.Run("rebound", func(t *testing.T) {

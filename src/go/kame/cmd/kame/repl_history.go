@@ -52,6 +52,7 @@ type replHistory struct {
 	maxBytes int
 	global   bool
 	disabled bool
+	paused   bool
 	warned   bool
 	entries  []historyEntry  // screened store snapshot or memory-only entries
 	snapshot historySnapshot // matches entries only after a successful locked update
@@ -182,7 +183,7 @@ func (h *replHistory) refresh(directory string) {
 		h.snapshot = historySnapshot{}
 		return
 	}
-	if err := h.update(nil, ""); err != nil {
+	if err := h.update(nil, nil); err != nil {
 		h.warning("persistence unavailable; using filtered session memory")
 		h.pruneMemory()
 	}
@@ -190,27 +191,36 @@ func (h *replHistory) refresh(directory string) {
 }
 
 func (h *replHistory) selectView() {
-	h.view = nil
+	h.view = h.recallView(h.global)
 	h.expireAt = time.Time{}
-	if h.disabled {
-		return
-	}
-	// The store is chronological: fallback entries precede every session entry.
-	for _, entry := range h.entries {
-		if h.global || entry.Session == h.session ||
-			h.scope.Root != "" && entry.Scope == h.scope && entry.Time.Before(h.session.Started) {
-			h.view = append(h.view, entry)
-		}
-	}
-	if len(h.view) > replHistoryLength {
-		h.view = h.view[len(h.view)-replHistoryLength:]
-	}
 	for _, entry := range h.view {
 		deadline := entry.Time.Add(h.maxAge)
 		if h.expireAt.IsZero() || deadline.Before(h.expireAt) {
 			h.expireAt = deadline
 		}
 	}
+}
+
+func (h *replHistory) recallView(global bool) []historyEntry {
+	if h.disabled {
+		return nil
+	}
+	var view []historyEntry
+	// The store is chronological: fallback entries precede every session entry.
+	for _, entry := range h.entries {
+		if global || h.inLocalRecall(entry) {
+			view = append(view, entry)
+		}
+	}
+	if len(view) > replHistoryLength {
+		view = view[len(view)-replHistoryLength:]
+	}
+	return view
+}
+
+func (h *replHistory) inLocalRecall(entry historyEntry) bool {
+	return entry.Session == h.session ||
+		h.scope.Root != "" && entry.Scope == h.scope && entry.Time.Before(h.session.Started)
 }
 
 func historyEligible(text string) bool {
@@ -287,7 +297,7 @@ func (h *replHistory) pruneWith(entries []historyEntry, accept func(historyEntry
 
 func (h *replHistory) record(text string) {
 	text = strings.TrimRight(text, " \t\r\n")
-	if h.disabled || h.cwd == "" || !historyEligible(text) {
+	if h.disabled || h.paused || h.cwd == "" || !historyEligible(text) {
 		return
 	}
 	var id [16]byte
@@ -302,7 +312,7 @@ func (h *replHistory) record(text string) {
 	if len(historyRecord(entry)) > h.maxBytes {
 		return
 	}
-	if err := h.update(&entry, ""); err != nil {
+	if err := h.update(&entry, nil); err != nil {
 		h.warning("persistence unavailable; using filtered session memory")
 		h.entries = h.merge(h.pruneWith(h.entries, h.current), entry)
 	}
@@ -330,9 +340,9 @@ func (h *replHistory) add(entries []historyEntry, entry historyEntry) []historyE
 	return append(entries, entry)
 }
 
-// A stale reader cannot undo a clear: reuse entries only after checking the
+// A stale reader cannot undo a deletion: reuse entries only after checking the
 // current locked file, retention settings and timestamps.
-func (h *replHistory) update(entry *historyEntry, clear string) error {
+func (h *replHistory) update(entry *historyEntry, remove func(historyEntry) bool) error {
 	previous := h.snapshot
 	h.snapshot = historySnapshot{} // on failure callers may change session memory alone
 	if h.path == "" {
@@ -384,7 +394,7 @@ func (h *replHistory) update(entry *historyEntry, clear string) error {
 	now := h.now()
 	// Entries are sorted by time: the endpoints cover both expiry and clock rollback.
 	if previous == key && (len(h.entries) == 0 || h.current(h.entries[0], now) && h.current(h.entries[len(h.entries)-1], now)) {
-		if entry == nil && clear == "" {
+		if entry == nil && remove == nil {
 			h.snapshot = key
 			return nil
 		}
@@ -392,10 +402,8 @@ func (h *replHistory) update(entry *historyEntry, clear string) error {
 	} else if !legacy && len(original) != 0 {
 		entries = h.decodeEntries(original[len(historyHeader):])
 	}
-	if clear != "" {
-		entries = slices.DeleteFunc(entries, func(e historyEntry) bool {
-			return clear == "global" || e.Scope == h.scope
-		})
+	if remove != nil {
+		entries = slices.DeleteFunc(entries, remove)
 	}
 	if entry != nil {
 		entries = h.merge(entries, *entry)
@@ -524,67 +532,3 @@ func (h *replHistory) Dump() any {
 }
 
 func (h *replHistory) Close() {}
-
-// list prints the selected view oldest first, then the ways out of it.
-func (h *replHistory) list(out io.Writer) {
-	other, description := "-g", "global"
-	if h.global {
-		other, description = "-l", "local"
-		fmt.Fprintln(out, "history: global")
-	} else {
-		fmt.Fprintf(out, "history: local %q\n", h.scope.Root)
-	}
-	for i := range h.view {
-		if line, _ := h.GetLine(i); line != "" {
-			fmt.Fprintln(out, line)
-		}
-	}
-	fmt.Fprintln(out)
-	fmt.Fprintf(out, "  history %s  show %s history\n", other, description)
-	fmt.Fprintln(out, "  Ctrl-R      search history")
-	fmt.Fprintln(out, "  Ctrl-X r    pick from history")
-}
-
-func (h *replHistory) command(text string, out, errOut io.Writer) (bool, int) {
-	fields := strings.Fields(text)
-	if len(fields) == 0 || fields[0] != "history" || strings.ContainsAny(text, "\n;|&") {
-		return false, 0
-	}
-	if len(fields) == 1 {
-		h.list(out)
-		return true, 0
-	}
-	if len(fields) == 2 {
-		switch fields[1] {
-		case "-l", "--local":
-			h.setScope(false)
-		case "-g", "--global":
-			h.setScope(true)
-		default:
-			fmt.Fprintln(errOut, "history: expected [-l|--local|-g|--global] or clear local|global")
-			return true, 1
-		}
-		h.refresh(h.cwd)
-		h.list(out)
-		return true, 0
-	}
-	if len(fields) == 3 && fields[1] == "clear" && (fields[2] == "local" || fields[2] == "global") {
-		if h.disabled {
-			return true, 0
-		}
-		err := h.update(nil, fields[2])
-		if err != nil {
-			h.entries = slices.DeleteFunc(h.entries, func(e historyEntry) bool {
-				return fields[2] == "global" || e.Scope == h.scope
-			})
-		}
-		h.selectView()
-		if err != nil {
-			fmt.Fprintln(errOut, "kash: history: could not clear persistent history")
-			return true, 1
-		}
-		return true, 0
-	}
-	fmt.Fprintln(errOut, "history: expected [-l|--local|-g|--global] or clear local|global")
-	return true, 1
-}

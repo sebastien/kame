@@ -54,7 +54,7 @@ const (
 )
 
 var (
-	replSessionCommands = map[string]string{"alias": "define or list command aliases", "unalias": "remove command aliases", "cd": "change the session directory", "source": "run a file in the session", "jobs": "list jobs", "fg": "resume a job in the foreground", "bg": "resume a job in the background", "wait": "wait for jobs to finish", "history": "list history, select the view, or clear history", "option": "inspect or change shell options", "explain": "show the full report of the latest failure", "complete": "refresh or show command completion specs"}
+	replSessionCommands = map[string]string{"alias": "define or list command aliases", "unalias": "remove command aliases", "cd": "change the session directory", "source": "run a file in the session", "jobs": "list jobs", "fg": "resume a job in the foreground", "bg": "resume a job in the background", "wait": "wait for jobs to finish", "history": "list, pause, or delete command history", "option": "inspect or change shell options", "explain": "show the full report of the latest failure", "complete": "refresh or show command completion specs"}
 	replKeywords        = []string{"def", "defer", "elif", "else", "exit", "for", "if", "let", "match", "return", "while", "with"}
 )
 
@@ -132,7 +132,20 @@ func builtinArgumentCompletions(word, before string) ([]completionCandidate, boo
 				{"--local", "show local history", tagOptions},
 				{"-g", "show global history", tagOptions},
 				{"--global", "show global history", tagOptions},
+				{"on", "resume recording in this session", tagCommand},
+				{"off", "pause recording in this session", tagCommand},
 				{"clear", "delete retained entries", tagCommand},
+				{"redact", "find possible secrets or delete entries", tagCommand},
+			} {
+				if strings.HasPrefix(c.text, word) {
+					candidates = append(candidates, completionCandidate{Text: c.text, Description: c.description, Tag: c.tag})
+				}
+			}
+		case len(args) == 1 && args[0] == "redact":
+			for _, c := range []struct{ text, description, tag string }{
+				{"--all", "delete all detected candidates", tagOptions},
+				{"local", "entries matching the local recall scope", tagValues},
+				{"global", "any retained entry", tagValues},
 			} {
 				if strings.HasPrefix(c.text, word) {
 					candidates = append(candidates, completionCandidate{Text: c.text, Description: c.description, Tag: c.tag})

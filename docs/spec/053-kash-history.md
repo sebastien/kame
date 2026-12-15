@@ -1,5 +1,5 @@
 ---
-revision: 3
+revision: 6
 ---
 
 # Kash history
@@ -54,9 +54,10 @@ affect the fallback. Other sessions' entries submitted at or after this session
 started are available in `global`, the chronological union of all retained
 scopes. Global recall does not create copies or a separate persistence scope.
 
-`history` lists the selected view, oldest first. Its first line reports the
-view and, in the local view, the current scope root; it ends with hints for the
-other view, Ctrl-R search and Ctrl-X r picking. `history -l|--local` and
+`history` lists the selected view, oldest first, with each entry's stable
+hexadecimal ID and quoted command text. It reports the view, the current scope
+root in the local view, and the recording status; it ends with hints for the
+other view, redaction, Ctrl-R search and Ctrl-X r picking. `history -l|--local` and
 `history -g|--global` select and list that view; the initial view is local.
 These are forms of the interactive `history` builtin (`055` §6), not
 executables or Kame functions; the builtin is `PARSE_ERR` in a script or rule
@@ -64,8 +65,13 @@ body. They are not themselves recorded. Switching views preserves unsubmitted
 input and changes both navigation and incremental history search. Listing and
 recall never execute an entry.
 
-Tab completes the view flags and `clear`, then `local` or `global` after
-`clear`.
+In an interactive process graph, an unshadowed `history` resolves before PATH
+lookup. It emits just the entry rows to stdout, so `history | grep TEXT` works.
+Optional `-l|--local` and `-g|--global` choose the listing scope without changing
+the selected recall view. History management requires a standalone command.
+
+Tab completes the view flags, `on`, `off`, `clear`, and `redact`, then `local`
+or `global` after `clear` or `redact`, and `--all` after `redact`.
 
 Ctrl-X h toggles local/global recall while editing, preserving the input buffer
 and cursor. The editor must invalidate its own cached recalled edits when scope
@@ -215,6 +221,32 @@ may remain available with the same age, scope, and filtering rules.
 
 ## Explicit controls and migration
 
+`history off` pauses recording in the current session, in memory and on disk;
+`history on` resumes it for future entries only. This does not affect other
+sessions, existing recall, or maintenance of saved history. It does not
+disable terminal echo. `history on` cannot override history disabled by
+invocation configuration.
+
+`history redact` scans all retained entries in the configured store, independent
+of the selected view. It lists candidates by ID, submission time and reason,
+without printing their command text or deleting the candidates. The review looks
+for additional, less certain signals such as credential-like URL query parameters
+and Google API key-shaped strings. The automatic filter still rejects its own
+matches before they can be reviewed.
+
+`history redact --all` reruns the review under the store lock and removes all
+current matches in one update. It reports the count only after a successful
+update. Both forms leave the selected view unchanged.
+
+`history redact local ID` removes a single retained entry matching the local
+recall scope (including this session's commands across directories).
+`history redact global ID` can remove any retained entry in the configured
+store. These commands do not change the selected view. Both remove the same
+shared record, so it disappears from all views. An invalid ID, an entry
+outside the requested scope, or a failed storage update reports an error
+without echoing the command being redacted. If persistence fails, only the
+invoking session's memory is updated.
+
 `history clear local` removes the current owning scope's entries.
 `history clear global` removes all entries in the configured store.
 These commands use the same locked mutation protocol and invalidate the
@@ -256,10 +288,14 @@ remain eligible for local fallback and global recall.
   preserved. Invalid configuration and explicit history disabling fail safely.
 - Startup sources, prompt calls, history controls, and unsubmitted interrupted
   input remain absent from history.
-- Bare `history` lists the selected view oldest first and ends with the other
-  view, Ctrl-R search and Ctrl-X r picker hints; `-l`/`--local` and
-  `-g`/`--global` select and list the view; Tab completes the flags, `clear`,
-  and `clear`'s `local`/`global`.
+- Pausing leaves existing recall available and keeps private submissions out
+  of memory and storage; resuming records only future eligible entries.
+- Redacting by stable ID checks the requested scope, preserves other entries,
+  and cannot be undone by stale sessions. Bare `history` lists the selected
+  view oldest first with IDs and redaction syntax; view flags and control
+  subcommands complete with Tab.
+- Redaction review includes other scopes without printing suspected values;
+  bulk redaction deletes only matches, including entries saved since the preview.
 - Ctrl-X r offers the selected view most recent first and replaces the edited
   entry without executing it; dismissal and an empty selection leave it
   unchanged.
