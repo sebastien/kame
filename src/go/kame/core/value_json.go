@@ -106,8 +106,8 @@ func encodeValueJSON(a mem.Allocator, e *json.Encoder, value Value, depth int, m
 		e.Str(string(value.Bytes))
 	case List:
 		e.BeginArray()
-		for i := range value.List {
-			if !encodeValueJSON(a, e, value.List[i], depth+1, mode) {
+		for i, n := 0, value.ListLen(); i < n; i++ {
+			if !encodeValueJSON(a, e, value.ListAt(i), depth+1, mode) {
 				return false
 			}
 		}

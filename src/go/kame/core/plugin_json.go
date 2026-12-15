@@ -81,8 +81,8 @@ func encodePluginValue(a mem.Allocator, e *json.Encoder, value Value) bool {
 		e.Str("list")
 		e.Str("items")
 		e.BeginArray()
-		for i := range value.List {
-			if !encodePluginValue(a, e, value.List[i]) {
+		for i, n := 0, value.ListLen(); i < n; i++ {
+			if !encodePluginValue(a, e, value.ListAt(i)) {
 				return false
 			}
 		}

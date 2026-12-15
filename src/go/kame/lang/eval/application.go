@@ -475,12 +475,18 @@ func (p *Program) callValues(function *Function, values []core.Value, context *C
 		}
 		return arityFailure(context.Run, functionAritySpan(function, context, span), name, len(values), fixed, fixed)
 	}
-	child := newScope(context.Run, function.Scope)
+	child := p.spareCallScope
+	if child == nil {
+		child = newScope(context.Run, function.Scope)
+	} else {
+		p.spareCallScope = nil
+		child.init(context.Run, function.Scope)
+	}
 	child.sourceStorage = function.storage
 	if child.sourceStorage != nil {
 		child.sourceStorage.References++
 	}
-	defer child.Free()
+	defer child.release(p)
 	if function.Section {
 		// The section scope owns clones of the arguments so a closure that
 		// escapes the call keeps its arguments alive. The caller frees the

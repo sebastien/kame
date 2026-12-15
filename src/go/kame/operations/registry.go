@@ -71,7 +71,7 @@ func Register(r *eval.Registry) bool {
 func contract(r *eval.Registry, name string, call eval.OperationCall, min int, max int, category eval.OperationCategory, phases eval.PhaseMask, behavior eval.OperationBehavior) bool {
 	packed := false
 	switch name {
-	case "count", "join", "map", "filter", "filter-out", "reduce", "first", "nth":
+	case "count", "join", "map", "filter", "filter-out", "reduce", "first", "nth", "json":
 		packed = true
 	}
 	return r.Add(eval.Operation{Name: name, Call: call, MinArity: min, MaxArity: max, Category: category, Phases: phases, Behavior: behavior, Version: version, DeferredReplacement: name == "resub", PackedSubject: packed})

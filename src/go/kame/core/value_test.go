@@ -1,9 +1,25 @@
 package core
 
 import (
+	"bytes"
 	"kame/internal/mem"
 	"testing"
 )
+
+func TestPackedJSONMatchesOrdinaryList(t *testing.T) {
+	a := mem.System
+	packed := PackedStrings([]string{"", "a\nb", `"`, "é"})
+	ordinary := packed.CloneOwned(a)
+	defer ordinary.Free(a)
+	defer packed.Free(a)
+	var got, want []byte
+	if !ValueJSON(a, packed, &got) || !ValueJSON(a, ordinary, &want) || !bytes.Equal(got, want) {
+		t.Fatalf("packed JSON %q, want %q", got, want)
+	}
+	if !bytes.Equal(PluginValueJSON(a, packed), PluginValueJSON(a, ordinary)) {
+		t.Fatal("packed plugin JSON differs from ordinary list")
+	}
+}
 
 func TestPackedStringsOwnershipAndIdentity(t *testing.T) {
 	a := mem.System

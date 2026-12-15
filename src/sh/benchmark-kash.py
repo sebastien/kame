@@ -36,6 +36,10 @@ WORKLOADS = {
         'for item from ./records :lines\n\techo $item\n',
         'while IFS= read -r item; do echo "$item"; done < records\n',
         b''.join(f'{i:07d}\n'.encode() for i in range(1000))),
+    'json-100k': (
+        'let xs = (split "\\n" (strip $(seq 100000)))\necho (count (json xs))\n',
+        'mapfile -t xs < <(seq 100000); printf -v parts \'"%s",\' "${xs[@]}"; echo $((${#parts}+1))\n',
+        b'788896\n'),
     'map-filter-100k': (
         'let xs = (split "\\n" (strip $(seq 100000)))\nlet ys = (map (x => str x "!") xs)\necho (count (filter (x => ends? "0!" x) ys))\n',
         'mapfile -t xs < <(seq 100000); for x in "${xs[@]}"; do ys+=("$x!"); done; '

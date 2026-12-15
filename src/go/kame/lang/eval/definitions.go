@@ -84,6 +84,8 @@ type Program struct {
 	OperationMemos          []*operationMemo
 	memoValidations         memoValidations
 	spareOperandPair        []core.Value // empty slots; kept on the program because contexts can be copied
+	spareCallArgs           []core.Value
+	spareCallScope          *Scope
 	Processes               []*processTask
 	callableProcessOutcomes map[*ProcessHandle]struct{}
 	nextProcess             int

@@ -16,8 +16,8 @@ compare the handle change alone; the older figures below use different baselines
 Plain strings use 16-byte slots on Linux/amd64 instead of 144-byte values
 when `split`, `map` or `filter` feeds an eager binding, `for` loop or
 packed-aware operation. Strings with metadata switch to ordinary values
-without replaying callbacks. Ordinary consumers such as
-JSON serialization expand a packed binding on first use.
+without replaying callbacks. Consumers that require ordinary lists, such
+as `apply`, expand a packed binding on first use.
 
 Five paired `map-filter-100k` samples against the compact-value build
 reduced median peak RSS from 75.58 to 24.54 MiB. Median CPU time increased
@@ -39,6 +39,24 @@ Five paired samples against the string-only build (Linux/amd64):
 | `map-integers-100k` | 86.48 → 20.89 | 320 → 218 |
 | `map-mixed-100k` | 51.75 → 27.63 | 916 → 796 |
 | `map-filter-100k` | 24.95 → 24.84 | 1,707 → 1,742 |
+
+## Callback storage and JSON — 2026-12-16
+
+The evaluator reuses one small argument slice and one cleared call scope
+per program. A retained closure prevents its scope from being recycled.
+In one paired `map-filter-100k` trace, garbage collections fell from 31 to
+5 with the same result of 10,000. `json` now encodes packed elements directly
+into the result string. `json-100k` checks the encoded length of 788,896
+characters; tests compare escaped content against ordinary lists.
+
+Five paired samples against the packed scalar build (Linux/amd64):
+
+| Workload | Median peak RSS (MiB) | Median CPU (ms) |
+|---|---:|---:|
+| `json-100k` | 34.80 → 18.36 | 80 → 41 |
+| `map-filter-100k` | 24.67 → 22.02 | 1,402 → 872 |
+| `map-integers-100k` | 20.57 → 19.87 | 189 → 138 |
+| `map-mixed-100k` | 27.59 → 23.51 | 871 → 612 |
 
 ## Combined implementation
 

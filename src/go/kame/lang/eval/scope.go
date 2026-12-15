@@ -61,11 +61,13 @@ type Scope struct {
 
 func newScope(a mem.Allocator, parent *Scope) *Scope {
 	s := mem.Alloc[Scope](a)
-	s.Alloc, s.Parent, s.References = a, parent, 1
-	if parent != nil {
-		parent.Retain()
-	}
+	s.init(a, parent)
 	return s
+}
+
+func (s *Scope) init(a mem.Allocator, parent *Scope) {
+	s.Alloc, s.Parent, s.References = a, parent, 1
+	parent.Retain()
 }
 
 func (s *Scope) Retain() {
@@ -237,6 +239,10 @@ func (s *Scope) localBinding(name string) *binding {
 }
 
 func (s *Scope) Free() {
+	s.release(nil)
+}
+
+func (s *Scope) release(reuse *Program) {
 	if s == nil {
 		return
 	}
@@ -260,8 +266,6 @@ func (s *Scope) Free() {
 		s.Section[i].Free(s.Alloc)
 	}
 	mem.FreeSlice(nil, s.Section)
-	mem.FreeSlice(nil, s.Bindings)
-	mem.FreeSlice(nil, s.bindingIndex)
 	if s.pipeInput != nil {
 		s.pipeInput.result.Free(s.Alloc)
 		FreeEffects(s.Alloc, s.pipeInput.effects)
@@ -274,7 +278,18 @@ func (s *Scope) Free() {
 	}
 	releaseFunctionStorage(s.sourceStorage)
 	parent := s.Parent
-	mem.Free(s.Alloc, s)
+	// Only the last owner can recycle a call scope. Captured scopes outlive
+	// their calls and follow the ordinary Free path.
+	if reuse != nil && reuse.spareCallScope == nil && cap(s.Bindings) <= 4 {
+		clear(s.Bindings)
+		clear(s.bindingIndex)
+		*s = Scope{Bindings: s.Bindings[:0], bindingIndex: s.bindingIndex[:0]}
+		reuse.spareCallScope = s
+	} else {
+		mem.FreeSlice(nil, s.Bindings)
+		mem.FreeSlice(nil, s.bindingIndex)
+		mem.Free(s.Alloc, s)
+	}
 	parent.Free()
 }
 

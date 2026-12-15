@@ -11,6 +11,9 @@ import (
 
 func (p *Program) stringValue(scope *Scope, expression *expr.Expr, context *Context) Result {
 	parts := expression.Parts
+	if len(parts) == 1 && parts[0].Expr == nil {
+		return Result{Value: core.NewString(context.Run, parts[0].Text)}
+	}
 	var children []*expr.Expr
 	for i := range parts {
 		if parts[i].Expr != nil {
@@ -34,7 +37,7 @@ func (p *Program) stringValue(scope *Scope, expression *expr.Expr, context *Cont
 		writeInterpolationText(context.Run, &b, operands.Values[next])
 		next++
 	}
-	return Result{Value: core.NewString(context.Run, b.String())}
+	return Result{Value: core.Value{Kind: core.String, Text: b.String()}}
 }
 
 // writeInterpolationText renders a value into a Kame string or a Kash word.

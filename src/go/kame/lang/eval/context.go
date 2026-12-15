@@ -764,12 +764,21 @@ func (c *Context) Call(callable core.Value, values []core.Value) Result {
 			return failure(c.Run, "EXPR_INVALID", c.Span, "argument nesting must be below 256; cyclic values are unsupported")
 		}
 	}
-	owned := make([]core.Value, len(values))
+	owned := c.Program.spareCallArgs
+	if cap(owned) >= len(values) {
+		c.Program.spareCallArgs = nil
+		owned = owned[:len(values)]
+	} else {
+		owned = make([]core.Value, len(values))
+	}
 	for i := range values {
 		owned[i] = borrowValue(c.Run, values[i])
 	}
 	result := c.Program.callValues(callable.Handle.(*Function), owned, c, c.Span)
 	freeValues(c.Run, owned)
+	if cap(owned) <= 3 && cap(owned) > cap(c.Program.spareCallArgs) {
+		c.Program.spareCallArgs = owned[:0]
+	}
 	return result
 }
 
@@ -837,15 +846,12 @@ func (c *Context) accepts(callable core.Value, count int) bool {
 	return len(function.Parameters) >= count
 }
 
-func invocationPath(a mem.Allocator, parent string, start int, end int) string {
-	// Room for "/", ":" and two int64 values, so appends never reallocate.
-	b := mem.AllocSlice[byte](a, 0, len(parent)+42)
-	b = append(append(b, parent...), '/')
+func invocationPath(_ mem.Allocator, parent string, start int, end int) string {
+	var buf [96]byte
+	b := append(append(buf[:0], parent...), '/')
 	b = append(strconv.AppendInt(b, int64(start), 10), ':')
 	b = strconv.AppendInt(b, int64(end), 10)
-	text := string(b)
-	mem.FreeSlice(a, b)
-	return text
+	return string(b)
 }
 
 // FreeCallable releases a temporary function after an operation has finished

@@ -2,6 +2,7 @@ package operations
 
 import (
 	"kame/core"
+	json "kame/internal/jsonstream"
 	"kame/internal/mem"
 	"kame/lang/eval"
 
@@ -32,6 +33,10 @@ func opStr(c *eval.Context, s any, v []core.Value) eval.Result {
 		if kind != core.Nil && kind != core.Bool && kind != core.Int && kind != core.Float && kind != core.Symbol && !v[i].IsPathText() {
 			return invalidArgument(c, v, i, "textual scalar (nil, bool, int, float, string, symbol, or path); use json for collections")
 		}
+		if v[i].IsPathText() || kind == core.Symbol {
+			b.WriteString(v[i].Text)
+			continue
+		}
 		value, ok := stringValue(c.Run, v[i], false)
 		if !ok {
 			return invalidArgument(c, v, i, "textual scalar")
@@ -39,18 +44,19 @@ func opStr(c *eval.Context, s any, v []core.Value) eval.Result {
 		b.WriteString(value)
 		mem.FreeString(c.Run, value)
 	}
-	return eval.Result{Value: core.NewString(c.Run, b.String())}
+	return eval.Result{Value: core.Value{Kind: core.String, Text: b.String()}}
 }
 
 func opJSON(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
-	var data []byte
-	if !core.ValueJSON(c.Run, v[0], &data) {
+	var b strings.Builder
+	e := json.NewEncoder(&b)
+	ok := core.EncodeValueJSON(c.Run, &e, v[0])
+	e.Flush()
+	if !ok || e.Err() != nil {
 		return invalidArgument(c, v, 0, "JSON-compatible value without bytes, nonfinite numbers, patterns, resources, or callables")
 	}
-	value := core.NewString(c.Run, string(data))
-	mem.FreeSlice(nil, data)
-	return eval.Result{Value: value}
+	return eval.Result{Value: core.Value{Kind: core.String, Text: b.String()}}
 }
 
 func stringValue(a mem.Allocator, v core.Value, quoted bool) (string, bool) {
