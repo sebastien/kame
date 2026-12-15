@@ -1,5 +1,5 @@
 ---
-revision: 2
+revision: 3
 ---
 
 # Distribution
@@ -117,7 +117,9 @@ an installed `.kame/bootstrap/VERSION/kame`; a `kame` on `PATH` whose
 `--version` reports `KAME_VERSION`; otherwise it installs the native release.
 `KAME_VERSION` defaults to `./VERSION`. The source build is rebuilt whenever a
 Go source, module file or `VERSION` is newer, so a checkout never builds itself
-with a different Kame.
+with a different Kame. For missing local dependencies the source bootstrap
+clones the `.gitdeps` pins into temporary siblings and publishes each checkout
+only after the pinned revision is selected. Existing checkouts are left alone.
 
 Installation supports Linux and Darwin on x86-64 and ARM64. It downloads the
 platform asset and `SHA256SUMS` from `KAME_RELEASE_URL` (default: the

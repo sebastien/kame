@@ -139,6 +139,33 @@ echo "stdin:$line"
 SH
 chmod +x "$stubs/stdin"
 
+test-step "a failed pin checkout leaves no dependency and can be retried"
+checkout="$root/checkout"
+mkdir -p "$checkout/src/go/kame/cmd/kame"
+cp "$project/Makefile" "$project/VERSION" "$checkout"
+touch "$checkout/src/go/kame/go.mod"
+printf 'deps/readline git@github.com:example/readline.git main fixture-pin\n' >"$checkout/.gitdeps"
+cat >"$stubs/git" <<'SH'
+#!/bin/sh
+case "$1" in
+	clone) touch "$4/cloned" ;;
+	-C) test -f "$2/cloned" && test "$6" = fixture-pin && test "$PIN_OK" = yes && touch "$2/pinned" ;;
+	*) exit 1 ;;
+esac
+SH
+cat >"$stubs/go" <<'SH'
+#!/bin/sh
+test -f ../../../deps/readline/pinned && cp "$(dirname "$0")/argv" "$3"
+SH
+chmod +x "$stubs/git" "$stubs/go"
+source_build() { (cd "$checkout" && PATH="$stubs:$base_path" PIN_OK="$1" make -s build); }
+if ! source_build no >/dev/null 2>&1 && [ ! -e "$checkout/deps/readline" ] &&
+	source_build yes && [ -f "$checkout/deps/readline/pinned" ]; then
+	test-ok "only the pinned checkout reaches the source build"
+else
+	test-fail "dependency checkout failed to recover"
+fi
+
 # The bootstrap is POSIX make: exercise every implementation installed here.
 for make in make bmake; do
 	if command -v "$make" >/dev/null 2>&1; then make_suite "$(command -v "$make")"; fi

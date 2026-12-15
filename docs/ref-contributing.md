@@ -18,16 +18,10 @@ From the repository root, provide:
   `GOOS=wasip1 GOARCH=wasm`.
 - `gofmt` and `shfmt` when using `make fmt`.
 
-Before the first source build, check out the readline fork at the commit pinned
-in `.gitdeps`. The Go module uses it through a local symlink; `go mod download`
-does not fetch it. For a fresh checkout, run:
-
-```sh
-git clone https://github.com/sebastien/readline.git deps/readline
-git -C deps/readline checkout --detach "$(awk '$1 == "deps/readline" {print $4}' .gitdeps)"
-```
-
-Then build the native CLI from the checkout:
+The first source build clones the readline fork at the commit pinned in
+`.gitdeps` into `deps/readline`, which the Go module reaches through a local
+symlink that `go mod download` does not fetch. This needs network access and
+`git`; after that, build the native CLI from the checkout:
 
 ```sh
 make dist

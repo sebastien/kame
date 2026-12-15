@@ -129,11 +129,22 @@ Makefile: ;
 #| if [ -n "$kame" ]; then
 #| 	:
 #| elif [ -f src/go/kame/go.mod ] && command -v "$go" >/dev/null 2>&1; then
-#| 	# Kame's own checkout always builds itself from its sources.
-#| 	if [ ! -f src/go/third_party/readline/go.mod ]; then
-#| 		echo 'kame: missing deps/readline; check out the .gitdeps pin (see docs/ref-contributing.md#prerequisites-and-first-build)' >&2
-#| 		exit 1
-#| 	fi
+#| 	# Kame's own checkout always builds itself from its sources. The Go
+#| 	# module reads its dependencies through local replacements, which
+#| 	# `go mod download` never fetches; clone the .gitdeps pins instead.
+#| 	while read -r path url branch commit; do
+#| 		case "$path" in '' | \#*) continue ;; esac
+#| 		if [ ! -d "$path" ]; then
+#| 			mkdir -p "$(dirname "$path")"
+#| 			(
+#| 				staged=$(mktemp -d "$path.XXXXXX")
+#| 				trap 'rm -rf "$staged"' EXIT
+#| 				git clone --no-checkout "https://github.com/${url#git@github.com:}" "$staged"
+#| 				git -C "$staged" checkout --quiet --detach "$commit"
+#| 				mv "$staged" "$path"
+#| 			)
+#| 		fi
+#| 	done <.gitdeps
 #| 	kame=$home/source/kame
 #| 	if [ ! -x "$kame" ] || [ -n "$(find Makefile VERSION .gitdeps src/go/kame deps/readline -newer "$kame" \
 #| 		\( -name '*.go' -o -name go.mod -o -name go.sum -o -name foreign_bash.sh \
