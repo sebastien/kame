@@ -6,7 +6,8 @@ import (
 	"strings"
 )
 
-type Kind int
+// Leave room for Bool in the same word in every list element.
+type Kind int32
 
 // KindName is the user-facing name of a value's kind, never its contents.
 func KindName(kind Kind) string {
@@ -104,26 +105,20 @@ type textMetadata struct {
 // allocator passed to its constructor or Clone and must be released with Free.
 // Immutable metadata can share Go-owned storage with other values.
 type Value struct {
-	Kind         Kind
-	Bool         bool
-	Int          int64
-	Float        float64
-	Text         string
-	textMetadata *textMetadata
-	Bytes        []byte
-	List         []Value
-	Record       []RecordField
-	Callable     any
+	Kind   Kind
+	Bool   bool
+	Int    int64
+	Float  float64
+	Text   string
+	Bytes  []byte
+	List   []Value
+	Record []RecordField
+	// Mutually exclusive payloads share a slot: evaluator handles for
+	// callables, processes and rules; *ModuleRef, *OwnedStream, ResourceKey
+	// or optional *textMetadata for the corresponding data kinds.
+	Handle any
 	// CallableMetadata is nil for ordinary lexical closures.
 	CallableMetadata *CallableMetadata
-	// Process is an opaque invocation-scoped handle, never serialized. Completed
-	// handles retain Go-owned snapshots rather than keeping execution graphs live.
-	Process any
-	Stream  *OwnedStream
-	Module  *ModuleRef
-	// Rule is an opaque declaration and lexical scope owned by its evaluator.
-	Rule     any
-	Resource ResourceKey
 	// Shared counts the owners of an immutable list or record backing. Clone
 	// adds an owner in O(1); Free releases the elements with the last owner.
 	// Shared values never contain callables, which need per-owner wrappers.
@@ -172,7 +167,7 @@ func NewPath(a mem.Allocator, text string) Value {
 // NewPathWithGlob retains the escaped spelling of a path for wildcard matching.
 func NewPathWithGlob(a mem.Allocator, text, pattern string) Value {
 	value := NewPath(a, text)
-	value.textMetadata = &textMetadata{globPattern: pattern}
+	value.Handle = &textMetadata{globPattern: pattern}
 	return value
 }
 
@@ -182,24 +177,29 @@ func (v Value) IsPathText() bool { return v.Kind == Path || v.Kind == String }
 
 // WithToolName attaches the executable lookup name to a resolved string.
 func (v Value) WithToolName(name string) Value {
-	v.textMetadata = &textMetadata{toolName: name}
+	if !v.IsPathText() {
+		return v
+	}
+	v.Handle = &textMetadata{toolName: name}
 	return v
 }
 
 // ToolName returns the executable lookup name, if retained.
 func (v Value) ToolName() string {
-	if v.textMetadata == nil {
+	meta, _ := v.Handle.(*textMetadata)
+	if meta == nil {
 		return ""
 	}
-	return v.textMetadata.toolName
+	return meta.toolName
 }
 
 // GlobPattern returns the escaped spelling of a path, if retained.
 func (v Value) GlobPattern() string {
-	if v.Kind != Path || v.textMetadata == nil {
+	meta, _ := v.Handle.(*textMetadata)
+	if v.Kind != Path || meta == nil {
 		return ""
 	}
-	return v.textMetadata.globPattern
+	return meta.globPattern
 }
 
 func NewBytes(a mem.Allocator, data []byte) Value {
@@ -225,7 +225,22 @@ func NewRecord(a mem.Allocator, fields []RecordField) Value {
 }
 
 func NewResource(a mem.Allocator, kind ResourceKind, name string) Value {
-	return Value{Kind: Resource, Resource: NewResourceKey(a, kind, name)}
+	return Value{Kind: Resource, Handle: NewResourceKey(a, kind, name)}
+}
+
+func (v Value) Resource() ResourceKey {
+	key, _ := v.Handle.(ResourceKey)
+	return key
+}
+
+func (v Value) Module() *ModuleRef {
+	module, _ := v.Handle.(*ModuleRef)
+	return module
+}
+
+func (v Value) Stream() *OwnedStream {
+	stream, _ := v.Handle.(*OwnedStream)
+	return stream
 }
 
 // NewPattern returns a pattern value carrying its canonical text.
@@ -241,21 +256,19 @@ func (v *Value) Clone(a mem.Allocator) Value {
 	copy := *v
 	switch v.Kind {
 	case Stream:
-		if v.Stream != nil {
-			v.Stream.references++
+		if stream := v.Stream(); stream != nil {
+			stream.references++
 		}
 	case String, Symbol, Path, PathPattern, PathTemplate:
 		copy = NewString(a, v.Text)
 		copy.Kind = v.Kind
-		copy.textMetadata = v.textMetadata
+		copy.Handle = v.Handle
 	case Bytes:
 		copy = NewBytes(a, v.Bytes)
 	case List:
 		copy = NewList(a, v.List)
 	case Record:
 		copy = NewRecord(a, v.Record)
-	case Resource:
-		copy = Value{Kind: Resource, Resource: v.Resource.Clone(a)}
 	case Pattern:
 		copy = NewPattern(a, v.Text)
 	}
@@ -368,10 +381,10 @@ func (v *Value) Free(a mem.Allocator) {
 	}
 	switch v.Kind {
 	case Stream:
-		if v.Stream != nil {
-			v.Stream.references--
-			if v.Stream.references == 0 {
-				v.Stream.release()
+		if stream := v.Stream(); stream != nil {
+			stream.references--
+			if stream.references == 0 {
+				stream.release()
 			}
 		}
 	case String, Symbol, Path, PathPattern, PathTemplate:
@@ -389,8 +402,6 @@ func (v *Value) Free(a mem.Allocator) {
 			v.Record[i].Value.Free(a)
 		}
 		mem.FreeSlice(nil, v.Record)
-	case Resource:
-		v.Resource.Free(a)
 	case Pattern:
 		mem.FreeString(a, v.Text)
 	}

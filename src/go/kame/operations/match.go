@@ -28,7 +28,7 @@ func opMatch(c *eval.Context, state any, values []core.Value) eval.Result {
 		function.Native = parsed.Pattern
 		function.NativeCall = matchCall
 		function.NativeFree = matchFree
-		return eval.Result{Value: core.Value{Kind: core.Callable, Callable: function}}
+		return eval.Result{Value: core.Value{Kind: core.Callable, Handle: function}}
 	}
 	if !values[1].IsPathText() {
 		parsed.Pattern.Free(c.Run)

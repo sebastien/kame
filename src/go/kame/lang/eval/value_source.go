@@ -134,7 +134,7 @@ func writeRuntimeValue(out *strings.Builder, value core.Value) {
 	case core.Bytes:
 		out.Write(value.Bytes)
 	case core.Resource:
-		out.WriteString(value.Resource.Name)
+		out.WriteString(value.Resource().Name)
 	case core.Rule:
 		out.WriteString("<rule>")
 	case core.Process:
@@ -143,7 +143,7 @@ func writeRuntimeValue(out *strings.Builder, value core.Value) {
 		out.WriteString("<stream>")
 	case core.Callable:
 		if value.IsOwnedCallable() {
-			function := value.Callable.(*Function)
+			function := value.Handle.(*Function)
 			switch {
 			case function.Kind == FunctionOperation:
 				out.WriteString("<operation:" + function.OperationName + ">")

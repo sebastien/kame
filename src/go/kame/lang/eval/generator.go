@@ -42,7 +42,7 @@ func (p *Program) newGenerator(body *expr.Expr, scope *Scope, c *Context) Result
 	}
 	p.generators[g] = struct{}{}
 	value := core.NewStream(g, g.releaseCapture)
-	g.stream = value.Stream
+	g.stream = value.Stream()
 	return Result{Value: value}
 }
 

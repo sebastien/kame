@@ -17,11 +17,11 @@ func (p *Program) KashSelector() core.Value {
 		p.kashSelector = mem.Alloc[Function](p.Alloc)
 		p.kashSelector.Kind, p.kashSelector.Owner = FunctionInterpreter, p
 	}
-	return core.Value{Kind: core.Callable, Callable: p.kashSelector, CallableMetadata: &p.kashSelector.CallableMetadata, Text: "kash"}
+	return core.Value{Kind: core.Callable, Handle: p.kashSelector, CallableMetadata: &p.kashSelector.CallableMetadata, Text: "kash"}
 }
 
 func (p *Program) IsKashSelector(v core.Value) bool {
-	return v.Kind == core.Callable && p.kashSelector != nil && v.Callable == p.kashSelector
+	return v.Kind == core.Callable && p.kashSelector != nil && v.Handle == p.kashSelector
 }
 
 type kashInvocation struct {

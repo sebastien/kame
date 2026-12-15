@@ -3,6 +3,8 @@
 package main
 
 import (
+	"kame/lang/expr"
+	"kame/lang/script"
 	"os"
 	"regexp"
 	"strconv"
@@ -186,9 +188,27 @@ func TestNativeInteractiveKashBackgroundEntryReadsTerminal(t *testing.T) {
 	}
 }
 
-// A one-line `cmd &` entry is a running job; kill %N cancels a job, kill
-// with a signal delivers it, and x/kill runs the external
-// command.
+func TestLiteralPIDKill(t *testing.T) {
+	for _, text := range []string{"kill 123", "kill -9 123", "kill -TERM 123 456", "kill -0 123"} {
+		if !literalPIDKill(text) {
+			t.Errorf("expected external kill for %q", text)
+		}
+	}
+	for _, text := range []string{"kill", "kill -9", "kill 0", "kill -TERM -1", "kill 4294967296", "kill %1", "kill $pid", "kill 123 $job", "kill 123\n456", "kill -BAD 123"} {
+		if literalPIDKill(text) {
+			t.Errorf("unexpected external kill for %q", text)
+		}
+	}
+	part := script.ParseKashEntry(nil, "<kash:1>", "kill -9 123")
+	defer part.Free()
+	resolveExternalHead(nil, part)
+	head := expr.CommandHead(part.Items[0].Expression.Items[0])
+	if head.Parts[0].Text != "x/kill" || head.Span.Start != 0 || head.Span.End != 4 || part.Source.Text != "kill -9 123" {
+		t.Fatalf("external head %q at %v in %q", head.Parts[0].Text, head.Span, part.Source.Text)
+	}
+}
+
+// Job selectors stay local; literal PIDs and x/kill reach the executable.
 func TestNativeInteractiveKashKill(t *testing.T) {
 	directory := t.TempDir()
 	s := startTerminalSession(t, nativeCLIBinary(t), directory, nil, "do", "run", "-i")
@@ -207,6 +227,8 @@ func TestNativeInteractiveKashKill(t *testing.T) {
 	waitProcessState(t, async, "")
 	s.send("x/kill 2147483646\r")
 	s.waitFor("No such process")
+	s.send("kill -9 2147483646\r")
+	s.waitCount("No such process", 2)
 	s.send("sh -c 'echo end-$((40+2))'\r")
 	s.waitFor("end-42")
 	if strings.Contains(s.text(), "kill: expected %N") {

@@ -868,7 +868,9 @@ with 130, skipping cleanup. On a terminal, entries are jobs: Ctrl-Z stops one
 anywhere, `jobs`, `fg [%N]`, `bg [%N]`, `kill [-SIG] %N` and `wait [%N]`
 manage them (`%+`/`%%` current, `%-` previous), and a one-line `cmd &` or a
 final `&` line starts one in the background; a background read of the
-terminal stops it until `fg`. On a terminal, a command's unsuccessful exit
+terminal stops it until `fg`. At the terminal prompt, a whole line such as
+`kill -9 1234` runs external `kill` for literal positive PIDs. In scripts or
+with a PID variable, write `x/kill -9 $pid`. On a terminal, a command's unsuccessful exit
 is not reported beyond its own output and status; `explain` shows the latest
 failure's full diagnostic. Use `let x = $(...)` to run a capture now;
 `def x = $(...)` is lazy and runs when `x` is used.

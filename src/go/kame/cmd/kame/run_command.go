@@ -64,7 +64,6 @@ func runParsedSession(inv cli.Invocation, in io.Reader, out io.Writer, errOut io
 	}
 	configureDiagnosticPresentation(inv)
 	var fragments []program.Fragment
-	var storage [][]byte
 	var names []string
 	var loaded []buildSource
 	defer freeRunSources(&loaded)
@@ -78,7 +77,7 @@ func runParsedSession(inv cli.Invocation, in io.Reader, out io.Writer, errOut io
 			file := loadRunSourceInput(inv, input, fragments, diagnosticWriter(out, errOut, inv.JSON))
 			loaded = append(loaded, file)
 			if file.Status != 0 {
-				freeRunInputs(fragments, storage, names)
+				freeRunInputs(fragments, names)
 				return 1
 			}
 			if i == 0 && input.Lang == "km" && file.RuleWork {
@@ -95,11 +94,10 @@ func runParsedSession(inv cli.Invocation, in io.Reader, out io.Writer, errOut io
 		} else if input.Kind == "stdin" {
 			data, err := io.ReadAll(in)
 			if err != nil {
-				freeRunInputs(fragments, storage, names)
+				freeRunInputs(fragments, names)
 				sourceError(diagnosticWriter(out, errOut, inv.JSON), "FS_ERR", "cannot read stdin", inv.JSON)
 				return 1
 			}
-			storage = append(storage, data)
 			text, name = string(data), "<stdin>"
 		} else {
 
@@ -110,7 +108,7 @@ func runParsedSession(inv cli.Invocation, in io.Reader, out io.Writer, errOut io
 			file := inlineRunSourceInput(inv, name, text, input.Lang, fragments, diagnosticWriter(out, errOut, inv.JSON))
 			loaded = append(loaded, file)
 			if file.Status != 0 {
-				freeRunInputs(fragments, storage, names)
+				freeRunInputs(fragments, names)
 				return 1
 			}
 			if i == 0 && input.Lang == "km" && file.RuleWork {
@@ -127,7 +125,7 @@ func runParsedSession(inv cli.Invocation, in io.Reader, out io.Writer, errOut io
 		}
 		fragments = append(fragments, program.Fragment{Name: name, Text: text, Lang: input.Lang, Entries: input.Entries, Inline: input.Kind != "file", Comment: inv.Comment, Defines: inv.Defines, Check: inv.Check})
 	}
-	defer freeRunInputs(fragments, storage, names)
+	defer freeRunInputs(fragments, names)
 	directory := inv.Directory
 	if !path.IsAbs(directory) {
 		buffer := mem.AllocSlice[byte](mem.System, 4096, 4096)
@@ -629,14 +627,10 @@ func finishSessionFinalizers(session *program.Session, h *program.Handle, out io
 	drainEvents(p, out, errOut, json, progress)
 }
 
-func freeRunInputs(fragments []program.Fragment, data [][]byte, names []string) {
-	for i := range data {
-		mem.FreeSlice(mem.System, data[i])
-	}
+func freeRunInputs(fragments []program.Fragment, names []string) {
 	for i := range names {
 		mem.FreeString(mem.System, names[i])
 	}
-	mem.FreeSlice(nil, data)
 	mem.FreeSlice(nil, names)
 	mem.FreeSlice(nil, fragments)
 }

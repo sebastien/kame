@@ -8,6 +8,15 @@ import (
 	"testing"
 )
 
+func TestKashSyntaxErrorPrecedesLaterInput(t *testing.T) {
+	var out, errOut bytes.Buffer
+	args := []string{"do", "run", "--lang", "kash", "-c", "echo unexpected\nlet x =", "-f", "missing.kash"}
+	status := runNativeCLIIn(t, t.TempDir(), args, nil, &out, &errOut)
+	if status != 1 || out.Len() != 0 || !strings.Contains(errOut.String(), "PARSE_ERR") {
+		t.Fatalf("status=%d out=%q err=%q", status, out.String(), errOut.String())
+	}
+}
+
 func TestNativeKashSource(t *testing.T) {
 	dir := t.TempDir()
 	profiles := filepath.Join(dir, "profiles")

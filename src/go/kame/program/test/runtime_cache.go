@@ -68,7 +68,7 @@ func TestFingerprintValueTagVectors(t *testing.T) {
 		{"bytes", core.NewBytes(a, []byte{0, 255}), "06020000000000000000ff"},
 		{"list", core.Value{Kind: core.List}, "070000000000000000"},
 		{"record", core.Value{Kind: core.Record}, "080000000000000000"},
-		{"resource", core.Value{Kind: core.Resource, Resource: core.ResourceKey{Kind: core.ResourceFile, Name: "x"}}, "0905040000000000000066696c6505010000000000000078"},
+		{"resource", core.NewResource(a, core.ResourceFile, "x"), "0905040000000000000066696c6505010000000000000078"},
 	}
 	for i := range cases {
 		encoded := program.EncodeFingerprintValue(a, cases[i].value)
@@ -80,9 +80,7 @@ func TestFingerprintValueTagVectors(t *testing.T) {
 		if len(encoded) != 0 {
 			mem.FreeSlice(a, encoded)
 		}
-		if cases[i].value.Kind != core.Resource {
-			cases[i].value.Free(a)
-		}
+		cases[i].value.Free(a)
 	}
 	listValues := []core.Value{{Kind: core.Bool}, {Kind: core.String, Text: "A"}}
 	listValue := core.NewList(a, listValues)

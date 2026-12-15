@@ -6,7 +6,10 @@ import (
 	"io"
 	"kame/core"
 	"kame/host/posix"
+	"kame/internal/mem"
 	"kame/lang/eval"
+	"kame/lang/expr"
+	"kame/lang/script"
 	"kame/program"
 	"slices"
 	"strconv"
@@ -658,6 +661,50 @@ func (s *replSession) lookupJob(name, operand string) (*replJob, bool) {
 	return nil, false
 }
 
+// Only whole literal commands at the prompt can bypass the handle builtin.
+func literalPIDKill(text string) bool {
+	fields := strings.Fields(text)
+	if len(fields) < 2 || fields[0] != "kill" || strings.ContainsAny(text, "\r\n") {
+		return false
+	}
+	pids := fields[1:]
+	if signal, ok := strings.CutPrefix(pids[0], "-"); ok {
+		if signal != "0" && parseSignal(signal) == 0 {
+			return false
+		}
+		pids = pids[1:]
+	}
+	for _, word := range pids {
+		pid, err := strconv.ParseUint(word, 10, 31)
+		if err != nil || pid == 0 {
+			return false
+		}
+	}
+	return len(pids) > 0
+}
+
+// resolveExternalHead makes a one-command entry's literal head its x/
+// executable. The word keeps its authored span, so diagnostics quote the text
+// as typed.
+func resolveExternalHead(a mem.Allocator, part *script.Script) {
+	if len(part.Items) != 1 || part.Items[0].Kind != script.Command {
+		return
+	}
+	graph := part.Items[0].Expression
+	if graph == nil || len(graph.Items) != 1 {
+		return
+	}
+	head := expr.CommandHead(graph.Items[0])
+	if head == nil || len(head.Parts) != 1 || head.Parts[0].Expr != nil {
+		return
+	}
+	name := "x/" + head.Parts[0].Text
+	owned := mem.AllocSlice[byte](a, len(name), len(name))
+	copy(owned, name)
+	mem.FreeString(a, head.Parts[0].Text)
+	head.Parts[0].Text = string(owned)
+}
+
 // kill handles `kill [-SIGNAL] %N...` when an operand names a job.
 func (s *replSession) kill(operands []string) (bool, int, bool) {
 	if !slices.ContainsFunc(operands, func(o string) bool { return strings.HasPrefix(o, "%") }) {
@@ -736,7 +783,16 @@ func (s *replSession) read(reader lineReader, prompt string) (replEntry, error) 
 	// now rather than through contextRequests, which waits out job ticks.
 	// Tab completion still asks for a fresh context.
 	if editor, ok := reader.(*editorReader); ok {
-		editor.snapshot = s.completion()
+		ctx := s.completion()
+		if len(editor.path) != 0 && (ctx.Path != editor.snapshot.Path || ctx.Directory != editor.snapshot.Directory) {
+			dirs := commandPathDirectories(ctx)
+			for dir := range editor.path {
+				if !slices.Contains(dirs, dir) {
+					delete(editor.path, dir)
+				}
+			}
+		}
+		editor.snapshot = ctx
 	}
 	go func() {
 		entry, err := readEntry(reader, prompt)

@@ -91,9 +91,10 @@ func CollectStream(c *Context, _ any, args []core.Value) Result {
 }
 
 func streamGenerator(value core.Value) *generator {
-	if value.Kind != core.Stream || value.Stream == nil {
+	stream := value.Stream()
+	if value.Kind != core.Stream || stream == nil {
 		return nil
 	}
-	g, _ := value.Stream.State.(*generator)
+	g, _ := stream.State.(*generator)
 	return g
 }

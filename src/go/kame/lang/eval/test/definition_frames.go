@@ -59,10 +59,10 @@ func TestScopedDefinitionsRejectUnavailableRuleFrameIdentity(t *testing.T) {
 	parsed := script.ParseKameFile(a, "opaque-frame.km", "X = (if true then inputs.0 else nil)\n")
 	p := eval.Compile(a, engine, parsed, registry)
 	first, second := mem.Alloc[int](a), mem.Alloc[int](a)
-	frames := []eval.RuleFrame{{FileRule: true, Inputs: []core.Value{{Kind: core.Process, Process: first}}}}
+	frames := []eval.RuleFrame{{FileRule: true, Inputs: []core.Value{{Kind: core.Process, Handle: first}}}}
 	context := eval.Context{Program: p, Scope: p.Scope, Run: a, HasDefinitionNamespace: true, RuleFrames: frames}
 	left := p.DefinitionWith("X", &context)
-	frames[0].Inputs[0].Process = second
+	frames[0].Inputs[0].Handle = second
 	right := p.DefinitionWith("X", &context)
 	mem.Free(a, first)
 	mem.Free(a, second)

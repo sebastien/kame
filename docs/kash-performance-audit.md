@@ -2,6 +2,15 @@
 
 **The combined implementation reduces CPU in record loops, memory in large collections, and time waiting for the next interactive prompt.** The table below compares release builds on identical inputs. The later sections preserve the original audit of Kame 0.7.2 at `366d6c5662a6` and its separate prototype experiments.
 
+## Compact value follow-up — 2026-12-16
+
+On Linux/amd64, sharing the handle slot reduced `core.Value` from 224 to
+144 bytes. The two 100k-element arrays in `map-filter-100k` therefore use
+27.5 MiB instead of 42.7 MiB before string data. Across five alternating
+samples of the same script, median peak RSS fell from 108.09 to 74.50 MiB
+(31%). The harness checked the result of 10,000 before timing. These builds
+compare the handle change alone; the older figures below use different baselines.
+
 ## Combined implementation
 
 Native Linux/amd64, baseline → final working tree. Medians of five fresh processes, alternating executable order; separate RSS runs. Both executables had to produce the expected bytes for every workload.
@@ -30,7 +39,7 @@ To check what changed in the 10k case, tracing the record descriptor found **10,
 
 **Correctness:** The full Go suite passed with the native CLI enabled. The native/Node suites passed 82 file-record, 111 stdin-record, 68 module and 92 output/status checks; the Node embedding and WASM signal-cancellation suites passed too. The record test rewrites the next line on the same inode. A separate reentrant test returned **0 instead of 42** with the prototype's context-local operand slice; the program-owned slot passed with copied contexts, suspension, invalidation and resumption. History tests cover disk edits preserving file size and mtime, clock rollback, idle expiry, and recovery from a failed write without republishing memory-only commands.
 
-**Go source compatibility:** `core.Value.Module` is now a `*core.ModuleRef`: its `Handle` holds the former opaque module and its `Signature` holds the content signature. Direct users of `ModuleOwner` or `ModuleSignature` must update; the evaluator checks the owning program on the handle. The Kash language and Node/Python embedding interfaces are unchanged.
+**Go source compatibility (updated 2026-12-16):** The current `core.Value` shares one `Handle` slot across mutually exclusive payloads. Go callers that accessed `Callable`, `Process` or `Rule` directly now use `Handle` after checking `Kind`. Read modules, streams and resources with `Module()`, `Stream()` and `Resource()`; construct resources with `core.NewResource`. `Module()` returns a `*core.ModuleRef` with the opaque module and its signature. The evaluator checks the owning program on the handle. The Kash language and Node/Python embedding interfaces are unchanged.
 
 ## Native baseline
 

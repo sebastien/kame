@@ -199,7 +199,7 @@ func (s *buildSource) expandSourceInclude(fileIndex int, name string, optional b
 	if kash {
 		lang = "kash"
 	}
-	return expandIncludesLanguage(s, len(s.Files)-1, out, lang)
+	return expandIncludesLanguage(s, len(s.Files)-1, out, lang, false)
 }
 
 func newCompositionSource(inv cli.Invocation, defines []string, prefix []program.CompileSource) buildSource {
@@ -209,7 +209,7 @@ func newCompositionSource(inv cli.Invocation, defines []string, prefix []program
 func inlineRunSource(name string, text string, lang string, inv cli.Invocation, defines []string, out io.Writer, prefix []program.CompileSource) buildSource {
 	result := newCompositionSource(inv, defines, prefix)
 	result.Files = append(result.Files, sourceFile{Name: name, Text: text, Parent: -1})
-	if !expandIncludesLanguage(&result, 0, out, lang) {
+	if !expandIncludesLanguage(&result, 0, out, lang, len(inv.Inputs) == 1) {
 		result.Status = 1
 	}
 	result.SelectionPrefix = nil

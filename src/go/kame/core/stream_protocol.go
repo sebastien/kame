@@ -106,7 +106,7 @@ type OwnedStream struct {
 }
 
 func NewStream(state any, release func()) Value {
-	return Value{Kind: Stream, Stream: &OwnedStream{State: state, InvocationState: StreamSuspended, references: 1, release: release}}
+	return Value{Kind: Stream, Handle: &OwnedStream{State: state, InvocationState: StreamSuspended, references: 1, release: release}}
 }
 
 // Materializer owns active sources and incomplete batches. Next processes no

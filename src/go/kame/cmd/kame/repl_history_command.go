@@ -43,7 +43,7 @@ func (h *replHistory) list(out io.Writer) {
 func (h *replHistory) stageRows(scope string) string {
 	view := h.view
 	if scope != "selected" {
-		view = h.recallView(scope == "global")
+		view = h.recallView(nil, scope == "global")
 	}
 	var out strings.Builder
 	h.writeRows(&out, view)

@@ -767,7 +767,7 @@ func (c *Context) Call(callable core.Value, values []core.Value) Result {
 	for i := range values {
 		owned[i] = borrowValue(c.Run, values[i])
 	}
-	result := c.Program.callValues(callable.Callable.(*Function), owned, c, c.Span)
+	result := c.Program.callValues(callable.Handle.(*Function), owned, c, c.Span)
 	freeValues(c.Run, owned)
 	return result
 }
@@ -816,7 +816,7 @@ func (c *Context) accepts(callable core.Value, count int) bool {
 	if c.Program == nil || callable.Kind != core.Callable {
 		return false
 	}
-	function, ok := callable.Callable.(*Function)
+	function, ok := callable.Handle.(*Function)
 	if !ok {
 		return false
 	}

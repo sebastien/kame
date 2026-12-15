@@ -119,7 +119,7 @@ func (p *Program) localCommand(graph *expr.Expr, c *Context) (Result, bool, comm
 			}
 			return failure(c.Run, "EXPR_INVALID", head.Span, "command head must be callable"), true, heads
 		}
-		function := value.Callable.(*Function)
+		function := value.Handle.(*Function)
 		emitter := function.Kind == FunctionOperation && (function.OperationName == "out!" || function.OperationName == "err!")
 		generator := function.Expression != nil && function.Expression.Kind == expr.KashFunction && function.Expression.Bool
 		functionCommand := !generator && single && c.PrepareDeferred == nil && commandOnlyWords(stage) &&
@@ -238,7 +238,7 @@ func (p *Program) waitOperands(stage *expr.Expr, c *Context) ([]*ProcessHandle, 
 		return nil, operands.Result
 	}
 	defer freeValuesWithCallables(c.Run, operands.Values)
-	handles, r := p.processOperands("wait", operands.Values, stage.Items[1:], c)
+	handles, r := p.processOperands(waitHandleError, operands.Values, stage.Items[1:], c)
 	if r.Diagnostic.Code != "" {
 		return nil, r
 	}
@@ -252,15 +252,19 @@ func (p *Program) waitOperands(stage *expr.Expr, c *Context) ([]*ProcessHandle, 
 	return handles, Result{}
 }
 
-func (p *Program) processOperands(command string, values []core.Value, words []*expr.Expr, c *Context) ([]*ProcessHandle, Result) {
+const waitHandleError = "wait requires an owned process handle"
+
+// processOperands requires each value to be a process handle owned by this
+// run; message is the diagnostic for the first that is not.
+func (p *Program) processOperands(message string, values []core.Value, words []*expr.Expr, c *Context) ([]*ProcessHandle, Result) {
 	var handles []*ProcessHandle
 	for i, value := range values {
-		if p.DryRun && value.Kind == core.Process && value.Process == p {
+		if p.DryRun && value.Kind == core.Process && value.Handle == p {
 			continue
 		}
-		handle, _ := value.Process.(*ProcessHandle)
+		handle, _ := value.Handle.(*ProcessHandle)
 		if value.Kind != core.Process || !p.ownsProcess(handle, c) {
-			return nil, failure(c.Run, "EXPR_INVALID", words[i].Span, command+" requires an owned process handle")
+			return nil, failure(c.Run, "EXPR_INVALID", words[i].Span, message)
 		}
 		handles = append(handles, handle)
 	}

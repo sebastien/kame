@@ -18,7 +18,7 @@ func TestPluginValueJSONRoundTripsSupportedKinds(t *testing.T) {
 	values[5] = core.NewBytes(a, []byte{0, 1, 255})
 	values[6] = core.NewString(a, "{name:*}")
 	values[6].Kind = core.Pattern
-	values[7] = core.Value{Kind: core.Resource, Resource: core.NewResourceKey(a, core.ResourceFile, "file:///work/input")}
+	values[7] = core.NewResource(a, core.ResourceFile, "file:///work/input")
 	items := make([]core.Value, 2)
 	items[0], items[1] = core.NewString(a, "nested"), core.Value{Kind: core.Bool, Bool: false}
 	values[8] = core.NewList(a, items)
@@ -31,7 +31,7 @@ func TestPluginValueJSONRoundTripsSupportedKinds(t *testing.T) {
 	mem.FreeString(a, fields[0].Key)
 	fields[0].Value.Free(a)
 	mem.FreeSlice(nil, fields)
-	values[10] = core.Value{Kind: core.Resource, Resource: core.NewResourceKey(a, core.ResourceTool, "compiler")}
+	values[10] = core.NewResource(a, core.ResourceTool, "compiler")
 	values[11] = core.Value{Kind: core.Float, Float: 0.0}
 	values[12] = core.Value{Kind: core.Float, Float: 1.0}
 	values[13] = core.Value{Kind: core.Float, Float: -42.0}

@@ -33,7 +33,7 @@ func TestGeneratorInvocationState(t *testing.T) {
 			ctx := Context{Program: program, Scope: program.Scope, Phase: EvaluatePhase, Requests: program.Requests}
 			generated := program.newGenerator(parsed.Items[0].Definition.Expression, program.Scope, &ctx)
 			defer generated.Free(nil)
-			stream := generated.Value.Stream
+			stream := generated.Value.Stream()
 			if stream.InvocationState != core.StreamSuspended {
 				t.Fatalf("new invocation is %s, want suspended", stream.InvocationState)
 			}

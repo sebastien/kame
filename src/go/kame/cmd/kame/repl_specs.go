@@ -48,6 +48,7 @@ const (
 	specBudget        = 100 * time.Millisecond // a Tab waits this long for a missing spec
 	specRefreshPeriod = 10 * time.Minute       // entries refresh a command at most this often
 	maxSpecBytes      = 16 << 20
+	maxCachedSpecs    = 32
 )
 
 // specName is a command name that can name a spec file and a Kame target.
@@ -155,7 +156,7 @@ func (c *completionSpecs) read(path string) (usage.Spec, bool) {
 		return entry.spec, true
 	}
 	data, err := os.ReadFile(path)
-	if err != nil {
+	if err != nil || int64(len(data)) != info.Size() {
 		return usage.Spec{}, false
 	}
 	spec, err := usage.ParseKDL(string(data))
@@ -163,6 +164,16 @@ func (c *completionSpecs) read(path string) (usage.Spec, bool) {
 		return usage.Spec{}, false
 	}
 	c.mu.Lock()
+	// Bound both tiny specs and total source bytes without retaining an eviction list.
+	delete(c.parsed, path)
+	size := info.Size()
+	for key, cached := range c.parsed {
+		if len(c.parsed) >= maxCachedSpecs || size+cached.size > maxSpecBytes {
+			delete(c.parsed, key)
+		} else {
+			size += cached.size
+		}
+	}
 	c.parsed[path] = parsedSpec{modTime: info.ModTime(), size: info.Size(), spec: spec}
 	c.mu.Unlock()
 	return spec, true

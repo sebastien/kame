@@ -101,8 +101,46 @@ func startTerminalSessionAnswering(t *testing.T, answer func() string, binary, d
 	t.Cleanup(func() {
 		command.Process.Kill()
 		controller.Close()
+		killSession(t, command.Process.Pid)
 	})
 	return s
+}
+
+// killSession kills the processes left in a session, such as background
+// completion builds, and waits for them so the test directory can be removed.
+func killSession(t *testing.T, sid int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var live []int
+		entries, _ := os.ReadDir("/proc")
+		for _, entry := range entries {
+			pid, err := strconv.Atoi(entry.Name())
+			if err != nil {
+				continue
+			}
+			data, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "stat"))
+			if err != nil {
+				continue
+			}
+			// The command name may contain spaces; fields resume after its ")".
+			fields := strings.Fields(string(data[bytes.LastIndexByte(data, ')')+1:]))
+			if len(fields) > 3 && fields[0] != "Z" && fields[3] == strconv.Itoa(sid) {
+				live = append(live, pid)
+			}
+		}
+		if len(live) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("session %d processes did not exit: %v", sid, live)
+			return
+		}
+		for _, pid := range live {
+			syscall.Kill(pid, syscall.SIGKILL)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 var terminalControls = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
@@ -771,6 +809,7 @@ func runOnTerminal(t *testing.T, directory string, args ...string) (int, string)
 		t.Fatal(err)
 	}
 	device.Close()
+	t.Cleanup(func() { killSession(t, command.Process.Pid) })
 	output := &bytes.Buffer{}
 	done := make(chan struct{})
 	go func() {

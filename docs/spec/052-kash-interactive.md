@@ -266,8 +266,14 @@ job; no operand selects the current job.
 | `wait [%N...]` | Waits until each job has finished or stopped; without operands, until no job runs. The status is the last operand's: its status when finished, 128 plus its stopping signal when stopped; 0 without operands. A finished job's status is observed by `wait`: it is forgotten and not reported. An interrupt or Ctrl-Z ends the wait with 128 plus that signal and leaves the jobs as they are. |
 
 `wait` and `kill` with async-handle operands keep their ordinary `017`/`049`
-meaning. The external `kill` executable is reached as `x/kill`. An
-unknown job, no job, `bg` of a running job, a malformed operand, or an
+meaning. At the terminal prompt only, a whole foreground line `kill
+[-SIGNAL] PID...` runs as `x/kill` unless a lexical binding shadows `kill`.
+The optional signal is a literal job signal or `-0`; each PID is an unquoted
+decimal literal from 1 through 2147483647. Normal executable lookup, grants
+and exit status apply. Use `x/kill` explicitly in startup files, scripts,
+and commands with computed PIDs.
+
+An unknown job, no job, `bg` of a running job, a malformed job operand, or an
 unknown signal fails with status 1 and a message, without other effect.
 
 ### Ending the session

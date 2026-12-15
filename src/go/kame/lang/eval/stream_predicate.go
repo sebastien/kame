@@ -40,7 +40,7 @@ func (p *Program) EvaluateStreamPredicate(expression *expr.Expr, scope *Scope, r
 	r := p.evaluate(nil, child, expression, &c)
 	if r.Diagnostic.Code == "" && !r.Waiting && r.Value.Kind == core.Callable {
 		argument := core.NewString(p.Alloc, string(raw[:end]))
-		called := p.callValues(r.Value.Callable.(*Function), []core.Value{argument}, &c, expression.Span)
+		called := p.callValues(r.Value.Handle.(*Function), []core.Value{argument}, &c, expression.Span)
 		argument.Free(p.Alloc)
 		r.Free(p.Alloc)
 		r = called

@@ -16,6 +16,7 @@ import time
 WORKLOADS = {
     # name: (Kash source, Bash source, expected stdout or count of zero bytes)
     'startup-empty': ('', ':', b''),
+    'straight-line-4000': ('(nop 1)\n' * 4000, ':\n' * 4000, b''),
     'builtins-loop-1000': (
         'for i in (split "\\n" (strip $(seq 1000)))\n\tif (not (empty? i))\n\t\techo line $i\n',
         'for i in $(seq 1000); do if test -n "$i"; then echo line $i; fi; done\n',

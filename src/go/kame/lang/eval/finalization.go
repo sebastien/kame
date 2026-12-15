@@ -65,10 +65,10 @@ func (p *Program) findFinalizer(c *Context, span source.Span) *FinalizerState {
 }
 
 func acceptsNoArguments(p *Program, v core.Value) bool {
-	if v.Kind != core.Callable || v.Callable == nil {
+	if v.Kind != core.Callable || v.Handle == nil {
 		return false
 	}
-	f := v.Callable.(*Function)
+	f := v.Handle.(*Function)
 	if f.Kind == FunctionOperation {
 		o := p.operationForCallable(f)
 		return o != nil && o.MinArity == 0

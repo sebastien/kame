@@ -364,7 +364,7 @@ func (s *functionStage) advance(c *Context) Result {
 		for i, arg := range s.call.args {
 			args[i] = borrowValue(c.Run, arg)
 		}
-		result := p.callValues(s.call.callee.Callable.(*Function), args, c, s.call.span)
+		result := p.callValues(s.call.callee.Handle.(*Function), args, c, s.call.span)
 		freeValues(c.Run, args)
 		if result.Value.Kind != core.Stream || result.Waiting || result.Diagnostic.Code != "" {
 			return result

@@ -2,6 +2,7 @@ package script
 
 import (
 	"kame/internal/mem"
+	"kame/lang/rule"
 	"kame/lang/source"
 	"strings"
 )
@@ -10,12 +11,21 @@ const emptyKashBody = "empty Kash control body"
 
 // ParseKashEntry parses syntax before a session validates lexical assignments.
 func ParseKashEntry(a mem.Allocator, name, text string) *Script {
-	return parseKashText(a, name, text, false, false)
+	return ParseKashEntryAt(a, name, text, 0, false)
 }
 
 // ParseKashSessionText also recognizes declarations handled by the session driver.
 func ParseKashSessionText(a mem.Allocator, name, text string) *Script {
-	return parseKashText(a, name, text, false, true)
+	return ParseKashEntryAt(a, name, text, 0, true)
+}
+
+// ParseKashEntryAt borrows text through the end of this entry. Startup entries
+// share one file backing while spans remain absolute within the file.
+func ParseKashEntryAt(a mem.Allocator, name, text string, start int, sessionCommands bool) *Script {
+	s := &Script{Alloc: a, Source: source.Borrow(a, name, text), BorrowedSource: true}
+	s.Source.RuleValues = rule.ParseValue
+	parseKash(s, start, sessionCommands)
+	return s
 }
 
 // KashInput classifies interactive Kash text before it is executed.

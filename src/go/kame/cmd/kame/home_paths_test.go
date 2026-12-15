@@ -47,7 +47,7 @@ rule ${artifact} = "computed"
 	}{
 		{[]string{"install"}, "<" + home + "/.skills>\n<" + home + ">\n"},
 		{[]string{"install", "dest=~/override", "base=~user"}, "<" + home + "/override>\n<~user>\n"},
-		{[]string{"do", "run", "--lang", "expr", "--allow-read=~/", "-c", "str (read ~/item.src)"}, "home data"},
+		{[]string{"do", "run", "--lang", "expr", "--allow-read=~/", "-c", "text (read ~/item.src)"}, "home data"},
 		{[]string{"do", "run", "--lang", "expr", "-c", "(capture ~/{stem:*}.src ~/item.src).stem"}, "item"},
 		{[]string{"do", "run", "--lang", "expr", "-c", `relpath "~/one/.." "~/other"`}, `"other"`},
 		{[]string{"do", "run", "--lang", "expr", "-c", `relpath "/tmp/one/.." "/tmp/other"`}, `"other"`},

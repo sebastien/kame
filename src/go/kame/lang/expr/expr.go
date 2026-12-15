@@ -9,7 +9,7 @@ import (
 	"strings"
 )
 
-type Kind int
+type Kind uint8
 
 const (
 	Invalid Kind = iota
@@ -152,31 +152,26 @@ type Expr struct {
 	CommentIndent int            // Authored Kash comment depth; comments do not close blocks.
 	// Edges are used only by prepared process graphs. Authored
 	// syntax retains groups and connections until graph validation/lowering.
-	Edges          []CommandEdge
-	CommandOps     []CommandOperator
-	StreamKinds    []int
-	InputRoot      int    // Lowered topology only: unique main input root, or -1.
-	RecordFrame    string // Literal :lines or :nul for Kash record iteration.
-	StreamOverflow int    // 0 block, 1 drop-new, 2 drop-old, 3 latest
-	StreamOrder    int    // 0 ready, 1 strict framed round-robin (merge only)
-	StreamFailure  int    // 0 inherited, 1 explicit fail-fast, 2 collect external exit statuses
-	CapturePolicy  *Expr  // Lowered capture! policy word; owned by this expression
-	BufferItems    int
-	Exit           string
-	Channels       []string
-	ActionPrefix   string
-	Kind           Kind
-	Span           source.Span
-	Text           string
-	Infix          string
-	Int            int64
-	Float          float64
-	VerbatimLen    int
-	Parts          []StringPart
-	Reference      []ReferencePart
-	Items          []*Expr
-	Fields         []Field
-	Parameters     []Parameter
+	Edges         []CommandEdge
+	CommandOps    []CommandOperator
+	StreamKinds   []int
+	InputRoot     int    // Lowered topology only: unique main input root, or -1.
+	RecordFrame   string // Literal :lines or :nul for Kash record iteration.
+	CapturePolicy *Expr  // Lowered capture! policy word; owned by this expression
+	Exit          string
+	Channels      []string
+	ActionPrefix  string
+	Span          source.Span
+	Text          string
+	Infix         string
+	Int           int64
+	Float         float64
+	VerbatimLen   int
+	Parts         []StringPart
+	Reference     []ReferencePart
+	Items         []*Expr
+	Fields        []Field
+	Parameters    []Parameter
 	// Body holds callable expressions, or one right-associative process fallback.
 	Body         []*Expr
 	Pattern      *Pattern
@@ -184,11 +179,16 @@ type Expr struct {
 	trivia       *expressionTrivia
 	wordSpelling []string
 
-	// Keep flags together to avoid padding between the larger fields above.
-	PathGlob           bool // The path contains authored glob syntax outside groups.
-	Topology           bool // Lowered process graph.
-	Each               bool // Prepared command template: one process per framed stdin record.
-	TypedCapture       bool // capture! returns the selected streams as bytes.
+	// Pack closed syntax and flags together; every literal also carries these.
+	BufferItems        uint16 // 0 unspecified, otherwise 1..1024
+	Kind               Kind
+	StreamOverflow     uint8 // 0 block, 1 drop-new, 2 drop-old, 3 latest
+	StreamOrder        uint8 // 0 ready, 1 strict framed round-robin (merge only)
+	StreamFailure      uint8 // 0 inherited, 1 explicit fail-fast, 2 collect external exit statuses
+	PathGlob           bool  // The path contains authored glob syntax outside groups.
+	Topology           bool  // Lowered process graph.
+	Each               bool  // Prepared command template: one process per framed stdin record.
+	TypedCapture       bool  // capture! returns the selected streams as bytes.
 	Async              bool
 	Kash               bool
 	AcceptExit         bool // Terminal Kash ? applies to the complete process graph.

@@ -122,7 +122,7 @@ func (p *Program) killProcesses(c *Context, handles []*ProcessHandle, signal str
 
 func (p *Program) startAsyncCapture(e *expr.Expr, c *Context) Result {
 	if p.DryRun {
-		return Result{Value: core.Value{Kind: core.Process, Process: p}}
+		return Result{Value: core.Value{Kind: core.Process, Handle: p}}
 	}
 	if c.Engine == nil || c.Requests == nil {
 		return failure(c.Run, "HOST_FAIL", e.Span, "async capture requires an execution host")
@@ -133,11 +133,11 @@ func (p *Program) startAsyncCapture(e *expr.Expr, c *Context) Result {
 		c.operationStart, c.operationEnd, c.CallPath = start, end, path
 	}()
 	if handle, ok := c.OperationState().(*ProcessHandle); ok {
-		return Result{Value: core.Value{Kind: core.Process, Process: handle}}
+		return Result{Value: core.Value{Kind: core.Process, Handle: handle}}
 	}
 	r := p.startProcess(e, c, nil)
 	if r.Diagnostic.Code == "" {
-		c.SetOperationState(r.Value.Process, nil)
+		c.SetOperationState(r.Value.Handle, nil)
 	}
 	return r
 }
@@ -180,7 +180,7 @@ func (p *Program) startProcess(e *expr.Expr, c *Context, prepared *captureState)
 	}
 	// Queue startup before the caller can advance to its next statement.
 	p.Engine.DispatchRoot(task.Node)
-	return Result{Value: core.Value{Kind: core.Process, Process: task.Handle}}
+	return Result{Value: core.Value{Kind: core.Process, Handle: task.Handle}}
 }
 
 func runProcessTask(engine *core.EngineContext, id int64) core.ProducerResult {
@@ -249,11 +249,11 @@ func (p *Program) awaitProcess(e *expr.Expr, c *Context) Result {
 		r.Free(c.Run)
 		return failure(c.Run, "EXPR_INVALID", e.Span, "await requires a process handle")
 	}
-	if p.DryRun && r.Value.Process == p {
+	if p.DryRun && r.Value.Handle == p {
 		r.Free(c.Run)
 		return Result{Value: core.Value{Kind: core.Nil}}
 	}
-	handle, ok := r.Value.Process.(*ProcessHandle)
+	handle, ok := r.Value.Handle.(*ProcessHandle)
 	r.Free(c.Run)
 	if !ok || !p.ownsProcess(handle, c) {
 		return failure(c.Run, "EXPR_INVALID", e.Span, "process handle belongs to another invocation")

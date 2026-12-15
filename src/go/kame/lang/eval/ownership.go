@@ -115,8 +115,8 @@ func borrowValueCallables(a mem.Allocator, value *core.Value) {
 	if value.Shared != nil {
 		return
 	}
-	if value.Kind == core.Callable && value.Callable != nil && !value.IsOwnedCallable() {
-		value.Callable = borrowFunction(a, value.Callable.(*Function))
+	if value.Kind == core.Callable && value.Handle != nil && !value.IsOwnedCallable() {
+		value.Handle = borrowFunction(a, value.Handle.(*Function))
 	}
 	for i := range value.List {
 		borrowValueCallables(a, &value.List[i])
@@ -185,8 +185,8 @@ func (c *Context) discardArgumentCallables(value *core.Value, depth int) {
 	if value.Kind == core.Callable {
 		for scope := c.Scope; scope != nil; scope = scope.Parent {
 			for i := range scope.Bindings {
-				if containsCallable(scope.Bindings[i].Value, value.Callable, 0) {
-					value.Callable = nil
+				if containsCallable(scope.Bindings[i].Value, value.Handle, 0) {
+					value.Handle = nil
 					return
 				}
 			}
@@ -210,7 +210,7 @@ func containsCallable(value core.Value, function any, depth int) bool {
 		return false
 	}
 	if value.Kind == core.Callable {
-		return value.Callable == function
+		return value.Handle == function
 	}
 	for i := range value.List {
 		if containsCallable(value.List[i], function, depth+1) {
@@ -230,11 +230,11 @@ func freeCallables(a mem.Allocator, value *core.Value) {
 		return
 	}
 	if value.Kind == core.Callable {
-		if value.Callable == nil {
+		if value.Handle == nil {
 			return
 		}
-		function := value.Callable.(*Function)
-		value.Callable = nil
+		function := value.Handle.(*Function)
+		value.Handle = nil
 		if function.Kind == FunctionTemporary {
 			freeTemporaryFunction(a, function)
 		} else if function.Kind == FunctionBorrowed {
@@ -342,7 +342,7 @@ func freeFunctionParameters(a mem.Allocator, parameters []expr.Parameter, namesO
 // wrapper, while storing it into an ancestor strands it.
 func wouldStrandCapture(scope *Scope, value core.Value) bool {
 	if value.Kind == core.Callable {
-		function := value.Callable.(*Function)
+		function := value.Handle.(*Function)
 		if function != nil && (function.Kind == FunctionInterpreter || function.Kind == FunctionOperation) {
 			return false
 		}
@@ -458,8 +458,8 @@ func countSelfRetained(value core.Value, scope *Scope) int {
 	}
 	// Evaluator-owned values are trees: each transient callable leaf owns a
 	// distinct wrapper. Host-created aliased/cyclic ownership graphs are not valid.
-	if value.Kind == core.Callable && value.Callable != nil {
-		if isSelfRetainedCallable(value.Callable.(*Function), scope) {
+	if value.Kind == core.Callable && value.Handle != nil {
+		if isSelfRetainedCallable(value.Handle.(*Function), scope) {
 			return 1
 		}
 	}
@@ -477,7 +477,7 @@ func extractSelfRetained(value *core.Value, scope *Scope, values []core.Value, n
 	if value.Shared != nil {
 		return
 	}
-	if value.Kind == core.Callable && value.Callable != nil && isSelfRetainedCallable(value.Callable.(*Function), scope) {
+	if value.Kind == core.Callable && value.Handle != nil && isSelfRetainedCallable(value.Handle.(*Function), scope) {
 		values[*n] = *value
 		*n = *n + 1
 		*value = core.Value{}

@@ -191,7 +191,8 @@ func (h *replHistory) refresh(directory string) {
 }
 
 func (h *replHistory) selectView() {
-	h.view = h.recallView(h.global)
+	clear(h.view)
+	h.view = h.recallView(h.view[:0], h.global)
 	h.expireAt = time.Time{}
 	for _, entry := range h.view {
 		deadline := entry.Time.Add(h.maxAge)
@@ -201,20 +202,18 @@ func (h *replHistory) selectView() {
 	}
 }
 
-func (h *replHistory) recallView(global bool) []historyEntry {
+func (h *replHistory) recallView(view []historyEntry, global bool) []historyEntry {
 	if h.disabled {
 		return nil
 	}
-	var view []historyEntry
 	// The store is chronological: fallback entries precede every session entry.
-	for _, entry := range h.entries {
+	for i := len(h.entries) - 1; i >= 0 && len(view) < replHistoryLength; i-- {
+		entry := h.entries[i]
 		if global || h.inLocalRecall(entry) {
 			view = append(view, entry)
 		}
 	}
-	if len(view) > replHistoryLength {
-		view = view[len(view)-replHistoryLength:]
-	}
+	slices.Reverse(view)
 	return view
 }
 

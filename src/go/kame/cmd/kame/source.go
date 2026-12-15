@@ -13,6 +13,7 @@ import (
 	"kame/program"
 	"os"
 	"path"
+	"strings"
 )
 
 // languageSourcePath preserves authored spelling and returns an exactly sized
@@ -169,7 +170,7 @@ func readRunSourceConfigured(name string, errOut io.Writer, lang string, inv cli
 	result.Files = append(result.Files, sourceFile{Name: canonical, Text: string(data), SourceDirectory: fileSourceDirectory(canonical), OwnedName: true, FileBacked: true, Parent: -1})
 	if lang == "template" {
 		result.Parts = append(result.Parts, program.CompileSource{Name: canonical, Text: result.Files[0].Text, Lang: lang, SourceDirectory: result.Files[0].SourceDirectory})
-	} else if !expandIncludesLanguage(&result, 0, errOut, lang) {
+	} else if !expandIncludesLanguage(&result, 0, errOut, lang, len(inv.Inputs) == 1) {
 		result.Status = 1
 	}
 	result.SelectionPrefix = nil
@@ -177,13 +178,19 @@ func readRunSourceConfigured(name string, errOut io.Writer, lang string, inv cli
 	return result
 }
 
-func expandIncludesLanguage(s *buildSource, fileIndex int, errOut io.Writer, lang string) bool {
+func expandIncludesLanguage(s *buildSource, fileIndex int, errOut io.Writer, lang string, singleInput bool) bool {
 	file := s.Files[fileIndex]
 	var signature core.Signature
 	if file.FileBacked {
 		signature = core.ContentSignature([]byte(file.Text))
 	}
 	rememberDiagnosticSource(file.Name, file.Text)
+	// CompileSession validates the whole script. With multiple inputs, parse
+	// here first so an earlier syntax error precedes later file errors.
+	if singleInput && lang == "kash" && !strings.Contains(file.Text, "include") {
+		s.Parts = append(s.Parts, program.CompileSource{Name: file.Name, Text: file.Text, Lang: lang, Signature: signature, SourceDirectory: file.SourceDirectory, Includes: file.Includes})
+		return true
+	}
 	authored := source.Borrow(mem.System, file.Name, file.Text)
 	defer authored.Free(mem.System)
 	parseLang := lang

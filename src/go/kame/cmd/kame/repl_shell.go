@@ -55,13 +55,13 @@ func replSessionTool(state any, a mem.Allocator, name, cwd string) string {
 	return posix.ResolveTool(a, name, cwd, environment)
 }
 
-func (s *replSession) alias(command, sourceName, text, sourceText string) (int, bool) {
+func (s *replSession) alias(command, sourceName, sourceText string, offset int) (int, bool) {
 	run := s.run
 	fail := func(message string) (int, bool) {
 		fmt.Fprintf(run.Err, "%s: %s\n", command, message)
 		return 2, false
 	}
-	parsed := script.ParseKashSessionText(run.Session.Program.Alloc, sourceName, sourceText)
+	parsed := script.ParseKashEntryAt(run.Session.Program.Alloc, sourceName, sourceText, offset, true)
 	defer func() {
 		if parsed != nil {
 			parsed.Free()
@@ -134,7 +134,7 @@ func (s *replSession) alias(command, sourceName, text, sourceText string) (int, 
 		return 1, false
 	}
 	run.Session.Work[first].Display = false
-	job := s.newJob(text, first, false)
+	job := s.newJob(sourceText[offset:], first, false)
 	job.onValue = func(value core.Value) int {
 		if message := s.shell.setAlias(name, value); message != "" {
 			status, _ := fail(message)

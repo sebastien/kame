@@ -155,7 +155,7 @@ func TestRecordAndResourceValuesClone(t *testing.T) {
 	copy := value.Clone(a)
 	value.Free(a)
 	field := copy.Record[0]
-	if field.Key != "resource" || field.Value.Resource.Kind != core.ResourceTask || field.Value.Resource.Name != "build" {
+	if field.Key != "resource" || field.Value.Resource().Kind != core.ResourceTask || field.Value.Resource().Name != "build" {
 		t.Error("record clone did not retain its owned resource value")
 	}
 	copy.Free(a)

@@ -178,7 +178,7 @@ func (p *Program) nativeSourceCommand(graph, stage *expr.Expr, c *Context) Resul
 			if r.Diagnostic.Code != "" {
 				return state.failImport(p.Alloc, c, r)
 			}
-			module := r.Value.Module.Handle.(*kashModule)
+			module := r.Value.Module().Handle.(*kashModule)
 			r.Free(c.Run)
 			bound := state.source.bindImport(c, item, module, state.defined)
 			if bound.Diagnostic.Code != "" {

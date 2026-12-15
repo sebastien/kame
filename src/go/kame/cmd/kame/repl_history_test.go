@@ -14,6 +14,18 @@ import (
 	"time"
 )
 
+func TestHistoryRecallNewestLocalEntries(t *testing.T) {
+	h := replHistory{session: historySession{PID: 1}}
+	for i := range replHistoryLength + 2 {
+		h.entries = append(h.entries, historyEntry{Session: h.session, Text: fmt.Sprint(i)}, historyEntry{Text: "other"})
+	}
+	h.selectView()
+	view := h.view
+	if len(view) != replHistoryLength || view[0].Text != "2" || view[len(view)-1].Text != fmt.Sprint(replHistoryLength+1) {
+		t.Fatal("recall must limit after filtering, in chronological order")
+	}
+}
+
 func historyFixture(t *testing.T) (*replHistory, string) {
 	t.Helper()
 	root := t.TempDir()

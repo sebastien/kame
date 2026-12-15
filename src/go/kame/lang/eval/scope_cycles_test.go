@@ -10,7 +10,7 @@ func TestCaptureCycleWaitsForLastExternalOwner(t *testing.T) {
 	capture := newScope(nil, owner)
 	fn := &Function{Kind: FunctionTemporary, Scope: capture}
 	capture.Retain()
-	owner.setValue("callback", core.Value{Kind: core.Callable, Callable: fn})
+	owner.setValue("callback", core.Value{Kind: core.Callable, Handle: fn})
 	owner.hasDescendantCapture = true
 	outside := borrowFunction(nil, fn)
 	capture.Free()

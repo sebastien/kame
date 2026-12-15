@@ -71,8 +71,8 @@ func (p *Program) kashRecordFileSource(scope *Scope, e *expr.Expr, state *kashLo
 	name := ""
 	if r.Value.IsPathText() {
 		name = r.Value.Text
-	} else if r.Value.Kind == core.Resource && r.Value.Resource.Kind == core.ResourceFile {
-		name = r.Value.Resource.Name
+	} else if r.Value.Kind == core.Resource && r.Value.Resource().Kind == core.ResourceFile {
+		name = r.Value.Resource().Name
 	}
 	if name == "" || strings.IndexByte(name, 0) >= 0 {
 		r.Free(c.Run)

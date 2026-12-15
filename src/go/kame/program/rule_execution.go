@@ -292,9 +292,10 @@ func (p *Program) appendInputValue(inputs *[]string, resourceInputs *[]PlanInput
 		return diagnostic.Diagnostic{}
 	}
 	if value.Kind == core.Resource {
-		text := cloneText(a, value.Resource.Name)
+		key := value.Resource()
+		text := cloneText(a, key.Name)
 		*inputs = append(*inputs, text)
-		*resourceInputs = append(*resourceInputs, PlanInput{Display: cloneText(a, text), Key: value.Resource.Clone(a)})
+		*resourceInputs = append(*resourceInputs, PlanInput{Display: cloneText(a, text), Key: key.Clone(a)})
 		return diagnostic.Diagnostic{}
 	}
 	if value.Kind != core.List {

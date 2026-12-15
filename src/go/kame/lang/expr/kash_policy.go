@@ -51,7 +51,7 @@ func (p *parser) streamPolicy(mux *Expr) {
 			if items || value == nil || value.Kind != Integer || value.Int < 1 || value.Int > 1024 {
 				p.error(start, p.pos, ":items requires one literal pending-record limit in 1..1024")
 			} else {
-				mux.BufferItems, items = int(value.Int), true
+				mux.BufferItems, items = uint16(value.Int), true
 			}
 		} else {
 			policy := -1
@@ -72,7 +72,7 @@ func (p *parser) streamPolicy(mux *Expr) {
 			if overflow || policy < 0 || (policy != 0 && mux.Text != "broadcast") {
 				p.error(start, p.pos, "lossy overflow is supported only for framed broadcast: drop-new, drop-old, latest")
 			} else {
-				mux.StreamOverflow, overflow = policy, true
+				mux.StreamOverflow, overflow = uint8(policy), true
 			}
 		}
 		p.commandSpace(true)
@@ -91,7 +91,7 @@ func (p *parser) streamPolicy(mux *Expr) {
 	}
 }
 
-func StreamOverflowName(policy int) string {
+func StreamOverflowName(policy uint8) string {
 	if policy == 1 {
 		return "drop-new"
 	}
@@ -104,7 +104,7 @@ func StreamOverflowName(policy int) string {
 	return "block"
 }
 
-func StreamFailureName(policy int) string {
+func StreamFailureName(policy uint8) string {
 	if policy == 2 {
 		return "collect"
 	}

@@ -192,7 +192,7 @@ func (p *Program) evaluateExpression(engine *core.EngineContext, scope *Scope, e
 		}
 		function.Kind, function.Parameters, function.Body, function.Scope = FunctionTemporary, expression.Parameters, expression.Body, scope
 		scope.Retain()
-		return Result{Value: core.Value{Kind: core.Callable, Callable: function}}
+		return Result{Value: core.Value{Kind: core.Callable, Handle: function}}
 	case expr.Section:
 		function := mem.Alloc[Function](context.Run)
 		function.PayloadAlloc = context.Run
@@ -202,7 +202,7 @@ func (p *Program) evaluateExpression(engine *core.EngineContext, scope *Scope, e
 		}
 		function.Kind, function.Parameters, function.Expression, function.Scope, function.Section = FunctionTemporary, expression.Parameters, expression.Body[0], scope, true
 		scope.Retain()
-		return Result{Value: core.Value{Kind: core.Callable, Callable: function}}
+		return Result{Value: core.Value{Kind: core.Callable, Handle: function}}
 	case expr.Placeholder:
 		return placeholder(scope, expression, context)
 	}
@@ -310,13 +310,13 @@ func name(scope *Scope, name string, let *expr.LetBinding, span source.Span, con
 	if b.Kind == bindingFunction {
 		context.observeDefinitionSource(b.Function.Definition)
 		if b.Function.Owner != nil {
-			return Result{Value: core.Value{Kind: core.Callable, Callable: b.Function,
+			return Result{Value: core.Value{Kind: core.Callable, Handle: b.Function,
 				CallableMetadata: &b.Function.CallableMetadata}}
 		}
 		// A definition can be returned from its defining let scope. Keep
 		// that scope alive until the returned value is consumed or rejected.
 		wrapper := borrowFunction(context.Run, b.Function)
-		return Result{Value: core.Value{Kind: core.Callable, Callable: wrapper}}
+		return Result{Value: core.Value{Kind: core.Callable, Handle: wrapper}}
 	}
 	if b.Kind == bindingLocalDefinition {
 		context.observeExpressionSource(b.Local.Expression)

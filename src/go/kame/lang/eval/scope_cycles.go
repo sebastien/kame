@@ -111,7 +111,7 @@ func visitValueClosures(value *core.Value, visit func(*core.Value, *Scope)) {
 	}
 	switch value.Kind {
 	case core.Callable:
-		if fn, ok := value.Callable.(*Function); ok && fn.Scope != nil &&
+		if fn, ok := value.Handle.(*Function); ok && fn.Scope != nil &&
 			(fn.Kind == FunctionTemporary || fn.Kind == FunctionBorrowed) {
 			visit(value, fn.Scope)
 		}

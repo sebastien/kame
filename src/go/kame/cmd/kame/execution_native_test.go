@@ -1811,8 +1811,9 @@ printf '%s\n' $terminated.signal $terminated.state $stopped.status $stopped.stat
 		t.Fatalf("cancelled process was not reaped: PID %d, %v", pid, err)
 	}
 	command, _, stderr = nativeCLIStart(t, directory, "do", "run", "-l", "kash", "-c", "kill 2147483646")
-	if status := nativeCLIWait(t, command, stderr); status == 0 || !strings.Contains(nativeCLIRead(stderr), "EXPR_INVALID") {
-		t.Fatalf("kill with a PID returned status %d: %s", status, nativeCLIRead(stderr))
+	status := nativeCLIWait(t, command, stderr)
+	if output := nativeCLIRead(stderr); status == 0 || !strings.Contains(output, "EXPR_INVALID") || !strings.Contains(output, "use x/kill") {
+		t.Fatalf("kill with a PID returned status %d: %s", status, output)
 	}
 }
 

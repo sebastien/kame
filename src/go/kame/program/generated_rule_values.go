@@ -81,7 +81,7 @@ func (p *Program) registerRuleValues(item script.ScriptItem, scope declarationSc
 	}
 	location := p.targetLocation(rule.Target{SourceOrigin: item.SourceOrigin, Span: item.Span})
 	for _, value := range values {
-		constructed, ok := value.Rule.(*eval.ConstructedRule)
+		constructed, ok := value.Handle.(*eval.ConstructedRule)
 		if value.Kind != core.Rule || !ok || constructed == nil || constructed.Owner != p.Eval {
 			return p.declarationDiagnostic(item.Span, item.SourceOrigin, "EXPR_INVALID", "generate requires every list item to be a Rule")
 		}

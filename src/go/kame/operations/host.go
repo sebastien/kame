@@ -227,8 +227,8 @@ func fileRequest(c *eval.Context, op string, value core.Value) eval.Result {
 		}
 		defer mem.FreeString(c.Run, glob)
 		name, grouped = glob, hasGroups
-	} else if value.Kind == core.Resource && value.Resource.Kind == core.ResourceFile {
-		name = value.Resource.Name
+	} else if value.Kind == core.Resource && value.Resource().Kind == core.ResourceFile {
+		name = value.Resource().Name
 	} else if value.IsPathText() {
 		name = value.Text
 	} else {
@@ -787,8 +787,8 @@ func compareWildcardPaths(a core.Value, b core.Value) int {
 func opWrite(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	path := ""
-	if v[0].Kind == core.Resource && v[0].Resource.Kind == core.ResourceFile {
-		path = v[0].Resource.Name
+	if v[0].Kind == core.Resource && v[0].Resource().Kind == core.ResourceFile {
+		path = v[0].Resource().Name
 	} else if v[0].IsPathText() {
 		path = v[0].Text
 	} else {

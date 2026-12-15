@@ -169,11 +169,17 @@ func CompileSession(a mem.Allocator, fragments []Fragment, registry *eval.Regist
 	for i := range fragments {
 		sources = append(sources, CompileSource{Name: fragments[i].Name, Text: fragments[i].Text, Lang: fragments[i].Lang, SourceDirectory: fragments[i].SourceDirectory, Signature: fragments[i].Signature, Offset: fragments[i].Offset, Includes: fragments[i].Includes})
 		offsets = append(offsets, b.Len())
-		b.WriteString(fragments[i].Text)
-		b.WriteByte('\n')
+		if len(fragments) > 1 {
+			b.WriteString(fragments[i].Text)
+			b.WriteByte('\n')
+		}
 	}
 	parsed := mem.Alloc[script.Script](a)
-	parsed.Alloc, parsed.Source = a, source.New(a, "<session>", b.String())
+	text := b.String()
+	if len(fragments) == 1 {
+		text = fragments[0].Text
+	}
+	parsed.Alloc, parsed.Source = a, source.Borrow(a, "<session>", text)
 	parsed.Source.Expanded = true
 	b.Reset()
 	var work []SessionWork

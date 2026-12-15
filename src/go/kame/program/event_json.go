@@ -200,7 +200,7 @@ func encodeValue(a mem.Allocator, e *json.Encoder, value core.Value) {
 	}
 	if value.Kind == core.Resource {
 		e.Str("resource")
-		encodeResourceKey(e, value.Resource)
+		encodeResourceKey(e, value.Resource())
 	}
 	e.EndObject()
 }

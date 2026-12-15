@@ -8,6 +8,8 @@ import (
 	"strings"
 )
 
+const killHandleError = "kill requires an owned process handle; use x/kill for system PIDs"
+
 func (p *Program) killCommand(graph, stage *expr.Expr, c *Context) Result {
 	if len(graph.Items) != 1 || graph.Topology || graph.Async || len(graph.Body) != 0 || c.PrepareDeferred != nil || !commandOnlyWords(stage) {
 		return failure(c.Run, "FEATURE_UNSUP", stage.Span, "this kill form requires callable process stages")
@@ -39,9 +41,9 @@ func (p *Program) killCommand(graph, stage *expr.Expr, c *Context) Result {
 			values, words = values[1:], words[1:]
 		}
 		if len(values) == 0 {
-			return failure(c.Run, "EXPR_INVALID", stage.Span, "kill requires an owned process handle")
+			return failure(c.Run, "EXPR_INVALID", stage.Span, killHandleError)
 		}
-		handles, r := p.processOperands("kill", values, words, c)
+		handles, r := p.processOperands(killHandleError, values, words, c)
 		if r.Diagnostic.Code != "" {
 			return r
 		}

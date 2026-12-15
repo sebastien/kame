@@ -412,8 +412,9 @@ func (e *cacheEncoder) appendValue(value core.Value) {
 	}
 	if value.Kind == core.Resource {
 		e.appendByte(9)
-		e.appendText(cacheResourceKindName(value.Resource.Kind))
-		e.appendText(value.Resource.Name)
+		key := value.Resource()
+		e.appendText(cacheResourceKindName(key.Kind))
+		e.appendText(key.Name)
 		return
 	}
 	if value.Kind == core.List {

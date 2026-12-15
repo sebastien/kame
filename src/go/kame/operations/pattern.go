@@ -92,7 +92,7 @@ func parseReplaceState(c *eval.Context, match core.Value, expansion core.Value, 
 	state.constant = core.Value{Kind: core.Nil}
 	mem.FreeSlice(nil, parsed.Diagnostics)
 	if expansion.Kind == core.Callable {
-		function := expansion.Callable.(*eval.Function)
+		function := expansion.Handle.(*eval.Function)
 		if function.DeferredReplacement {
 			state.replacement = expansion
 			state.scope = function.Scope
@@ -161,13 +161,13 @@ func replaceSection(c *eval.Context, state *replaceState) eval.Result {
 	function.NativeCall = replaceCall
 	function.NativeFree = replaceNativeFree
 	if state.replacement.Kind == core.Callable {
-		operand := state.replacement.Callable.(*eval.Function)
+		operand := state.replacement.Handle.(*eval.Function)
 		// Transfer the scope hold to the returned callable so lexical cycle
 		// breaking and borrowed wrappers can see its ownership.
 		function.Scope = operand.Scope
 		operand.Scope = nil
 	}
-	return eval.Result{Value: core.Value{Kind: core.Callable, Callable: function}}
+	return eval.Result{Value: core.Value{Kind: core.Callable, Handle: function}}
 }
 
 func substitute(c *eval.Context, state *replaceState, subject core.Value, position int) eval.Result {

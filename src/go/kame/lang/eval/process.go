@@ -880,7 +880,7 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 	}
 	if p.DryRun {
 		if state.Async || e.Async {
-			return Result{Value: core.Value{Kind: core.Process, Process: p}}
+			return Result{Value: core.Value{Kind: core.Process, Handle: p}}
 		}
 		if e.Kind == expr.CommandTest {
 			return Result{Value: core.Value{Kind: core.Bool, Bool: false}}

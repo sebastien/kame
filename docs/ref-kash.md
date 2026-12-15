@@ -435,7 +435,8 @@ an `if` test, plain evaluation) and `fg` resumes it exactly there.
 | `jobs` | List `[N]+ STATE  TEXT` (`running`, `stopped`, `done`, `exit S`, `signal NAME`, `killed`); `+` marks the current job, `-` the previous one. |
 | `fg [%N]` | Resume in the foreground with the job's terminal modes; waits for its `&` commands too. |
 | `bg [%N]` | Resume a stopped job in the background. |
-| `kill [-SIG] %N…` | Cancel the job, or send `SIG` to its processes; `kill PID` stays external. |
+| `kill [-SIG] %N…` | Cancel the job, or send `SIG` to its processes. |
+| `kill [-SIG] PID…` | At the terminal prompt, a whole line with literal positive PIDs runs `x/kill`. Use `x/kill` explicitly in scripts or with variables such as `$pid`. |
 | `wait [%N…]` | Wait for the jobs to finish or stop (all running jobs without operands); status of the last one. |
 
 `%N` names job `N`, `%+` or `%%` the current job, `%-` the previous one.

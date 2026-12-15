@@ -200,18 +200,20 @@ func (s *Digest) value(v Value, depth int) bool {
 		s.Uint64(uint64(len(v.Bytes)))
 		s.Write(v.Bytes)
 	case Resource:
-		s.Uint64(uint64(v.Resource.Kind))
-		s.Text(v.Resource.Name)
+		key := v.Resource()
+		s.Uint64(uint64(key.Kind))
+		s.Text(key.Name)
 	case Callable:
 		if v.CallableMetadata == nil || v.CallableMetadata.Signature.Mode != SignatureContent {
 			return false
 		}
 		s.Write(v.CallableMetadata.Signature.Digest[:])
 	case Module:
-		if v.Module == nil || v.Module.Signature.Mode != SignatureContent {
+		module := v.Module()
+		if module == nil || module.Signature.Mode != SignatureContent {
 			return false
 		}
-		s.Write(v.Module.Signature.Digest[:])
+		s.Write(module.Signature.Digest[:])
 	case List:
 		s.Uint64(uint64(len(v.List)))
 		for i := range v.List {

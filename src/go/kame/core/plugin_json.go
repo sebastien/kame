@@ -74,9 +74,9 @@ func encodePluginValue(a mem.Allocator, e *json.Encoder, value Value) bool {
 	case Resource:
 		e.Str("resource")
 		e.Str("resourceKind")
-		e.Str(pluginResourceKind(value.Resource.Kind))
+		e.Str(pluginResourceKind(value.Resource().Kind))
 		e.Str("name")
-		e.Str(value.Resource.Name)
+		e.Str(value.Resource().Name)
 	case List:
 		e.Str("list")
 		e.Str("items")
@@ -196,7 +196,7 @@ func decodePluginValue(a mem.Allocator, raw Value, out *Value, depth int) bool {
 		if parsedKind < 0 {
 			return false
 		}
-		*out = Value{Kind: Resource, Resource: NewResourceKey(a, parsedKind, name.Value.Text)}
+		*out = NewResource(a, parsedKind, name.Value.Text)
 		return true
 	}
 	if kind == "list" {

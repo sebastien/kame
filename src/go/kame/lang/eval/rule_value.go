@@ -33,7 +33,7 @@ func (p *Program) constructRule(scope *Scope, e *expr.Expr, c *Context) Result {
 		value.Frames = append(value.Frames, frame)
 	}
 	p.ConstructedRules = append(p.ConstructedRules, value)
-	return Result{Value: core.Value{Kind: core.Rule, Rule: value}}
+	return Result{Value: core.Value{Kind: core.Rule, Handle: value}}
 }
 
 func (r *ConstructedRule) free(a mem.Allocator) {

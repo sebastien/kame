@@ -120,7 +120,7 @@ func runInteractive(run *sessionRun, in io.Reader) int {
 		repl.notifyJobs()
 		prompt := ""
 		if terminal != nil {
-			terminal.history.refresh(repl.completion().Directory)
+			terminal.history.refresh(session.Directory())
 			if prompt, stop = repl.prompt(status); stop {
 				return status
 			}
@@ -156,7 +156,8 @@ func runInteractive(run *sessionRun, in io.Reader) int {
 		name := "<kash:" + strconv.Itoa(entries) + ">"
 		// The prompt's first line is top level; leading space there is accidental.
 		text := strings.TrimLeft(entry.Text, " \t")
-		if status, stop = repl.runEntry(name, text, text, entry.Background); stop {
+		externalKill := terminal != nil && !entry.Background && literalPIDKill(text) && !session.Program.Eval.HasLexicalBinding("kill")
+		if status, stop = repl.runEntry(name, text, 0, entry.Background, externalKill); stop {
 			repl.end()
 			return status
 		}
@@ -210,17 +211,22 @@ func replExitEntry(text string) bool {
 }
 
 // runEntry runs one entry: a session command, or Kash appended to the
-// session. parsed is the text given to the parser; it equals text, except for
-// startup entries, which keep their file offsets through blank padding.
-func (s *replSession) runEntry(name, text, parsed string, background bool) (int, bool) {
+// session. The entry runs from offset through the end of input.
+// externalKill resolves a prompt `kill` of literal PIDs as x/kill.
+func (s *replSession) runEntry(name, input string, offset int, background, externalKill bool) (int, bool) {
 	session := s.run.Session
+	text := input[offset:]
 	fields := strings.Fields(text)
 	if len(fields) != 0 && !session.Program.Eval.HasLexicalBinding(fields[0]) {
-		if handled, status, stop := s.sessionCommand(name, text, parsed, fields); handled {
+		if handled, status, stop := s.sessionCommand(name, input, offset, fields); handled {
 			return status, stop
 		}
 	}
-	first, diagnostics := session.AppendKash(name, parsed)
+	part := script.ParseKashEntryAt(session.Program.Alloc, name, input, offset, false)
+	if externalKill {
+		resolveExternalHead(session.Program.Alloc, part)
+	}
+	first, diagnostics := session.AppendKashScript(part)
 	if s.reportDiagnostics(diagnostics) {
 		return 1, false
 	}
@@ -264,7 +270,8 @@ func (s *replSession) refreshSpecs(text string) {
 	s.specs.refreshUsed(names)
 }
 
-func (s *replSession) sessionCommand(name, text, parsed string, fields []string) (bool, int, bool) {
+func (s *replSession) sessionCommand(name, input string, offset int, fields []string) (bool, int, bool) {
+	text := input[offset:]
 	run := s.run
 	if s.options != nil {
 		if handled, status := s.options.command(text, run.Out, run.Err); handled {
@@ -289,7 +296,7 @@ func (s *replSession) sessionCommand(name, text, parsed string, fields []string)
 		return true, s.specs.command(fields[1:], s.completion(), run.Out, run.Err), false
 	}
 	if fields[0] == "alias" || fields[0] == "unalias" {
-		status, stop := s.alias(fields[0], name, text, parsed)
+		status, stop := s.alias(fields[0], name, input, offset)
 		return true, status, stop
 	}
 	return false, 0, false
@@ -351,9 +358,7 @@ func loginPath() (string, bool) {
 	return filepath.Join(config, "kash", "profile.kash"), false
 }
 
-// loadStartup runs the startup file as entries. Each entry is parsed with
-// the preceding file text blanked out, so diagnostics locate file positions
-// against the whole file registered as one fragment.
+// loadStartup runs the startup file as entries.
 func (s *replSession) loadStartup() (int, bool) {
 	path, explicit := startupPath()
 	return s.loadStartupFile(path, explicit)
@@ -371,7 +376,8 @@ func (s *replSession) loadStartupFile(path string, explicit bool) (int, bool) {
 		}
 		return 0, false
 	}
-	text := string(data)
+	// Keep byte offsets consistent with pipeReader's newline normalization.
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
 	s.run.Fragments = append(s.run.Fragments, program.Fragment{Name: path, Text: text, Lang: "kash"})
 	reader := &pipeReader{reader: bufio.NewReader(strings.NewReader(text))}
 	status := 0
@@ -380,15 +386,9 @@ func (s *replSession) loadStartupFile(path string, explicit bool) (int, bool) {
 		if err != nil {
 			return status, false
 		}
-		entry, offset := read.Text, read.Offset
-		padding := []byte(text[:offset])
-		for i := range padding {
-			if padding[i] != '\n' {
-				padding[i] = ' '
-			}
-		}
+		end := read.Offset + len(read.Text)
 		var stop bool
-		if status, stop = s.runEntry(path, entry, string(padding)+entry, read.Background); stop {
+		if status, stop = s.runEntry(path, text[:end], read.Offset, read.Background, false); stop {
 			return status, true
 		}
 	}

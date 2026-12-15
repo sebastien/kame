@@ -102,7 +102,7 @@ func (p *Program) application(scope *Scope, expression *expr.Expr, context *Cont
 		callee.Value.Free(context.Run)
 		return failure(context.Run, "EXPR_INVALID", head.Span, "application head is "+core.KindName(kind)+", not callable")
 	}
-	function := callee.Value.Callable.(*Function)
+	function := callee.Value.Handle.(*Function)
 	context.Scope = scope
 	if retained == nil && p.Scope.replaceBindings && context.Engine != nil &&
 		function.Kind != FunctionOperation && function.Kind != FunctionInterpreter && function.NativeCall == nil {
@@ -121,7 +121,7 @@ func (p *Program) application(scope *Scope, expression *expr.Expr, context *Cont
 		context.operationStart, context.operationEnd = start, end
 	}
 	if retained != nil {
-		function = retained.Head.Value.Callable.(*Function)
+		function = retained.Head.Value.Handle.(*Function)
 	}
 	result := p.call(function, expression.Items[1:], context, expression.Span)
 	if retained != nil && !result.Waiting {
@@ -232,7 +232,7 @@ func (p *Program) operation(scope *Scope, operation *Operation, arguments []*exp
 		function.DeferredReplacement = true
 		scope.Retain()
 		freeCallables(context.Run, &callValues[1])
-		callValues[1] = core.Value{Kind: core.Callable, Callable: function}
+		callValues[1] = core.Value{Kind: core.Callable, Handle: function}
 	}
 	context.Scope = scope
 	completedEffects, completedPaths := len(context.Effects), len(context.WritePaths)
@@ -283,7 +283,7 @@ func (p *Program) operation(scope *Scope, operation *Operation, arguments []*exp
 
 // EvaluateReplacement evaluates a retained operand in a match-local scope.
 func (c *Context) EvaluateReplacement(value core.Value, captures core.Value, parent *Scope) Result {
-	function := value.Callable.(*Function)
+	function := value.Handle.(*Function)
 	child := RenderChildScope(c, parent, captures)
 	if child == nil {
 		return failure(c.Run, "EXPR_INVALID", c.Span, "invalid capture scope")

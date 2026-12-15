@@ -57,7 +57,7 @@ func TestPureOperations(t *testing.T) {
 	}
 	result.Free(a)
 	result = evaluate(t, program, `(resource "mem://workspace/a/./b")`)
-	if result.Diagnostic.Code != "" || result.Value.Kind != core.Resource || result.Value.Resource.Kind != core.ResourceFile || result.Value.Resource.Name != "mem://workspace/a/b" {
+	if result.Diagnostic.Code != "" || result.Value.Kind != core.Resource || result.Value.Resource().Kind != core.ResourceFile || result.Value.Resource().Name != "mem://workspace/a/b" {
 		t.Error("resource did not return a canonical resource identity")
 	}
 	result.Free(a)

@@ -101,12 +101,12 @@ func TestOperationCallableRejectsForeignInvocation(t *testing.T) {
 	p := eval.Compile(a, engine, parsed, registry)
 	other := eval.Compile(a, engine, parsed, registry)
 	r := evaluate(t, p, "count")
-	function := r.Value.Callable.(*eval.Function)
+	function := r.Value.Handle.(*eval.Function)
 	if function.Kind != eval.FunctionOperation || function.Owner != p {
 		t.Error("operation callable has wrong kind or owner")
 	}
 	again := evaluate(t, p, "count")
-	if again.Value.Callable != r.Value.Callable {
+	if again.Value.Handle != r.Value.Handle {
 		t.Error("operation callable was not interned")
 	}
 	again.Free(a)

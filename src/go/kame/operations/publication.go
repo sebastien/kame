@@ -62,8 +62,8 @@ func publicationPath(value core.Value) string {
 	if value.IsPathText() {
 		return value.Text
 	}
-	if value.Kind == core.Resource && value.Resource.Kind == core.ResourceFile {
-		return value.Resource.Name
+	if value.Kind == core.Resource && value.Resource().Kind == core.ResourceFile {
+		return value.Resource().Name
 	}
 	return ""
 }

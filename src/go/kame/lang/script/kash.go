@@ -12,23 +12,23 @@ import (
 
 // ParseKash composes strict Kame definitions and structured Kash command graphs.
 func ParseKash(a mem.Allocator, name string, text string) *Script {
-	s := parseKashText(a, name, text, false, false)
+	s := parseKashText(a, name, text, false)
 	s.ValidateAssignments()
 	return s
 }
 
 // ParseKashRuleBody parses a recipe after structural indentation is removed.
 func ParseKashRuleBody(a mem.Allocator, name string, text string) *Script {
-	s := parseKashText(a, name, text, true, false)
+	s := parseKashText(a, name, text, true)
 	s.ValidateAssignments()
 	return s
 }
 
-func parseKashText(a mem.Allocator, name string, text string, ruleBody, interactive bool) *Script {
+func parseKashText(a mem.Allocator, name string, text string, ruleBody bool) *Script {
 	s := mem.Alloc[Script](a)
 	s.Alloc, s.Source, s.RuleBody = a, source.New(a, name, text), ruleBody
 	s.Source.RuleValues = rule.ParseValue
-	parseKash(s, 0, interactive)
+	parseKash(s, 0, false)
 	return s
 }
 

@@ -102,6 +102,18 @@ func TestNativeInteractiveKashAliasDirectory(t *testing.T) {
 	}
 }
 
+func TestStartupEntryRanges(t *testing.T) {
+	dir := t.TempDir()
+	init := filepath.Join(dir, "init.kash")
+	nativeCLIWrite(t, init, "let greeting = \"hello\"\r\nalias greet = [\"echo\", greeting]\r\ndef broken ()\r\n  (fail! \"bad\")\r\n\r\ngreet")
+	t.Setenv("KASH_INIT", init)
+	var out, errors bytes.Buffer
+	status := runNativeCLIIn(t, dir, []string{"do", "run", "-i"}, strings.NewReader("(broken ())\n"), &out, &errors)
+	if status == 0 || out.String() != "hello\n" || !strings.Contains(errors.String(), init+":4:") {
+		t.Fatalf("startup ranges: status=%d out=%q err=%q", status, out.String(), errors.String())
+	}
+}
+
 func TestNativeKashLogin(t *testing.T) {
 	binary := nativeCLIBinary(t)
 	directory := t.TempDir()

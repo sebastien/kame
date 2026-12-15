@@ -120,7 +120,7 @@ func TestModuleSuspendsLoadsAndKeepsIdentity(t *testing.T) {
 	clone := value.Clone(a)
 	value.Free(a)
 	again := program.Modules[0].Value()
-	if clone.Module != again.Module || !core.ValueSignature(clone).Equal(core.ValueSignature(again)) {
+	if clone.Module() != again.Module() || !core.ValueSignature(clone).Equal(core.ValueSignature(again)) {
 		t.Error("repeated module references lost their identity or content signature")
 	}
 	foreign := eval.Context{Program: &eval.Program{}, Run: a}

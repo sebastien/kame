@@ -12,6 +12,20 @@ import (
 	"time"
 )
 
+func TestCompletionSpecCacheBounds(t *testing.T) {
+	c := specStore(t.TempDir())
+	path := filepath.Join(c.root, "tool")
+	if err := os.WriteFile(path, []byte(kashtoolSpec), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxCachedSpecs {
+		c.parsed[string(rune('a'+i))] = parsedSpec{size: maxSpecBytes / 2}
+	}
+	if _, ok := c.read(path); !ok || len(c.parsed) != 2 {
+		t.Fatalf("expected new spec and one old spec, got %d", len(c.parsed))
+	}
+}
+
 func TestCommandWords(t *testing.T) {
 	for _, tc := range []struct {
 		text  string
