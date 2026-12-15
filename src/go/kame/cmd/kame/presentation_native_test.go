@@ -17,6 +17,7 @@ func TestEarlyPresentationDoesNotEmitStreamRecords(t *testing.T) {
 	}{
 		{[]string{"do", "run", "--version", "--help"}, "help", "run"},
 		{[]string{"do", "fmt", "--help", "--version"}, "help", "fmt"},
+		{[]string{"do", "shell", "--help"}, "help", "shell"},
 		{[]string{"do", "run", "-c", "--help", "--version"}, "version", ""},
 		{[]string{"do", "bogus", "--help"}, "help", "do"},
 	} {
@@ -35,8 +36,17 @@ func TestEarlyPresentationDoesNotEmitStreamRecords(t *testing.T) {
 	}
 }
 
+func TestShellLiteralTail(t *testing.T) {
+	var out, errOut bytes.Buffer
+	args := []string{"do", "shell", "-c", `printf '<%s>' $...args`, "--help", "--json", "--dry-run", "--", "-"}
+	if status := runNativeCLI(t, args, strings.NewReader(""), &out, &errOut); status != 0 ||
+		out.String() != "<--help><--json><--dry-run><--><->" || errOut.Len() != 0 {
+		t.Fatalf("status=%d stdout=%q stderr=%q", status, out.String(), errOut.String())
+	}
+}
+
 func TestKashAliasStreamsRunLifecycle(t *testing.T) {
-	for _, command := range [][]string{{"do", "kash"}, {"do", "run", "--lang", "kash"}} {
+	for _, command := range [][]string{{"do", "kash"}, {"do", "shell"}, {"do", "run", "--lang", "kash"}} {
 		var out, errOut bytes.Buffer
 		args := append(command, "--json", "-c", "(nop nil)")
 		if status := runNativeCLI(t, args, strings.NewReader(""), &out, &errOut); status != 0 || errOut.Len() != 0 {

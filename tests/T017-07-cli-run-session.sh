@@ -146,5 +146,7 @@ PYTIME
 	"${command[@]}" do expr -c '42' >"$work/out" 2>"$work/err" || status=$?
 	if [ "$status" = 2 ] && grep -Fq CMD_UNKNOWN "$work/err" && grep -Fq 'kame do run --lang expr -c TEXT' "$work/err" && [ ! -s "$work/out" ]; then test-ok "$backend do expr diagnostic and replacement syntax"; else test-fail "$backend do expr diagnostic and replacement syntax"; fi
 	check 'alias' do kash -c 'printf alias'
+	check 'shell' do shell -c 'printf shell'
+	check '<--help><--json><--dry-run>' do shell -c 'printf "<%s>" $...args' --help --json --dry-run
 done
 test-end

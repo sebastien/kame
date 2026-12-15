@@ -31,7 +31,7 @@ func streamCommand(args []string) string {
 			return ""
 		}
 		command := args[1]
-		if command == "kash" {
+		if command == "kash" || command == "shell" {
 			return "run"
 		}
 		if command == "run" || command == "render" || command == "cat" || command == "fmt" {

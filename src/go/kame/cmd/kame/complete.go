@@ -64,12 +64,16 @@ func runComplete(args []string, out io.Writer) int {
 }
 
 func completeWords(words []string, prefix string) ([]completionItem, int) {
-	scan := scanCompletionWords(words)
 	presentation := cli.Presentation(words)
 	defer presentation.Free()
 	// Dispatch recognizes "do" only at the start of presentation-stripped
 	// argv, not after build options or an end-of-options marker.
 	args := presentation.Args
+	shell := presentation.IsShell()
+	scan := scanCompletionWords(words, shell)
+	if shell && scan.after {
+		return nil, completionDefault
+	}
 	if scan.pending != "" {
 		if scan.pending == "--entry" && presentation.OK {
 			return entryItems(args[:len(args)-1], scan.sourceOptions, prefix)
@@ -119,7 +123,7 @@ type completionWords struct {
 
 // scanCompletionWords separates operands from option values and retains only
 // the arguments needed to select and configure a target catalogue.
-func scanCompletionWords(words []string) (scan completionWords) {
+func scanCompletionWords(words []string, shell bool) (scan completionWords) {
 	for i := 0; i < len(words); i++ {
 		word := words[i]
 		if scan.after {
@@ -129,6 +133,19 @@ func scanCompletionWords(words []string) (scan completionWords) {
 		if word == "--" {
 			scan.after = true
 			continue
+		}
+		if shell && len(scan.operands) >= 2 {
+			if word == "-l" {
+				continue
+			}
+			if width := cli.KashSourceWidth(word); width != 0 {
+				if i+width > len(words) {
+					scan.pending = word
+				} else {
+					scan.after = true
+				}
+				return scan
+			}
 		}
 		if word == "-" || !strings.HasPrefix(word, "-") {
 			scan.operands = append(scan.operands, word)
@@ -234,7 +251,7 @@ func operandItems(words []string, scan completionWords, prefix string) ([]comple
 			return nil, completionNoFile
 		}
 		return nil, completionDefault
-	case "parse", "fmt", "render", "clean":
+	case "shell", "parse", "fmt", "render", "clean":
 		return nil, completionDefault
 	case "list":
 		if len(rest) != 0 {
@@ -405,6 +422,8 @@ func flagsFor(operands []string) []completionFlag {
 	switch operands[1] {
 	case "run", "kash":
 		return slices.Concat(presentationFlags, sourceFlags, executionFlags, dryRunFlags, runFlags, grantFlags)
+	case "shell":
+		return slices.Concat(presentationFlags, sourceFlags, executionFlags, dryRunFlags, shellFlags, grantFlags)
 	case "list", "tools":
 		return slices.Concat(presentationFlags, sourceFlags, grantFlags)
 	case "cat":
@@ -440,6 +459,9 @@ func flagChoices(option string, operands []string) []string {
 	case "--diagnostic-format":
 		return []string{"human", "plain"}
 	case "-l", "--lang":
+		if len(operands) >= 2 && operands[0] == "do" && operands[1] == "shell" {
+			return nil
+		}
 		if len(operands) >= 2 && operands[0] == "do" && (operands[1] == "fmt" || operands[1] == "parse") {
 			return []string{"expr", "template", "km", "kash"}
 		}
@@ -503,6 +525,11 @@ var buildFlags = slices.Concat(executionFlags, dryRunFlags, []completionFlag{
 	{names: []string{"--watch"}, help: "rebuild after changes"},
 	{names: []string{"--cancel"}, help: "cancel active work on change"},
 })
+
+var shellFlags = []completionFlag{
+	{names: []string{"-l", "--login"}, help: "load the Kash login profile"},
+	{names: []string{"-i", "--interactive"}, help: "read Kash entries after the source"},
+}
 
 var runFlags = []completionFlag{
 	{names: []string{"-l", "--lang"}, help: "source language"},

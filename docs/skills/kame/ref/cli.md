@@ -54,7 +54,10 @@ Relative source filenames and evaluation resources resolve beneath the selected
 fragments share the first fragment's capability policy, not implicit new grants.
 
 Use `do run --lang expr` for expressions. Use `do run --lang kash` or its
-shorthand `do kash` to start in action context. Native and WASM runner sessions
+shorthand `do kash` to start in action context. `do shell` uses the standalone
+`kash` grammar (`-l`, `-c`, `-f`, `-i`) and opens the REPL on a terminal when no
+source is given. Put options before the single source; all following words
+are literal arguments, including `--`. Native and WASM runner sessions
 support `--json` JSON Lines events for values, processes and diagnostics.
 
 `.km` scripts emit only explicit output effects (such as `out!`/`err!`) by default,

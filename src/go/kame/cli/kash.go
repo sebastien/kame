@@ -1,14 +1,31 @@
 package cli
 
-import (
-	"strings"
-)
+import "strings"
+
+// KashSourceWidth counts the words introducing the interpreter's single source.
+// All subsequent words are literal script arguments, including "--".
+func KashSourceWidth(arg string) int {
+	switch arg {
+	case "-c", "-lc", "-ic", "--command", "-f", "--file":
+		return 2
+	}
+	if arg == "-" || strings.HasPrefix(arg, "--file=") || strings.HasPrefix(arg, "--command=") ||
+		(!strings.HasPrefix(arg, "-") && !strings.Contains(arg, "=")) {
+		return 1
+	}
+	return 0
+}
 
 // KashInterpreterArgs selects Kash and treats tokens following its source as
 // script arguments, like a normal language interpreter. The returned slice is
 // owned by mem.System; its strings borrow args or static storage. Without a
 // source, -i/--interactive selects the REPL instead of reading stdin as source.
 func KashInterpreterArgs(args []string) []string {
+	return KashSessionArgs(args, false)
+}
+
+// KashSessionArgs defaults only a sourceless terminal invocation to the REPL.
+func KashSessionArgs(args []string, terminal bool) []string {
 	var result []string
 	interactive := false
 	for i := 0; i < len(args); i++ {
@@ -42,28 +59,16 @@ func KashInterpreterArgs(args []string) []string {
 		if strings.HasPrefix(arg, "--lang=") {
 			continue
 		}
-		if arg == "-f" || arg == "--file" || arg == "-c" || arg == "--command" {
-			result = append(result, "--lang=kash")
-			result = append(result, arg)
-			if i+1 == len(args) {
-				return result
+		if width := KashSourceWidth(arg); width != 0 {
+			result = append(result, "--lang=kash", arg)
+			if width == 2 {
+				i++
+				if i == len(args) {
+					return result
+				}
+				result = append(result, args[i])
 			}
-			i++
-			result = append(result, args[i])
-			result = append(result, "--")
-			for j := i + 1; j < len(args); j++ {
-				result = append(result, args[j])
-			}
-			return result
-		}
-		if strings.HasPrefix(arg, "--file=") || strings.HasPrefix(arg, "--command=") {
-			result = append(result, "--lang=kash")
-			result = append(result, arg)
-			result = append(result, "--")
-			for j := i + 1; j < len(args); j++ {
-				result = append(result, args[j])
-			}
-			return result
+			return append(append(result, "--"), args[i+1:]...)
 		}
 		if OptionTakesValue(arg) {
 			result = append(result, arg)
@@ -74,20 +79,14 @@ func KashInterpreterArgs(args []string) []string {
 			result = append(result, args[i])
 			continue
 		}
-		if arg == "-" || (!strings.HasPrefix(arg, "-") && strings.IndexByte(arg, '=') < 0) {
-			result = append(result, "--lang=kash")
-			result = append(result, arg)
-			result = append(result, "--")
-			for j := i + 1; j < len(args); j++ {
-				result = append(result, args[j])
-			}
-			return result
-		}
 		result = append(result, arg)
 	}
 	result = append(result, "--lang=kash")
 	if interactive {
 		return result
+	}
+	if terminal {
+		return append(result, "--interactive")
 	}
 	return append(result, "-")
 }

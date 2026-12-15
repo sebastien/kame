@@ -57,6 +57,21 @@ func requireCompletions(t *testing.T, items []string, want ...string) {
 	}
 }
 
+func TestCompleteShellInterpreter(t *testing.T) {
+	items, _ := completionReply(t, "do", "shell", "-l", "-")
+	requireCompletions(t, items, "-l", "--login", "--interactive")
+	if slices.Contains(items, "--lang") || slices.Contains(items, "--entry") {
+		t.Fatalf("runner options leaked into shell: %v", items)
+	}
+	for _, source := range [][]string{{"script.kash"}, {"-lc", "echo hi"}, {"--file=script.kash"}} {
+		args := append([]string{"do", "shell"}, source...)
+		items, directive := completionReply(t, append(args, "--help", "--j")...)
+		if len(items) != 0 || directive != completionDefault {
+			t.Fatalf("interpreted script arguments as flags: %v %d", items, directive)
+		}
+	}
+}
+
 func TestCompleteKameTargets(t *testing.T) {
 	dir := completionProject(t)
 	t.Chdir(dir)

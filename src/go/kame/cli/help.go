@@ -13,9 +13,10 @@ type CommandInfo struct {
 	Summary string
 }
 
-var Commands = [16]CommandInfo{
+var Commands = [17]CommandInfo{
 	{Name: "run", Usage: "kame do run [OPTIONS] INPUT... [-- ARG...]", Summary: "execute ordered source fragments in one session"},
 	{Name: "kash", Usage: "kame do kash [OPTIONS] INPUT... [-- ARG...]", Summary: "execute Kash source (alias for do run --lang kash)"},
+	{Name: "shell", Usage: "kame do shell [OPTIONS] [FILE.kash [ARG...]]", Summary: "run a Kash source or start the interactive shell"},
 	{Name: "list", Usage: "kame do list [OPTIONS] [QUERY]", Summary: "list declared targets and artifacts, with exact, partial, or typo matching"},
 	{Name: "pick", Usage: "kame do pick [--picker NAME] [OPTIONS]", Summary: "interactively choose a target or command"},
 	{Name: "plan", Usage: "kame do plan [--affected] [--depth N] [--verbose] [OPTIONS] [RESOURCE...]", Summary: "inspect prerequisites, or affected consumers, and dependency stages without execution"},
@@ -90,8 +91,11 @@ func HelpText(topic string) string {
 			b.WriteString("Interactive option [-l|--local|-g|--global] [NAME [VALUE]] inspects or changes shell settings;\nlocal (default) affects this shell, global saves user defaults in the XDG kash/options file.\n")
 			b.WriteString("km scripts emit explicit out/err effects; --print-result also displays their final value (requires km work).\nexpr and explicitly selected value entries retain result display.\nArguments after -- bind the args list; each operand remains one literal string.\nNAME=VALUE is literal configuration, even when VALUE ends in a source suffix.\n")
 		}
-		if topic == "run" || topic == "render" {
+		if topic == "run" || topic == "render" || topic == "shell" {
 			b.WriteString("Capabilities: --allow-read[=ROOTS], --allow-write[=ROOTS], --allow-run[=ROOTS], --allow-env[=NAMES], --no-default-grants.\n")
+		}
+		if topic == "shell" {
+			b.WriteString("Uses standalone kash options: -l/--login, -c/--command TEXT, -f/--file FILE, -i/--interactive.\nWith no source, open the REPL on a terminal or read piped stdin as source.\nPut -i before the source to enter the REPL afterward. Every word after the source, including --, is a literal argument.\n")
 		}
 		if topic == "parse" || topic == "fmt" {
 			b.WriteString("-l, --lang expr|template|km|kash\n")
@@ -129,7 +133,7 @@ func HelpText(topic string) string {
 			b.WriteString("Human output groups Rules, Services, Tasks (cached), and Artifacts in distinct colors.\nTask/artifact status: green ok, amber out of date, red missing; muted unknown when proof is unavailable.\nA missing task has no successful cache record; required task arguments remain unknown.\n")
 		}
 		if topic == "pick" {
-			b.WriteString("Opens fzf, otherwise sk, or --picker NAME. --picker is an executable name, not a shell command.\nTargets come first, then do commands except pick. Esc cancels (exit 130) and runs nothing.\nA target builds. plan, inputs, outputs, span, and cat ask for a target, then run; cat materializes.\nlist, tools, and help run immediately. run, parse, fmt, render, clean, and cache print usage.\n")
+			b.WriteString("Opens fzf, otherwise sk, or --picker NAME. --picker is an executable name, not a shell command.\nTargets come first, then do commands except pick. Esc cancels (exit 130) and runs nothing.\nA target builds. plan, inputs, outputs, span, and cat ask for a target, then run; cat materializes.\nlist, tools, and help run immediately. run, kash, shell, parse, fmt, render, clean, and cache print usage.\n")
 			b.WriteString("Source: one -f FILE or -c TEXT; -C DIR, --define NAME=VALUE, --set NAME=LITERAL, --tool NAME=PATH.\nExecution flags (-n, -j, --force, and the rest of the build set) apply to the chosen build or cat.\nRequires a terminal. Node, WASM, and Windows report FEATURE_UNSUP. Missing fzf/sk is PICK_UNAVAILABLE.\n")
 		}
 		if topic == "list" || topic == "plan" || topic == "cat" || topic == "tools" || topic == "inputs" || topic == "outputs" || topic == "span" {

@@ -23,13 +23,9 @@ func main() {
 	executable := path.Base(os.Args[0])
 	kash := executable == "kash" || executable == "-kash"
 	if kash {
-		args = cli.KashInterpreterArgs(args)
+		args = cli.KashSessionArgs(args, posix.StdinIsTerminal())
 		if executable == "-kash" {
 			args = append([]string{"--login"}, args...)
-		}
-		// Bare kash on a terminal is the REPL; piped stdin remains source.
-		if len(args) != 0 && args[len(args)-1] == "-" && posix.StdinIsTerminal() {
-			args[len(args)-1] = "--interactive"
 		}
 	}
 	status := Run(args, os.Stdin, os.Stdout, os.Stderr)
@@ -78,6 +74,12 @@ func Run(args []string, in io.Reader, out io.Writer, errOut io.Writer) int {
 		return status
 	}
 	args = presentation.Args
+	if presentation.IsShell() {
+		// Establish the literal tail before lifecycle reporting scans for dry-run.
+		translated := cli.KashSessionArgs(args[2:], posix.StdinIsTerminal())
+		defer mem.FreeSlice(nil, translated)
+		args = append([]string{"do", "run"}, translated...)
+	}
 	invocationCounts = buildProgress{}
 	resetInvocationPresentation()
 	defer freeInvocationPresentation(errOut)

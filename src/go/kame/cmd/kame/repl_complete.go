@@ -2,6 +2,7 @@ package main
 
 import (
 	"iter"
+	"kame/cli"
 	"kame/lang/eval"
 	"kame/lang/expr"
 	"kame/lang/source"
@@ -262,7 +263,9 @@ func commandCompletions(word, before string, ctx completionContext) ([]completio
 	switch files {
 	case usage.AnyFiles:
 		if live && self != "" {
-			if directory := scanCompletionWords(command.args).directory; directory != "" {
+			presentation := cli.Presentation(command.args)
+			defer presentation.Free()
+			if directory := scanCompletionWords(command.args, presentation.IsShell()).directory; directory != "" {
 				if !filepath.IsAbs(directory) {
 					directory = filepath.Join(ctx.Directory, directory)
 				}

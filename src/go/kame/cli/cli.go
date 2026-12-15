@@ -128,6 +128,11 @@ func (inv *Invocation) fail(code string, message string) {
 // invocation or the name after "do". Frontends handle EarlyAction from
 // Presentation before choosing a command; command parsing does not execute it.
 func Parse(command string, args []string) Invocation {
+	if command == "shell" {
+		args = KashInterpreterArgs(args)
+		defer mem.FreeSlice(nil, args)
+		command = "run"
+	}
 	options := Presentation(args)
 	if !options.OK || command == "@presentation" {
 		return options
@@ -262,7 +267,7 @@ func parseCommand(command string, args []string) Invocation {
 }
 
 func isCommand(command string) bool {
-	return command == "" || command == "build" || command == "help" || command == "run" || command == "kash" || command == "list" || command == "plan" || command == "cat" || command == "inputs" || command == "outputs" || command == "span" || command == "tools" || command == "parse" || command == "fmt" || command == "render" || command == "cache"
+	return command == "" || command == "build" || command == "help" || command == "run" || command == "kash" || command == "shell" || command == "list" || command == "plan" || command == "cat" || command == "inputs" || command == "outputs" || command == "span" || command == "tools" || command == "parse" || command == "fmt" || command == "render" || command == "cache"
 }
 
 // UnknownCommandMessage supplies the shared diagnostic for unsupported commands.

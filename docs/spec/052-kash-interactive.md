@@ -1,5 +1,5 @@
 ---
-revision: 4
+revision: 5
 ---
 
 # Interactive Kash
@@ -20,19 +20,23 @@ manages entries as jobs on a terminal (see Job control).
 
 ```text
 kash                          # stdin is a terminal
-kash -i [FILE.kash...] [-- ARG...]
+kash -i [FILE.kash [ARG...]]
 kash --login                  # login profile, then REPL on a terminal
 kash -lc 'echo hello'         # login profile, then a noninteractive command
 kame do run -i [OPTIONS] [FILE.kash...] [-- ARG...]
+kame do shell [OPTIONS] [FILE.kash [ARG...]]
 ```
 
-`-i`/`--interactive` appends an interactive input after any listed sources.
-Listed sources load and run first, in order, in the same session, followed by
-the startup file (see Startup file). Bare `kash`
+`-i`/`--interactive` appends interactive input after the source. For `kash`
+and `do shell`, options must precede the single source; every following word
+is a literal argument. `do run` can load multiple sources in order in the same
+session. Sources run before the startup file (see Startup file). Bare `kash`
 with no source starts the REPL when stdin is a terminal; with piped stdin it
-still reads stdin as source. `--interactive` cannot be combined with `-` (stdin
-as source) and requires the Kash language. Capability, timeout, directory, and
-argument options apply as for any Kash session. `--timeout` applies per entry.
+still reads stdin as source. `kame do shell` follows the same rule and grammar
+without needing the `kash` executable. `--interactive` cannot be combined with
+`-` (stdin as source) and requires the Kash language. Capability, timeout,
+directory, and argument options apply as for any Kash session. `--timeout`
+applies per entry.
 
 An executable invoked as `-kash` is a login shell. Standalone `kash` accepts
 `-l`/`--login`; its `-l` no longer selects a language (use `--lang`).

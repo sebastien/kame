@@ -57,6 +57,7 @@ func TestGoSuite(t *testing.T) {
 	t.Run("RunKamefileLanguage", func(t *testing.T) { TestRunKamefileLanguage(legacy.Wrap(t)) })
 	t.Run("RunStdinAndExplicitUnknownSuffix", func(t *testing.T) { TestRunStdinAndExplicitUnknownSuffix(legacy.Wrap(t)) })
 	t.Run("RunUsageErrors", func(t *testing.T) { TestRunUsageErrors(legacy.Wrap(t)) })
+	t.Run("ShellMatchesStandaloneKash", func(t *testing.T) { TestShellMatchesStandaloneKash(legacy.Wrap(t)) })
 	t.Run("TargetReportGroupsKindsAndKeepsStatusReadableWithoutColor", func(t *testing.T) { TestTargetReportGroupsKindsAndKeepsStatusReadableWithoutColor(legacy.Wrap(t)) })
 	t.Run("TypedDefinitionOverrideGrammar", func(t *testing.T) { TestTypedDefinitionOverrideGrammar(legacy.Wrap(t)) })
 	t.Run("TypedInspectionOptionsCannotBecomeBuildTargets", func(t *testing.T) { TestTypedInspectionOptionsCannotBecomeBuildTargets(legacy.Wrap(t)) })

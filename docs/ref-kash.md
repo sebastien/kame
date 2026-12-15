@@ -25,14 +25,17 @@ kash -lc 'echo hello'
 kame do run ./publish.kash -- preview
 kame do run --lang kash -c 'echo hello'
 kame do kash -c 'echo hello'
+kame do shell -c 'echo hello'
 kame do parse --lang kash ./publish.kash
 kame do fmt --lang kash -n ./publish.kash
 ```
 
 `kame do kash` starts the unified runner in Kash, like `do run --lang kash`.
-Invoking the executable as `kash` selects Kash and binds operands after the
-source to `args`. A `#!/usr/bin/env kash` shebang works in a file. A terminal
-with no source opens the REPL. Piped stdin with no source is read as Kash.
+`kame do shell` uses the standalone `kash` grammar instead, so bare `shell`
+opens the REPL on a terminal while `-l`, `-c`, `-f`, and `-i` keep their `kash`
+meanings. In both forms, put options before the single source. Every subsequent
+word, including `--`, binds literally to `args`. A `#!/usr/bin/env kash` shebang works in a file. A
+terminal with no source opens the REPL. Piped stdin with no source is read as Kash.
 
 Ordered fragments share one execution session. Kash-first sessions receive
 build-like default grants plus environment reads. Appending Kash to a value session retains that
@@ -270,7 +273,7 @@ See [command completion](spec/058-kash-completion.md).
 
 ```text
 kash                                  # REPL when stdin is a terminal
-kash -i [FILE.kash…] [-- ARG…]        # preload sources, then interactive
+kash -i [FILE.kash [ARG…]]           # preload one source, then interactive
 kame do run -i [OPTIONS] [FILE.kash…] [-- ARG…]
 ```
 

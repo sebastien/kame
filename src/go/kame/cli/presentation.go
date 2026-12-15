@@ -4,10 +4,20 @@ package cli
 // literal tail. Args owns its backing array; all strings still borrow argv.
 func Presentation(args []string) Invocation {
 	inv := Invocation{Name: "@presentation", Directory: ".", Output: "ansi", OK: true}
-	requestedJSON := requestsJSON(args)
+	requestedJSON := false
 	selected := ""
+	var shellSource []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if inv.IsShell() {
+			if KashSourceWidth(arg) != 0 {
+				shellSource = args[i:]
+				break
+			}
+			if arg == "-l" {
+				arg = "--login"
+			}
+		}
 		if arg == "--" {
 			for j := i; j < len(args); j++ {
 				inv.Args = append(inv.Args, args[j])
@@ -27,28 +37,31 @@ func Presentation(args []string) Invocation {
 		if name == "-o" || name == "--output" || name == "--color" || name == "--diagnostic-format" {
 			if !equals {
 				if i+1 == len(args) {
-					inv.fail("OPT_NO_VALUE", "missing value for "+name)
-					inv.JSON = requestedJSON
-					return inv
+					if inv.OK {
+						inv.fail("OPT_NO_VALUE", "missing value for "+name)
+					}
+					break
 				}
 				i++
 				value = args[i]
 			}
-			if name == "-o" || name == "--output" {
+			// Keep scanning after the first error for diagnostic output selection,
+			// but never inspect a script's argument tail for --json.
+			output := name == "-o" || name == "--output"
+			requestedJSON = requestedJSON || output && value == "json"
+			if !inv.OK {
+				continue
+			}
+			if output {
 				if value != "ansi" && value != "text" && value != "json" {
 					inv.fail("OPT_VALUE_INVALID", "output must be ansi, text, or json")
-					inv.JSON = requestedJSON
-					return inv
-				}
-				if selected != "" && selected != value {
+				} else if selected != "" && selected != value {
 					inv.fail("OPT_CONFLICT", "conflicting output modes")
-					inv.JSON = requestedJSON
-					return inv
+				} else {
+					selected, inv.Output, inv.JSON = value, value, value == "json"
 				}
-				selected, inv.Output, inv.JSON = value, value, value == "json"
-			} else if !assignPresentationOption(&inv, name, value) {
-				inv.JSON = requestedJSON
-				return inv
+			} else {
+				assignPresentationOption(&inv, name, value)
 			}
 			continue
 		}
@@ -57,6 +70,10 @@ func Presentation(args []string) Invocation {
 			i++
 			inv.Args = append(inv.Args, args[i])
 		}
+	}
+	if !inv.OK {
+		inv.JSON = requestedJSON
+		return inv
 	}
 	for i := 0; i < len(inv.Args); i++ {
 		arg := inv.Args[i]
@@ -73,6 +90,7 @@ func Presentation(args []string) Invocation {
 			i++
 		}
 	}
+	inv.Args = append(inv.Args, shellSource...)
 	if len(inv.Args) != 0 && inv.Args[0] == "do" {
 		inv.HelpTopic = "do"
 		if len(inv.Args) > 1 && inv.Args[1] != "help" && len(inv.Args[1]) != 0 && inv.Args[1][0] != '-' {
@@ -82,23 +100,9 @@ func Presentation(args []string) Invocation {
 	return inv
 }
 
-func requestsJSON(args []string) bool {
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			break
-		}
-		if arg == "--json" || arg == "--output=json" {
-			return true
-		}
-		if (arg == "-o" || arg == "--output") && i+1 < len(args) && args[i+1] == "json" {
-			return true
-		}
-		if OptionTakesValue(arg) {
-			i++
-		}
-	}
-	return false
+// IsShell recognizes do shell only at the start of presentation-stripped argv.
+func (inv *Invocation) IsShell() bool {
+	return len(inv.Args) >= 2 && inv.Args[0] == "do" && inv.Args[1] == "shell"
 }
 
 // OptionTakesValue is shared with help/source dispatch. Never inspect the next
@@ -110,19 +114,18 @@ func OptionTakesValue(arg string) bool {
 		arg == "--indent-width" || arg == "--comment" || arg == "--picker"
 }
 
-func assignPresentationOption(inv *Invocation, option string, value string) bool {
+func assignPresentationOption(inv *Invocation, option string, value string) {
 	if option == "--color" {
 		if value != "auto" && value != "always" && value != "never" {
 			inv.fail("OPT_VALUE_INVALID", "color must be auto, always, or never")
-			return false
+			return
 		}
 		inv.Color = value
-		return true
+		return
 	}
 	if value != "human" && value != "plain" {
 		inv.fail("OPT_VALUE_INVALID", "diagnostic format must be human or plain")
-		return false
+		return
 	}
 	inv.DiagnosticFormat = value
-	return true
 }
