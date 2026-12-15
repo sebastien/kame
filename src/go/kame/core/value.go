@@ -115,7 +115,7 @@ type Value struct {
 	Record []RecordField
 	// Mutually exclusive payloads share a slot: evaluator handles for
 	// callables, processes and rules; *ModuleRef, *OwnedStream, ResourceKey
-	// or optional *textMetadata for the corresponding data kinds.
+	// optional *textMetadata, or a packed list for internal operands.
 	Handle any
 	// CallableMetadata is nil for ordinary lexical closures.
 	CallableMetadata *CallableMetadata
@@ -215,6 +215,36 @@ func NewList(a mem.Allocator, values []Value) Value {
 	return Value{Kind: List, List: list}
 }
 
+// PackedStrings takes ownership of plain strings for packed-aware consumers.
+func PackedStrings(items []string) Value {
+	return Value{Kind: List, Handle: &PackedList{text: slices.Clip(items)}}
+}
+
+func (v Value) ListLen() int {
+	if items, ok := v.Handle.(*PackedList); ok {
+		return items.Len()
+	}
+	return len(v.List)
+}
+
+func (v Value) ListAt(i int) Value {
+	if items, ok := v.Handle.(*PackedList); ok {
+		return items.At(i)
+	}
+	return v.List[i]
+}
+
+// ExpandList replaces this owner's packed backing with ordinary values.
+func (v *Value) ExpandList(a mem.Allocator) {
+	items, ok := v.Handle.(*PackedList)
+	if !ok {
+		return
+	}
+	list := items.Values(0)
+	v.Free(a)
+	*v = Value{Kind: List, List: list}
+}
+
 func NewRecord(a mem.Allocator, fields []RecordField) Value {
 	record := make([]RecordField, len(fields))
 	for i := range fields {
@@ -266,7 +296,9 @@ func (v *Value) Clone(a mem.Allocator) Value {
 	case Bytes:
 		copy = NewBytes(a, v.Bytes)
 	case List:
-		copy = NewList(a, v.List)
+		if v.Handle == nil {
+			copy = NewList(a, v.List)
+		}
 	case Record:
 		copy = NewRecord(a, v.Record)
 	case Pattern:
@@ -292,9 +324,10 @@ func (v *Value) Share(a mem.Allocator) {
 func (v *Value) CloneOwned(a mem.Allocator) Value {
 	switch v.Kind {
 	case List:
-		list := make([]Value, len(v.List))
-		for i := range v.List {
-			list[i] = v.List[i].CloneOwned(a)
+		list := make([]Value, v.ListLen())
+		for i := range list {
+			item := v.ListAt(i)
+			list[i] = item.CloneOwned(a)
 		}
 		return Value{Kind: List, List: list}
 	case Record:
@@ -310,6 +343,7 @@ func (v *Value) CloneOwned(a mem.Allocator) Value {
 
 // Unshare gives v a private backing that its owner may mutate in place.
 func (v *Value) Unshare(a mem.Allocator) {
+	v.ExpandList(a)
 	if v.Shared == nil {
 		return
 	}

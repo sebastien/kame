@@ -87,7 +87,7 @@ func (p *Program) evaluateLocal(engine *core.EngineContext, local *localDefiniti
 	aggregate := local.Aggregate
 	previous := c.Engine
 	c.Engine = engine
-	operands := p.argumentValuesMode(local.Scope, aggregate.Expressions, aggregate.Scopes, c, local.Expression.Span, false, "")
+	operands := p.argumentValuesMode(local.Scope, aggregate.Expressions, aggregate.Scopes, c, local.Expression.Span, false, "", false)
 	c.Engine = previous
 	return joinContributionValues(aggregate.Expressions, operands, c)
 }

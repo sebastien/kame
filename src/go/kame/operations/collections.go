@@ -29,6 +29,7 @@ type callbackState struct {
 	Alloc          mem.Allocator
 	Index          int
 	Values         []core.Value
+	Packed         *core.PackedList
 	Fields         []core.RecordField
 	Accumulator    core.Value
 	HasAccumulator bool
@@ -116,9 +117,31 @@ func suspendCallback(c *eval.Context, state *callbackState) {
 func finishCallback(c *eval.Context, state *callbackState) core.Value {
 	// Move the owned values (including callable leaves) out of suspended state.
 	result := core.Value{Kind: core.List, List: slices.Clip(state.Values)}
+	if state.Packed != nil {
+		result.Handle = state.Packed
+	}
 	state.Values = nil
 	discardCallback(c, state)
 	return result
+}
+
+// Keep completed scalars across suspension, widening without replaying callbacks.
+func (state *callbackState) appendItem(c *eval.Context, item core.Value, capacity int) {
+	if state.Values == nil && state.Packed == nil {
+		if c.PackedListResult() {
+			state.Packed = &core.PackedList{}
+		} else {
+			state.Values = make([]core.Value, 0, capacity)
+		}
+	}
+	if state.Packed != nil {
+		if state.Packed.Append(item, capacity) {
+			return
+		}
+		state.Values = state.Packed.Values(max(capacity, state.Packed.Len()+1))
+		state.Packed = nil
+	}
+	state.Values = append(state.Values, item)
 }
 
 func finishRecordCallback(c *eval.Context, state *callbackState) core.Value {
@@ -135,14 +158,14 @@ func collectionItem(subject core.Value, index int) (core.Value, core.Value) {
 		field := subject.Record[index]
 		return field.Value, core.Value{Kind: core.String, Text: field.Key}
 	}
-	return subject.List[index], core.Value{Kind: core.Int, Int: int64(index)}
+	return subject.ListAt(index), core.Value{Kind: core.Int, Int: int64(index)}
 }
 
 func collectionLength(subject core.Value) int {
 	if subject.Kind == core.Record {
 		return len(subject.Record)
 	}
-	return len(subject.List)
+	return subject.ListLen()
 }
 
 func transform(c *eval.Context, s any, v []core.Value, flatten bool) eval.Result {
@@ -166,8 +189,6 @@ func transform(c *eval.Context, s any, v []core.Value, flatten bool) eval.Result
 	length := collectionLength(v[1])
 	if record && state.Fields == nil {
 		state.Fields = make([]core.RecordField, 0, length)
-	} else if !flatten && !record && state.Values == nil {
-		state.Values = make([]core.Value, 0, length)
 	}
 	for state.Index < length {
 		item, key := collectionItem(v[1], state.Index)
@@ -197,7 +218,7 @@ func transform(c *eval.Context, s any, v []core.Value, flatten bool) eval.Result
 		} else if record {
 			state.Fields = append(state.Fields, core.RecordField{Key: strings.Clone(key.Text), Value: result.Value})
 		} else {
-			state.Values = append(state.Values, result.Value)
+			state.appendItem(c, result.Value, length)
 		}
 		rememberCallbackEffects(c, state, effects, paths)
 		state.Index++
@@ -235,7 +256,8 @@ func filter(c *eval.Context, s any, v []core.Value, invert bool) eval.Result {
 		}
 	}
 	state := callbackProgress(c)
-	for state.Index < collectionLength(v[1]) {
+	length := collectionLength(v[1])
+	for state.Index < length {
 		item, key := collectionItem(v[1], state.Index)
 		var keep bool
 		if target != nil {
@@ -270,7 +292,7 @@ func filter(c *eval.Context, s any, v []core.Value, invert bool) eval.Result {
 			if record {
 				state.Fields = append(state.Fields, core.RecordField{Key: strings.Clone(key.Text), Value: c.BorrowValue(item)})
 			} else {
-				state.Values = append(state.Values, c.BorrowValue(item))
+				state.appendItem(c, c.BorrowValue(item), 0)
 			}
 		}
 		state.Index++
@@ -299,14 +321,14 @@ func opReduce(c *eval.Context, s any, v []core.Value) eval.Result {
 		state.HasAccumulator = true
 		if len(v) == 3 {
 			state.Accumulator = c.BorrowValue(v[1])
-		} else if len(v[subject].List) != 0 {
-			state.Accumulator, state.Index = c.BorrowValue(v[subject].List[0]), 1
+		} else if v[subject].ListLen() != 0 {
+			state.Accumulator, state.Index = c.BorrowValue(v[subject].ListAt(0)), 1
 		} else {
 			state.Accumulator = core.Value{Kind: core.Nil}
 		}
 	}
-	for state.Index < len(v[subject].List) {
-		args := []core.Value{state.Accumulator, v[subject].List[state.Index]}
+	for state.Index < v[subject].ListLen() {
+		args := []core.Value{state.Accumulator, v[subject].ListAt(state.Index)}
 		effects, paths := len(c.Effects), len(c.WritePaths)
 		result := c.CallEachAt(v[0], args, core.Value{Kind: core.Int, Int: int64(state.Index)}, state.Index)
 		if result.Waiting {

@@ -25,7 +25,7 @@ func (p *Program) kashLet(scope *Scope, e *expr.Expr, c *Context) Result {
 	}
 	previous := c.sequencedOperand
 	c.sequencedOperand = true
-	r := p.evaluate(c.Engine, scope, e.Items[0], c)
+	r := p.evaluateMode(c.Engine, scope, e.Items[0], c, true)
 	c.sequencedOperand = previous
 	if r.Waiting || r.Completed || r.Diagnostic.Code != "" {
 		return r
@@ -70,7 +70,7 @@ func (p *Program) kashSet(scope *Scope, e *expr.Expr, c *Context) Result {
 	}
 	previous := c.sequencedOperand
 	c.sequencedOperand = true
-	r := p.evaluate(c.Engine, scope, e.Items[0], c)
+	r := p.evaluateMode(c.Engine, scope, e.Items[0], c, true)
 	c.sequencedOperand = previous
 	if r.Waiting || r.Completed || r.Diagnostic.Code != "" {
 		return r

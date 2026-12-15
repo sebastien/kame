@@ -90,7 +90,7 @@ func (p *Program) kashLoop(scope *Scope, e *expr.Expr, c *Context) Result {
 		source := e.Items[0].Items[0]
 		var r Result
 		if state.Pattern.Kind != core.PathPattern {
-			r = p.evaluate(c.Engine, scope, source, c)
+			r = p.evaluateMode(c.Engine, scope, source, c, true)
 			if r.Waiting || r.Completed || r.Diagnostic.Code != "" {
 				return r
 			}
@@ -215,7 +215,7 @@ func (p *Program) advanceKashLoop(scope *Scope, e *expr.Expr, state *kashLoopSta
 	if state.Closing {
 		return closeGeneratorLoop(state, stream, c)
 	}
-	if e.Kind == expr.KashFor && stream == nil && state.Iteration >= len(state.Iterable.List) {
+	if e.Kind == expr.KashFor && stream == nil && state.Iteration >= state.Iterable.ListLen() {
 		state.Done = true
 		return Result{}
 	}
@@ -280,7 +280,7 @@ func (p *Program) advanceKashLoop(scope *Scope, e *expr.Expr, state *kashLoopSta
 				defer next.Free(c.Run)
 				value = next.Value
 			} else if e.Kind == expr.KashFor {
-				value = state.Iterable.List[state.Iteration]
+				value = state.Iterable.ListAt(state.Iteration)
 				if state.Matcher.Valid {
 					if r := p.bindKashLoopCaptures(e, state, value, c); r.Diagnostic.Code != "" {
 						return r
@@ -342,7 +342,7 @@ func (p *Program) advanceKashLoop(scope *Scope, e *expr.Expr, state *kashLoopSta
 	}
 	state.Iteration++
 	state.Budget.Index++
-	if e.Kind == expr.KashFor && stream == nil && state.Iteration == len(state.Iterable.List) {
+	if e.Kind == expr.KashFor && stream == nil && state.Iteration == state.Iterable.ListLen() {
 		state.Done = true
 		return Result{}
 	}

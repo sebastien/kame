@@ -42,6 +42,8 @@ type Operation struct {
 	Version                 string
 	// DeferredReplacement retains operand 2 only when operand 1 is a pattern.
 	DeferredReplacement bool
+	// PackedSubject accepts packed scalar lists in the final operand.
+	PackedSubject bool
 	// Preflight validates authored constraints without demanding operands.
 	Preflight func(*Context, []*expr.Expr) Result
 	// versionSignature memoizes the observed version digest; Version is

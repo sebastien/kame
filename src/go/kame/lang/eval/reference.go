@@ -17,10 +17,10 @@ func (p *Program) reference(scope *Scope, expression *expr.Expr, context *Contex
 	if expression.Kind == expr.EnvironmentReference {
 		result = p.readEnvironment(scope, expression.Items, context, expression.Span)
 	} else if len(expression.Items) != 0 {
-		result = p.evaluate(context.Engine, scope, expression.Items[0], context)
+		result = p.evaluateMode(context.Engine, scope, expression.Items[0], context, true)
 		firstPart = 0
 	} else {
-		result = name(scope, expression.Reference[0].Text, expression.LetBinding, expression.Reference[0].Span, context)
+		result = name(scope, expression.Reference[0].Text, expression.LetBinding, expression.Reference[0].Span, context, len(expression.Reference) > 1)
 	}
 	if result.Waiting || result.Diagnostic.Code != "" {
 		return result
@@ -89,11 +89,12 @@ func (p *Program) referencePart(value core.Value, part expr.ReferencePart, conte
 			return failure(context.Run, "SEL_INDEX_INVALID", part.Span, "invalid index")
 		}
 		if value.Kind == core.List {
-			index = normalizedIndex(index, len(value.List))
-			if index < 0 || index >= len(value.List) {
+			length := value.ListLen()
+			index = normalizedIndex(index, length)
+			if index < 0 || index >= length {
 				return failure(context.Run, "SEL_INDEX_INVALID", part.Span, "index out of range")
 			}
-			return Result{Value: borrowValue(context.Run, value.List[index])}
+			return Result{Value: borrowValue(context.Run, value.ListAt(index))}
 		}
 		if value.Kind == core.String {
 			length := utf8.RuneCountInString(value.Text)

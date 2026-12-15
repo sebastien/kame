@@ -13,6 +13,17 @@ import (
 const MaxEvaluationDepth = 32
 
 func (p *Program) evaluate(engine *core.EngineContext, scope *Scope, expression *expr.Expr, context *Context) Result {
+	return p.evaluateMode(engine, scope, expression, context, false)
+}
+
+// PackedListResult applies only to the direct call, never its callbacks.
+func (c *Context) PackedListResult() bool {
+	e := c.packedTarget
+	return e != nil && e.Kind == expr.Application && len(e.Items) > 1 &&
+		len(c.operationArguments) > 0 && &c.operationArguments[0] == &e.Items[1]
+}
+
+func (p *Program) evaluateMode(engine *core.EngineContext, scope *Scope, expression *expr.Expr, context *Context, packed bool) Result {
 	expression = expr.Ungroup(expression)
 	context.Cwd = context.Unit.Directory(context.Cwd)
 	if context.evaluationDepth >= MaxEvaluationDepth {
@@ -37,7 +48,13 @@ func (p *Program) evaluate(engine *core.EngineContext, scope *Scope, expression 
 		}
 		context.observeExpressionSource(expression)
 	}
+	previousTarget := context.packedTarget
+	context.packedTarget = nil
+	if packed {
+		context.packedTarget = expression
+	}
 	result := p.evaluateExpression(engine, scope, expression, context)
+	context.packedTarget = previousTarget
 	if context.dependencyFailure.Code != "" {
 		result.Free(context.Run)
 		result = Result{Diagnostic: context.dependencyFailure}
@@ -90,7 +107,7 @@ func (p *Program) evaluateExpression(engine *core.EngineContext, scope *Scope, e
 	case expr.Path:
 		return p.pathExpression(scope, expression, context)
 	case expr.Name:
-		return name(scope, expression.Text, expression.LetBinding, expression.Span, context)
+		return name(scope, expression.Text, expression.LetBinding, expression.Span, context, context.packedTarget == expression)
 	case expr.InvocationJoin:
 		r := p.joinProcesses(context)
 		if r.Waiting || r.Diagnostic.Code != "" {
@@ -225,7 +242,7 @@ func placeholder(scope *Scope, expression *expr.Expr, context *Context) Result {
 	return failure(context.Run, "EXPR_INVALID", expression.Span, "placeholder outside section")
 }
 
-func name(scope *Scope, name string, let *expr.LetBinding, span source.Span, context *Context) Result {
+func name(scope *Scope, name string, let *expr.LetBinding, span source.Span, context *Context, packed bool) Result {
 	if name == pipeInputName {
 		for current := scope; current != nil; current = current.Parent {
 			if current.pipeInput != nil {
@@ -290,7 +307,7 @@ func name(scope *Scope, name string, let *expr.LetBinding, span source.Span, con
 		return missingOperation(context, name, span, true)
 	}
 	if b.Kind == bindingSourced {
-		return nameInSource(b, span, context)
+		return nameInSource(b, span, context, packed)
 	}
 	if b.Kind == bindingValue {
 		return Result{Value: borrowValue(context.Run, b.Value)}
@@ -304,6 +321,11 @@ func name(scope *Scope, name string, let *expr.LetBinding, span source.Span, con
 			r := failure(context.Run, "BINDING_UNINITIALIZED", span, "eager binding read before its initializer was reached")
 			r.Diagnostic.Protected = true
 			return r
+		}
+		// Expand once for ordinary consumers, including exports.
+		if !packed && b.Value.Kind == core.List && b.Value.Handle != nil {
+			b.Value.ExpandList(scope.Alloc)
+			b.Value.Share(scope.Alloc)
 		}
 		return Result{Value: borrowValue(context.Run, b.Value)}
 	}

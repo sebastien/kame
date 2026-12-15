@@ -215,9 +215,10 @@ func (s *Digest) value(v Value, depth int) bool {
 		}
 		s.Write(module.Signature.Digest[:])
 	case List:
-		s.Uint64(uint64(len(v.List)))
-		for i := range v.List {
-			if !s.value(v.List[i], depth+1) {
+		n := v.ListLen()
+		s.Uint64(uint64(n))
+		for i := 0; i < n; i++ {
+			if !s.value(v.ListAt(i), depth+1) {
 				return false
 			}
 		}

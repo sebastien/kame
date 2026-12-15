@@ -267,10 +267,10 @@ func (p *Program) factCurrent(item core.Observation, c *Context) bool {
 }
 
 func (p *Program) argumentValues(scope *Scope, arguments []*expr.Expr, c *Context, span source.Span) argumentResult {
-	return p.argumentValuesMode(scope, arguments, nil, c, span, false, "")
+	return p.argumentValuesMode(scope, arguments, nil, c, span, false, "", false)
 }
 
-func (p *Program) argumentValuesMode(scope *Scope, arguments []*expr.Expr, lexical []*Scope, c *Context, span source.Span, deferReplacement bool, operation string) argumentResult {
+func (p *Program) argumentValuesMode(scope *Scope, arguments []*expr.Expr, lexical []*Scope, c *Context, span source.Span, deferReplacement bool, operation string, packedSubject bool) argumentResult {
 	effects, paths := len(c.Effects), len(c.WritePaths)
 	// Lowered wrappers (e.g. template-cat and render) can share one source span.
 	state := p.findArgumentMemo(c, span, operation)
@@ -320,7 +320,7 @@ func (p *Program) argumentValuesMode(scope *Scope, arguments []*expr.Expr, lexic
 			if lexical != nil {
 				operandScope = lexical[i]
 			}
-			r := p.evaluate(c.Engine, operandScope, argument, c)
+			r := p.evaluateMode(c.Engine, operandScope, argument, c, packedSubject && i == len(arguments)-1)
 			if r.Waiting || r.Completed || r.Diagnostic.Code != "" {
 				if r.Waiting && i != 0 && p.retainArguments(scope, c, span, operation, values, i, facts, effects, completedEffects, paths, completedPaths) {
 					return argumentResult{Result: r}

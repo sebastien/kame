@@ -561,7 +561,7 @@ func (c *Context) ModuleField(value core.Value, key string, span source.Span) Mo
 	}
 	previous := c.Source
 	c.Source = c.Program.Script.Source.Name
-	r := name(m.Scope, key, nil, span, c)
+	r := name(m.Scope, key, nil, span, c, false)
 	c.Source = previous
 	return ModuleFieldResult{Result: r, Found: true}
 }

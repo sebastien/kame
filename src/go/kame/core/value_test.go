@@ -5,6 +5,51 @@ import (
 	"testing"
 )
 
+func TestPackedStringsOwnershipAndIdentity(t *testing.T) {
+	a := mem.System
+	v := PackedStrings([]string{"a", "", "c"})
+	v.Share(a)
+	alias := v.Clone(a)
+	owned := v.CloneOwned(a)
+	if !ValueSignature(v).Equal(ValueSignature(owned)) || len(owned.List) != 3 {
+		t.Fatal("packed and ordinary lists have different contents")
+	}
+	alias.Unshare(a)
+	alias.List[0].Text = "changed"
+	if v.ListAt(0).Text != "a" || owned.List[0].Text != "a" || v.Shared.References != 1 {
+		t.Fatal("expanding an alias changed the original")
+	}
+	alias.Free(a)
+	v.Free(a)
+	owned.Free(a)
+}
+
+func TestPackedScalarTransitions(t *testing.T) {
+	items := []Value{
+		{Kind: Int, Int: 1<<63 - 1}, {Kind: Float, Float: -0.25},
+		{Kind: Bool, Bool: true}, {Kind: Nil}, {Kind: String, Text: "x"},
+	}
+	tool := NewString(mem.System, "bin").WithToolName("tool")
+	defer tool.Free(mem.System)
+	for start := range items {
+		var list PackedList
+		for i := range items {
+			if !list.Append(items[(start+i)%len(items)], 0) {
+				t.Fatal("rejected scalar")
+			}
+		}
+		if list.Append(tool, 0) || list.Len() != len(items) {
+			t.Fatal("packing would discard tool metadata")
+		}
+		for i := range items {
+			want := items[(start+i)%len(items)]
+			if !ValueSignature(want).Equal(ValueSignature(list.At(i))) {
+				t.Fatalf("start=%d item=%d changed after widening", start, i)
+			}
+		}
+	}
+}
+
 func TestMixedValuePayloadsSurviveClone(t *testing.T) {
 	a := mem.System
 	releases := 0

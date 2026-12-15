@@ -41,6 +41,16 @@ WORKLOADS = {
         'mapfile -t xs < <(seq 100000); for x in "${xs[@]}"; do ys+=("$x!"); done; '
         'for y in "${ys[@]}"; do case "$y" in *0!) zs+=("$y");; esac; done; echo "${#zs[@]}"\n',
         b'10000\n'),
+    'map-integers-100k': (
+        'let xs = (split "\\n" (strip $(seq 100000)))\nlet ys = (map count xs)\necho (first ys) (nth -1 ys) (count (filter 5 ys))\n',
+        'mapfile -t xs < <(seq 100000); for x in "${xs[@]}"; do ys+=("${#x}"); done; '
+        'for y in "${ys[@]}"; do if [[ $y == 5 ]]; then zs+=("$y"); fi; done; echo "${ys[0]}" "${ys[-1]}" "${#zs[@]}"\n',
+        b'1 6 90000\n'),
+    'map-mixed-100k': (
+        'let xs = (split "\\n" (strip $(seq 100000)))\nlet ys = (map (x => if (ends? "0" x) then 0 else x) xs)\necho (str ys.0) (count (filter 0 ys))\n',
+        'mapfile -t xs < <(seq 100000); for x in "${xs[@]}"; do case "$x" in *0) ys+=(0);; *) ys+=("$x");; esac; done; '
+        'for y in "${ys[@]}"; do if [[ $y == 0 ]]; then zs+=("$y"); fi; done; echo "${ys[0]}" "${#zs[@]}"\n',
+        b'1 10000\n'),
     'large-tool-64MiB': ('./large-tool\n', './large-tool\n', b''),
 }
 

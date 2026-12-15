@@ -209,7 +209,7 @@ func (p *Program) operation(scope *Scope, operation *Operation, arguments []*exp
 		}
 	}
 	effects, paths := len(context.Effects), len(context.WritePaths)
-	operands := p.argumentValuesMode(scope, arguments, nil, context, span, operation.DeferredReplacement, operation.Name)
+	operands := p.argumentValuesMode(scope, arguments, nil, context, span, operation.DeferredReplacement, operation.Name, operation.PackedSubject && !spread)
 	if operands.Result.Waiting || operands.Result.Completed || operands.Result.Diagnostic.Code != "" {
 		return operands.Result
 	}

@@ -164,7 +164,7 @@ func opCount(c *eval.Context, s any, v []core.Value) eval.Result {
 	} else if v[0].Kind == core.Bytes {
 		n = len(v[0].Bytes)
 	} else if v[0].Kind == core.List {
-		n = len(v[0].List)
+		n = v[0].ListLen()
 	} else if v[0].Kind == core.Record {
 		n = len(v[0].Record)
 	} else {
@@ -240,7 +240,7 @@ func opNth(c *eval.Context, s any, v []core.Value) eval.Result {
 	// Validate in the value's int64 width before narrowing on 32-bit targets.
 	length := 0
 	if v[1].Kind == core.List {
-		length = len(v[1].List)
+		length = v[1].ListLen()
 	} else if v[1].Kind == core.String {
 		length = utf8.RuneCountInString(v[1].Text)
 	} else {
@@ -256,7 +256,8 @@ func opNth(c *eval.Context, s any, v []core.Value) eval.Result {
 		index += length
 	}
 	if v[1].Kind == core.List {
-		result := v[1].List[index].Clone(c.Run)
+		item := v[1].ListAt(index)
+		result := item.Clone(c.Run)
 		for i := range v[1].List {
 			if i != index {
 				c.FreeCallable(&v[1].List[i])

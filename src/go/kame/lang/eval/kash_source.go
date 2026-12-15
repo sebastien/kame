@@ -238,8 +238,8 @@ func publishSourceDefinitions(caller, loaded *Scope, c *Context) Result {
 	return Result{}
 }
 
-func nameInSource(b *binding, span source.Span, c *Context) Result {
-	return name(b.Source, b.Name, nil, span, c)
+func nameInSource(b *binding, span source.Span, c *Context, packed bool) Result {
+	return name(b.Source, b.Name, nil, span, c, packed)
 }
 
 func (state *kashSourceState) failImport(a mem.Allocator, c *Context, r Result) Result {

@@ -11,6 +11,35 @@ samples of the same script, median peak RSS fell from 108.09 to 74.50 MiB
 (31%). The harness checked the result of 10,000 before timing. These builds
 compare the handle change alone; the older figures below use different baselines.
 
+## Packed string lists — 2026-12-16
+
+Plain strings use 16-byte slots on Linux/amd64 instead of 144-byte values
+when `split`, `map` or `filter` feeds an eager binding, `for` loop or
+packed-aware operation. Strings with metadata switch to ordinary values
+without replaying callbacks. Ordinary consumers such as
+JSON serialization expand a packed binding on first use.
+
+Five paired `map-filter-100k` samples against the compact-value build
+reduced median peak RSS from 75.58 to 24.54 MiB. Median CPU time increased
+from 1,095 to 1,195 ms; wall time decreased from 1,097 to 1,008 ms.
+The benchmark checked that the result was 10,000.
+
+## Packed scalar lists — 2026-12-16
+
+Homogeneous integer and float results use 8 bytes per slot and booleans
+use 1 byte. Mixed lists of plain strings, numbers, booleans and nil use
+40-byte slots on Linux/amd64. A nested or metadata-bearing item switches
+the result to ordinary values. `first`, `nth` and dotted indexing read a
+single packed element without expanding its siblings.
+
+Five paired samples against the string-only build (Linux/amd64):
+
+| Workload | Median peak RSS (MiB) | Median CPU (ms) |
+|---|---:|---:|
+| `map-integers-100k` | 86.48 → 20.89 | 320 → 218 |
+| `map-mixed-100k` | 51.75 → 27.63 | 916 → 796 |
+| `map-filter-100k` | 24.95 → 24.84 | 1,707 → 1,742 |
+
 ## Combined implementation
 
 Native Linux/amd64, baseline → final working tree. Medians of five fresh processes, alternating executable order; separate RSS runs. Both executables had to produce the expected bytes for every workload.

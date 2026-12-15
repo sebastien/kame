@@ -76,6 +76,7 @@ type Context struct {
 	// CallPath distinguishes repeated calls of the same authored AST on a node.
 	CallPath           string
 	operationArguments []*expr.Expr
+	packedTarget       *expr.Expr
 	Phase              Phase
 	ResolveDefinition  DefinitionResolver
 	// DeclarationFiles is the planning-only snapshot operation. It cannot

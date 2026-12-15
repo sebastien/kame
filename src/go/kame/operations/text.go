@@ -19,15 +19,16 @@ func opJoin(c *eval.Context, s any, v []core.Value) eval.Result {
 	}
 	b := strings.Builder{}
 	defer b.Reset()
-	for i := range v[1].List {
-		if v[1].List[i].Kind != core.String {
+	for i := 0; i < v[1].ListLen(); i++ {
+		item := v[1].ListAt(i)
+		if item.Kind != core.String {
 			discardArgCallables(c, v)
-			return c.InvalidElement(1, i, "string", v[1].List[i].Kind)
+			return c.InvalidElement(1, i, "string", item.Kind)
 		}
 		if i != 0 {
 			b.WriteString(v[0].Text)
 		}
-		b.WriteString(v[1].List[i].Text)
+		b.WriteString(item.Text)
 	}
 	return eval.Result{Value: core.NewString(c.Run, b.String())}
 }
@@ -41,6 +42,9 @@ func opSplit(c *eval.Context, s any, v []core.Value) eval.Result {
 		return invalidArgument(c, v, 0, "non-empty string")
 	}
 	separator := v[0].Text
+	if c.PackedListResult() {
+		return eval.Result{Value: core.PackedStrings(strings.Split(left, separator))}
+	}
 	out := make([]core.Value, 0, strings.Count(left, separator)+1)
 	for part := range strings.SplitSeq(left, separator) {
 		out = append(out, core.NewString(c.Run, part))
