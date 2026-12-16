@@ -1,0 +1,20 @@
+## Changes since v0.7.4
+
+This release adds live Kame completion in Kash, safer interactive history controls, home-relative path resolution, and standalone Kash-style shell options in `kame do`. It also reduces memory use in large-list workloads and interactive sessions.
+
+### Highlights
+- Kash now completes Kame commands, flags, option values, targets, and `--entry` values. Target completion compiles the program to list targets but does not run recipes; if live completion fails, cached specs are used.
+- Manage interactive command history with `history on` and `history off`, inspect potential secrets with `history redact`, remove entries by ID or clear a scope, and pipe listings such as `history | grep TEXT`. Ctrl-X h switches local/global recall; Ctrl-X r picks a recalled entry.
+- `kame do shell` accepts standalone Kash options: `-l`/`--login`, `-c`/`--command`, `-f`/`--file`, and `-i`/`--interactive`. Put `-i` before the source to open the REPL afterward; arguments after the first source are passed literally as `args`.
+- Kame and Kash now expand `~/` using the invocation’s effective `HOME` across target arguments, rule paths, includes, filesystem operations, shell commands, and globs.
+- Bootstrap now installs missing Git dependencies only after checking out the pinned revision.
+
+### Behaviour changes
+- Go callers using the removed `core.Value` fields `Callable`, `Process`, `Rule`, `Stream`, `Module`, or `Resource` must migrate to `Handle`, the new accessors, or `NewResource`.
+- Go callers accessing promoted command fields on arbitrary `Expr` values must handle `CommandData` being nil; use the nil-safe accessors for command edges and channels.
+- At the interactive Kash prompt, a literal PID command such as `kill 1234` now runs through `x/kill`; the job-control builtin and explicit `x/kill` in scripts are unchanged.
+- `~/` expansion requires an absolute effective `HOME`. If expansion is needed and `HOME` is missing or non-absolute, Kame reports a diagnostic.
+
+### Performance
+- Large collection workloads use less memory through compact `core.Value` storage and packed scalar lists; a measured workload showed 31% lower peak RSS after compacting `core.Value`. Packed lists retain ordinary list behavior and expand when consumers require it.
+- Callback evaluation, JSON encoding, source-fragment assembly, command expressions, and interactive history use fewer allocations or copies. JSON can encode packed lists directly; benchmark results vary by workload.
