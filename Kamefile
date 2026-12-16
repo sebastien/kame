@@ -350,8 +350,11 @@ task package-manifests : release-assets ./VERSION ./src/kash/release.kash ./src/
 # release revision, stages and signs the built assets, uploads a draft and
 # publishes it to GitHub and npm. Named arguments are optional; relative paths
 # resolve against the project, and key paths come from KAME_RELEASE_PUBLIC_KEY
-# and KAME_RELEASE_SIGNING_KEY or littlesecrets. The metadata lends foreground
-# commands the terminal, so npm can prompt for authentication.
+# and KAME_RELEASE_SIGNING_KEY or littlesecrets. Without notes=FILE, the Auto
+# task .auto/catalogue/task/release-notes.md summarises the changes since the
+# previous release; the changes are also attached to the release commit as a
+# refs/notes/release git note. The metadata lends foreground commands the
+# terminal, so npm can prompt for authentication.
 
 task release {repo=} {notes=} : release-assets ./VERSION ./package.json ./src/kash/release.kash ; {tty: true, foreground: true}
 	(release-publish (abspath ".") repo (release-path notes) (release-path (configured KAME_RELEASE_PUBLIC_KEY RELEASE_PUBLIC_KEY)) (release-path (configured KAME_RELEASE_SIGNING_KEY RELEASE_SIGNING_KEY)))

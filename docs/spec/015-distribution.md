@@ -176,8 +176,39 @@ itself runs in a background process group. Publication therefore requires a
 controlling terminal. `src/kash/release-publish.kash` runs the same function as
 a direct Kash session (`--repo`, `--notes-file`) against assets already built in
 `dist/`; it keeps ordinary pipes, as direct sessions cannot grant the terminal.
-Release notes describe platform downloads, Node requirements and signature
-verification. No build or test target publishes a release automatically.
+No build or test target publishes a release automatically.
+
+### Release notes
+
+Release notes start with the changes since the previous release, then describe
+platform downloads, Node requirements and signature verification. `notes=FILE`
+(`--notes-file`) supplies the changes. Otherwise, once the assets are staged,
+publication summarises them with the project's Auto task
+`.auto/catalogue/task/release-notes.md` (`auto run release-notes`):
+
+- The previous release is the latest published, non-prerelease GitHub release.
+  Its commit is resolved through the GitHub API and fetched if the checkout
+  lacks it.
+- The task receives `version`, `previous`, `base` (the previous release
+  commit), `revision` (the release commit) and `into`. It reads the commit log
+  and diff statistics between them. It writes only a bulleted body without `#`
+  or `##` headings, and only once its checks accept the reply. Its last line
+  must be complete, so a truncated reply is rejected.
+- Publication places the body under `## Changes since PREVIOUS` in
+  `dist/release-notes-vVERSION.md`, with Auto's log beside it. A rejected reply
+  is retried once.
+- If Auto is not installed, there is no previous release, its commit cannot be
+  fetched or both attempts fail, publication warns and falls back to GitHub's
+  generated notes. Nothing has been published at that point.
+
+After the GitHub release is published, the change notes (supplied or
+generated) are attached to the release commit as a git note in
+`refs/notes/release` and pushed. The remote notes ref is fetched first and
+replaces the local one, so the push fast-forwards. A failure to attach or push
+the note only warns. GitHub-generated notes are not attached. Clones read them
+with `git fetch origin refs/notes/release:refs/notes/release` and
+`git log --notes=release`. An npm-only rerun of a published release neither
+regenerates nor reattaches notes.
 
 ## Verification
 

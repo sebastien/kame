@@ -130,6 +130,11 @@ export MOCK_VERSION MOCK_PACKAGE MOCK_NPM_STATE=missing
 export DISPLAY=:test
 unset WAYLAND_DISPLAY
 export LITTLESECRETS_LOG="$TMPDIR/secrets.log" MOCK_MODE=ok
+# Release notes: the previous release is the fixture commit itself unless a test
+# names a commit the checkout lacks; Auto and the notes push are mocked.
+export MOCK_BASE="$revision" MOCK_AUTO=ok MOCK_AUTO_RETRY="$TMPDIR/auto-retry" MOCK_NOTES=ok
+export GIT_AUTHOR_NAME=ReleaseTest GIT_AUTHOR_EMAIL=release@example.invalid
+export GIT_COMMITTER_NAME=ReleaseTest GIT_COMMITTER_EMAIL=release@example.invalid
 REAL_GIT=$(command -v git)
 export REAL_GIT
 cat >"$mock_bin/gh" <<'SH'
@@ -162,6 +167,10 @@ repo\ view*)
 	esac
 	printf '%s\n' "$MOCK_REVISION"
 	;;
+"release list --repo $MOCK_REPO --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq .[].tagName")
+	printf 'v0.0.1\n'
+	;;
+"api repos/$MOCK_REPO/commits/v0.0.1 --jq .sha") printf '%s\n' "$MOCK_BASE" ;;
 "api --paginate repos/$MOCK_REPO/releases "*)
 	[ "$MOCK_MODE" != api_failure ] || { echo 'HTTP 500' >&2; exit 1; }
 	if [ "$MOCK_MODE" = existing_release ]; then echo draft; fi
@@ -213,6 +222,19 @@ esac
 SH
 cat >"$mock_bin/git" <<'SH'
 #!/usr/bin/env bash
+case " $* " in
+*" fetch "*)
+	# The mocked remote has neither release notes nor unknown commits.
+	printf 'git %s\n' "$*" >>"$MOCK_LOG"
+	echo "fatal: couldn't find remote ref" >&2
+	exit 128
+	;;
+*" push "*" refs/notes/release:refs/notes/release "*)
+	printf 'git %s\n' "$*" >>"$MOCK_LOG"
+	[ "$MOCK_NOTES" != push_failure ] || { echo 'notes push rejected' >&2; exit 1; }
+	exit 0
+	;;
+esac
 for arg in "$@"; do
 	if [ "$arg" = push ]; then
 		printf 'git %s\n' "$*" >>"$MOCK_LOG"
@@ -274,6 +296,25 @@ case "$*" in
 *) echo "unexpected npm call: $*" >&2; exit 1 ;;
 esac
 SH
+cat >"$mock_bin/auto" <<'SH'
+#!/usr/bin/env bash
+set -eu
+[ "$PWD" = "$MOCK_ROOT" ] || { echo 'wrong working directory' >&2; exit 1; }
+printf 'auto %s\n' "$*" >>"$MOCK_LOG"
+[ "$1 $2 $3" = "run release-notes --no-input" ] || { echo "unexpected auto call: $*" >&2; exit 2; }
+into=
+for arg in "$@"; do
+	case "$arg" in into=*) into=${arg#into=} ;; esac
+done
+into=${into#\'}
+into=${into#\\}
+into=${into%\'}
+case "$MOCK_AUTO" in
+fail) echo 'post command failed (1)'; exit 1 ;;
+truncated) [ -f "$MOCK_AUTO_RETRY" ] || { touch "$MOCK_AUTO_RETRY"; echo 'post command failed (1)'; exit 1; } ;;
+esac
+printf -- '- Generated change summary.\n' >"$into"
+SH
 cat >"$mock_bin/sleep" <<'SH'
 #!/bin/sh
 printf 'sleep %s\n' "$*" >>"$MOCK_LOG"
@@ -283,7 +324,7 @@ cat >"$mock_bin/littlesecrets" <<'SH'
 printf '%s\n' "$*" >>"$LITTLESECRETS_LOG"
 exit 1
 SH
-chmod +x "$mock_bin/gh" "$mock_bin/git" "$mock_bin/npm" "$mock_bin/littlesecrets" "$mock_bin/sleep"
+chmod +x "$mock_bin/gh" "$mock_bin/git" "$mock_bin/npm" "$mock_bin/littlesecrets" "$mock_bin/sleep" "$mock_bin/auto"
 export PATH="$mock_bin:$PATH"
 unset KAME_RELEASE_PUBLIC_KEY KAME_RELEASE_SIGNING_KEY
 run_release() {
@@ -291,7 +332,7 @@ run_release() {
 	: >"$MOCK_ASSETS"
 	: >"$LITTLESECRETS_LOG"
 	: >"$MOCK_NPM_CHECKS"
-	rm -f "$MOCK_NPM_MARKER" "$MOCK_BRANCH"
+	rm -f "$MOCK_NPM_MARKER" "$MOCK_BRANCH" "$MOCK_AUTO_RETRY"
 	status=0
 	"$release" "$@" >"$TMPDIR/out" 2>"$TMPDIR/err" || status=$?
 }
@@ -391,6 +432,15 @@ if [ "$status" = 0 ] && grep -qx kame.wasm "$MOCK_ASSETS" && ! grep -qx kame "$M
 else
 	test-fail "publication: status=$status err=$(cat "$TMPDIR/err") log=$(cat "$MOCK_LOG")"
 fi
+if ! grep -q '^auto ' "$MOCK_LOG" &&
+	[ "$(git -C "$fixture" notes --ref=release show "$revision")" = 'release notes' ] &&
+	grep -q "^git .* push --quiet https://github.com/$MOCK_REPO refs/notes/release:refs/notes/release$" "$MOCK_LOG" &&
+	[ "$(grep -n 'refs/notes/release:refs/notes/release$' "$MOCK_LOG" | grep push | cut -d: -f1)" -gt \
+		"$(grep -n '^gh release edit .*--draft=false' "$MOCK_LOG" | cut -d: -f1)" ]; then
+	test-ok "supplied notes skip Auto and are attached to the commit after publication"
+else
+	test-fail "supplied notes: err=$(cat "$TMPDIR/err") log=$(cat "$MOCK_LOG")"
+fi
 
 test-step "relative operator paths work when invoked outside the checkout"
 rm -rf "$fixture/dist/release"
@@ -405,15 +455,56 @@ else
 	test-fail "relative paths: err=$(cat "$TMPDIR/err") log=$(cat "$MOCK_LOG")"
 fi
 
-test-step "generated change notes also include download instructions"
+test-step "Auto summarises the changes since the previous release"
 run_release --repo "$MOCK_REPO"
-if [ "$status" = 0 ] && grep -q -- '--generate-notes' "$MOCK_LOG" &&
+if [ "$status" = 0 ] && [ "$(grep -c '^auto run release-notes ' "$MOCK_LOG")" = 1 ] &&
+	grep -q "^auto run release-notes --no-input --input version='$MOCK_VERSION' --input previous='v0.0.1' --input base='$revision' --input revision='$revision' --input into='\\\\$fixture/dist/release-notes-v$MOCK_VERSION.body.md'$" "$MOCK_LOG" &&
+	grep -q '## Changes since v0.0.1' "$MOCK_LOG" && grep -q 'Generated change summary' "$MOCK_LOG" &&
 	grep -q 'Download \*\*both into the same directory\*\*' "$MOCK_LOG" &&
-	grep -q "npm x --yes $MOCK_PACKAGE@$MOCK_VERSION -- --help" "$MOCK_LOG"; then
-	test-ok "default notes prepend versioned usage to generated changes"
+	! grep -q -- '--generate-notes' "$MOCK_LOG" &&
+	git -C "$fixture" notes --ref=release show "$revision" | grep -qx -- '- Generated change summary.' &&
+	grep -q 'refs/notes/release:refs/notes/release$' "$MOCK_LOG"; then
+	test-ok "generated notes reach the release and the commit"
 else
-	test-fail "default release notes: status=$status err=$(cat "$TMPDIR/err")"
+	test-fail "generated notes: status=$status err=$(cat "$TMPDIR/err") log=$(cat "$MOCK_LOG")"
 fi
+MOCK_AUTO=truncated
+run_release --repo "$MOCK_REPO"
+if [ "$status" = 0 ] && [ "$(grep -c '^auto run release-notes ' "$MOCK_LOG")" = 2 ] &&
+	grep -q 'Generated change summary' "$MOCK_LOG" && ! grep -q -- '--generate-notes' "$MOCK_LOG"; then
+	test-ok "a rejected reply is retried once"
+else
+	test-fail "notes retry: status=$status err=$(cat "$TMPDIR/err") log=$(cat "$MOCK_LOG")"
+fi
+MOCK_AUTO=ok MOCK_NOTES=push_failure
+run_release --repo "$MOCK_REPO"
+if [ "$status" = 0 ] && grep -q 'push refs/notes/release to .* manually' "$TMPDIR/err" &&
+	grep -q '^npm publish ' "$MOCK_LOG"; then
+	test-ok "a failed notes push warns without failing the published release"
+else
+	test-fail "notes push failure: status=$status err=$(cat "$TMPDIR/err")"
+fi
+MOCK_NOTES=ok
+
+test-step "generated change notes also include download instructions"
+for case in fail unknown_base; do
+	MOCK_AUTO=ok MOCK_BASE=$revision
+	[ "$case" = fail ] && MOCK_AUTO=fail
+	[ "$case" = unknown_base ] && MOCK_BASE=0123456789abcdef0123456789abcdef01234567
+	run_release --repo "$MOCK_REPO"
+	if [ "$status" = 0 ] && grep -q -- '--generate-notes' "$MOCK_LOG" &&
+		grep -q "using GitHub's generated release notes" "$TMPDIR/err" &&
+		grep -q 'no change notes to attach' "$TMPDIR/err" &&
+		{ [ "$case" != fail ] || [ "$(grep -c '^auto run release-notes ' "$MOCK_LOG")" = 2 ]; } &&
+		{ [ "$case" != unknown_base ] || { grep -q '^git .* fetch ' "$MOCK_LOG" && ! grep -q '^auto ' "$MOCK_LOG"; }; } &&
+		grep -q 'Download \*\*both into the same directory\*\*' "$MOCK_LOG" &&
+		grep -q "npm x --yes $MOCK_PACKAGE@$MOCK_VERSION -- --help" "$MOCK_LOG"; then
+		test-ok "$case falls back to GitHub's generated changes with versioned usage"
+	else
+		test-fail "$case release notes: status=$status err=$(cat "$TMPDIR/err") log=$(cat "$MOCK_LOG")"
+	fi
+done
+MOCK_AUTO=ok MOCK_BASE=$revision
 
 test-step "failed creation and missing runtime or signature never publish"
 for mode in create_failure missing_asset missing_signature; do

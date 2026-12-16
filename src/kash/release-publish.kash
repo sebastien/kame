@@ -10,7 +10,7 @@
 
 include ./release.kash
 
-def USAGE = "Publish a signed Kame release to GitHub and npm (manual operator step).\n\nUsage:\n  kame release [repo=OWNER/REPO] [notes=FILE]\n  src/kash/release-publish.kash [--repo OWNER/REPO] [--notes-file FILE]\n\n  Key paths may be supplied with KAME_RELEASE_PUBLIC_KEY and\n  KAME_RELEASE_SIGNING_KEY; otherwise they are fetched from littlesecrets.\n  A missing release commit is published to release-vVERSION before staging.\n  Reruns of a published GitHub release retry only missing npm publication.\n\n  --repo OWNER/REPO   publish to another repository (default: current)\n  --notes-file FILE   use FILE instead of generated changes; usage is always added\n  -h, --help          show this help\n"
+def USAGE = "Publish a signed Kame release to GitHub and npm (manual operator step).\n\nUsage:\n  kame release [repo=OWNER/REPO] [notes=FILE]\n  src/kash/release-publish.kash [--repo OWNER/REPO] [--notes-file FILE]\n\n  Key paths may be supplied with KAME_RELEASE_PUBLIC_KEY and\n  KAME_RELEASE_SIGNING_KEY; otherwise they are fetched from littlesecrets.\n  A missing release commit is published to release-vVERSION before staging.\n  Reruns of a published GitHub release retry only missing npm publication.\n  Without a notes file, `auto run release-notes` summarises the changes since\n  the previous release (GitHub's generated notes if it cannot). The changes are\n  also attached to the release commit as a refs/notes/release git note.\n\n  --repo OWNER/REPO   publish to another repository (default: current)\n  --notes-file FILE   use FILE instead of generated changes; usage is always added\n  -h, --help          show this help\n"
 
 def SCHEMA = {
 	repo: {names: ["--repo"], arity: :one, repeat: :replace},

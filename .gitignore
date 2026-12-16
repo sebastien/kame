@@ -1,4 +1,5 @@
-.auto
+.auto/*
+!.auto/catalogue/
 /build/
 /dist/
 /tests/**/*.sh.log.result

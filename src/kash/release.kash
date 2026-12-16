@@ -86,6 +86,10 @@ def required-operand name record = ((get name record) or (fail! "missing operand
 # signed manifest, and only then published. A published GitHub release is never
 # replaced; rerunning only finishes a missing npm publication. REPO may be
 # blank for the checkout's repository; blank key paths come from littlesecrets.
+# A blank NOTES_FILE summarises the changes since the previous release with
+# Auto (see release-generate-notes), falling back to GitHub's generated notes.
+# Published change notes are also attached to the release commit as a
+# refs/notes/release git note.
 # NOTES_FILE and key paths must already be absolute. Exit statuses: 1 failure,
 # 3 npm accepted the upload but has not finished processing it.
 #
@@ -145,9 +149,10 @@ def release-publish root repo notes_file public_key signing_key
 		(release-manifest release_dir version revision verification signing (joinpath root "dist"))
 		if (not ((release-file? (joinpath release_dir "SHA256SUMS")) and (release-file? (joinpath release_dir "SHA256SUMS.sig"))))
 			(release-fail 1 "staging did not produce a signed manifest")
+		let changes = (if (blank? notes_file) then (release-generate-notes root slug version revision) else notes_file)
 		(release-say "creating draft release ${tag}")
-		let notes = (join "" [(if blank? notes_file then "" else str (text (read notes_file)) "\n\n"), (release-usage name version slug tag)])
-		let generated = (if (blank? notes_file) then ["--generate-notes"] else [])
+		let notes = (join "" [(if blank? changes then "" else str (text (read changes)) "\n\n"), (release-usage name version slug tag)])
+		let generated = (if (blank? changes) then ["--generate-notes"] else [])
 		gh release create $tag --draft --target $revision --title "Kame ${version}" --notes $notes $...generated --repo $slug
 		let expected = (sorted (concat RELEASE_ASSETS RELEASE_METADATA))
 		let assets = (map (asset => (joinpath release_dir asset)) expected)
@@ -161,6 +166,7 @@ def release-publish root repo notes_file public_key signing_key
 			(release-fail 1 "refusing to publish ${tag} with missing assets")
 		(release-say "publishing ${tag}")
 		gh release edit $tag --draft=false --latest --repo $slug
+		(release-attach-notes root slug revision changes)
 		(release-say "published ${tag}; checking npm publication")
 		(release-npm tag version name slug)
 # Publish the npm runtime package from the immutable GitHub release, unless the
@@ -214,9 +220,7 @@ def release-npm tag version name slug
 # release-TAG instead of requiring the operator to move a branch first.
 def release-publish-branch root slug tag revision
 	let branch = "release-${tag}"
-	let protocol = (capture! {stdout: true, stderr: true} :accept-exit [1] "gh" "config" "get" "git_protocol")
-	let field = (if ((success? protocol) and (eq? (strip (release-text-of protocol.stdout)) "ssh")) then "sshUrl" else "url")
-	let url = (strip (release-text (capture! {stdout: true} "gh" "repo" "view" slug "--json" field "--jq" ".${field}")))
+	let url = (release-remote-url slug)
 	(release-warn "commit ${revision} is not on ${slug}; publishing ${branch}")
 	git -C $root -c credential.helper= -c "credential.helper=!gh auth git-credential" push $url ${revision}:refs/heads/${branch} || (release-fail 1 "cannot publish ${branch} to ${slug}; push it manually and retry")
 	for attempt in ["1", "2", "3", "4", "5"]
@@ -225,6 +229,73 @@ def release-publish-branch root slug tag revision
 			return
 		sleep 1
 	(release-fail 1 "published ${branch} but GitHub still cannot resolve ${revision}; retry later")
+# The repository's clone URL in the protocol gh is configured for.
+def release-remote-url slug
+	let protocol = (capture! {stdout: true, stderr: true} :accept-exit [1] "gh" "config" "get" "git_protocol")
+	let field = (if ((success? protocol) and (eq? (strip (release-text-of protocol.stdout)) "ssh")) then "sshUrl" else "url")
+	return (strip (release-text (capture! {stdout: true} "gh" "repo" "view" slug "--json" field "--jq" ".${field}")))
+# --- Release notes -----------------------------------------------------------
+#
+# Summarise the changes since the previous published GitHub release with the
+# project's release-notes Auto task (.auto/catalogue/task/release-notes.md),
+# and return the notes file under dist/. Nothing is published yet, so any
+# failure only warns and returns blank: publication then falls back to GitHub's
+# generated notes. The task rejects incomplete replies, so a second attempt
+# recovers from a truncated one. Auto's own log goes to dist/, not the terminal.
+def release-generate-notes root slug version revision
+	if (not (release-tool? "auto"))
+		(release-warn "auto is not installed; using GitHub's generated release notes")
+		return ""
+	let previous = (strip (release-text (capture! {stdout: true} "gh" "release" "list" "--repo" slug "--exclude-drafts" "--exclude-pre-releases" "--limit" "1" "--json" "tagName" "--jq" ".[].tagName")))
+	if (blank? previous)
+		(release-warn "no previous published release; using GitHub's generated release notes")
+		return ""
+	let base = (strip (release-text (capture! {stdout: true} "gh" "api" "repos/${slug}/commits/${previous}" "--jq" ".sha")))
+	# Release tags are not fetched locally; the commit itself is what Git needs.
+	if (not (release-git-object? root base))
+		let fetched = (capture! {stdout: true, stderr: true} :accept-exit [1, 128] "git" "-C" root "-c" "credential.helper=" "-c" "credential.helper=!gh auth git-credential" "fetch" "--quiet" "--no-tags" (release-remote-url slug) base)
+		if (not (release-git-object? root base))
+			printf %s (release-text-of fetched.stderr) >&err
+			(release-warn "cannot fetch ${previous} (${base}); using GitHub's generated release notes")
+			return ""
+	let tag = "v${version}"
+	let body = (joinpath root "dist/release-notes-${tag}.body.md")
+	let notes = (joinpath root "dist/release-notes-${tag}.md")
+	let log = (joinpath root "dist/release-notes-${tag}.log")
+	mkdir -p (joinpath root "dist")
+	rm -f $log
+	for attempt in ["1", "2"]
+		rm -f $body
+		(release-say "summarising changes since ${previous} with auto (attempt ${attempt})")
+		# Inputs are YAML values: quote them so versions and digests stay text.
+		# Auto reads an input starting with / as a file; \ makes it literal.
+		let run = (capture! {stdout: true} :accept-exit [1] "sh" "-c" "log=\$1; shift; auto run release-notes --no-input \"\$@\" >> \"\$log\" 2>&1 || exit 1" "release-notes" log "--input" "version='${version}'" "--input" "previous='${previous}'" "--input" "base='${base}'" "--input" "revision='${revision}'" "--input" "into='\\${body}'")
+		if ((success? run) and (release-file? body))
+			printf "## Changes since %s\n\n%s" $previous (text (read body)) > $notes
+			return notes
+	(release-warn "auto could not write release notes (see ${log}); using GitHub's generated release notes")
+	return ""
+# Attach the published change notes to the release commit as a git note in
+# refs/notes/release and push it. The remote notes are fetched first (replacing
+# local ones) so the push fast-forwards. The GitHub release is already
+# published, so failures only warn.
+def release-attach-notes root slug revision notes_file
+	if (blank? notes_file)
+		(release-warn "no change notes to attach to ${revision}")
+		return
+	let url = (release-remote-url slug)
+	let fetched = (capture! {stdout: true, stderr: true} :accept-exit [1, 128] "git" "-C" root "-c" "credential.helper=" "-c" "credential.helper=!gh auth git-credential" "fetch" "--quiet" url "+refs/notes/release:refs/notes/release")
+	let added = (capture! {stdout: true, stderr: true} :accept-exit [1, 128] "git" "-C" root "notes" "--ref=release" "add" "-f" "-F" notes_file revision)
+	if (not (success? added))
+		printf %s (release-text-of added.stderr) >&err
+		(release-warn "cannot attach release notes to ${revision}")
+		return
+	let pushed = (capture! {stdout: true, stderr: true} :accept-exit [1, 128] "git" "-C" root "-c" "credential.helper=" "-c" "credential.helper=!gh auth git-credential" "push" "--quiet" url "refs/notes/release:refs/notes/release")
+	if (not (success? pushed))
+		printf %s (release-text-of pushed.stderr) >&err
+		(release-warn "attached release notes to ${revision} locally; push refs/notes/release to ${slug} manually")
+		return
+	(release-say "attached release notes to ${revision} as refs/notes/release")
 # Fetch a key that the operator did not supply from littlesecrets.
 def release-fetch-key supplied path secret
 	if (blank? supplied)
@@ -260,6 +331,8 @@ def release-json-record text = (if (starts? "{" (strip text)) then (parse-json t
 def release-text result = (release-text-of result.stdout)
 
 def release-text-of bytes = (if (nil? bytes) then "" else (text bytes))
+
+def release-git-object? root object = (success? (capture! {stdout: true, stderr: true} :accept-exit [1, 128] "git" "-C" root "cat-file" "-e" object))
 
 def release-file? path = (success? (capture! {stdout: true} :accept-exit [1] "test" "-f" path))
 
