@@ -46,6 +46,35 @@ func historyClone(h *replHistory) *replHistory {
 	}
 }
 
+func TestHistoryAppendMatchesFullMerge(t *testing.T) {
+	h, _ := historyFixture(t)
+	now := h.session.Started.UTC()
+	h.now = func() time.Time { return now }
+	h.maxBytes = 1200
+	for i, text := range []string{"echo one", "echo two", "echo two", "echo a\necho b", "echo " + strings.Repeat("x", 560)} {
+		before := slices.Clone(h.entries)
+		now = now.Add(time.Second)
+		probe := historyEntry{ID: strings.Repeat("0", 32), Time: now.UTC(), Text: text, CWD: h.cwd, Scope: h.scope, Session: h.session}
+		if i > 0 && (h.snapshot == historySnapshot{} || !h.canAppendRecord(probe, now)) {
+			t.Fatalf("%q would not take the append path", text)
+		}
+		h.record(text)
+		if len(h.entries) == 0 || h.entries[len(h.entries)-1].Text != text {
+			t.Fatalf("lost newest command %q", text)
+		}
+		if want := h.merge(before, h.entries[len(h.entries)-1]); !slices.Equal(want, h.entries) {
+			t.Fatalf("incremental history differs from full merge after %q", text)
+		}
+		data, err := os.ReadFile(h.path)
+		if err != nil || len(data)-len(historyHeader) > h.maxBytes {
+			t.Fatalf("history size=%d err=%v", len(data), err)
+		}
+		if decoded := h.decodeEntries(data[len(historyHeader):]); !slices.Equal(decoded, h.entries) {
+			t.Fatalf("disk and memory disagree after %q", text)
+		}
+	}
+}
+
 func TestHistorySecrets(t *testing.T) {
 	for _, text := range []string{
 		"TOKEN=abc", "let api-key = \"short\"", "set env/CLIENT_SECRET = \"x\"",

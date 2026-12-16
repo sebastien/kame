@@ -38,10 +38,13 @@ func (p *parser) channelEndpoint(kind Kind, prefix int) *Expr {
 // Declarations are lexical syntax, not Kame values or live channel objects.
 // Each separately owned graph must bind both endpoints itself.
 func SetCommandChannels(a mem.Allocator, e *Expr, names []string) {
-	if e == nil {
+	if e == nil || len(names) == 0 {
 		return
 	}
 	if e.Kind == CommandGraph || e.Kind == CommandCapture || e.Kind == CommandTest {
+		if e.CommandData == nil {
+			e.CommandData = mem.Alloc[CommandData](a)
+		}
 		for i := range names {
 			if !slices.Contains(e.Channels, names[i]) {
 				e.Channels = append(e.Channels, sourceText(a, names[i]))

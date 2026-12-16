@@ -395,15 +395,14 @@ func parseSourceFragment(a mem.Allocator, original *source.Source, input Compile
 
 // Transfer child ownership while retaining the original source storage.
 func appendSourceFragment(parsed *script.Script, part *script.Script) {
-	_ = parsed.Alloc
-	for i := range part.Diagnostics {
-		parsed.Diagnostics = append(parsed.Diagnostics, part.Diagnostics[i])
-	}
-	for i := range part.Items {
-		parsed.Items = append(parsed.Items, part.Items[i])
+	parsed.Diagnostics = append(parsed.Diagnostics, part.Diagnostics...)
+	if parsed.Items == nil {
+		parsed.Items = part.Items
+	} else {
+		parsed.Items = append(parsed.Items, part.Items...)
+		mem.FreeSlice(nil, part.Items)
 	}
 	mem.FreeSlice(nil, part.Diagnostics)
-	mem.FreeSlice(nil, part.Items)
 	part.Diagnostics, part.Items = nil, nil
 	part.Free()
 }

@@ -17,11 +17,11 @@ func (e *astEncoder) processTopology(value *expr.Expr) {
 	e.BeginObject()
 	e.Str("failure")
 	e.Str(expr.StreamFailureName(flat.StreamFailure))
-	if len(value.Channels) != 0 {
+	if channels := value.CommandChannels(); len(channels) != 0 {
 		e.Str("channels")
 		e.BeginArray()
-		for i := range value.Channels {
-			e.Str(value.Channels[i])
+		for i := range channels {
+			e.Str(channels[i])
 		}
 		e.EndArray()
 	}

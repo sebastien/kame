@@ -1116,7 +1116,7 @@ func (p *Program) captureRequest(e *expr.Expr, c *Context, heads commandHeads) R
 			setup := state.Setups[index]
 			graphInput := host.PayloadText(setup, host.FieldInput) != "" || parent.Input && index == inputRoot
 			graphOutput := false
-			for _, edge := range e.Edges {
+			for _, edge := range e.CommandEdges() {
 				if edge.To == index && edge.Argument == 0 {
 					graphInput = true
 				}

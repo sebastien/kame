@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/reeflective/readline"
 	"github.com/reeflective/readline/inputrc"
@@ -45,18 +44,13 @@ type editorReader struct {
 	output    *os.File // replaces a non-terminal stdout while editing
 	context   func() completionContext
 	// snapshot is the session state for highlighting and option hints, taken
-	// by the session before each entry is read.
+	// by the session before each entry is read. It carries no Names: binding
+	// completion asks context for a full one.
 	snapshot completionContext
 	color    bool
-	known    map[string]bool          // command words judged during this entry
-	path     map[string]pathDirectory // PATH directory listings, kept across entries
-	menu     bool                     // the latest completion has multiple candidates
-}
-
-// pathDirectory is a PATH directory's entry names as of its modification time.
-type pathDirectory struct {
-	modified time.Time
-	names    map[string]struct{}
+	known    map[string]bool // command words judged during this entry
+	menu     bool            // the latest completion has multiple candidates
+	accepted string          // exact input already classified by AcceptMultiline
 }
 
 func newEditorReader() *editorReader {
@@ -90,7 +84,16 @@ func (e *editorReader) resetEditor() {
 	}
 	e.shell.History.Delete()
 	e.shell.History.Add("kash", e.history)
-	e.shell.AcceptMultiline = func(line []rune) bool { return replEntryComplete(string(line)) }
+	e.shell.AcceptMultiline = func(line []rune) bool {
+		text := string(line)
+		if !replEntryComplete(text) {
+			return false
+		}
+		if !strings.Contains(text, "\n") {
+			e.accepted = text
+		}
+		return true
+	}
 	e.shell.Prompt.Primary(func() string { return e.prompt })
 	e.shell.Prompt.Right(func() string { return e.right })
 	e.shell.Hint.SetProvider(e.completionSeparator)
@@ -283,7 +286,7 @@ func (e *editorReader) optionFooter(line []rune, cursor int) string {
 
 // ReadLine reads one whole entry; the prompt is the first-line prompt.
 func (e *editorReader) ReadLine(prompt string) (string, error) {
-	e.prompt, e.known, e.menu = prompt, nil, false
+	e.prompt, e.known, e.menu, e.accepted = prompt, nil, false, ""
 	if e.output != nil {
 		// readline renders on os.Stdout; keep the prompt out of redirected
 		// output. Commands are not running while an entry is edited.
@@ -323,25 +326,29 @@ func replEntryComplete(text string) bool {
 	if head, last, multi := cutLastLine(text); multi && replBackgroundLine(last) && strings.TrimSpace(head) != "" {
 		return true
 	}
-	lines := strings.Split(text, "\n")
 	block := false
-	for i, line := range lines {
+	for rest := text; ; {
+		line, tail, more := strings.Cut(rest, "\n")
+		end := len(text) - len(rest) + len(line)
 		if strings.TrimSpace(line) == "" {
-			if block || i == len(lines)-1 && strings.TrimSpace(text) == "" {
+			if block || !more && strings.TrimSpace(text) == "" {
 				return true
 			}
-			continue
-		}
-		switch script.ClassifyKashInput(strings.Join(lines[:i+1], "\n")) {
-		case script.KashBlock:
-			block = true
-		case script.KashComplete:
-			if !block && i == len(lines)-1 {
-				return true
+		} else if !block {
+			switch script.ClassifyKashInput(text[:end]) {
+			case script.KashBlock:
+				block = true
+			case script.KashComplete:
+				if !more {
+					return true
+				}
 			}
 		}
+		if !more {
+			return false
+		}
+		rest = tail
 	}
-	return false
 }
 
 func (e *editorReader) complete(line []rune, cursor int) readline.Completions {
@@ -448,39 +455,7 @@ func (e *editorReader) commandKnown(text string, token script.KashToken) bool {
 	if e.known == nil {
 		e.known = map[string]bool{}
 	}
-	known := false
-	for _, directory := range commandPathDirectories(ctx) {
-		if _, ok := e.pathNames(directory)[word]; ok && executableFile(filepath.Join(directory, word)) {
-			known = true
-			break
-		}
-	}
+	known := resolveExecutable(word, ctx) != ""
 	e.known[word] = known
 	return known
-}
-
-// pathNames lists a PATH directory, reusing the previous listing while the
-// directory is unmodified: only the looked-up word is then checked with stat.
-func (e *editorReader) pathNames(directory string) map[string]struct{} {
-	info, err := os.Stat(directory)
-	if err != nil || directory == "" {
-		delete(e.path, directory)
-		return nil
-	}
-	if cached, ok := e.path[directory]; ok && cached.modified.Equal(info.ModTime()) {
-		return cached.names
-	}
-	entries, err := os.ReadDir(directory)
-	if err != nil {
-		return nil
-	}
-	names := make(map[string]struct{}, len(entries))
-	for _, entry := range entries {
-		names[entry.Name()] = struct{}{}
-	}
-	if e.path == nil {
-		e.path = map[string]pathDirectory{}
-	}
-	e.path[directory] = pathDirectory{modified: info.ModTime(), names: names}
-	return names
 }

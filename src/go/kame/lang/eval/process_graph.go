@@ -65,6 +65,9 @@ func hasProcessTopology(e *expr.Expr) bool {
 // Lower the complete authored topology before demanding any argument values.
 // Build dependencies remain engine edges, not process-channel connections.
 func prepareProcessGraph(c *Context, e *expr.Expr, flat *expr.Expr) Result {
+	if flat.CommandData == nil {
+		flat.CommandData = mem.Alloc[expr.CommandData](c.Run)
+	}
 	ports := lowerProcessGraph(c, e, flat)
 	flat.InputRoot = -1
 	if len(ports.Inputs) == 1 {

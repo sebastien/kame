@@ -324,19 +324,19 @@ func (h *replHistory) merge(entries []historyEntry, entry historyEntry) []histor
 	if !h.valid(entry, h.now()) {
 		return entries
 	}
-	return h.pruneWith(h.add(entries, entry), h.current)
+	if !historyRepeat(entries, entry) {
+		entries = append(entries, entry)
+	}
+	return h.pruneWith(entries, h.current)
 }
 
-func (h *replHistory) add(entries []historyEntry, entry historyEntry) []historyEntry {
+func historyRepeat(entries []historyEntry, entry historyEntry) bool {
 	for i := len(entries) - 1; i >= 0; i-- {
 		if entries[i].Scope == entry.Scope && entries[i].Session == entry.Session {
-			if entries[i].Text == entry.Text {
-				return entries
-			}
-			break
+			return entries[i].Text == entry.Text
 		}
 	}
-	return append(entries, entry)
+	return false
 }
 
 // A stale reader cannot undo a deletion: reuse entries only after checking the
@@ -378,7 +378,12 @@ func (h *replHistory) update(entry *historyEntry, remove func(historyEntry) bool
 	var original []byte
 	file, err := historyOpen(h.path, false)
 	if err == nil {
-		original, err = io.ReadAll(file)
+		var buf bytes.Buffer
+		if info, statErr := file.Stat(); statErr == nil {
+			buf.Grow(int(min(info.Size(), 1<<20)) + bytes.MinRead)
+		}
+		_, err = buf.ReadFrom(file)
+		original = buf.Bytes()
 		file.Close()
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -396,6 +401,9 @@ func (h *replHistory) update(entry *historyEntry, remove func(historyEntry) bool
 		if entry == nil && remove == nil {
 			h.snapshot = key
 			return nil
+		}
+		if remove == nil && h.canAppendRecord(*entry, now) {
+			return h.appendRecord(original, *entry, key)
 		}
 		entries = slices.Clone(h.entries)
 	} else if !legacy && len(original) != 0 {
@@ -422,6 +430,46 @@ func (h *replHistory) update(entry *historyEntry, remove func(historyEntry) bool
 	if legacy && h.out != nil {
 		fmt.Fprintln(h.out, "kash: history: discarded untimestamped legacy history")
 	}
+	return nil
+}
+
+func (h *replHistory) canAppendRecord(entry historyEntry, now time.Time) bool {
+	if len(h.entries) == 0 || !entry.Time.After(h.entries[len(h.entries)-1].Time) || !h.valid(entry, now) {
+		return false
+	}
+	for i := range h.entries {
+		if h.entries[i].Scope != entry.Scope || h.entries[i].ID == entry.ID {
+			return false
+		}
+	}
+	return true
+}
+
+// The locked bytes match the screened, chronological single-scope snapshot.
+// Drop complete oldest records to meet the quota without re-encoding survivors.
+func (h *replHistory) appendRecord(original []byte, entry historyEntry, key historySnapshot) error {
+	line := historyRecord(entry)
+	if len(line) > h.maxBytes || historyRepeat(h.entries, entry) {
+		h.snapshot = key
+		return nil
+	}
+	body := original[len(historyHeader):]
+	drop := 0
+	for len(body) > h.maxBytes-len(line) {
+		_, body, _ = bytes.Cut(body, []byte{'\n'})
+		drop++
+	}
+	// body is a later part of original: append moves it down over the dropped
+	// records in place, and original is not read again.
+	data := append(original[:len(historyHeader)], body...)
+	data = append(data, line...)
+	if err := replacePrivateFile(h.path, data); err != nil {
+		return err
+	}
+	key.digest = sha256.Sum256(data)
+	// In place: views hold copies of entries, never this slice.
+	h.entries = append(slices.Delete(h.entries, 0, drop), entry)
+	h.snapshot = key
 	return nil
 }
 

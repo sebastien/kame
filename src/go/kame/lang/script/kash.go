@@ -510,6 +510,7 @@ func (p *kashParser) forBlock(level int, start int, wordEnd int) *expr.Expr {
 	}
 	if records {
 		e.Kind = expr.KashRecords
+		e.CommandData = mem.Alloc[expr.CommandData](s.Alloc)
 		pos += 4
 	} else {
 		pos += 2

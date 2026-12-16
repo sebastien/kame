@@ -470,7 +470,12 @@ func kameString(text string) string {
 }
 
 func (s *replSession) completion() completionContext {
-	p := s.run.Session.Program
+	ctx := s.editorSnapshot()
+	ctx.Names = s.run.Session.Program.Eval.InteractiveNames()
+	return ctx
+}
+
+func (s *replSession) editorSnapshot() completionContext {
 	home, _ := s.shell.lookup("HOME")
 	path, _ := s.shell.lookup("PATH")
 	aliases := make(map[string][]string, len(s.shell.aliases))
@@ -481,7 +486,7 @@ func (s *replSession) completion() completionContext {
 		}
 		aliases[name] = words
 	}
-	return completionContext{Directory: s.run.Session.Directory(), Home: home, Path: path, Names: p.Eval.InteractiveNames(), Aliases: aliases, Specs: s.specs}
+	return completionContext{Directory: s.run.Session.Directory(), Home: home, Path: path, Aliases: aliases, Specs: s.specs}
 }
 
 // replEntry is one entry read from the input: Kash text, the byte offset of
@@ -535,18 +540,26 @@ func readEntry(reader lineReader, prompt string) (replEntry, error) {
 		if blank && block {
 			return replEntry{Text: strings.Join(lines, "\n"), Offset: offset}, nil
 		}
+		if editor, ok := reader.(*editorReader); ok {
+			accepted := editor.accepted == line
+			editor.accepted = ""
+			if accepted && len(lines) == 0 {
+				return replEntry{Text: line}, nil
+			}
+		}
 		if pipe, ok := reader.(*pipeReader); ok && len(lines) == 0 {
 			offset = pipe.line
 		}
 		lines = append(lines, line)
+		if block {
+			continue
+		}
 		text := strings.Join(lines, "\n")
 		switch script.ClassifyKashInput(text) {
 		case script.KashBlock:
 			block = true
 		case script.KashComplete:
-			if !block {
-				return replEntry{Text: text, Offset: offset}, nil
-			}
+			return replEntry{Text: text, Offset: offset}, nil
 		}
 	}
 }

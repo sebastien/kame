@@ -783,16 +783,7 @@ func (s *replSession) read(reader lineReader, prompt string) (replEntry, error) 
 	// now rather than through contextRequests, which waits out job ticks.
 	// Tab completion still asks for a fresh context.
 	if editor, ok := reader.(*editorReader); ok {
-		ctx := s.completion()
-		if len(editor.path) != 0 && (ctx.Path != editor.snapshot.Path || ctx.Directory != editor.snapshot.Directory) {
-			dirs := commandPathDirectories(ctx)
-			for dir := range editor.path {
-				if !slices.Contains(dirs, dir) {
-					delete(editor.path, dir)
-				}
-			}
-		}
-		editor.snapshot = ctx
+		editor.snapshot = s.editorSnapshot()
 	}
 	go func() {
 		entry, err := readEntry(reader, prompt)

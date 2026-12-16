@@ -16,7 +16,7 @@ func resolveProcessChannels(c *Context, authored *expr.Expr, graph *expr.Expr) R
 		if node.Kind != expr.CommandReader && node.Kind != expr.CommandWriter {
 			continue
 		}
-		if !slices.Contains(authored.Channels, node.Text) {
+		if !slices.Contains(authored.CommandChannels(), node.Text) {
 			return failure(c.Run, "KASH_CHANNEL_UNBOUND", node.Span, "channel is not declared in this graph's lexical scope")
 		}
 		writer, reader := -1, -1

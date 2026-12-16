@@ -140,7 +140,38 @@ type LetBinding struct{ Start int }
 // concrete declaration type.
 type RuleSyntax = source.RuleSyntax
 
+// CommandData is allocated only for command lists, record loops, graphs
+// with named channels and lowered process topologies. Its fields are promoted
+// onto Expr and panic when it is nil: read them directly only where the kind
+// guarantees it (CommandList, KashRecords, Topology); elsewhere use
+// CommandEdges and CommandChannels. Value copies of an Expr share it.
+type CommandData struct {
+	Edges       []CommandEdge
+	CommandOps  []CommandOperator
+	StreamKinds []int
+	InputRoot   int      // Lowered topology only: unique main input root, or -1.
+	RecordFrame string   // Literal :lines or :nul for Kash record iteration.
+	Channels    []string // Immutable names; clones share the strings.
+}
+
+// CommandEdges returns the lowered edges, or nil without command data.
+func (e *Expr) CommandEdges() []CommandEdge {
+	if e.CommandData == nil {
+		return nil
+	}
+	return e.Edges
+}
+
+// CommandChannels returns the declared channel names, or nil without command data.
+func (e *Expr) CommandChannels() []string {
+	if e.CommandData == nil {
+		return nil
+	}
+	return e.Channels
+}
+
 type Expr struct {
+	*CommandData
 	RuleSyntax *RuleSyntax
 	LetBinding *LetBinding // Resolved identity for lets that share a block and name.
 	// SourceOrigin is compiler loading metadata (one-based), not authored syntax.
@@ -150,16 +181,8 @@ type Expr struct {
 	// than a program-wide source table. Cloned/escaping ASTs keep it alive.
 	EntrySource   *source.Source `json:"-"`
 	CommentIndent int            // Authored Kash comment depth; comments do not close blocks.
-	// Edges are used only by prepared process graphs. Authored
-	// syntax retains groups and connections until graph validation/lowering.
-	Edges         []CommandEdge
-	CommandOps    []CommandOperator
-	StreamKinds   []int
-	InputRoot     int    // Lowered topology only: unique main input root, or -1.
-	RecordFrame   string // Literal :lines or :nul for Kash record iteration.
-	CapturePolicy *Expr  // Lowered capture! policy word; owned by this expression
+	CapturePolicy *Expr          // Lowered capture! policy word; owned by this expression
 	Exit          string
-	Channels      []string
 	ActionPrefix  string
 	Span          source.Span
 	Text          string
@@ -177,7 +200,7 @@ type Expr struct {
 	Pattern      *Pattern
 	Expansion    string
 	trivia       *expressionTrivia
-	wordSpelling []string
+	wordSpelling *[]string // Immutable formatter chunks shared by clones.
 
 	// Pack closed syntax and flags together; every literal also carries these.
 	BufferItems        uint16 // 0 unspecified, otherwise 1..1024
@@ -255,10 +278,6 @@ func freeExpr(a mem.Allocator, e *Expr) {
 	if e.RuleSyntax != nil {
 		e.RuleSyntax.Free()
 	}
-	for _, text := range e.wordSpelling {
-		mem.FreeString(a, text)
-	}
-	mem.FreeSlice(nil, e.wordSpelling)
 	if e.TextOwned {
 		mem.FreeString(a, e.Text)
 	}
@@ -307,13 +326,13 @@ func freeExpr(a mem.Allocator, e *Expr) {
 	mem.FreeSlice(nil, e.Fields)
 	mem.FreeSlice(nil, e.Parameters)
 	mem.FreeSlice(nil, e.Body)
-	mem.FreeSlice(nil, e.Edges)
-	mem.FreeSlice(nil, e.CommandOps)
-	mem.FreeSlice(nil, e.StreamKinds)
-	for i := range e.Channels {
-		mem.FreeString(a, e.Channels[i])
+	if e.CommandData != nil {
+		mem.FreeSlice(nil, e.Edges)
+		mem.FreeSlice(nil, e.CommandOps)
+		mem.FreeSlice(nil, e.StreamKinds)
+		mem.FreeSlice(nil, e.Channels)
+		mem.Free(a, e.CommandData)
 	}
-	mem.FreeSlice(nil, e.Channels)
 	mem.Free(a, e)
 }
 
@@ -2096,16 +2115,13 @@ func cloneExpr(a mem.Allocator, original *Expr) *Expr {
 		copy.trivia.indent = sourceText(a, original.trivia.indent)
 		copy.trivia.spans = slices.Clone(original.trivia.spans)
 	}
-	copy.wordSpelling = nil
-	for _, text := range original.wordSpelling {
-		copy.wordSpelling = append(copy.wordSpelling, sourceText(a, text))
-	}
-	copy.Edges = slices.Clone(original.Edges)
-	copy.CommandOps = slices.Clone(original.CommandOps)
-	copy.StreamKinds = slices.Clone(original.StreamKinds)
-	copy.Channels = nil
-	for i := range original.Channels {
-		copy.Channels = append(copy.Channels, sourceText(a, original.Channels[i]))
+	if original.CommandData != nil {
+		copy.CommandData = mem.Alloc[CommandData](a)
+		*copy.CommandData = *original.CommandData
+		copy.Edges = slices.Clone(original.Edges)
+		copy.CommandOps = slices.Clone(original.CommandOps)
+		copy.StreamKinds = slices.Clone(original.StreamKinds)
+		copy.Channels = slices.Clone(original.Channels)
 	}
 	copy.CapturePolicy = cloneExpr(a, original.CapturePolicy)
 	copy.NamesOwned = true

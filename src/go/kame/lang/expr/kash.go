@@ -184,7 +184,9 @@ func (p *parser) commandGraph(start int, capture bool) *Expr {
 		result = mem.Alloc[Expr](p.a)
 		result.Kind, result.Span, result.Kash = CommandList, source.Span{Start: start, End: p.pos}, true
 		result.CommandListCapture = capture
-		result.Items, result.CommandOps = operands, operators
+		result.Items = operands
+		result.CommandData = mem.Alloc[CommandData](p.a)
+		result.CommandOps = operators
 	}
 	if capture {
 		if p.pos == len(p.s.Text) || p.s.Text[p.pos] != ')' {
@@ -1073,6 +1075,7 @@ func (p *parser) commandWord(allowSpread bool) *Expr {
 func (p *parser) retainCommandWordSpelling(word *Expr, continuations []source.Span) {
 	text := p.s.Text
 	start := word.Span.Start
+	var chunks []string
 	appendLiteral := func(end int) {
 		literal := text[start:end]
 		if len(continuations) != 0 && continuations[0].Start < end {
@@ -1085,7 +1088,7 @@ func (p *parser) retainCommandWordSpelling(word *Expr, continuations []source.Sp
 			b.WriteString(text[start:end])
 			literal = b.String()
 		}
-		word.wordSpelling = append(word.wordSpelling, sourceText(p.a, literal))
+		chunks = append(chunks, strings.Clone(literal))
 	}
 	for _, part := range word.Parts {
 		if commandWordFormatsPart(part) {
@@ -1094,6 +1097,7 @@ func (p *parser) retainCommandWordSpelling(word *Expr, continuations []source.Sp
 		}
 	}
 	appendLiteral(word.Span.End)
+	word.wordSpelling = &chunks
 }
 
 func commandWordFormatsPart(part StringPart) bool {
@@ -1137,16 +1141,17 @@ func commandWordNeedsQuotes(e *Expr) bool {
 }
 
 func writeCommandWord(b *strings.Builder, e *Expr) {
-	if len(e.wordSpelling) != 0 {
+	if e.wordSpelling != nil {
+		chunks := *e.wordSpelling
 		chunk := 0
 		for _, part := range e.Parts {
 			if commandWordFormatsPart(part) {
-				b.WriteString(e.wordSpelling[chunk])
+				b.WriteString(chunks[chunk])
 				chunk++
 				writeExpr(b, part.Expr)
 			}
 		}
-		b.WriteString(e.wordSpelling[chunk])
+		b.WriteString(chunks[chunk])
 		return
 	}
 	// Expressions must stay outside command quotes. Quote only the adjacent

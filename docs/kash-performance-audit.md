@@ -58,6 +58,33 @@ Five paired samples against the packed scalar build (Linux/amd64):
 | `map-integers-100k` | 20.57 → 19.87 | 189 → 138 |
 | `map-mixed-100k` | 27.59 → 23.51 | 871 → 612 |
 
+## Expression storage and interactive history — 2026-12-16
+
+On Linux/amd64 `expr.Expr` shrank from 504 to 376 bytes. Command metadata
+is allocated only for command lists, record loops, named channels and
+lowered process graphs. Clones share immutable word spelling. The first
+source fragment transfers its parsed items directly to the session.
+
+**Go callers:** `Expr.CommandData` can be nil. Check it before reading
+promoted command fields on arbitrary expressions, or read them through
+`Expr.CommandEdges` and `Expr.CommandChannels`. In composite literals,
+initialize those fields inside `CommandData: &expr.CommandData{...}`.
+
+Against the preceding callback build, median peak RSS for 4,000 statements
+fell from 30.91 to 26.16 MiB (seven pairs). Loading 2,000 functions with
+`KASH_INIT` and calling the last one went from 22.29 to 20.28 MiB (five
+pairs). Empty startup was essentially unchanged at about 9 MiB.
+
+The editor resolves typed commands without retaining directory listings
+and requests binding descriptions on completion. When the locked history
+matches a current single-scope snapshot, a newer entry can reuse existing
+encoded records. The same atomic replacement and byte quota apply.
+
+In one `TestKashInteractiveBenchmark` run per build with 128 KiB history,
+idle RSS after 2,000 commands went from 18.22 to 17.64 MiB. Median
+Enter-to-prompt time went from 4.57 to 2.93 ms; median per-key latency
+went from 124 to 157 µs. These timings vary with host load.
+
 ## Combined implementation
 
 Native Linux/amd64, baseline → final working tree. Medians of five fresh processes, alternating executable order; separate RSS runs. Both executables had to produce the expected bytes for every workload.
