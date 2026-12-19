@@ -99,8 +99,8 @@ Primary options:
 | `--retry N` | Retry failed commands up to `N` times. |
 | `--log-limit N` | Limit captured bytes per process stream. |
 | `--capture-limit N` | Limit each command substitution's captured stdout; default 1 MiB, independent of retained recipe logs. |
-| `--watch[=MS]` | Rebuild tracked inputs after `MS` milliseconds without changes; default 100. Primary builds only, not `do run`. |
-| `--cancel` | With `--watch`, cancel active work on the first detected input change and restart after the debounce period. |
+| `--watch[=MS]` | Rebuild tracked inputs after `MS` milliseconds without changes; default 100. Primary builds only, not `do run`. Services reachable from watched roots are retained across asset changes, cancellation, and source reload; unchanged definitions are adopted. |
+| `--cancel` | With `--watch`, cancel active non-service build work on the first detected input change and restart after the debounce period. Session-retained services keep running. |
 | `--define NAME=VALUE` | Override a declared definition with literal string data. |
 | `--set NAME=LITERAL` | Override a declared definition with typed, closed Kame data. |
 | `--print-result` | In execution sessions, opt into final `.km` result display. |

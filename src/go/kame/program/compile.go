@@ -52,7 +52,7 @@ func compileSources(a mem.Allocator, parsed *script.Script, registry *eval.Regis
 	}
 	if compiled.Program == nil {
 		engine.Free()
-		if options.Host != nil {
+		if options.Host != nil && !options.SharedHost {
 			options.Host.Free()
 		}
 		return result
@@ -83,6 +83,11 @@ func compileSources(a mem.Allocator, parsed *script.Script, registry *eval.Regis
 	p.Options.DeclarationSource = options.DeclarationSource
 	p.Options.CompositionDiscoveries = options.CompositionDiscoveries
 	p.Options.Watch = options.Watch
+	p.Options.ServiceGeneration, p.Options.SharedHost, p.Options.RequestIDBase, p.Options.EvalRequestIDBase = options.ServiceGeneration, options.SharedHost, options.RequestIDBase, options.EvalRequestIDBase
+	p.services, p.serviceGeneration = options.ServiceRetainer, options.ServiceGeneration
+	if options.EvalRequestIDBase > 0 && p.Eval != nil && p.Eval.Requests != nil {
+		p.Eval.Requests.SetNext(options.EvalRequestIDBase)
+	}
 	if p.Host != nil && !p.Forwarding {
 		p.Eval.FinalizationNow, p.Eval.FinalizationQuiet, p.Eval.FinalizationHost = finalizationNow, finalizationQuiet, p
 	}
@@ -229,6 +234,9 @@ func (p *Program) registerProgram(result CompileResult, options Options) (finish
 		p.EnableAutomaticClean(options.AutomaticClean, options.AutomaticCleanState)
 	}
 	p.nextRequest = 1 << 32
+	if p.Options.RequestIDBase > p.nextRequest {
+		p.nextRequest = p.Options.RequestIDBase
+	}
 	p.Options.DeclarationRead, p.Options.DeclarationHost = nil, nil
 	p.Options.DeclarationSource = nil
 	result.Program = p
@@ -516,14 +524,16 @@ func (p *Program) Free() {
 		mem.FreeString(p.Alloc, directory)
 	}
 	p.cacheDirectories = nil
-	if !p.Forwarding {
+	if !p.Forwarding && !p.servicesReloadDetached {
 		p.Eval.BeginFinalization()
 		for p.Eval.Finalizing() {
 			p.tick(10)
 		}
 	}
-	p.Eval.CancelProcesses()
-	p.Eval.CancelDefers()
+	if !p.servicesReloadDetached {
+		p.Eval.CancelProcesses()
+		p.Eval.CancelDefers()
+	}
 	mem.FreeSlice(nil, p.activeJobs)
 	mem.FreeSlice(nil, p.RecordReaders)
 	p.clearProductionChanges()
@@ -637,8 +647,14 @@ func (p *Program) Free() {
 		FreeSlice(nil, p.Outbound)
 	if p.Host != nil {
 		p.Eval.RecordReaderCloser = nil
-		p.Host.Free()
+		if !p.Options.SharedHost {
+			p.Host.Free()
+		}
 	}
+	p.services = nil
+	p.servicePins = nil
+	p.serviceRetireProcess = nil
+	p.serviceRetireRequest = nil
 	p.Engine.Free()
 	for _, scoped := range p.RuleDeclarations {
 		scoped.Scope.Free()

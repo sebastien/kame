@@ -122,6 +122,7 @@ TEST_WASM = [
     ./tests/T009-16-cli-script-output.sh,
     ./tests/T009-18-cli-list.sh,
     ./tests/T009-14-cli-watch.sh,
+    ./tests/T009-20-cli-watch-services.sh,
     ./tests/T004-19-lang-rule-header-composition.sh,
     ./tests/T004-10-lang-line-continuations.sh,
     ./tests/T004-11-lang-wildcard-inputs.sh,

@@ -55,7 +55,7 @@ modules and templates. The other specifications refine their own areas, and
 | [016 Templates](016-templates.md) | Directives, payloads, rendering, styles and dependencies |
 | [017 Kash](017-kash.md) | Action context: words, typed argv, process graphs, functions, control flow and lifetime |
 | [018 Source style](018-source-style.md) | Canonical formatting and author conventions |
-| [020 Watch](020-watch.md) | Retained roots, resource invalidation and source reload |
+| [020 Watch](020-watch.md) | Retained roots and services, resource invalidation and source reload |
 | [021 Compiler provisioning](021-cosmocc-provisioning.md) | Pinned Cosmocc archives and verified installation |
 | [022 Target arguments](022-target-arguments.md) | Required/defaulted named arguments and identity |
 | [023 Wildcard sources](023-wildcard-sources.md) | Shared lazy glob dependencies and membership updates |

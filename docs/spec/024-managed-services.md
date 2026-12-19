@@ -11,7 +11,10 @@ program node. Its declared prerequisites are provisioning work: they must finish
 before startup and remain interested for the full service lifetime. A service
 root remains active until its caller releases it; a dependent keeps the service
 alive until that dependent terminates. Ordinary `task` and file-rule completion
-semantics do not change.
+semantics do not change. Within a watch session, services reachable from selected
+roots are retained for the session lifetime as specified in
+[watch services](020-watch.md#services-in-watch-sessions); invalidating or
+canceling unrelated build work does not release them.
 
 The service recipe body is the start command. It runs under the rule's existing
 shell, environment, grant, cwd, and authored-source policy. A service body may
@@ -82,10 +85,31 @@ revision and resumes the retained dependency graph.
 
 When the last root or dependent releases a service, cancellation begins graceful
 shutdown. Prerequisite interest is retained until the service process and its
-children have been reaped, then released. Failed startup, failed probes,
-readiness timeout, caller cancellation, host failure, and program disposal all
-use the same teardown path. Late process or probe events are rejected by service
-generation and request identity.
+children have been reaped, then released. Within a watch session, session
+retention is an additional owner: releasing, invalidating, or canceling a
+non-service consumer does not release a session-retained service. Releasing the
+watch session, removing the service from a valid replacement graph, or replacing
+a changed service generation releases that ownership.
+
+Watch source reload may transfer ownership of an unchanged service process group
+to the replacement program generation. Adoption preserves process identity,
+readiness, provisioning interest, health and restart supervision, and bounded
+log retention without restarting the process or emitting stop/start transitions.
+A service is adoptable only when the candidate graph resolves the same service
+instance, effective start recipe, shell, environment, working directory,
+execution policy, and typed lifecycle metadata, and its provisioning
+prerequisites have not been invalidated. Changed or removed services receive
+ordinary graceful teardown; a changed service's replacement starts only after
+the old process group has been reaped, and its consumers wait for readiness. A
+malformed or missing source candidate leaves session-retained services active and
+supervised until repair or session disposal.
+
+Failed startup, failed probes, readiness timeout, caller cancellation, host
+failure, and disposal of the owning program or watch session all use the same
+teardown path; replacement of a watch program generation without adoption
+releases the previous service through it. Late process or probe events are
+rejected by service generation and request identity, and a retired watch
+generation cannot alter a service retained by the session.
 
 Service lifecycle events identify target, generation, attempt, and state. They
 never include environment values or unbounded process output. Logs are emitted
@@ -95,7 +119,10 @@ JSON uses `service-state` records carrying target, generation, attempt and state
 
 Embedding callers use `Start` and `Handle.PollReady` to observe root-service
 readiness while retaining the handle. Freeing or cancelling that handle releases
-the service through the same last-interest teardown path.
+a service outside a watch session through the same last-interest teardown path.
+Within a watch session, retention belongs to the watch session as well: releasing
+or cancelling non-service root handles does not stop an adopted service, while
+disposing the watch session or removing or replacing the service does.
 
 ## Host contract
 
@@ -103,14 +130,21 @@ Native and WASM hosts expose start, direct-argv probe, signal, timed wait, and
 reap operations for a service process group. Start returns a stable process
 handle and a spawn event before readiness checks begin. Stop is idempotent. A
 host must retain service stdout and stderr only up to the configured bound and
-must terminate descendants on cancellation or teardown.
+must terminate descendants on cancellation or teardown. Watch-session hosts own
+adopted service process handles at the session level rather than the discarded
+program generation: a replacement generation can attach to an already-started
+service without issuing another start, removal, changed replacement, or session
+disposal stops and reaps the original process group, and responses addressed to
+a retired generation cannot alter it.
 
 The WASM module does not spawn, probe, signal, or read clocks. It emits typed
 service requests through the existing embedding boundary and accepts correlated
 start, probe, timer, and terminal completions. The JavaScript CLI implements
-those requests with Node child processes. Public embedding callers must receive
-the same lifecycle events and must be able to cancel and dispose a service
-without leaving a process group alive.
+those requests with Node child processes. Service ownership and event
+correlation must remain addressable across watch source reload without
+spawning a duplicate process group. Public embedding callers must receive the
+same lifecycle events and must be able to cancel and dispose a service without
+leaving a process group alive.
 
 ## Acceptance
 
@@ -128,6 +162,15 @@ without leaving a process group alive.
 - Native and WASM CLI emit the same correlated lifecycle states in JSON and
   human output; public embedding tests exercise those states through teardown.
 - Cancellation, timeout, host failure, invalidation, and instance disposal stop
-  probes and process trees and reject late completions.
+  probes and process trees and reject late completions, except that session
+  retention preserves adopted services until removal, replacement, or watch
+  disposal.
 - Native, WASM CLI, and public embedding tests cover lifecycle parity, repeated
   start/stop, shared prerequisites, restart recovery, health failure and cleanup.
+- Watch sessions retain services across asset invalidation, cancel-on-change,
+  unrelated source reload, and malformed-source repair; unchanged services keep
+  process identity and emit no stop/start transitions.
+- Changed or removed services are stopped and reaped before replacement or new
+  effects; dependents wait for replacement readiness; session disposal reaps
+  adopted services and descendants without duplicate process groups or stale
+  generation requests affecting them.

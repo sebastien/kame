@@ -34,6 +34,21 @@ type NextResult struct {
 // HasRequests reports local work that must be serviced before waiting on the host.
 func (q *Queue) HasRequests() bool { return q != nil && len(q.items) != 0 }
 
+// NextID and SetNext reserve request identities across replacement watch
+// programs so retained process completions cannot collide with evaluator work.
+func (q *Queue) NextID() int64 {
+	if q == nil {
+		return 0
+	}
+	return q.next
+}
+
+func (q *Queue) SetNext(id int64) {
+	if q != nil && id > q.next {
+		q.next = id
+	}
+}
+
 // Next transfers the oldest request payload to its caller.
 func (q *Queue) Next() NextResult {
 	if q == nil || len(q.items) == 0 {

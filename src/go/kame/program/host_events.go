@@ -23,6 +23,10 @@ func (p *Program) pump(wait int) {
 			break
 		}
 		event := next.Event
+		if event.Kind == host.ProcessTerminal && p.finishServiceRetireProcess(event.ID) {
+			event.Free(p.Alloc)
+			continue
+		}
 		if event.Kind == host.ProcessStageIOCompleted {
 			p.completeStageIO(event)
 			event.Free(p.Alloc)
@@ -156,6 +160,7 @@ func (p *Program) drainRequests() {
 				pending := pendingRequest{ID: request.ID, NodeID: request.NodeID, Generation: request.Generation, Attempt: request.Attempt, Program: display.Program, Argv: display.Argv, DisplayTruncated: display.Truncated}
 				pending.Graph = snapshotTopology(p.Alloc, request.Payload)
 				p.Pending = append(p.Pending, pending)
+				p.attachKashServiceProcess(p.instanceForNode(node), request.ID)
 			}
 			// Ownership transfers to the outbound queue; the embedding host
 			// frees the request when it completes it.
@@ -423,6 +428,7 @@ func (p *Program) drainRequests() {
 				}
 				pending.Graph = snapshotTopology(p.Alloc, request.Payload)
 				p.Pending = append(p.Pending, pending)
+				p.attachKashServiceProcess(p.instanceForNode(node), request.ID)
 				// The root may have been suspended after the request was queued.
 				if control, ok := p.Host.(host.ProcessControl); ok && p.Engine.Suspended(p.Engine.LookupID(request.NodeID)) {
 					control.Suspend(request.ID)
@@ -755,6 +761,7 @@ func (p *Program) scheduleServiceHealth(entry *instance) {
 
 func (p *Program) serviceHealthFailure(entry *instance, now int64) {
 	entry.ServiceHealthFailures++
+	p.updateRetainedService(entry)
 	if entry.ServiceHealthFailures >= entry.Service.HealthFailures {
 		if p.prepareServiceRestart(entry) {
 			p.Engine.Invalidate(entry.Node)
@@ -1001,6 +1008,11 @@ func (p *Program) Complete(request host.Request, value core.Value, diagnostic di
 		diagnostic.Free(mem.System)
 		return
 	}
+	if p.finishServiceRetireRequest(request.ID) {
+		value.Free(mem.System)
+		diagnostic.Free(mem.System)
+		return
+	}
 	if entry := p.serviceProbeForRequest(request.ID); entry != nil {
 		event := host.ProcessEvent{Kind: host.ProcessTerminal, ID: request.ID, Outcome: host.ProcessExited}
 		if diagnostic.Code == "RECIPE_TIMEOUT" {
@@ -1064,6 +1076,13 @@ func (p *Program) Complete(request host.Request, value core.Value, diagnostic di
 		value.Free(p.Alloc)
 		diagnostic.Free(p.Alloc)
 		return
+	}
+	entry := p.instanceForRequest(request.ID)
+	if entry == nil {
+		entry = p.serviceForProcessRequest(request.ID)
+	}
+	if entry != nil && entry.Rule.Kind == rule.ServiceRule && entry.ServiceProcessID == request.ID && diagnostic.Code != "" {
+		p.processRetainedServiceExit(entry, request.ID)
 	}
 	started := false
 	for i := range p.Pending {
@@ -1311,6 +1330,9 @@ func (p *Program) complete(event host.ProcessEvent) {
 	}
 	if entry == nil {
 		entry = p.serviceForProcessRequest(event.ID)
+	}
+	if entry != nil && entry.Rule.Kind == rule.ServiceRule && event.ID == entry.ServiceProcessID {
+		p.processRetainedServiceExit(entry, event.ID)
 	}
 	if entry != nil && entry.Rule.Kind == rule.ServiceRule && event.ID == entry.ServiceProcessID && entry.ServiceState == "stopping" {
 		p.setServiceState(entry, "terminal")

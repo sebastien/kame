@@ -207,6 +207,19 @@ func set_watch_begin(handle uint64, src, length uint32) uint32 {
 	return i.status(i.runtime.RequestWatch(s))
 }
 
+//go:wasmexport kame_wasm_watch_reload_begin
+func set_watch_reload_begin(handle uint64, src, length uint32) uint32 {
+	i, code := runtimeInstance(handle)
+	if code != 0 {
+		return code
+	}
+	s, ok := region(src, length)
+	if !ok {
+		return 4
+	}
+	return i.status(i.runtime.RequestWatchReload(s))
+}
+
 //go:wasmexport kame_wasm_watch_invalidate
 func set_watch_invalidate(handle uint64, src, length uint32) uint32 {
 	i, code := runtimeInstance(handle)
@@ -314,6 +327,43 @@ func inspectionGrant(handle uint64, cp, cl, np, nl uint32) uint32 {
 
 //go:wasmexport kame_wasm_watch_cancel
 func watchCancel(handle uint64) uint32 { return cancelExpression(handle) }
+
+//go:wasmexport kame_wasm_watch_shutdown
+func watchShutdown(handle uint64) uint32 {
+	i, code := runtimeInstance(handle)
+	if code != 0 {
+		return code
+	}
+	if !i.runtime.BeginWatchShutdown() {
+		return 4
+	}
+	return 0
+}
+
+//go:wasmexport kame_wasm_watch_cancel_active
+func watchCancelActive(handle uint64) uint32 {
+	i, code := runtimeInstance(handle)
+	if code != 0 {
+		return code
+	}
+	if !i.runtime.CancelWatchActive() {
+		return 4
+	}
+	return 0
+}
+
+//go:wasmexport kame_wasm_watch_restart
+func watchRestart(handle uint64, src, length uint32) uint32 {
+	i, code := runtimeInstance(handle)
+	if code != 0 {
+		return code
+	}
+	s, ok := region(src, length)
+	if !ok {
+		return 4
+	}
+	return i.status(i.runtime.RestartWatch(s))
+}
 
 //go:wasmexport kame_wasm_watch_cancel_message
 func watchMessage(handle uint64, src, length, dst, size, out uint32) uint32 {

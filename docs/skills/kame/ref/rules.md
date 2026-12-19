@@ -10,7 +10,7 @@ for a complete build.
 | `rule always ./output : ./input` | File rule | Runs whenever reached. |
 | `task name : dependency` | Task | Runs whenever reached. |
 | `task cached name : dependency` | Cached task | Reuses success while its fingerprint matches. |
-| `service name : dependency` | Managed service | Runs while required. Readiness, health, restart, and cleanup follow [spec 024](../../../spec/024-managed-services.md). |
+| `service name : dependency` | Managed service | Runs while required. Readiness, health, restart, and cleanup follow [spec 024](../../../spec/024-managed-services.md). Watch sessions retain reachable services across asset invalidation, cancel-on-change, and source reload. |
 
 File rules declare one or more explicit paths, such as `./out.o` or
 `../public/index.html`. Tasks and services declare one logical target name.

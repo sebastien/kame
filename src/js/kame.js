@@ -36,6 +36,7 @@ const invocationCancellations = new Set();
 const invocationDisposals = new Set();
 const activeCacheLocks = new Set();
 let interruptedStatus = 0;
+let watchDisposalActive = false;
 
 function installSignals() {
   for (const signal of ['SIGINT', 'SIGTERM']) {
@@ -48,7 +49,10 @@ function installSignals() {
       const reaped = [...activeChildren].map((child) => new Promise((resolve) => child.once('close', resolve)));
       for (const cancellation of invocationCancellations) cancellation.abort();
       const cacheReleases = [...activeCacheLocks].map((release) => release());
-      const treeStops = [...activeChildren].filter(child => !cleanupChildren.has(child)).map((child) => signalProcessTree(child, 'SIGKILL'));
+      // Watch sessions stop retained services through their graceful
+      // cancellation requests during disposal; do not SIGKILL those children
+      // from the signal handler before that path runs.
+      const treeStops = watchDisposalActive ? [] : [...activeChildren].filter(child => !cleanupChildren.has(child)).map((child) => signalProcessTree(child, 'SIGKILL'));
       Promise.all([...reaped, ...treeStops, ...invocationDisposals, ...cacheReleases]).then(() => process.exit(interruptedStatus));
     });
   }
@@ -2847,19 +2851,25 @@ class Module {
   }
 
   compileBuild(instance, source, name, context = {}) {
+    this.applyBuildSourceContext(source, context);
+    if (name) this.setSourceName(instance, name);
+    const compiled = this.write(Array.isArray(source) ? '' : source, 'buildSource');
+    if (this.exports.kame_wasm_source_compile(instance, compiled.pointer, compiled.length) !== 0) throw this.compileFailure(instance, 'PARSE_ERR');
+    if (Array.isArray(source)) this.setBuildSources(instance, source, context);
+    this.recordCaptureLimit(instance, context);
+  }
+
+  applyBuildSourceContext(source, context) {
     if (Array.isArray(source) && source.declarationScans) {
       context.declarationScans = source.declarationScans;
       context.declarationSources = source.declarationSources;
     }
-    if (name) this.setSourceName(instance, name);
-    const compiled = this.write(Array.isArray(source) ? '' : source, 'buildSource');
-    if (this.exports.kame_wasm_source_compile(instance, compiled.pointer, compiled.length) !== 0) throw this.compileFailure(instance, 'PARSE_ERR');
-    if (Array.isArray(source)) {
-      if (!this.exports.kame_wasm_set_build_sources) throw Object.assign(new Error('include source ABI unavailable'), { code: 'FEATURE_UNSUP' });
-      const descriptor = this.write(JSON.stringify({ sources: source, compositionDiscoveries: source.compositionDiscoveries, defines: source.defines, parameters: source.parameters, environment: source.environment ?? context.environment, toolOverrides: source.toolOverrides, force: source.force, trackTimings: context.api === true ? 0 : 1, jobs: context.jobs ?? 1, timeoutMS: context.timeoutMS ?? 0, retryCount: context.retryCount ?? 0, retainBytes: context.logLimit ?? 0, captureLimit: context.captureLimit ?? 0 }), 'buildDescriptor');
-      if (this.exports.kame_wasm_set_build_sources(instance, descriptor.pointer, descriptor.length) !== 0) throw this.compileFailure(instance, 'PARSE_ERR');
-    }
-    this.recordCaptureLimit(instance, context);
+  }
+
+  setBuildSources(instance, source, context) {
+    if (!this.exports.kame_wasm_set_build_sources) throw Object.assign(new Error('include source ABI unavailable'), { code: 'FEATURE_UNSUP' });
+    const descriptor = this.write(JSON.stringify({ sources: source, compositionDiscoveries: source.compositionDiscoveries, defines: source.defines, parameters: source.parameters, environment: source.environment ?? context.environment, toolOverrides: source.toolOverrides, force: source.force, trackTimings: context.api === true ? 0 : 1, jobs: context.jobs ?? 1, timeoutMS: context.timeoutMS ?? 0, retryCount: context.retryCount ?? 0, retainBytes: context.logLimit ?? 0, captureLimit: context.captureLimit ?? 0 }), 'buildDescriptor');
+    if (this.exports.kame_wasm_set_build_sources(instance, descriptor.pointer, descriptor.length) !== 0) throw this.compileFailure(instance, 'PARSE_ERR');
   }
 
   recordCaptureLimit(instance, context) {
@@ -3155,6 +3165,23 @@ class Module {
     }
   }
 
+  async reloadWatch(watch, source, targets, name, context = {}) {
+    const { instance } = watch;
+    if (!this.exports.kame_wasm_watch_reload_begin) throw Object.assign(new Error('watch reload ABI unavailable'), { code: 'FEATURE_UNSUP' });
+    const reloadContext = { ...context, concurrent: true, streaming: true, human: !context.json, signal: watch.cancellation.signal };
+    this.applyBuildSourceContext(source, reloadContext);
+    if (name) this.setSourceName(instance, name);
+    if (Array.isArray(source)) this.setBuildSources(instance, source, reloadContext);
+    const targetsBytes = this.write(JSON.stringify(targets), 'watchTargets');
+    const status = await this.registerDeclarations(instance, reloadContext, () =>
+      this.exports.kame_wasm_watch_reload_begin(instance, targetsBytes.pointer, targetsBytes.length));
+    if (status !== 0) throw this.compileFailure(instance, 'PARSE_ERR');
+    this.resolveDeclaredTools(instance, source, reloadContext);
+    this.recordCaptureLimit(instance, reloadContext);
+    watch.targets = [...targets];
+    return watch;
+  }
+
   resolveDeclaredTools(instance, source, context) {
     const names = JSON.parse(this.decode0(this.copyQuery((handle, dst, capacity, length) => this.exports.kame_wasm_tools(handle, dst, capacity, length), instance)));
     for (const tool of names) this.setToolPath(instance, tool, resolveTool(tool, Array.isArray(source) ? source.toolOverrides : [], context?.toolCache));
@@ -3197,6 +3224,18 @@ class Module {
     if (status !== 0) throw diagnosticError(this.instanceDiagnostic(watch.instance), 'HOST_FAIL');
   }
 
+  cancelWatchActive(watch) {
+    if (!this.exports.kame_wasm_watch_cancel_active) throw Object.assign(new Error('watch cancel-active ABI unavailable'), { code: 'FEATURE_UNSUP' });
+    if (this.exports.kame_wasm_watch_cancel_active(watch.instance) !== 0) throw diagnosticError(this.instanceDiagnostic(watch.instance), 'HOST_FAIL');
+  }
+
+  async restartWatch(watch, targets) {
+    if (!this.exports.kame_wasm_watch_restart) throw Object.assign(new Error('watch restart ABI unavailable'), { code: 'FEATURE_UNSUP' });
+    const bytes = this.write(JSON.stringify(targets), 'watchTargets');
+    const status = this.exports.kame_wasm_watch_restart(watch.instance, bytes.pointer, bytes.length);
+    if (status !== 0) throw this.compileFailure(watch.instance, 'PARSE_ERR');
+  }
+
   watchCancellationMessage(watch, resources) {
     const bytes = this.write(JSON.stringify(resources), 'cancellationKeys');
     return this.decode0(this.copyQuery((handle, dst, capacity, length) => this.exports.kame_wasm_watch_cancel_message(handle, bytes.pointer, bytes.length, dst, capacity, length), watch.instance));
@@ -3220,6 +3259,26 @@ class Module {
   async disposeWatch(watch) {
     if (!watch?.live) return;
     watch.live = false;
+    if (this.exports.kame_wasm_watch_shutdown && this.exports.kame_wasm_watch_shutdown(watch.instance) === 0) {
+      const context = { ...watch.context, concurrent: true, streaming: true, signal: new AbortController().signal };
+      const prefix = `${watch.instance}:`;
+      const deadline = Date.now() + 60000;
+      for (;;) {
+        const state = this.step(watch.instance, context);
+        this.drainEvents(watch.instance, context);
+        if (state === 1) {
+          const pending = watch.pending;
+          const request = this.service(watch.instance, context).catch(() => {}).finally(() => pending.delete(request));
+          pending.add(request);
+          await request;
+        }
+        const active = [...this.processGroups.keys()].some((owner) => owner.startsWith(prefix));
+        if (!active && state !== 1) break;
+        if (Date.now() >= deadline) break;
+        await new Promise((resolveWait) => setTimeout(resolveWait, 1));
+      }
+      await Promise.race([Promise.all([...watch.pending]), new Promise((resolveWait) => setTimeout(resolveWait, 100))]);
+    }
     watch.cancellation.abort();
     await Promise.all(watch.pending);
     this.exports.kame_wasm_watch_cancel(watch.instance);
@@ -3725,16 +3784,10 @@ export class KameWatch {
     while (!this.closed && !this.controller.signal.aborted) {
       if (this.registrationInvalidated) {
         this.registrationInvalidated = false;
-        const previous = this.watch;
-        const context = { ...previous.context, signal: this.controller.signal, events: [] };
-        const next = await module.beginWatch(this.program.source, previous.targets, this.program.name, context);
-        if (this.closed || this.controller.signal.aborted) {
-          await module.disposeWatch(next);
-          break;
-        }
-        this.watch = next;
+        const context = { ...this.watch.context, signal: this.controller.signal };
+        await module.reloadWatch(this.watch, this.program.source, this.watch.targets, this.program.name, context);
+        if (this.closed || this.controller.signal.aborted) break;
         this.started = false;
-        await module.disposeWatch(previous);
       }
       const state = module.drainWatch(this.watch);
       if (state === 1) module.serviceWatchRequest(this.watch);
@@ -5729,6 +5782,7 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
   let finishDisposal;
   const disposal = new Promise((resolveDisposal) => { finishDisposal = resolveDisposal; });
   invocationDisposals.add(disposal);
+  watchDisposalActive = true;
   const context = contextFor(inv);
   const notifications = new WatchNotifications(cancellation.signal);
   context.human = inv.json !== true;
@@ -5791,6 +5845,7 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
     }
   };
   const compile = async () => {
+    const reloading = watch !== null;
     watchedSources.clear();
     sourceTexts.clear();
     source = null;
@@ -5802,13 +5857,16 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
         cycleFailed = true;
         if (!noArguments) reportWatchError(Object.assign(new Error(BUILD_NO_SOURCE_MESSAGE), { code: 'BUILD_NO_SOURCE' }), null);
         await seedSources();
-        return false;
+        return reloading;
       }
       primarySource = source;
       lastDiagnostic = null;
       const targets = source.targets;
-      watch = await module.beginWatch(source.compiled, targets, source.name, { ...context, signal: cancellation.signal, declarationState: seedDiscoveries });
-      invocationCancellations.add(watch.cancellation);
+      const compileContext = { ...context, signal: cancellation.signal, declarationState: seedDiscoveries };
+      if (reloading) await module.reloadWatch(watch, source.compiled, targets, source.name, compileContext);
+      else {
+        watch = await module.beginWatch(source.compiled, targets, source.name, { ...compileContext, signal: undefined });
+      }
       const snapshot = module.watchSnapshot(watch);
       await seedSources();
       // Failed loads retain attempted paths for repair. A successful load
@@ -5820,14 +5878,9 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
       return true;
     } catch (error) {
       cycleFailed = true;
-      if (watch) {
-        invocationCancellations.delete(watch.cancellation);
-        await module.disposeWatch(watch);
-        watch = null;
-      }
       reportWatchError(error, source);
       await seedSources();
-      return false;
+      return reloading;
     }
   };
   const syncWatchResources = async (snapshot) => {
@@ -5924,10 +5977,7 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
         clearDashboard();
         if (jsonMode) stdout.write(`${JSON.stringify({ schema: 1, type: 'input-warning', target: '', node: 0, generation: 0, attempt: 0, diagnostic })}\n`);
         else stderr.write(renderDiagnostic(diagnostic, source, 80));
-        invocationCancellations.delete(watch.cancellation);
-        await module.disposeWatch(watch);
-        watch = null;
-        active = false;
+        module.cancelWatchActive(watch);
         cancelledForChange = true;
         cycleCancelled = true;
         finishCycle();
@@ -5935,12 +5985,6 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
 
       if (pending.size && now - lastChange >= debounceMS && (!active || !busy)) {
         const sourceChanged = [...pending.values()].some((item) => item.kind === 'source' || isDeclarationWatchResource(item.kind));
-        if (sourceChanged && active) {
-          invocationCancellations.delete(watch.cancellation);
-          await module.disposeWatch(watch);
-          watch = null;
-          active = false;
-        }
         if (sourceChanged || !active) {
           if (sourceChanged) fingerprints = new Map([...fingerprints].filter(([, record]) => record.sourceFile || isDeclarationWatchResource(record.kind)));
           reported = new Set();
@@ -5951,6 +5995,7 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
           startCycle();
           const resources = [...pending.values()].filter((item) => item.kind === 'file' || item.kind === 'glob');
           if (resources.length) module.invalidateWatch(watch, resources);
+          if (cancelledForChange) await module.restartWatch(watch, watch.targets);
           pending.clear();
           reported = new Set();
         }
@@ -5970,11 +6015,11 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
   } finally {
     notifications.close();
     if (watch) {
-      invocationCancellations.delete(watch.cancellation);
       try { await module.disposeWatch(watch); } catch { status = status || 1; }
     }
     invocationCancellations.delete(cancellation);
     invocationDisposals.delete(disposal);
+    watchDisposalActive = false;
     finishDisposal();
   }
   return interruptedStatus || status;

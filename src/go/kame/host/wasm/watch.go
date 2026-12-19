@@ -30,6 +30,12 @@ func (r *Runtime) RequestWatch(data []byte) PureResult {
 			return PureResult{Code: pureText(r.Alloc, "PARSE_ERR"), Message: pureText(r.Alloc, "invalid watch target name")}
 		}
 	}
+	if r.services == nil {
+		r.services = program.NewServiceRetainer()
+	}
+	if r.serviceGeneration == 0 {
+		r.serviceGeneration = 1
+	}
 	started := r.RequestTarget(targets.List[0].Text)
 	if started.Code != "" || started.HostNeeded {
 		return started
@@ -58,21 +64,181 @@ func (r *Runtime) watchHandle(index int) *program.Handle {
 	return r.WatchHandles[index-1]
 }
 
-// WatchStateJSON is a repeat-safe snapshot. PollRetained must not drop root
-// interest when a host asks whether the current build has settled.
-func (r *Runtime) WatchStateJSON() PureResult {
+// RequestWatchReload compiles a candidate watch graph and adopts retained
+// services without disturbing the active graph until compilation and target
+// selection succeed. Failed candidates leave the old watch and its services
+// running for repair.
+func (r *Runtime) RequestWatchReload(data []byte) PureResult {
 	if !r.Watching || r.Program == nil || r.Handle == nil {
+		return PureResult{Code: pureText(r.Alloc, "PHASE_INVALID"), Message: pureText(r.Alloc, "no active watch session")}
+	}
+	var targets core.Value
+	if !CompletionValueFromJSON(r.Alloc, data, &targets) {
+		return PureResult{Code: pureText(r.Alloc, "PARSE_ERR"), Message: pureText(r.Alloc, "invalid watch targets")}
+	}
+	defer targets.Free(r.Alloc)
+	if targets.Kind != core.List || len(targets.List) == 0 || len(targets.List) > 1024 {
+		return PureResult{Code: pureText(r.Alloc, "PARSE_ERR"), Message: pureText(r.Alloc, "watch targets must be a nonempty string list of at most 1024 entries")}
+	}
+	for i := range targets.List {
+		target := targets.List[i]
+		if target.Kind != core.String || target.Text == "" || strings.IndexByte(target.Text, 0) >= 0 {
+			return PureResult{Code: pureText(r.Alloc, "PARSE_ERR"), Message: pureText(r.Alloc, "invalid watch target name")}
+		}
+	}
+	if r.services == nil {
+		r.services = program.NewServiceRetainer()
+	}
+	nextGeneration := r.serviceGeneration + 1
+	host := NewMemoryHost(r.Alloc)
+	grants := []eval.Grant{{Capability: eval.Read}, {Capability: eval.Write}, {Capability: eval.Run}, {Capability: eval.Env}}
+	options := program.Options{
+		Host: host, Directory: r.Directory, Jobs: 1, Environment: r.Environment,
+		Grants: grants, ForwardRequests: r.Forwarding,
+		ServiceRetainer: r.services, ServiceGeneration: nextGeneration,
+		RequestIDBase: r.Program.NextRequestID(), EvalRequestIDBase: r.Program.NextEvalRequestID(),
+	}
+	if r.InspectionPolicy {
+		options.Grants = r.InspectionGrants
+	}
+	compiled := r.compileBuild(options)
+	if compiled.RegistrationPending {
+		compiled.Free(r.Alloc)
+		return PureResult{HostNeeded: true}
+	}
+	r.freeDeclarationReads()
+	if compiled.Program == nil {
+		out := r.buildCompileFailure(&compiled)
+		compiled.Free(r.Alloc)
+		return out
+	}
+	candidate := compiled.Program
+	compiled.Free(r.Alloc)
+	r.applyToolPathsTo(candidate)
+	handles := make([]*program.Handle, 0, len(targets.List))
+	for i := range targets.List {
+		started := candidate.Start(targets.List[i].Text)
+		if started.Diagnostic.Code != "" {
+			for _, handle := range handles {
+				handle.Free()
+			}
+			candidate.Free()
+			out := PureResult{Code: pureText(r.Alloc, started.Diagnostic.Code), Message: pureText(r.Alloc, started.Diagnostic.Message)}
+			started.Diagnostic.Free(r.Alloc)
+			return out
+		}
+		handles = append(handles, started.Handle)
+	}
+	old := r.Program
+	oldHandle := r.Handle
+	oldWatchHandles := r.WatchHandles
+	old.DetachServicesForReload()
+	if oldHandle != nil {
+		oldHandle.Free()
+	}
+	for _, handle := range oldWatchHandles {
+		handle.Free()
+	}
+	r.Handle = nil
+	r.WatchHandles = nil
+	old.Free()
+	r.Program = candidate
+	r.Handle = handles[0]
+	r.WatchHandles = handles[1:]
+	r.Program.Options.Watch = true
+	r.Watching = true
+	r.watchCanceled = false
+	r.serviceGeneration = nextGeneration
+	return PureResult{}
+}
+
+// BeginWatchShutdown releases watch roots and retained service pins so
+// subsequent steps service graceful stop requests through the host.
+func (r *Runtime) BeginWatchShutdown() bool {
+	if r == nil || r.Program == nil {
+		return false
+	}
+	if !r.Watching {
+		return false
+	}
+	r.Cancel()
+	r.Program.ShutdownRetainedServices()
+	return true
+}
+
+// CancelWatchActive cancels active non-service roots while keeping the
+// program, its pinned services, and the watch session alive for restart.
+func (r *Runtime) CancelWatchActive() bool {
+	if !r.Watching || r.Program == nil || r.watchCanceled {
+		return false
+	}
+	r.Cancel()
+	r.watchCanceled = true
+	return true
+}
+
+// RestartWatch starts the saved root targets again in the retained Program
+// after cancel-on-change reaping has settled.
+func (r *Runtime) RestartWatch(data []byte) PureResult {
+	if !r.Watching || r.Program == nil || !r.watchCanceled {
+		return PureResult{Code: pureText(r.Alloc, "PHASE_INVALID"), Message: pureText(r.Alloc, "no cancelled watch session")}
+	}
+	var targets core.Value
+	if !CompletionValueFromJSON(r.Alloc, data, &targets) {
+		return PureResult{Code: pureText(r.Alloc, "PARSE_ERR"), Message: pureText(r.Alloc, "invalid watch targets")}
+	}
+	defer targets.Free(r.Alloc)
+	if targets.Kind != core.List || len(targets.List) == 0 || len(targets.List) > 1024 {
+		return PureResult{Code: pureText(r.Alloc, "PARSE_ERR"), Message: pureText(r.Alloc, "watch targets must be a nonempty string list of at most 1024 entries")}
+	}
+	for i := range targets.List {
+		target := targets.List[i]
+		if target.Kind != core.String || target.Text == "" || strings.IndexByte(target.Text, 0) >= 0 {
+			return PureResult{Code: pureText(r.Alloc, "PARSE_ERR"), Message: pureText(r.Alloc, "invalid watch target name")}
+		}
+	}
+	r.freeWatchHandles()
+	if r.Handle != nil {
+		r.Handle.Free()
+		r.Handle = nil
+	}
+	r.watchCanceled = false
+	r.Watching = false
+	handles := make([]*program.Handle, 0, len(targets.List))
+	for i := range targets.List {
+		started := r.Program.Start(targets.List[i].Text)
+		if started.Diagnostic.Code != "" {
+			for _, handle := range handles {
+				handle.Free()
+			}
+			out := PureResult{Code: pureText(r.Alloc, started.Diagnostic.Code), Message: pureText(r.Alloc, started.Diagnostic.Message)}
+			started.Diagnostic.Free(r.Alloc)
+			return out
+		}
+		handles = append(handles, started.Handle)
+	}
+	r.Handle = handles[0]
+	r.WatchHandles = handles[1:]
+	r.Watching = true
+	return PureResult{}
+}
+
+// WatchStateJSON is a repeat-safe snapshot. PollReady observes completion
+// without dropping root interest when a host asks whether the current build
+// has settled; service roots settle when ready while remaining retained.
+func (r *Runtime) WatchStateJSON() PureResult {
+	if !r.Watching || r.Program == nil || (!r.watchCanceled && r.Handle == nil) {
 		return PureResult{Code: pureText(r.Alloc, "PHASE_INVALID"), Message: pureText(r.Alloc, "no active watch session")}
 	}
 	buffer := bytes.Buffer{}
 	e := json.NewEncoder(&buffer)
 	e.BeginObject()
-	busy := false
+	busy := r.watchCanceled && r.Program.BuildProcessesActive()
 	e.Str("roots")
 	e.BeginArray()
-	for i := 0; i <= len(r.WatchHandles); i++ {
+	for i := 0; i <= len(r.WatchHandles) && !r.watchCanceled; i++ {
 		h := r.watchHandle(i)
-		polled := h.PollRetained()
+		polled := h.PollReady()
 		if !polled.Done {
 			busy = true
 		}
@@ -114,6 +280,9 @@ func (r *Runtime) WatchStateJSON() PureResult {
 	e.EndArray()
 	e.Str("busy")
 	e.Bool(busy)
+	if !busy && !r.watchCanceled {
+		r.Program.ReconcileRetainedServices()
+	}
 	e.Str("resources")
 	e.BeginArray()
 	keys := r.Program.FilesystemResources()

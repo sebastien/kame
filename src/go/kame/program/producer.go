@@ -40,6 +40,7 @@ func produce(c *core.EngineContext, nodeID int64) core.ProducerResult {
 		entry.ServiceReady = false
 		entry.ServiceState = ""
 		entry.ServiceProcessID = 0
+		entry.retained = nil
 		entry.ServiceReadyDeadline, entry.ServiceNextProbe, entry.ServiceProbeID = 0, 0, 0
 		entry.ServiceClockID, entry.ServiceTimerID = 0, 0
 		entry.ServiceProbeHealth, entry.ServiceNextHealth, entry.ServiceHealthFailures = false, 0, 0
@@ -364,6 +365,25 @@ func (p *Program) finishRecipe(c *core.EngineContext, index int, commands string
 		}
 	}
 	if entry.Kash {
+		if entry.Rule.Kind == rule.ServiceRule && p.services != nil {
+			synthetic := p.kashServiceRequest(entry, commands)
+			serviceKey, serviceInstance := p.serviceKey(entry, commands, &synthetic)
+			entry.Script = commands
+			if record := p.services.lookupKey(serviceKey, p.serviceGeneration); record != nil {
+				entry.KashRunning = false
+				p.adoptServiceRecord(c, entry, record)
+				display := processDisplayFromHost(p.Alloc, synthetic)
+				p.Pending = append(p.Pending, pendingRequest{ID: entry.ServiceProcessID, NodeID: c.NodeID(), Generation: c.Generation(), Attempt: c.Attempt(), Program: display.Program, Argv: display.Argv, DisplayTruncated: display.Truncated})
+				return core.ProducerSubmitted
+			}
+			if record := p.services.lookupInstance(serviceInstance, p.serviceGeneration); record != nil {
+				if p.beginServiceRetire(c, entry, record) {
+					mem.FreeString(p.Alloc, commands)
+					entry.Script = ""
+					return core.ProducerSubmitted
+				}
+			}
+		}
 		entry.retryCount = 0
 		entry.cacheStartedAt = p.Host.Now()
 		entry.Script, entry.KashRunning = commands, true
@@ -397,6 +417,24 @@ func (p *Program) finishRecipe(c *core.EngineContext, index int, commands string
 	}
 	request := host.ProcessRequest{ID: p.nextRequest, Target: targetIdentity, Generation: c.Generation(), Attempt: c.Attempt(), Executor: entry.Executor, ExecutorVersion: entry.ExecutorVersion, Shell: entry.Shell, Script: []byte(entry.Script), Directory: processDirectory, Environment: processEnvironment, Inputs: entry.ExecutionInputs, Outputs: entry.ExecutionOutputs, TimeoutMS: timeout, RetainBytes: retain}
 	request.IdempotencyKey = entry.ExecutionKey
+	retainedService := entry.Rule.Kind == rule.ServiceRule && p.services != nil
+	var serviceKey, serviceInstance [32]byte
+	if retainedService {
+		serviceKey, serviceInstance = p.serviceKey(entry, entry.Script, &request)
+		if record := p.services.lookupKey(serviceKey, p.serviceGeneration); record != nil {
+			p.adoptServiceRecord(c, entry, record)
+			display := processDisplayFromHost(p.Alloc, request)
+			p.Pending = append(p.Pending, pendingRequest{ID: entry.ServiceProcessID, NodeID: c.NodeID(), Generation: c.Generation(), Attempt: c.Attempt(), Program: display.Program, Argv: display.Argv, DisplayTruncated: display.Truncated})
+			return core.ProducerSubmitted
+		}
+		if record := p.services.lookupInstance(serviceInstance, p.serviceGeneration); record != nil {
+			if p.beginServiceRetire(c, entry, record) {
+				mem.FreeString(p.Alloc, commands)
+				entry.Script = ""
+				return core.ProducerSubmitted
+			}
+		}
+	}
 	if entry.Rule.Kind == rule.ServiceRule {
 		entry.ServiceProcessID = request.ID
 		p.setServiceState(entry, "starting")
@@ -407,6 +445,9 @@ func (p *Program) finishRecipe(c *core.EngineContext, index int, commands string
 		payload := host.RecipeExecutionPayload(p.Alloc, entry.Script, entry.Plan.Outputs, entry.Environment, entry.Shell)
 		display := processDisplayFromPayload(p.Alloc, payload, entry.Shell)
 		p.Pending = append(p.Pending, pendingRequest{ID: request.ID, NodeID: c.NodeID(), Generation: c.Generation(), Attempt: c.Attempt(), Program: display.Program, Argv: display.Argv, DisplayTruncated: display.Truncated})
+		if retainedService {
+			p.registerService(entry, serviceKey, serviceInstance, request.ID)
+		}
 		p.Outbound = append(p.Outbound, host.Request{ID: request.ID, NodeID: c.NodeID(), Generation: c.Generation(), Attempt: c.Attempt(), Kind: host.RequestProcess, Payload: payload})
 		c.Submit(request.ID)
 		return core.ProducerSubmitted
@@ -423,6 +464,9 @@ func (p *Program) finishRecipe(c *core.EngineContext, index int, commands string
 	}
 	display := processDisplayFromHost(p.Alloc, request)
 	p.Pending = append(p.Pending, pendingRequest{ID: request.ID, NodeID: c.NodeID(), Generation: c.Generation(), Attempt: c.Attempt(), Program: display.Program, Argv: display.Argv, DisplayTruncated: display.Truncated})
+	if retainedService {
+		p.registerService(entry, serviceKey, serviceInstance, request.ID)
+	}
 	c.Submit(request.ID)
 	return core.ProducerSubmitted
 }

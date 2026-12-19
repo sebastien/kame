@@ -297,6 +297,17 @@ type Options struct {
 	DeclarationHost   any
 	// CompositionDiscoveries were observed while selecting source fragments.
 	CompositionDiscoveries []DeclarationSnapshot
+	// ServiceRetainer owns watch-session services across program generations.
+	// ServiceGeneration identifies the replacement graph using it.
+	ServiceRetainer   *ServiceRetainer
+	ServiceGeneration uint64
+	// SharedHost means the caller owns Options.Host and Program.Free must not
+	// release it; retained watch services keep using it across generations.
+	SharedHost bool
+	// RequestIDBase reserves prior host request identities in replacement watch
+	// programs so retained process events cannot collide with new requests.
+	RequestIDBase     int64
+	EvalRequestIDBase int64
 	// ResolveTool returns an allocator-owned executable path when a reached
 	// recipe references a tool. A nil callback uses paths supplied by the host.
 	ResolveTool func(mem.Allocator, string, string, []string) string
@@ -371,6 +382,13 @@ type Program struct {
 	// the terminal without taking its foreground (052).
 	BackgroundNode          func(nodeID int64) bool
 	Options                 Options
+	services                *ServiceRetainer
+	serviceGeneration       uint64
+	servicePins             map[int64]*core.Root
+	serviceRetireProcess    map[int64]*serviceRetireWait
+	serviceRetireRequest    map[int64]*serviceRetireWait
+	servicesDetached        bool
+	servicesReloadDetached  bool
 	Rules                   []registeredRule
 	literalOutputs          map[core.ResourceKey]literalProducer
 	buildShell              *expr.Expr
@@ -530,6 +548,7 @@ type instance struct {
 	Captures            []template.CaptureValue
 	Node                *core.Node
 	Plan                Plan
+	retained            *RetainedService
 	// Inspection instances resolve read-only inputs, definitions, or artifact status. They must not
 	// satisfy normal target lookup or participate in build execution.
 	Inspection           bool

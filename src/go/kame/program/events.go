@@ -55,6 +55,7 @@ func (p *Program) setServiceState(entry *instance, state string) {
 		return
 	}
 	entry.ServiceState = state
+	p.updateRetainedService(entry)
 	node := entry.Node
 	p.emit(Event{Kind: ServiceState, Target: entry.Plan.Target, Key: node.Key, NodeID: node.ID, Generation: node.Generation, Attempt: node.Attempt, State: state})
 }

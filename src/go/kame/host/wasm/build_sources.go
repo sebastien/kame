@@ -13,8 +13,12 @@ import (
 // SetBuildSources copies host-loaded include fragments. Compilation remains
 // portable and effect-free, and CompileMany retains authored source mapping.
 func (r *Runtime) SetBuildSources(data []byte) PureResult {
-	if r.Program != nil || r.Node != nil || len(r.BuildSources) != 0 {
+	reloading := r.Watching && r.Program != nil
+	if r.Node != nil || (r.Program != nil && !r.Watching) || (len(r.BuildSources) != 0 && !reloading) {
 		return PureResult{Code: pureText(r.Alloc, "PHASE_INVALID"), Message: pureText(r.Alloc, "build sources already configured or active")}
+	}
+	if reloading {
+		r.freeBuildSources()
 	}
 	var descriptor core.Value
 	if !CompletionValueFromJSON(r.Alloc, data, &descriptor) {

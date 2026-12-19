@@ -216,6 +216,9 @@ func (p *Program) startEntry(target string, sharedEpoch bool) HandleStart {
 			plan.Free(p.Alloc)
 			return HandleStart{Diagnostic: failure(p.Alloc, "TGT_NO_RULE", "no rule for target: "+target)}
 		}
+		if node.State == core.NodeCancelled || node.State == core.NodeFailed {
+			p.Engine.Invalidate(node)
+		}
 	}
 	plan.Free(p.Alloc)
 	index := p.instanceIndex(node)

@@ -109,15 +109,28 @@ type buildSession struct {
 	Discoveries []program.DeclarationSnapshot
 }
 
+type watchSessionConfig struct {
+	Host              *posix.Host
+	SharedHost        bool
+	Services          *program.ServiceRetainer
+	Generation        uint64
+	RequestIDBase     int64
+	EvalRequestIDBase int64
+}
+
 func openBuildSession(options buildArguments, errOut io.Writer, reportMissing bool) buildSession {
-	if options.Watch {
-		// Diagnostic excerpts belong to the current load, including failed loads.
-		restoreDiagnosticSources(nil)
-	}
 	return openBuildSessionForTools(options, errOut, reportMissing, false)
 }
 
 func openBuildSessionForTools(options buildArguments, errOut io.Writer, reportMissing bool, listTools bool) buildSession {
+	return openBuildSessionForToolsWithConfig(options, errOut, reportMissing, listTools, nil)
+}
+
+func openBuildSessionForToolsWithConfig(options buildArguments, errOut io.Writer, reportMissing bool, listTools bool, watch *watchSessionConfig) buildSession {
+	if options.Watch {
+		// Diagnostic excerpts belong to the current load, including failed loads.
+		restoreDiagnosticSources(nil)
+	}
 	configureDiagnosticPresentation(options)
 	session := buildSession{Source: loadBuildSource(options, errOut, reportMissing)}
 	if session.Source.Status != 0 {
@@ -157,8 +170,21 @@ func openBuildSessionForTools(options buildArguments, errOut io.Writer, reportMi
 		authored = source.Borrow(mem.System, session.Source.Files[0].Name, session.Source.Files[0].Text)
 	}
 	defer authored.Free(mem.System)
-	programOptions := program.Options{Host: posix.New(mem.System), Directory: options.Directory, Shell: options.Shell, Jobs: options.Jobs, DryRun: options.DryRun, Force: options.Force, CacheDisabled: options.Force, Environment: environment, Defines: options.Defines, Parameters: options.Parameters, ToolOverrides: options.ToolOverrides, TimeoutMS: options.TimeoutMS, RetryCount: options.RetryCount, RetainBytes: options.RetainBytes, CaptureLimit: options.CaptureLimit, Verbose: options.Verbose, Grants: grants, ResolveTool: resolveBuildTool}
+	var buildHost *posix.Host
+	if watch != nil && watch.Host != nil {
+		buildHost = watch.Host
+	} else {
+		buildHost = posix.New(mem.System)
+	}
+	programOptions := program.Options{Host: buildHost, Directory: options.Directory, Shell: options.Shell, Jobs: options.Jobs, DryRun: options.DryRun, Force: options.Force, CacheDisabled: options.Force, Environment: environment, Defines: options.Defines, Parameters: options.Parameters, ToolOverrides: options.ToolOverrides, TimeoutMS: options.TimeoutMS, RetryCount: options.RetryCount, RetainBytes: options.RetainBytes, CaptureLimit: options.CaptureLimit, Verbose: options.Verbose, Grants: grants, ResolveTool: resolveBuildTool}
 	programOptions.Watch = options.Watch
+	if watch != nil {
+		programOptions.SharedHost = watch.SharedHost
+		programOptions.ServiceRetainer = watch.Services
+		programOptions.ServiceGeneration = watch.Generation
+		programOptions.RequestIDBase = watch.RequestIDBase
+		programOptions.EvalRequestIDBase = watch.EvalRequestIDBase
+	}
 	programOptions.CompositionDiscoveries = session.Source.Discoveries
 	programOptions.TrackTimings = true
 	if ownership.Supported() {

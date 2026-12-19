@@ -276,13 +276,45 @@ func syncWatchNotifications(w *posix.Watcher, p *program.Program, items []watchR
 
 // One host loop scans while recipes run. It queues changes until the current
 // build settles, then invalidates the retained roots' affected dependencies.
+func openWatchBuildSession(options buildArguments, errOut io.Writer, host *posix.Host, services *program.ServiceRetainer, generation uint64, requestBase int64, evalRequestBase int64) buildSession {
+	return openBuildSessionForToolsWithConfig(options, errOut, true, false, &watchSessionConfig{
+		Host:              host,
+		SharedHost:        true,
+		Services:          services,
+		Generation:        generation,
+		RequestIDBase:     requestBase,
+		EvalRequestIDBase: evalRequestBase,
+	})
+}
+
+func replaceFailedWatchSource(session *buildSession, failed *buildSession) {
+	if session == nil || failed == nil {
+		return
+	}
+	freeBuildSource(&session.Source)
+	for i := range session.Discoveries {
+		session.Discoveries[i].Free(mem.System)
+	}
+	mem.FreeSlice(nil, session.Discoveries)
+	session.Discoveries = nil
+	session.Source = failed.Source
+	failed.Source = buildSource{}
+	session.Discoveries = failed.Discoveries
+	failed.Discoveries = nil
+}
+
 func runWatch(options buildArguments, out io.Writer, errOut io.Writer) int {
 	cycle, cycleStarted := 1, time.Now()
 	dashboardCycle = cycle
 	if options.JSON {
 		cli.WriteWatchTransition(out, "watch-cycle-started", cycle, "", 0, 0, 0, 0)
 	}
-	session := openBuildSession(options, errOut, true)
+	watchHost := posix.New(mem.System)
+	defer watchHost.Free()
+	services := program.NewServiceRetainer()
+	defer services.Free()
+	generation := uint64(1)
+	session := openWatchBuildSession(options, errOut, watchHost, services, generation, 0, 0)
 	handles := startWatchHandles(&session, options, out, errOut)
 	var resources []watchResource
 	var pending []core.ResourceKey
@@ -324,7 +356,7 @@ func runWatch(options buildArguments, out io.Writer, errOut io.Writer) int {
 				if handles[i].Definition && handles[i].Node.Current {
 					continue
 				}
-				polled := handles[i].PollRetained()
+				polled := handles[i].PollReady()
 				if !polled.Done {
 					busy = true
 				}
@@ -335,7 +367,7 @@ func runWatch(options buildArguments, out io.Writer, errOut io.Writer) int {
 				}
 				polled.Result.Free(mem.System)
 			}
-			if cancelledForChange && session.Program.Host != nil && session.Program.Host.Active() != 0 {
+			if cancelledForChange && session.Program.BuildProcessesActive() {
 				busy = true
 			}
 			if !busy {
@@ -343,6 +375,9 @@ func runWatch(options buildArguments, out io.Writer, errOut io.Writer) int {
 			}
 		}
 		if !busy && !cycleFinished {
+			if session.Program != nil {
+				session.Program.ReconcileRetainedServices()
+			}
 			lastRefresh = 0 // Observe dependencies published by the final build tick.
 			clearDashboard(errOut)
 			invocationCounts = progress
@@ -449,14 +484,38 @@ func runWatch(options buildArguments, out io.Writer, errOut io.Writer) int {
 			if options.JSON {
 				cli.WriteWatchTransition(out, "watch-cycle-started", cycle, "", 0, 0, 0, 0)
 			}
-			// Cancelled definitions retain terminal state; replace the session
-			// so every root and resource is evaluated against the latest inputs.
-			if cancelledForChange || recompile || session.Program == nil {
+			// Source changes compile a candidate graph before the old program
+			// is retired. Retained services survive a successful replacement
+			// and a malformed candidate leaves the active program watching.
+			if recompile || session.Program == nil {
+				base, evalBase := int64(0), int64(0)
+				if session.Program != nil {
+					base = session.Program.NextRequestID()
+					evalBase = session.Program.NextEvalRequestID()
+				}
+				generation++
+				candidate := openWatchBuildSession(options, errOut, watchHost, services, generation, base, evalBase)
+				if candidate.Program == nil {
+					cycleFailed = true
+					replaceFailedWatchSource(&session, &candidate)
+					candidate.Free()
+				} else {
+					if session.Program != nil {
+						session.Program.DetachServicesForReload()
+					}
+					freeWatchHandles(handles)
+					old := session
+					session = candidate
+					old.Free()
+					handles = startWatchHandles(&session, options, out, errOut)
+					cycleFailed = session.Status != 0 || invocationHadDiagnostic
+				}
+			} else if cancelledForChange {
 				freeWatchHandles(handles)
-				session.Free()
-				session = openBuildSession(options, errOut, true)
+				for i := range pending {
+					session.Program.InvalidateResource(pending[i])
+				}
 				handles = startWatchHandles(&session, options, out, errOut)
-				cycleFailed = session.Status != 0 || invocationHadDiagnostic
 			} else {
 				for i := range pending {
 					session.Program.InvalidateResource(pending[i])
@@ -490,7 +549,8 @@ func runWatch(options buildArguments, out io.Writer, errOut io.Writer) int {
 	}
 	freeWatchHandles(handles)
 	if session.Program != nil {
-		for session.Program.Host != nil && session.Program.Host.Active() != 0 {
+		session.Program.ShutdownRetainedServices()
+		for watchHost.Active() != 0 {
 			tickCLIProgram(session.Program, 10, errOut, options.JSON)
 			drainEvents(session.Program, out, errOut, options.JSON, &progress)
 		}

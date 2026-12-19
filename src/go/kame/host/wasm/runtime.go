@@ -56,10 +56,13 @@ type Runtime struct {
 	declarationSnapshots        []program.DeclarationSnapshot
 	Handle                      *program.Handle
 	Watching                    bool
+	watchCanceled               bool
 	Finalizing                  bool
 	WatchHandles                []*program.Handle
 	Environment                 []string
 	ToolPaths                   []program.Tool
+	services                    *program.ServiceRetainer
+	serviceGeneration           uint64
 	InspectionGrants            []eval.Grant
 	InspectionPolicy            bool
 	Forwarding                  bool
@@ -336,8 +339,12 @@ func (r *Runtime) SetToolPath(name string, path string) bool {
 }
 
 func (r *Runtime) applyToolPaths() {
+	r.applyToolPathsTo(r.Program)
+}
+
+func (r *Runtime) applyToolPathsTo(p *program.Program) {
 	for i := range r.ToolPaths {
-		r.Program.SetToolPath(r.ToolPaths[i].Name, r.ToolPaths[i].Path)
+		p.SetToolPath(r.ToolPaths[i].Name, r.ToolPaths[i].Path)
 	}
 }
 
@@ -610,7 +617,7 @@ func (r *Runtime) RequestTarget(target string) PureResult {
 		r.Host = NewMemoryHost(r.Alloc)
 	}
 	grants := []eval.Grant{{Capability: eval.Read}, {Capability: eval.Write}, {Capability: eval.Run}, {Capability: eval.Env}}
-	options := program.Options{Host: r.Host, Directory: r.Directory, Jobs: 1, Environment: r.Environment, Grants: grants, ForwardRequests: r.Forwarding}
+	options := program.Options{Host: r.Host, Directory: r.Directory, Jobs: 1, Environment: r.Environment, Grants: grants, ForwardRequests: r.Forwarding, ServiceRetainer: r.services, ServiceGeneration: r.serviceGeneration}
 	if r.InspectionPolicy {
 		options.Grants = r.InspectionGrants
 	}
@@ -928,6 +935,11 @@ func (r *Runtime) Step() host.NextResult {
 		return host.NextResult{}
 	}
 	if r.Program != nil {
+		if r.declarationRequests.id != 0 {
+			next := r.Eval.Requests.Next()
+			r.trackFinalizationRequest(next)
+			return next
+		}
 		r.configureFinalization()
 		if r.Finalizing {
 			r.Program.Eval.AdvanceFinalization()
@@ -1144,6 +1156,10 @@ func (r *Runtime) Free() {
 	} else {
 		r.Eval.Free()
 		r.Engine.Free()
+	}
+	if r.services != nil {
+		r.services.Free()
+		r.services = nil
 	}
 	r.Registry.Free()
 	r.Parsed.Free()
