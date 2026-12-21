@@ -125,3 +125,14 @@ func positionalCapture(name string) (int, bool) {
 	}
 	return index, true
 }
+
+// commandTargetTip explains a `do` command name requested as a build target.
+func (p *Program) commandTargetTip(d *diagnostic.Diagnostic, target string) {
+	if d.Code != "TGT_NO_RULE" || !d.Owned {
+		return
+	}
+	switch target {
+	case "run", "kash", "shell", "list", "pick", "plan", "inputs", "outputs", "span", "tools", "parse", "fmt", "render", "cat", "cache", "help":
+		d.Tips = append(d.Tips, cloneText(p.Alloc, "`"+target+"` is a command, not a target; use `kame do "+target+"`."))
+	}
+}

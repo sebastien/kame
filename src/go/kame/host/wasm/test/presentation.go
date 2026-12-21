@@ -80,6 +80,24 @@ func TestWasmPresentationOwnsInvocationState(t *testing.T) {
 	}
 }
 
+func TestWasmPresentationDerivesTaskStatus(t *testing.T) {
+	_ = t.Allocator()
+	buffer := make([]byte, 64*1024)
+	defer mem.FreeSlice(nil, buffer)
+	heap := wasm.NewHeap(buffer)
+	p := wasm.NewPresentation(&heap)
+	started := `{"type":"target-started","node":7,"generation":1,"target":"run-web","resource":{"kind":"target","name":"run-web"}}`
+	observed := p.Observe(started, 5, 1000000000)
+	observed.Free(mem.System)
+	frame := p.Render(`{"op":"frame","command":"build","tracked":true,"width":80,"height":12,"elapsedMS":1200,"workers":[]}`)
+	if frame.Code != "" || !bytes.HasSuffix([]byte(frame.Text), []byte(" - running\n")) {
+		t.Error("tracked task target was not reported as running")
+	}
+	frame.Free(mem.System)
+	p.State.Free(&heap)
+	mem.Free(&heap, p)
+}
+
 func TestWasmPreparedWorkPrecedesSynchronousDispatch(t *testing.T) {
 	a := t.Allocator()
 	start := wasm.NewRuntime(a, "task root\n")

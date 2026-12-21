@@ -150,7 +150,7 @@ func (p *Program) scopedDefinition(key core.ResourceKey, context *Context) *core
 	// Opaque or over-depth values cannot define a stable cached context. Reject
 	// them on evaluation rather than sharing zero digests or retaining processes.
 	for i := 0; !invalidFrames && i < len(context.RuleFrames); i++ {
-		frame := RuleFrame{FileRule: context.RuleFrames[i].FileRule, ServiceRule: context.RuleFrames[i].ServiceRule}
+		frame := RuleFrame{FileRule: context.RuleFrames[i].FileRule, ServiceRule: context.RuleFrames[i].ServiceRule, InputFiles: context.RuleFrames[i].InputFiles}
 		for j := range context.RuleFrames[i].Inputs {
 			frame.Inputs = append(frame.Inputs, context.RuleFrames[i].Inputs[j].Clone(p.Alloc))
 		}

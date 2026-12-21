@@ -207,6 +207,7 @@ func (p *Program) startEntry(target string, sharedEpoch bool) HandleStart {
 	resolved := p.producerFor(target)
 	node, plan, d := resolved.Node, resolved.Plan, resolved.Diagnostic
 	if d.Code != "" {
+		p.commandTargetTip(&d, target)
 		return HandleStart{Diagnostic: d}
 	}
 	definition := node == nil
@@ -214,7 +215,9 @@ func (p *Program) startEntry(target string, sharedEpoch bool) HandleStart {
 		node = p.Eval.Definition(target)
 		if node == nil {
 			plan.Free(p.Alloc)
-			return HandleStart{Diagnostic: failure(p.Alloc, "TGT_NO_RULE", "no rule for target: "+target)}
+			d = failure(p.Alloc, "TGT_NO_RULE", "no rule for target: "+target)
+			p.commandTargetTip(&d, target)
+			return HandleStart{Diagnostic: d}
 		}
 		if node.State == core.NodeCancelled || node.State == core.NodeFailed {
 			p.Engine.Invalidate(node)

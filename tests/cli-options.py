@@ -71,9 +71,12 @@ def checkHost(host: list[str], project: Path) -> None:
 	inline = json.loads(invoke(host, ["do", "parse", "--lang", "kash", "--json", "-c", kash], project).stdout)
 	stdin = json.loads(invoke(host, ["do", "parse", "--lang", "kash", "--json", "-"], project, kash).stdout)
 	assert inline["ast"] == stdin["ast"] and inline["source"] == "<command:1>", inline
-	for expression, hint in [('join "," [./file]', "(map str paths)"), ('starts? "a" ./abc', "(str path)"),
-			('json ./file', "(str path)"), ('json [./file]', "(map str paths)"),
-			('json {a: ./file}', "nested paths"), ('json [[./file]]', "nested paths")]:
+	# join and json take paths as their text; other text operations and mixed
+	# comparisons reject them with a conversion hint.
+	for expression, value in [('join "," [./file]', "./file"), ('json ./file', '"./file"'), ('json {a: [./file]}', '{"a":["./file"]}')]:
+		result = invoke(host, ["do", "run", "--lang", "expr", "-c", expression], project)
+		assert json.loads(result.stdout) == value, result
+	for expression, hint in [('starts? "a" ./abc', "(str path)"), ('eq? ./file "./file"', "(str path)"), ('in? "a" [./a]', "(str path)")]:
 		result = invoke(host, ["do", "run", "--lang", "expr", "-c", expression], project, status=1)
 		assert "EXPR_INVALID" in result.stderr and hint in result.stderr, result
 	invoke(host, ["do", "parse", "--lang", "expr", "--check", "-c", "["], project, status=1)

@@ -47,50 +47,14 @@ func opStr(c *eval.Context, s any, v []core.Value) eval.Result {
 	return eval.Result{Value: core.Value{Kind: core.String, Text: b.String()}}
 }
 
-func containsPath(value core.Value) bool {
-	switch value.Kind {
-	case core.Path:
-		return true
-	case core.List:
-		for i := 0; i < value.ListLen(); i++ {
-			if containsPath(value.ListAt(i)) {
-				return true
-			}
-		}
-	case core.Record:
-		for i := range value.Record {
-			if containsPath(value.Record[i].Value) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func opJSON(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	var b strings.Builder
 	e := json.NewEncoder(&b)
-	ok := core.EncodeValueJSON(c.Run, &e, v[0])
+	ok := core.EncodePathTextJSON(c.Run, &e, v[0])
 	e.Flush()
 	if !ok || e.Err() != nil {
-		if v[0].Kind == core.Path {
-			return invalidArgument(c, v, 0, eval.ExpectJSON)
-		}
-		if v[0].Kind == core.List {
-			for i := 0; i < v[0].ListLen(); i++ {
-				if v[0].ListAt(i).Kind == core.Path {
-					discardArgCallables(c, v)
-					return c.InvalidElement(0, i, eval.ExpectJSON, core.Path)
-				}
-			}
-		}
-		nestedPath := containsPath(v[0])
-		result := invalidArgument(c, v, 0, eval.ExpectJSON+" without paths, bytes, nonfinite numbers, patterns, resources, or callables")
-		if nestedPath {
-			c.AddTip(&result, "Convert nested paths to text with str before encoding.")
-		}
-		return result
+		return invalidArgument(c, v, 0, eval.ExpectJSON+" without bytes, nonfinite numbers, patterns, resources, or callables")
 	}
 	return eval.Result{Value: core.Value{Kind: core.String, Text: b.String()}}
 }

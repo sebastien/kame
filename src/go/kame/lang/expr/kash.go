@@ -958,7 +958,7 @@ func (p *parser) commandWord(allowSpread bool) *Expr {
 				} else if escaped == 't' {
 					escaped = '\t'
 				} else if escaped != '"' && escaped != '\\' && escaped != '$' && escaped != '@' {
-					p.error(from, p.pos+1, "invalid Kash quoted escape")
+					p.error(from, p.pos+1, "invalid Kash quoted escape; double the backslash or use single quotes for literal text")
 				}
 			}
 			literal(escaped)

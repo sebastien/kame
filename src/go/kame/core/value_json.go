@@ -14,6 +14,7 @@ const (
 	jsonNative valueJSONMode = iota
 	jsonPresentation
 	jsonLiteral
+	jsonPathText
 )
 
 // PresentationValueJSON encodes values for human-facing output. Unlike ValueJSON,
@@ -31,6 +32,11 @@ func ValueJSON(a mem.Allocator, value Value, out *[]byte) bool {
 // EncodeValueJSON writes a JSON-native value into an existing encoder.
 func EncodeValueJSON(a mem.Allocator, e *json.Encoder, value Value) bool {
 	return encodeValueJSON(a, e, value, 0, jsonNative)
+}
+
+// EncodePathTextJSON is EncodeValueJSON with paths written as their text.
+func EncodePathTextJSON(a mem.Allocator, e *json.Encoder, value Value) bool {
+	return encodeValueJSON(a, e, value, 0, jsonPathText)
 }
 
 // EncodeLiteralJSON writes configuration literals, tagging kinds that have no
@@ -90,6 +96,10 @@ func encodeValueJSON(a mem.Allocator, e *json.Encoder, value Value, depth int, m
 		}
 		e.Str(text)
 	case Symbol, Path:
+		if value.Kind == Path && mode == jsonPathText && utf8.ValidString(value.Text) {
+			e.Str(value.Text)
+			return true
+		}
 		if mode != jsonLiteral || !utf8.ValidString(value.Text) {
 			return false
 		}

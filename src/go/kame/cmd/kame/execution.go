@@ -34,6 +34,17 @@ func materializeTargets(p *program.Program, targets []string, out io.Writer, err
 		handles[i] = started.Handle
 		remaining++
 	}
+	// Starting only requests roots. An unusable operand stops the invocation
+	// before any other requested target runs.
+	if failed {
+		for i := range handles {
+			if handles[i] != nil {
+				handles[i].Free()
+			}
+		}
+		mem.FreeSlice(nil, handles)
+		return 1
+	}
 	cancelling := false
 	// Keep the same signal policy while the final root's service dependencies
 	// shut down: root completion does not mean the host has reaped its groups.

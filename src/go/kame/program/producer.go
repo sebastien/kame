@@ -37,6 +37,7 @@ func produce(c *core.EngineContext, nodeID int64) core.ProducerResult {
 			entry.KashContext = nil
 		}
 		entry.EnvironmentConflict = false
+		entry.BodyWrites = nil
 		entry.ServiceReady = false
 		entry.ServiceState = ""
 		entry.ServiceProcessID = 0

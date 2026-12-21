@@ -56,6 +56,13 @@ for host in native wasm; do
 		test-fail "$host regex replacement: $(cat "$TMPDIR/$host.replace.err")"
 	fi
 	status=0
+	"${runner[@]}" do run --lang expr -c '(pattern "{digest:~[0-9a-f]{64}}")' >"$TMPDIR/$host.counted.out" 2>"$TMPDIR/$host.counted.err" || status=$?
+	if [ "$status" = 1 ] && grep -q 'PAT_INVALID.*counted repetition.*at byte 18' "$TMPDIR/$host.counted.err" && grep -q ':1:28' "$TMPDIR/$host.counted.err"; then
+		test-ok "$host locates and names an unsupported counted repetition"
+	else
+		test-fail "$host counted repetition diagnostic: $(cat "$TMPDIR/$host.counted.err")"
+	fi
+	status=0
 	"${runner[@]}" do run --lang expr -c '(pattern (str "{" "~[" "}"))' >"$TMPDIR/$host.invalid.out" 2>"$TMPDIR/$host.invalid.err" || status=$?
 	if [ "$status" = 1 ] && grep -q PAT_INVALID "$TMPDIR/$host.invalid.err"; then
 		test-ok "$host rejects malformed regex patterns"

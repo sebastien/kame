@@ -77,12 +77,13 @@ func (p *Program) render(c *core.EngineContext, entry *instance, names []string)
 		newer = entry.NewerInputs.Values
 	}
 	context := mem.Alloc[eval.Context](p.Alloc)
-	*context = eval.Context{Program: p.Eval, Engine: c, Scope: p.Eval.Scope, Run: p.Alloc, Cwd: p.Options.Directory, Environment: entry.Environment, HasEnvironment: true, Source: p.Parsed.Source.Name, Grants: p.Options.Grants, Args: p.Eval.DefinitionArgs, HasArgs: p.Eval.DefinitionArgsSet, Phase: eval.RenderingPhase, ResolverState: &dependencyState, DependencyObserver: observeRenderDependency, OperationObserver: observeRenderOperation, ToolResolver: resolveRenderTool, RuleFrames: []eval.RuleFrame{{Inputs: inputs, Outputs: outputs, FileRule: entry.Rule.Kind == rule.FileRule, ServiceRule: entry.Rule.Kind == rule.ServiceRule, NewerInputs: newer, Captures: captures}}}
+	*context = eval.Context{Program: p.Eval, Engine: c, Scope: p.Eval.Scope, Run: p.Alloc, Cwd: p.Options.Directory, Environment: entry.Environment, HasEnvironment: true, Source: p.Parsed.Source.Name, Grants: p.Options.Grants, Args: p.Eval.DefinitionArgs, HasArgs: p.Eval.DefinitionArgsSet, Phase: eval.RenderingPhase, ResolverState: &dependencyState, DependencyObserver: observeRenderDependency, OperationObserver: observeRenderOperation, ToolResolver: resolveRenderTool, RuleFrames: []eval.RuleFrame{{Inputs: inputs, InputFiles: ruleInputFiles(names, resources), Outputs: outputs, FileRule: entry.Rule.Kind == rule.FileRule, ServiceRule: entry.Rule.Kind == rule.ServiceRule, NewerInputs: newer, Captures: captures}}}
 	// Hash the frame once per render rather than in every memo scope.
 	context.RuleFrames[0].InputsSignature = inputsSignature
 	context.RuleFrames[0].Signature = eval.FrameSignature(&context.RuleFrames[0])
 	p.bindDefinitionEnvironment(context)
 	context.TrackUnvalidatedReads = true
+	context.WriteObserver = p.bodyWriteObserver(p.instanceIndex(entry.Node))
 	scope := p.ruleScope(context, entry.Rule, entry.Captures, entry.Plan.Arguments)
 	context.Scope = scope
 	defer scope.Free()

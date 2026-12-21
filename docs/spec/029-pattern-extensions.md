@@ -101,7 +101,10 @@ Backslash quotes exactly the next byte, so `\1` matches a literal `1`; it does
 not introduce a backreference. The regex group itself must be non-empty even
 when its expression could match the empty string. Invalid regex syntax in a path
 atom is `PARSE_ERR`, and in `pattern TEXT` it is `PAT_INVALID`; both point to
-the authored regex byte that is invalid.
+the authored regex byte that is invalid. For `pattern TEXT` the message also
+gives the one-based byte position in the text; computed, interpolated or escaped
+text has no matching authored byte, so the operand is located instead. A counted
+repetition is named as such.
 
 Evaluation has a portable budget of 1,000,000 NFA state steps across one full
 pattern match, including candidate capture boundaries. Exceeding it fails with

@@ -496,7 +496,11 @@ func wildcard(c *eval.Context, v []core.Value, kind int) eval.Result {
 					}
 				}
 			} else if value.Kind != core.PathPattern {
-				return invalidArgument(c, v, i, "path pattern or list of paths")
+				result := invalidArgument(c, v, i, "path pattern or list of paths")
+				if value.Kind == core.Path {
+					c.AddTip(&result, "A literal path is not discovered. Use a glob such as ./dir/*, or [path] for a known file.")
+				}
+				return result
 			}
 			patterns = append(patterns, value)
 			if declaration {
@@ -839,6 +843,7 @@ func writeBytes(c *eval.Context, path string, data []byte) eval.Result {
 	if c.Program != nil && c.Program.DryRun {
 		return eval.Result{Value: core.Value{Kind: core.Nil}}
 	}
+	c.ObserveWrite(path)
 	return request(c, host.RequestWriteFile, host.WritePayload(c.Run, path, data))
 }
 func opEnv(c *eval.Context, s any, v []core.Value) eval.Result {

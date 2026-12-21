@@ -22,8 +22,16 @@ func opPattern(c *eval.Context, state any, values []core.Value) eval.Result {
 	parsed := expr.ParsePathPatternText(c.Run, values[0].Text)
 	defer parsed.Pattern.Free(c.Run)
 	defer mem.FreeSlice(nil, parsed.Diagnostics)
-	if len(parsed.Diagnostics) != 0 || strings.ContainsRune(values[0].Text, 0) {
-		return ownedFailure(c.Run, "PAT_INVALID", "invalid runtime pattern")
+	if len(parsed.Diagnostics) != 0 {
+		d := parsed.Diagnostics[0]
+		result := ownedFailure(c.Run, "PAT_INVALID", d.Message+" at byte "+strconv.Itoa(d.Span.Start+1)+" of the pattern text")
+		if span, ok := c.ArgumentTextSpan(0, d.Span); ok {
+			result.Diagnostic.Span = diagnostic.Span{Start: span.Start, End: span.End}
+		}
+		return result
+	}
+	if strings.ContainsRune(values[0].Text, 0) {
+		return ownedFailure(c.Run, "PAT_INVALID", "pattern text cannot contain NUL")
 	}
 	kind := core.PathPattern
 	pattern := parsed.Pattern

@@ -59,6 +59,11 @@ cli_expect_status 1
 cli_expect_stderr_contains EVAL_DEPTH
 cli_expect_stdout_empty
 
+test-step "ordinary recursion fits the depth limit"
+cli_run -- do run -c 'def sum value = if value == 0 then 0 else 1 + (sum (value - 1))' -c '(out! (str (sum 60)))'
+cli_expect_status 0
+cli_expect_stdout_contains 60
+
 test-step "failures write nothing to stdout"
 cli_run -- do run --lang expr -c 'unknown-name'
 cli_expect_stdout_empty

@@ -150,7 +150,7 @@ meaning by themselves.
 | `JSON_INVALID` | error | Malformed JSON input |
 | `ARGS_INVALID` | error | Script argv violates a `parse-args` schema; identifies a zero-based argument index without disclosing argv values |
 | `USER_ERROR` | error | Explicit user failure from `fail!` |
-| `EVAL_DEPTH` | error | Recursive evaluation exceeds the 32-expression stack-depth limit |
+| `EVAL_DEPTH` | error | Recursive evaluation exceeds the 256-expression stack-depth limit |
 | `EVAL_LIMIT` | error | A value block exceeds the 100,000-iteration limit for pure evaluation |
 | `DEF_INVALID` | error | Invalid definition or binding form |
 | `DEF_ESCAPE` | error | Binding a callable into an ancestor would strand its captured scope; ordinary returned callables may retain their owners |
@@ -332,7 +332,7 @@ evaluated values and environment contents are not included to illustrate errors.
 | Invalid mixed Kash word (`EXPR_INVALID`) | Name the destination (argument, command head, redirection or setup key), actual fragment kind, and scalar constraint. Explain that list splicing is only valid for standalone unquoted argv substitutions. |
 | Missing/invalid rule context (`SEL_NO_CONTEXT`, `SEL_INDEX_INVALID`) | Identify the required frame or invalid bound. In template text and foreign-shell recipes, also explain `@@` for a literal at-sign when the authored `@{` may have been meant literally; do not guess from an external executable name. |
 | Missing explicit file prefix (`PARSE_ERR`, or `TGT_NO_RULE` where applicable) | Distinguish a logical name from a file path and suggest `./` when a file path is plausible. Never silently reclassify a name or modify source. |
-| Denied environment read (`CAP_DENIED`) | Identify environment-read authority and, when known, the name. Explain rule `authority` `read` or the scoped `--allow-env=NAME` grant; definition configuration, `set env/NAME`, and child environment settings do not grant that read. |
+| Denied environment read (`CAP_DENIED`) | Identify environment-read authority and, when known, the name. Explain rule `authority` `read` or the scoped `--allow-env=NAME` grant; definition configuration, `set env/NAME`, and child environment settings do not grant that read. An unbound uppercase name that fell back to the environment also states that no definition of it is in scope. In a declaration loop that includes files, add that each iteration has its own scope and name `include ...LIST`. |
 | Unset environment variable (`ENV_VAR_MISSING`) | Name the bare uppercase reference and state that no lexical binding or standard operation matched before the environment fallback. Suggest `NAME ?? DEFAULT` or `env/NAME` (which yields `nil`) when absence is intended; never print environment contents. |
 | Invalid rule settings placement (`PARSE_ERR`) | When the malformed metadata placement is recognizable, show `rule ./out : ./in ; {shell: "bash"}`, or `task name ; {env: {MODE: mode}}` with no inputs. Do not imply valid metadata is unsupported. |
 | Interpolation syntax in a Kash command word (`PARSE_ERR`) | Name the action-context boundary and show `$name` / `${ns/name}` for a reference or `(function args...)` for a value fragment, without adding an implicit template pass. Other `@` text in a word, such as `--mtime=@0`, is literal and is not diagnosed. |

@@ -8,6 +8,7 @@ import (
 	"kame/lang/expr"
 	"kame/lang/rule"
 	"kame/lang/script"
+	"slices"
 )
 
 type declarationScope struct {
@@ -150,6 +151,12 @@ func (p *Program) registerDeclarationLoop(item script.ScriptItem, scope declarat
 				d = d.Clone(p.Alloc)
 			}
 			p.appendDeclarationIteration(&d, iteration.Iteration)
+			if slices.ContainsFunc(item.Loop.Items, func(child script.ScriptItem) bool { return child.Kind == script.Include }) {
+				switch d.Code {
+				case "CAP_DENIED", "REF_MISSING", "ENV_VAR_MISSING", "OP_UNKNOWN":
+					d.Tips = append(d.Tips, cloneText(p.Alloc, "Each iteration includes files into its own scope. If the files share definitions, include them together with `include ...LIST`."))
+				}
+			}
 			return d
 		}
 	}

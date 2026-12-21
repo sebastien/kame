@@ -33,6 +33,8 @@ func TestStructuralEqualityAndFilterShorthand(t *testing.T) {
 		"(gt? 9007199254740993 9007199254740992)",
 		"(not (lte? 9007199254740993 9007199254740992))",
 		"(not (gte? 9007199254740992 9007199254740993))",
+		// Emptiness checks, matches and conversions stay ordinary comparisons.
+		`(ne? ./a "")`, `(not (in? "" [./a]))`, `(in? "b" [./a, "b"])`, `(eq? ./a ./a)`, `(eq? (str ./a) "./a")`, `(ne? ./a nil)`, `(ne? [./a] ["./a", 1])`,
 	}
 	for i := range texts {
 		r := evaluate(t, p, texts[i])
@@ -46,7 +48,10 @@ func TestStructuralEqualityAndFilterShorthand(t *testing.T) {
 		t.Error("filter did not use structural equality")
 	}
 	r.Free(a)
-	invalid := []string{"(eq? count nil)", "(ne? [0, count] [1])", "(eq? [] [count])", "(eq? {f: count} {other: 1})", "(eq? ./a/{name:*} \"a\")", "(eq? (resource \"mem://test/a\") nil)", "(filter [] [[count]])", "(eq? [(x => x)] [])", "((xs => (eq? xs xs)) [identity])", "((xs => (filter xs [xs])) [identity])", "(lt? [] [])"}
+	invalid := []string{
+		// A path never equals text, so the comparison is a mistake, not false.
+		`(eq? ./a "./a")`, `(ne? "a" ./a)`, `(eq? [1, ./a] [1, "./a"])`, `(eq? {p: ./a} {p: "./a"})`, `(in? "a" [./a, ./b])`, `(in? ./a ["./a"])`,
+		"(eq? count nil)", "(ne? [0, count] [1])", "(eq? [] [count])", "(eq? {f: count} {other: 1})", "(eq? ./a/{name:*} \"a\")", "(eq? (resource \"mem://test/a\") nil)", "(filter [] [[count]])", "(eq? [(x => x)] [])", "((xs => (eq? xs xs)) [identity])", "((xs => (filter xs [xs])) [identity])", "(lt? [] [])"}
 	for i := range invalid {
 		r = evaluate(t, p, invalid[i])
 		if r.Diagnostic.Code != "EXPR_INVALID" {

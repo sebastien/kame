@@ -281,7 +281,7 @@ if wildcard ./input/* == [./input/a.c, ./input/b.h, ./input/link, ./input/litera
     result = run(['--json', 'do', 'run', '-f', 'trace-main.km'], code='PAT_INVALID')
     diagnostic = next(json.loads(line)['diagnostic'] for line in result.stdout.splitlines() if json.loads(line).get('type') == 'diagnostic')
     assert diagnostic['source'].endswith('trace-defs.km'), diagnostic
-    assert definitions.encode()[diagnostic['span']['start']:diagnostic['span']['end']] == b'pattern "{~[}"', diagnostic
+    assert definitions.encode()[diagnostic['span']['start']:diagnostic['span']['end']] == b'[', diagnostic
     assert [frame['kind'] for frame in diagnostic['frames']] == ['operation', 'definition', 'definition', 'call', 'condition', 'include'], diagnostic
     assert [frame['label'] for frame in diagnostic['frames'][:4]] == ['pattern', 'AVAILABLE', 'MODULES', 'selected'], diagnostic
     assert diagnostic['frames'][3]['span']['start'] == selecting.index('selected'), diagnostic
@@ -295,7 +295,7 @@ if wildcard ./input/* == [./input/a.c, ./input/b.h, ./input/link, ./input/litera
         assert result.stderr.count('if (selected ())') == 1, result.stderr
         assert len(result.stderr.splitlines()) < 18, result.stderr
     result = run(['--color', 'always', '--diagnostic-format', 'human', 'do', 'run', '-f', 'trace-main.km'], code='PAT_INVALID')
-    for decoration in ['╭─', '├─', '╰─', '╯', '│', '\x1b[36m', '\x1b[33m', '\x1b[35m', '\x1b[1;31m']:
+    for decoration in ['╭─', '├─', '╰─', '╵', '│', '\x1b[36m', '\x1b[33m', '\x1b[35m', '\x1b[1;31m']:
         assert decoration in result.stderr, (decoration, result.stderr)
     # Definitions keep their own span and nested includes stay outermost, even
     # when the included file is much longer than the selecting one.

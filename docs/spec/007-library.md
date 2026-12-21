@@ -130,7 +130,8 @@ The general operations are:
 
 `json` uses deterministic JSON for compatible scalars, lists and records with
 stable record key order. Convert symbols explicitly with `str` to use their
-names as JSON strings. Bytes require explicit decoding with `text`. `fmt`
+names as JSON strings. Paths encode as strings of their text, at any depth.
+Bytes require explicit decoding with `text`. `fmt`
 preserves symbol syntax, including the leading colon.
 
 `get` uses byte-exact string keys and returns the selected value with its type
@@ -284,6 +285,11 @@ identity. The contract is recursive:
   are unchanged. Duplicate keys in a host-created record are invalid.
 - Different supported kinds are unequal, except numeric int/float equality.
   Empty lists and empty records are distinct.
+- Comparing a path with a nonempty string is `EXPR_INVALID` rather than false,
+  because it can never succeed: write a path atom or convert with `str`. This
+  applies to operands, to corresponding items or fields of lists and records
+  that are otherwise comparable, and to `in?` when no member matches. A path
+  compared with `""` is false, so emptiness checks stay valid.
 - Patterns, resources, processes, and all callables (including operation values)
   are unsupported, rather than compared by text or identity. Both complete
   operands must be comparable: nested unsupported values produce `EXPR_INVALID`
@@ -377,7 +383,7 @@ The text operations are:
 
 | Name | Contract |
 | --- | --- |
-| `join` | Join a list of scalar strings with a separator |
+| `join` | Join a list of strings and paths with a separator |
 | `split` | Split text by a nonempty literal separator, preserving empty fields (`""` produces `[""]`) |
 | `strip` | Trim Unicode whitespace |
 | `line` | `line TEXT` removes exactly one terminal LF from a string, if present |
@@ -816,8 +822,8 @@ executable metadata checks do not grant access to user read operations.
   replacement unchanged.
 - `eq?`/`==` share one strict, kind-aware comparison; `ne?`/`!=` is its
   negation and `not` remains boolean negation. `=` is not an operator.
-- `eq?` treats values of different kinds as unequal; `nil` and `false` are
-  distinct; numbers compare numerically across integer and float.
+- `eq?` treats values of different kinds as unequal, except that a path and a
+  nonempty string are `EXPR_INVALID`; `nil` and `false` are distinct; numbers compare numerically across integer and float.
 - `lt?`/`gt?`/`gte?`/`lte?` and `<`/`>`/`>=`/`<=` order numbers and strings and
   reject mixed-kind or non-scalar arguments with `EXPR_INVALID`.
 - `fmt` output round-trips through `eval` with value kinds preserved; `eval`

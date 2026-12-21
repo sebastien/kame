@@ -9,8 +9,10 @@ import (
 	"strings"
 )
 
-// Keep recursive evaluation within the native and WASM stack budgets.
-const MaxEvaluationDepth = 32
+// Keep recursive evaluation within the native and WASM stack budgets. The
+// tightest consumer is a WASM engine's 1 MiB call stack, which overflows after
+// several thousand nested expressions; leave room for embedders' own frames.
+const MaxEvaluationDepth = 256
 
 func (p *Program) evaluate(engine *core.EngineContext, scope *Scope, expression *expr.Expr, context *Context) Result {
 	return p.evaluateMode(engine, scope, expression, context, false)
@@ -298,6 +300,11 @@ func name(scope *Scope, name string, let *expr.LetBinding, span source.Span, con
 			if bareEnvironmentName(name) {
 				operand := expr.LiteralString(name, span)
 				result := context.Program.readEnvironment(scope, []*expr.Expr{&operand}, context, span)
+				if result.Diagnostic.Code == "CAP_DENIED" && result.Diagnostic.Owned {
+					// An unbound uppercase name falls back to the environment; say so,
+					// because the usual cause is a missing or misspelled definition.
+					result.Diagnostic.Message = owned(context.Run, "environment-read access denied for "+name+"; no definition of "+name+" is in scope")
+				}
 				if !result.Waiting && !result.Completed && result.Diagnostic.Code == "" && result.Value.Kind == core.Nil {
 					return failure(context.Run, "ENV_VAR_MISSING", span, "environment variable is unset: "+name)
 				}

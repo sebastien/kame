@@ -535,7 +535,9 @@ type instance struct {
 	KashPrepared         bool
 	KashPreparing        bool
 	// Environment owns the resolved child-process assignments.
-	Environment         []string
+	Environment []string
+	// BodyWrites are canonical paths a bare task's own body wrote this run.
+	BodyWrites          []string
 	EnvironmentClaimed  bool
 	EnvironmentConflict bool
 	NewerInputs         *newerInputState

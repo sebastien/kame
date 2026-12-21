@@ -17,6 +17,25 @@ func TestPortableDashboard(t *testing.T) {
 	}
 }
 
+func TestPortableDashboardTaskStatus(t *testing.T) {
+	var out = bytes.Buffer{}
+	defer out.Reset()
+	rows := cli.WriteDashboard(&out, cli.ProgressView{Command: "build", TaskActive: true, Width: 80, Height: 12})
+	if rows != 1 || !bytes.HasSuffix(out.Bytes(), []byte(" - running\n")) {
+		t.Error("active task was not reported as running")
+	}
+	out.Reset()
+	rows = cli.WriteDashboard(&out, cli.ProgressView{Command: "build", TaskActive: true, DryRun: true, Width: 80, Height: 12})
+	if rows != 1 || !bytes.HasSuffix(out.Bytes(), []byte(" - planning\n")) {
+		t.Error("dry-run did not override task status")
+	}
+	out.Reset()
+	rows = cli.WriteDashboard(&out, cli.ProgressView{Command: "build", TaskActive: true, Idle: true, Width: 80, Height: 12})
+	if rows != 1 || !bytes.HasSuffix(out.Bytes(), []byte(" - watching\n")) {
+		t.Error("idle watch did not override task status")
+	}
+}
+
 func TestPortableOutcomeAndSummary(t *testing.T) {
 	var out = bytes.Buffer{}
 	defer out.Reset()

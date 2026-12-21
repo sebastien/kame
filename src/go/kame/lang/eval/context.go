@@ -55,7 +55,10 @@ type Context struct {
 	CleanupDeadlineNS      int64 // Inherited cleanup budget; scopes cannot restart it.
 	RecipeNode             int64
 	// RecipeOutput publishes reached stdout and stderr alongside live process output.
-	RecipeOutput   func(Effect)
+	RecipeOutput func(Effect)
+	// WriteObserver receives each path the body writes through the evaluator:
+	// redirections, tee, write! and publish!. Opaque child writes are unknown.
+	WriteObserver  func(string)
 	TimeoutMS      int64
 	TrackRuleCalls bool
 	ruleCallFrames []diagnostic.Frame
@@ -299,6 +302,9 @@ func (c *Context) Emit(kind EffectKind, data []byte) {
 	if c.Program != nil && c.Program.DryRun && (kind == EffectOut || kind == EffectErr) {
 		return
 	}
+	if kind == EffectProcessWrite {
+		c.ObserveWrite(string(data))
+	}
 	c.Effects = append(c.Effects, Effect{Kind: kind, Data: slices.Clone(data), Span: c.Span, FinalizationDeadlineNS: c.CleanupDeadlineNS})
 }
 func (c *Context) EmitWrite(name string, data []byte) {
@@ -306,8 +312,16 @@ func (c *Context) EmitWrite(name string, data []byte) {
 		c.phaseInvalid = true
 		return
 	}
+	c.ObserveWrite(name)
 	c.Effects = append(c.Effects, Effect{Kind: EffectWrite, Data: slices.Clone(data), Span: c.Span})
 	c.WritePaths = append(c.WritePaths, owned(c.Run, name))
+}
+
+// ObserveWrite reports a file the body writes through the evaluator.
+func (c *Context) ObserveWrite(name string) {
+	if c.WriteObserver != nil {
+		c.WriteObserver(name)
+	}
 }
 
 func (c *Context) PhaseInvalid() bool { return c.phaseInvalid }
@@ -318,6 +332,27 @@ func (c *Context) ArgumentSpan(index int) source.Span {
 	}
 	return c.Span
 }
+
+// ArgumentTextSpan maps a byte range of an operand's text to its source when
+// the operand is an uninterpolated literal without escapes, so that each text
+// byte has one authored byte.
+func (c *Context) ArgumentTextSpan(index int, within source.Span) (source.Span, bool) {
+	if index < 0 || index >= len(c.operationArguments) {
+		return source.Span{}, false
+	}
+	e := expr.Ungroup(c.operationArguments[index])
+	if e == nil || e.Kind != expr.String || len(e.Parts) != 1 || e.Parts[0].Expr != nil || within.Start < 0 || within.End > len(e.Parts[0].Text) {
+		return source.Span{}, false
+	}
+	part := e.Parts[0]
+	quotes := (e.Span.End - e.Span.Start - len(part.Text))
+	if quotes != 2 {
+		return source.Span{}, false
+	}
+	start := e.Span.Start + 1
+	return source.Span{Start: start + within.Start, End: start + within.End}, true
+}
+
 func (c *Context) MarkPhaseInvalid() { c.phaseInvalid = true }
 
 // RuleFrame supplies the inputs and outputs for one enclosing rule evaluation.
@@ -329,6 +364,9 @@ type RuleFrame struct {
 	Captures    []core.Value
 	Inputs      []core.Value
 	Outputs     []core.Value
+	// InputFiles are the consumed inputs that name files. The body may read
+	// them without a separate read grant.
+	InputFiles []string
 	// Signature is FrameSignature of the lists, when the frame's creator
 	// computed it once; memo scopes otherwise hash the lists on every use.
 	Signature core.Signature
@@ -417,6 +455,31 @@ func (c *Context) Allows(capability Capability, name string) bool {
 			if allowed {
 				return true
 			}
+		}
+	}
+	return capability == Read && c.readsDeclaredInput(a, grantDirectory, canonicalName)
+}
+
+// readsDeclaredInput lets a running rule body read exactly the files its rule
+// consumes. Its child processes can already open them, so this applies only
+// under an unrestricted run grant and never widens a narrowed policy.
+func (c *Context) readsDeclaredInput(a mem.Allocator, directory string, name string) bool {
+	if len(c.RuleFrames) == 0 || c.Phase == PlanningPhase || c.Phase == ResolvingPhase {
+		return false
+	}
+	unrestricted := false
+	for i := range c.Grants {
+		unrestricted = unrestricted || c.Grants[i].Capability == Run && len(c.Grants[i].Names) == 0
+	}
+	if !unrestricted {
+		return false
+	}
+	for _, input := range c.RuleFrames[len(c.RuleFrames)-1].InputFiles {
+		file := canonicalGrantName(a, directory, input)
+		matches := file == name
+		mem.FreeString(a, file)
+		if matches {
+			return true
 		}
 	}
 	return false

@@ -406,6 +406,17 @@ func (p *Program) mkdirParent(name string) bool {
 
 // Automatic input selectors expose content inputs only; order-only inputs still
 // appear in plans and remain scheduling prerequisites.
+// ruleInputFiles selects the consumed inputs that name files, not logical targets.
+func ruleInputFiles(names []string, resources []PlanInput) []string {
+	var files []string
+	for i := range names {
+		if i < len(resources) && !resources[i].OrderOnly && resources[i].Key.Kind == core.ResourceFile {
+			files = append(files, names[i])
+		}
+	}
+	return files
+}
+
 func makeRuleInputValues(a mem.Allocator, names []string, resources []PlanInput) []core.Value {
 	var out []core.Value
 	for i := range names {

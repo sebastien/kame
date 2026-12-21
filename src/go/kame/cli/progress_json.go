@@ -92,7 +92,11 @@ func WriteTrackedProgressDocument(out io.Writer, value core.Value, tracker *Prog
 			workers[i] = ProgressWorkerView{Target: reportField(w, "target").Text, Program: reportField(w, "program").Text, State: reportField(w, "state").Text, Ready: reportField(w, "ready").Bool, ElapsedMS: reportField(w, "elapsedMS").Int}
 		}
 	}
-	WriteDashboard(out, ProgressView{Command: reportField(value, "command").Text, Subject: reportField(value, "subject").Text, DryRun: reportField(value, "dryRun").Bool, Idle: reportField(value, "idle").Bool, Cycle: int(reportField(value, "cycle").Int), ElapsedMS: elapsed, Width: int(width), Height: int(height), Color: color, Counts: counts, Workers: workers})
+	taskActive := false
+	if tracked {
+		taskActive = tracker.ActiveTask()
+	}
+	WriteDashboard(out, ProgressView{Command: reportField(value, "command").Text, Subject: reportField(value, "subject").Text, DryRun: reportField(value, "dryRun").Bool, Idle: reportField(value, "idle").Bool, TaskActive: taskActive, Cycle: int(reportField(value, "cycle").Int), ElapsedMS: elapsed, Width: int(width), Height: int(height), Color: color, Counts: counts, Workers: workers})
 	mem.FreeSlice(nil, workers)
 	return true
 }

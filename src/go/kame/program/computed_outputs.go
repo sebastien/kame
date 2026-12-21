@@ -142,6 +142,9 @@ func (p *Program) resolveOutputs(authored *rule.Rule, scope *eval.Scope) outputR
 		}
 		if result.Diagnostic.Code != "" {
 			d = p.declarationDiagnostic(output.Span, authored.SourceOrigin, result.Diagnostic.Code, result.Diagnostic.Message)
+			for _, tip := range result.Diagnostic.Tips {
+				d.Tips = append(d.Tips, cloneText(p.Alloc, tip))
+			}
 		} else if result.Waiting || result.Completed || result.Stream != nil || context.PhaseInvalid() || len(context.Effects) != 0 {
 			d = p.declarationDiagnostic(output.Span, authored.SourceOrigin, "PHASE_INVALID", "rule output evaluation could not finish during registration")
 		} else {
@@ -153,7 +156,8 @@ func (p *Program) resolveOutputs(authored *rule.Rule, scope *eval.Scope) outputR
 		}
 		mem.FreeSlice(nil, patterns)
 		result.Free(p.Alloc)
-		if d.Code == "PHASE_INVALID" || d.Code == "CAP_DENIED" {
+		// A denied environment read is a naming or grant problem, not discovery.
+		if d.Code == "PHASE_INVALID" || d.Code == "CAP_DENIED" && !strings.HasPrefix(d.Message, "environment-read") {
 			p.registrationTip(&d)
 		}
 		if d.Code != "" {

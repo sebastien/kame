@@ -21,7 +21,7 @@ func opJoin(c *eval.Context, s any, v []core.Value) eval.Result {
 	defer b.Reset()
 	for i := 0; i < v[1].ListLen(); i++ {
 		item := v[1].ListAt(i)
-		if item.Kind != core.String {
+		if !item.IsPathText() {
 			discardArgCallables(c, v)
 			return c.InvalidElement(1, i, eval.ExpectString, item.Kind)
 		}

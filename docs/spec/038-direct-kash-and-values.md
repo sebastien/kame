@@ -226,7 +226,8 @@ manifest = json {name: "example", enabled: true}
 `json VALUE` accepts exactly one JSON-compatible value and encodes valid,
 deterministic JSON. String scalars are quoted and escaped. Lists and records
 are recursive; record key order keeps the stable contract. Nil is `null`,
-booleans are JSON booleans, and finite numbers are JSON numbers. Nonfinite
+booleans are JSON booleans, finite numbers are JSON numbers, and paths are
+strings of their text. Nonfinite
 numbers, bytes, callables, resource handles, and other non-JSON values are
 rejected. There is no implicit action or output. `parse-json` is the inverse for
 JSON-compatible value kinds. `fmt VALUE` (`055` §13) is the separate operation

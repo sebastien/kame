@@ -221,6 +221,18 @@ func (s *ProgressState) Timing(event program.Event) Outcome {
 	return Outcome{}
 }
 
+// ActiveTask reports whether any active outcome is a task, service, or
+// non-file target rather than a file artifact being built.
+func (s *ProgressState) ActiveTask() bool {
+	for i := range s.Outcomes {
+		o := s.Outcomes[i]
+		if o.Started && !o.Terminal && (o.Kind == core.ResourceTarget || o.Kind == core.ResourceTask || o.Kind == core.ResourceService) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *ProgressState) WorkerView(a mem.Allocator, nowNS int64) []ProgressWorkerView {
 	workers := make([]ProgressWorkerView, len(s.Workers))
 	for i := range s.Workers {

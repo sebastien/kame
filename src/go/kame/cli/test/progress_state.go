@@ -41,6 +41,44 @@ func TestProgressLifecycleIdentityAndClock(t *testing.T) {
 	}
 }
 
+func TestProgressActiveTaskDerivesFromActiveKinds(t *testing.T) {
+	a := t.Allocator()
+	var state cli.ProgressState
+	defer state.Free(a)
+	start := func(node int64, kind core.ResourceKind) program.Event {
+		return program.Event{Kind: program.TargetStarted, NodeID: node, Generation: 1, Key: core.ResourceKey{Kind: kind, Name: "work"}, Target: "work"}
+	}
+	file := start(1, core.ResourceFile)
+	state.ObserveOutcome(a, file, 0)
+	if state.ActiveTask() {
+		t.Error("active file artifact was reported as a task")
+	}
+	target := start(2, core.ResourceTarget)
+	state.ObserveOutcome(a, target, 0)
+	if !state.ActiveTask() {
+		t.Error("active plain task target was not reported as a task")
+	}
+	targetDone := target
+	targetDone.Kind = program.TargetCompleted
+	state.ObserveOutcome(a, targetDone, 10)
+	if state.ActiveTask() {
+		t.Error("completed task target remained active")
+	}
+	for _, kind := range []core.ResourceKind{core.ResourceTask, core.ResourceService} {
+		work := start(3, kind)
+		state.ObserveOutcome(a, work, 20)
+		if !state.ActiveTask() {
+			t.Error("active task or service was not reported as a task")
+		}
+		done := work
+		done.Kind = program.TargetCompleted
+		state.ObserveOutcome(a, done, 30)
+		if state.ActiveTask() {
+			t.Error("completed task or service remained active")
+		}
+	}
+}
+
 func TestProgressWorkersRetriesAndServices(t *testing.T) {
 	a := t.Allocator()
 	var state cli.ProgressState

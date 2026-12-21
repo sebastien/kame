@@ -142,6 +142,7 @@ TEST_WASM = [
     ./tests/T006-06-runtime-environment.sh,
     ./tests/T006-10-runtime-environment-watch.sh,
     ./tests/T006-11-runtime-symlink-outputs.sh,
+    ./tests/T006-12-runtime-body-inputs.sh,
     ./tests/T006-07-runtime-newer-inputs.sh,
     ./tests/T010-21-wasm-build-effects.sh,
     ./tests/T010-22-wasm-memory.sh,

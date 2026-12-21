@@ -126,6 +126,7 @@ func opPublish(c *eval.Context, state any, values []core.Value) eval.Result {
 		return failed
 	}
 	r.Free(c.Run)
+	c.ObserveWrite(destinationPath)
 	return eval.Result{Value: core.NewRecord(c.Run, []core.RecordField{
 		{Key: "published", Value: core.Value{Kind: core.Bool, Bool: true}},
 		{Key: "stagedRemoved", Value: core.Value{Kind: core.Bool, Bool: true}},

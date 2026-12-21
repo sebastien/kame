@@ -13,6 +13,9 @@ func opEq(c *eval.Context, s any, v []core.Value) eval.Result {
 		discardArgCallables(c, v)
 		return equalityFailure(c, v[0], v[1])
 	}
+	if !eq && pathTextMismatch(v[0], v[1]) {
+		return pathTextFailure(c)
+	}
 	return eval.Result{Value: core.Value{Kind: core.Bool, Bool: eq}}
 }
 
@@ -28,6 +31,11 @@ func opIn(c *eval.Context, s any, v []core.Value) eval.Result {
 	for i := range v[1].List {
 		if equalValues(v[0], v[1].List[i]) {
 			return eval.Result{Value: core.Value{Kind: core.Bool, Bool: true}}
+		}
+	}
+	for i := range v[1].List {
+		if pathTextMismatch(v[0], v[1].List[i]) {
+			return pathTextFailure(c)
 		}
 	}
 	return eval.Result{Value: core.Value{Kind: core.Bool}}
@@ -46,6 +54,9 @@ func opNe(c *eval.Context, s any, v []core.Value) eval.Result {
 	if !ok {
 		discardArgCallables(c, v)
 		return equalityFailure(c, v[0], v[1])
+	}
+	if !eq && pathTextMismatch(v[0], v[1]) {
+		return pathTextFailure(c)
 	}
 	return eval.Result{Value: core.Value{Kind: core.Bool, Bool: !eq}}
 }
@@ -92,6 +103,39 @@ func opLte(c *eval.Context, s any, v []core.Value) eval.Result {
 
 func equalityFailure(c *eval.Context, left core.Value, right core.Value) eval.Result {
 	return c.InvalidOperation("cannot compare equality of " + core.KindName(left.Kind) + " and " + core.KindName(right.Kind) + "; expects nil, bool, number, string, symbol, bytes, path, or recursively comparable lists/records (unique keys, nesting below 256)")
+}
+
+// pathTextMismatch reports a path compared with nonempty text, directly or at
+// the same position of lists and records. Such a comparison can never succeed.
+// Empty text stays comparable: no path is empty, so false is the answer.
+func pathTextMismatch(left core.Value, right core.Value) bool {
+	switch {
+	case left.Kind == core.Path && right.Kind == core.String:
+		return right.Text != ""
+	case left.Kind == core.String && right.Kind == core.Path:
+		return left.Text != ""
+	case left.Kind == core.List && right.Kind == core.List && len(left.List) == len(right.List):
+		for i := range left.List {
+			if pathTextMismatch(left.List[i], right.List[i]) {
+				return true
+			}
+		}
+	case left.Kind == core.Record && right.Kind == core.Record:
+		for i := range left.Record {
+			for j := range right.Record {
+				if left.Record[i].Key == right.Record[j].Key && pathTextMismatch(left.Record[i].Value, right.Record[j].Value) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func pathTextFailure(c *eval.Context) eval.Result {
+	result := c.InvalidOperation("cannot compare a path with a string")
+	c.AddTip(&result, "Compare two paths (./name) or convert the path to text with (str path), which keeps its ./ prefix.")
+	return result
 }
 
 // Validate both complete operands before comparison: unequal shapes or earlier

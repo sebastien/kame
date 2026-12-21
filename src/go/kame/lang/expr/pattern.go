@@ -421,7 +421,11 @@ func (p *patternParser) regexMatcher(pattern *Pattern, name string, start int) b
 	regex := p.text[regexStart:p.pos]
 	compiled := compileRegex(p.a, regex)
 	if !compiled.Valid {
-		p.fail(regexStart+compiled.ErrorOffset, regexStart+compiled.ErrorOffset+1, "invalid regular-expression matcher")
+		message := "invalid regular-expression matcher"
+		if at := regexStart + compiled.ErrorOffset; at < len(p.text) && p.text[at] == '{' {
+			message = "counted repetition is not supported in a regular-expression matcher; use ?, * or +, or repeat the item"
+		}
+		p.fail(regexStart+compiled.ErrorOffset, regexStart+compiled.ErrorOffset+1, message)
 		p.pos = len(p.text)
 		return false
 	}

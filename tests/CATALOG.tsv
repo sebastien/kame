@@ -202,6 +202,7 @@ tests/T036-04-cli-osc-progress.sh	036	cli	Native/WASM OSC 9;4 cold/warm ETA prog
 tests/T038-06-kash-recipe-lifecycle.sh	038	kash	Native/WASM direct Kash service ownership and retained executable-change watch invalidation
 tests/T006-10-runtime-environment-watch.sh	006	runtime	Native/WASM warm watch restores discovered file, task and definition dependencies and suppresses equal-result downstream generations
 tests/T006-11-runtime-symlink-outputs.sh	006	runtime	Native/WASM directory, dangling and looping symlink outputs, link identity reuse and replacement invalidation
+tests/T006-12-runtime-body-inputs.sh	006	runtime	Native/WASM rule-body reads of declared inputs, denied undeclared and narrowed reads, and own-write exclusion from input validation
 tests/T017-25-kash-recipe-deadlines.sh	017	kash	Native/WASM shared recipe deadlines and failed background-work cleanup
 tests/T048-03-kash-eager.sh	048	kash	Native/WASM eager immutable bindings, protected reads, fresh scopes, configuration and dry-run
 tests/T048-04-kash-exit.sh	048	kash	Native/WASM typed script termination, session/recipe boundaries, cleanup, owned work and recovery protection

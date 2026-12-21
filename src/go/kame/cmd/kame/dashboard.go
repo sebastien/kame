@@ -186,11 +186,11 @@ func publishDashboard(out io.Writer, data []byte) {
 // Layout takes explicit dimensions and time so golden tests need no terminal.
 func renderDashboard(out io.Writer, progress *buildProgress, width int, height int, now int64) {
 	dashboardWidth, dashboardHeight = width, height
-	view := cli.ProgressView{Command: dashboardCommand, Subject: dashboardSubject, DryRun: dashboardDryRun, Idle: dashboardIdle, Cycle: dashboardCycle, Width: width, Height: height, Color: diagnosticColor == "always", Counts: cli.Progress{Active: progress.Active, Completed: progress.Completed, Failed: progress.Failed, Cancelled: progress.Cancelled}, ElapsedMS: (now - dashboardStarted) / 1000000}
+	state := cli.ProgressState{Workers: workers, Outcomes: outcomes}
+	view := cli.ProgressView{Command: dashboardCommand, Subject: dashboardSubject, DryRun: dashboardDryRun, Idle: dashboardIdle, TaskActive: state.ActiveTask(), Cycle: dashboardCycle, Width: width, Height: height, Color: diagnosticColor == "always", Counts: cli.Progress{Active: progress.Active, Completed: progress.Completed, Failed: progress.Failed, Cancelled: progress.Cancelled}, ElapsedMS: (now - dashboardStarted) / 1000000}
 	if dashboardIdle {
 		view.ElapsedMS = dashboardCycleElapsed
 	}
-	state := cli.ProgressState{Workers: workers}
 	view.Workers = state.WorkerView(mem.System, now)
 	dashboardRows = cli.WriteDashboard(out, view)
 	mem.FreeSlice(nil, view.Workers)

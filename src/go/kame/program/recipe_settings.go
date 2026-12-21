@@ -323,7 +323,7 @@ func (p *Program) kashContext(c *core.EngineContext, index int) *eval.Context {
 	state := mem.Alloc[renderDependencyState](p.Alloc)
 	*state = renderDependencyState{Program: p, Index: index}
 	frames := make([]eval.RuleFrame, 1)
-	frames[0] = eval.RuleFrame{Inputs: inputs, Outputs: outputs, Captures: captureValues(p.Alloc, entry.Captures), FileRule: entry.Rule.Kind == rule.FileRule, ServiceRule: entry.Rule.Kind == rule.ServiceRule}
+	frames[0] = eval.RuleFrame{Inputs: inputs, InputFiles: ruleInputFiles(names, resources), Outputs: outputs, Captures: captureValues(p.Alloc, entry.Captures), FileRule: entry.Rule.Kind == rule.FileRule, ServiceRule: entry.Rule.Kind == rule.ServiceRule}
 	if entry.NewerInputs != nil {
 		for i := range entry.NewerInputs.Values {
 			frames[0].NewerInputs = append(frames[0].NewerInputs, entry.NewerInputs.Values[i].Clone(p.Alloc))
@@ -337,6 +337,7 @@ func (p *Program) kashContext(c *core.EngineContext, index int) *eval.Context {
 	context.RecipeOutput = func(effect eval.Effect) {
 		p.commitEffects(&p.Instances[index], []eval.Effect{effect}, nil, false)
 	}
+	context.WriteObserver = p.bodyWriteObserver(index)
 	context.SourceOrigin = entry.Rule.SourceOrigin
 	context.Unit = &eval.ExecutionUnit{}
 	context.EnvironmentUnset = entry.EnvironmentUnset

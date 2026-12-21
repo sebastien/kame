@@ -198,6 +198,16 @@ scripts or binaries. Environment access is covered conservatively by the complet
 child snapshot; `env/NAME` and bare `ENV-NAME` references additionally record
 their named read as a Kame operation, as specified in `004-language.md` and `017-kash.md`.
 
+### Reading declared inputs
+
+A rule body may read the files its rule consumes without a separate read grant.
+This covers normal file inputs, exactly and by canonical path; it excludes
+order-only inputs, logical targets, sibling files and globs. It applies only
+while the body runs, not to planning, input resolution or registration, and only
+under an unrestricted run grant, where a child process could already open the
+same file. A narrowed `--allow-run`, or `--no-default-grants` without one, keeps
+the ordinary read check.
+
 ## Content identity
 
 A regular file dependency is its canonical path and the SHA-256 of its
@@ -520,6 +530,14 @@ joins validation when it is first observed; no claim is made about changes befor
 that observation. Generated prerequisites are inputs to their consumers, but their
 expected production is not itself an input-change warning. Order-only inputs are
 excluded unless upgraded to consumed dependencies by a normal edge or read.
+
+A bare task may read a file and then replace it in the same body, as when it
+reconciles a manifest. A path that the task's own body wrote through the
+evaluator (a redirection, `tee`, `write!` or `publish!`) is not one of that task's
+validated inputs. The exclusion is per consumer: another rule that read the same
+file still reports the change. Writes by opaque child processes are not
+attributed, and file rules and cached tasks keep full validation because their
+results are reused.
 
 Before reporting successful build completion, the runtime revalidates these
 observations against the host. A changed signature, disappearance, or appearance

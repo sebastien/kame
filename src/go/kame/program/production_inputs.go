@@ -169,7 +169,9 @@ func (p *Program) advanceProductionValidation() {
 		}
 		inputs := p.acceptedInputs(entry)
 		for n := range inputs {
-			if inputs[n].Key.Kind == core.ResourceFile || inputs[n].Key.Kind == core.ResourceGlob {
+			if p.wroteOwnInput(productionObservation{Observation: inputs[n], Consumer: i}) {
+				inputs[n].Key.Free(p.Alloc)
+			} else if inputs[n].Key.Kind == core.ResourceFile || inputs[n].Key.Kind == core.ResourceGlob {
 				state.Inputs = append(state.Inputs, productionObservation{Observation: inputs[n], Consumer: i})
 			} else {
 				inputs[n].Key.Free(p.Alloc)
@@ -179,6 +181,27 @@ func (p *Program) advanceProductionValidation() {
 	}
 	state.Revision = p.productionRevision
 	state.Root = p.Engine.RequestRoot(state.Node)
+}
+
+// bodyWriteObserver records what a bare task's body writes itself. Its result
+// is never reused, so replacing a file it read earlier in the same body is
+// ordinary reconciliation rather than evidence of an unstable input.
+func (p *Program) bodyWriteObserver(index int) func(string) {
+	if index < 0 || p.Instances[index].Rule.Kind != rule.TaskRule {
+		return nil
+	}
+	return func(name string) {
+		entry := &p.Instances[index]
+		name = p.canonicalFilePath(name)
+		if !slices.Contains(entry.BodyWrites, name) {
+			entry.BodyWrites = append(entry.BodyWrites, name)
+		}
+	}
+}
+
+func (p *Program) wroteOwnInput(input productionObservation) bool {
+	writes := p.Instances[input.Consumer].BodyWrites
+	return len(writes) != 0 && input.Observation.Key.Kind == core.ResourceFile && slices.Contains(writes, p.canonicalFilePath(input.Observation.Key.Name))
 }
 
 func observationOp(key core.ResourceKey, aspect core.ObservationAspect) string {

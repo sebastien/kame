@@ -18,7 +18,7 @@ left and right operands. Variadic operations such as `str`, `concat`,
 | `not` | `(not VALUE)` | Language boolean negation. |
 | `bool` | `(bool VALUE)` | Language truth value. |
 | `str` | `(str VALUE...)` | Concatenate textual scalars without separators; reject collections. Prefer `"…${EXPR}…"` interpolation for mixed literal/value text. |
-| `json` | `(json VALUE)` | Encode JSON-compatible values with stable lexical record key order. |
+| `json` | `(json VALUE)` | Encode JSON-compatible values with stable lexical record key order. Paths encode as strings. |
 | `parse-json` | `(parse-json TEXT)` | Parse JSON into typed Kame values; malformed input reports `JSON_INVALID`. |
 | `parse-usage`, `render-usage` | `(parse-usage KDL)`, `(render-usage SPEC)` | Convert between Usage KDL and command spec records (`name`, `help`, `aliases`, `flags`, `args`, `commands`). [Completion](../../../spec/058-kash-completion.md) |
 | `merge-usage` | `(merge-usage [SPEC...])` | Merge specs, highest precedence first; `nil` items are skipped. |
@@ -121,7 +121,7 @@ Use `in?` for list membership, `has-key?` for record keys, and
 
 | Operation | Signature | Result |
 | --- | --- | --- |
-| `join` | `(join SEPARATOR LIST)` | Joins a list of strings. |
+| `join` | `(join SEPARATOR LIST)` | Joins a list of strings and paths. |
 | `split` | `(split SEPARATOR TEXT)` | Splits text on a nonempty literal separator, preserving empty fields; empty text produces `[""]`. |
 | `strip` | `(strip TEXT)` | Removes leading and trailing Unicode whitespace. |
 | `line` | `(line TEXT)` | Removes one terminal LF, if present; preserves all other whitespace, including a preceding CR. |
@@ -279,8 +279,9 @@ See [Scripting and publication](../../../spec/046-kash-scripting-and-publication
 
 A glob atom produces a `PathPattern`. Use `files ./src/**/*.c` for discovery,
 `wildcard` for unions and kind flags, or `pattern TEXT` to compile a constructed
-pattern. Discovery returns sorted, duplicate-free `Path` values. Use
-`map str` before joining paths as text. Flat lists contribute paths without
+pattern. Discovery returns sorted, duplicate-free `Path` values. `join` and
+`json` accept them directly; other text operations need `str`. Comparing a path
+with a nonempty string is an error, so compare with a path atom. Flat lists contribute paths without
 globbing their filenames again. Kind filters skip missing entries and
 propagate permission and other filesystem errors.
 

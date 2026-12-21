@@ -132,6 +132,14 @@ the target index must exist before those bindings can be established.
 Output-resolution failures reject registration before recipe effects and retain
 the authored output location.
 
+## Recursion limit
+
+Nested evaluation is limited to 256 expression frames and exceeding it fails
+with `EVAL_DEPTH`. Frames count nested expressions, not calls: one recursive
+call through `if` uses two, and each enclosing operation or callback adds more.
+The limit is the same on native and WASM hosts, and is chosen to stay well
+inside a WASM engine's 1 MiB call stack.
+
 ## Truth and emptiness
 
 Only `nil` and `false` are false. Integer/float zero and empty strings,

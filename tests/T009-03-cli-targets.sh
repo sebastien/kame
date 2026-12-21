@@ -108,6 +108,22 @@ test-step "unknown targets fail with TGT_NO_RULE"
 	cli_expect_printable "$CLI_ERR"
 )
 
+test-step "an unknown target stops the invocation before any recipe"
+(
+	mkdir unknown-mixed
+	cd unknown-mixed
+	printf 'rule ./good.out\n\techo good > $outputs.0\ntask default : ./good.out\n' >Makefile.km
+	for order in "plan default" "default plan" "./good.out missing"; do
+		# shellcheck disable=SC2086
+		cli_run -- $order
+		cli_expect_status 1 "$order"
+		cli_expect_stderr_contains "TGT_NO_RULE"
+		cli_expect_no_file ./good.out
+	done
+	cli_run -- plan default
+	cli_expect_stderr_contains 'kame do plan'
+)
+
 test-step "ambiguous template targets fail with TGT_AMBIG"
 fixture_copy errors errors
 (

@@ -30,17 +30,18 @@ type ProgressWorkerView struct {
 // ProgressView borrows all strings and workers for one render. The caller owns
 // terminal detection, clocks, frame publication, and sink backpressure.
 type ProgressView struct {
-	Command   string
-	Subject   string
-	DryRun    bool
-	Idle      bool
-	Cycle     int
-	ElapsedMS int64
-	Width     int
-	Height    int
-	Color     bool
-	Counts    Progress
-	Workers   []ProgressWorkerView
+	Command    string
+	Subject    string
+	DryRun     bool
+	Idle       bool
+	TaskActive bool
+	Cycle      int
+	ElapsedMS  int64
+	Width      int
+	Height     int
+	Color      bool
+	Counts     Progress
+	Workers    []ProgressWorkerView
 }
 
 type displayMeasure struct {
@@ -454,7 +455,7 @@ func WriteDashboard(out io.Writer, view ProgressView) int {
 		subject.Reset()
 	}
 	status := "building"
-	if view.Command != "build" {
+	if view.Command != "build" || view.TaskActive {
 		status = "running"
 	}
 	if view.DryRun {
