@@ -7,6 +7,16 @@ type RunInput struct {
 	Value   string
 	Lang    string
 	Entries []string
+	// positionalEntries counts leading Entries written as plain operands, not
+	// through --entry or after `--`.
+	positionalEntries int
+}
+
+func (input *RunInput) appendPositional(entry string) {
+	if input.positionalEntries == len(input.Entries) {
+		input.positionalEntries++
+	}
+	input.Entries = append(input.Entries, entry)
 }
 
 // ParseRun is the unified runner grammar. Keep it separate from build parsing:
@@ -88,7 +98,7 @@ func parseRun(args []string, discover bool) Invocation {
 				continue
 			}
 			if option == "--entry" {
-				if !runEntry(&inv, value) {
+				if !runEntry(&inv, value, true) {
 					return inv
 				}
 				continue
@@ -161,8 +171,8 @@ func parseRun(args []string, discover bool) Invocation {
 			}
 			// Keep target arguments as entries, never reinterpret their value as a file.
 			if discover {
-				inv.Inputs[0].Entries = append(inv.Inputs[0].Entries, arg)
-			} else if !runEntry(&inv, arg) {
+				inv.Inputs[0].appendPositional(arg)
+			} else if !runEntry(&inv, arg, false) {
 				return inv
 			}
 			continue
@@ -178,7 +188,7 @@ func parseRun(args []string, discover bool) Invocation {
 			return inv
 		}
 		if discover {
-			inv.Inputs[0].Entries = append(inv.Inputs[0].Entries, arg)
+			inv.Inputs[0].appendPositional(arg)
 			continue
 		}
 		if len(inv.Inputs) == 0 {
@@ -187,7 +197,7 @@ func parseRun(args []string, discover bool) Invocation {
 			}
 			continue
 		}
-		if !runEntry(&inv, arg) {
+		if !runEntry(&inv, arg, false) {
 			return inv
 		}
 	}
@@ -351,7 +361,7 @@ func runAcceptsEntries(language string) bool { return language == "km" }
 
 func runProcessLanguage(language string) bool { return language == "kash" }
 
-func runEntry(inv *Invocation, name string) bool {
+func runEntry(inv *Invocation, name string, explicit bool) bool {
 	if len(inv.Inputs) == 0 {
 		inv.fail("OPT_VALUE_INVALID", "entry requires a preceding source")
 		return false
@@ -361,7 +371,11 @@ func runEntry(inv *Invocation, name string) bool {
 		inv.fail("OPT_VALUE_INVALID", "entry is invalid for this source language")
 		return false
 	}
-	input.Entries = append(input.Entries, name)
+	if explicit {
+		input.Entries = append(input.Entries, name)
+	} else {
+		input.appendPositional(name)
+	}
 	return true
 }
 

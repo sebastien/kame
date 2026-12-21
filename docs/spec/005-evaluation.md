@@ -138,7 +138,9 @@ Only `nil` and `false` are false. Integer/float zero and empty strings,
 bytes, lists, and records are true. `if` expressions and statements, `elif`,
 `while`, `bool`/`not`, and predicate filtering use this same truth contract.
 `and`/`or` short-circuit and return the deciding operand without boolean
-coercion. Declaration-time `if` conditions use this same truthiness. Process
+coercion. A flat chain of the same logical operator consumes one evaluation
+frame for the chain. Its operands still obey the recursive depth limit.
+Declaration-time `if` conditions use this same truthiness. Process
 exit status has a separate contract: a condition tests a command through its
 outcome, as in `if $?(test -f ./ready).ok`.
 
@@ -282,7 +284,12 @@ arguments.
 
 - `def NAME PARAM… = EXPR` and a lambda `(PARAM… => EXPR)` evaluate their body
   expression and return its value.
-- `def NAME PARAM…` with an indented block runs the block in action context.
+- `def NAME PARAM…` with an indented block normally runs in action context.
+  When called by a declaration, source selector or computed output during
+  planning, a non-generator function follows pure value-block rules. Local
+  bindings and control flow are available. Only reached branches are evaluated;
+  commands, writes, environment mutation and other runtime effects remain
+  invalid. A helper inherits its caller's discovery permissions.
   `return EXPR` ends the invocation with that value; `return` alone and falling
   off the end return `nil`. There is no implicit last-statement value, and
   functions never return integer statuses.

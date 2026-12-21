@@ -592,7 +592,9 @@ FUNCTION-DEF = "def" NAME PARAMS? ("=" EXPR | NEWLINE BLOCK)
 - `def NAME PARAM… = EXPR` declares an expression-bodied function. A
   zero-parameter function is `def NAME () = EXPR`, called as `NAME ()`.
 - `def NAME PARAM…` or `def NAME ()` followed by an indented block declares a
-  block-bodied function whose body is in action context.
+  block-bodied function. Its body uses action syntax. During declaration
+  planning it runs under the restrictions of a pure value block
+  (`005-evaluation.md`, Functions).
 
 Parameters use the lambda parameter grammar of §3.5, including one final rest
 parameter. Definitions are lazy as specified in `005-evaluation.md`: aliases
@@ -779,6 +781,10 @@ and ordinary read grants. The loader splices the selected files into one source
 scope before rule output registration. This form works at file top level or in
 source-selection `if` blocks, not in declaration loops or blocks that depend
 on local `let` bindings. An empty list includes nothing.
+Grouped batch operands may span lines like other declaration expressions.
+File-backed selection conditions and the definitions they call retain their
+own `module/dir` and `module/file`. Tracked discovery (`files`, `dirs`,
+`wildcard`) in a condition requires the same read grants as in a batch operand.
 
 - **Placement.** Includes are valid at the top level of a Kame program, inside
   declaration-time `if`/`for` blocks (§8.7), and unconditionally at the top

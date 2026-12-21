@@ -13,7 +13,7 @@ func opBasename(c *eval.Context, s any, v []core.Value) eval.Result {
 	_, _ = c, s
 	value, ok := v[0].Text, v[0].IsPathText()
 	if !ok {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	return eval.Result{Value: core.NewString(c.Run, path.Base(value))}
 }
@@ -21,7 +21,7 @@ func opDirname(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	value, ok := v[0].Text, v[0].IsPathText()
 	if !ok {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	result := path.Dir(value)
 	if v[0].Kind == core.Path {
@@ -51,7 +51,7 @@ func opSplitext(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	value, ok := v[0].Text, v[0].IsPathText()
 	if !ok {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	suffix := extension(value)
 	root := value[:len(value)-len(suffix)]
@@ -67,7 +67,7 @@ func opExt(c *eval.Context, s any, v []core.Value) eval.Result {
 	_, _ = c, s
 	value, ok := v[0].Text, v[0].IsPathText()
 	if !ok {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	return eval.Result{Value: core.NewString(c.Run, extension(value))}
 }
@@ -78,7 +78,7 @@ func opJoinpath(c *eval.Context, s any, v []core.Value) eval.Result {
 	for i := range v {
 		if !v[i].IsPathText() {
 			mem.FreeSlice(nil, values)
-			return invalidArgument(c, v, i, "string")
+			return invalidArgument(c, v, i, eval.ExpectString)
 		}
 		if v[i].Kind == core.Path {
 			kind = core.Path
@@ -103,7 +103,7 @@ func opAbspath(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	value, ok := v[0].Text, v[0].IsPathText()
 	if !ok {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	if strings.HasPrefix(value, "~/") {
 		value, ok = c.ExpandHomePath(value, false)
@@ -133,10 +133,10 @@ func opRelpath(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	target, ok := v[1].Text, v[1].IsPathText()
 	if !ok {
-		return invalidArgument(c, v, 1, "string")
+		return invalidArgument(c, v, 1, eval.ExpectString)
 	}
 	if !v[0].IsPathText() {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	base, baseOK := c.ExpandHomePath(v[0].Text, false)
 	target, targetOK := c.ExpandHomePath(target, false)

@@ -1414,13 +1414,54 @@ rule ./${variant}.txt = str label nested-label
 	}
 }
 
+func TestNativeDeclarationHelpers(t *testing.T) {
+	dir := t.TempDir()
+	for _, test := range []struct{ body, code string }{
+		{"let value = flag\n\treturn value", ""},
+		{"if flag\n\t\treturn true\n\ttouch ./unexpected", ""},
+		{"touch ./unexpected\n\treturn true", "PHASE_INVALID"},
+		{`(write! ./unexpected "x")`, "PHASE_INVALID"},
+		{`set env/FLAG = "x"`, "PHASE_INVALID"},
+		{`return fail! "bad flag"`, "USER_ERROR"},
+		{"return (value => flag)", "function called during planning cannot return a temporary callable"},
+	} {
+		nativeCLIWrite(t, filepath.Join(dir, "Kamefile"), "def enabled flag\n\t"+test.body+"\nif (enabled true)\n\ttask selected\n")
+		var out, errOut bytes.Buffer
+		status := runNativeCLIIn(t, dir, []string{"do", "plan", "selected"}, nil, &out, &errOut)
+		if test.code == "" && status != 0 || test.code != "" && (status != 1 || !strings.Contains(errOut.String(), test.code)) {
+			t.Errorf("%s: status=%d stderr=%s", test.body, status, errOut.String())
+		}
+		if _, err := os.Stat(filepath.Join(dir, "unexpected")); !os.IsNotExist(err) {
+			t.Fatal("declaration helper ran an effect")
+		}
+	}
+}
+
+func TestNativeConditionalDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	nativeCLIWrite(t, filepath.Join(dir, "part.km"), `rule ./result.txt = "selected"`)
+	for _, condition := range []string{`(count (files ./p*.km)) == 1`, `(count (files ${module/dir}/p*.km)) == 1`, `(count PARTS) == 1`} {
+		nativeCLIWrite(t, filepath.Join(dir, "Kamefile"), "PARTS = files ${module/dir}/p*.km\nif "+condition+"\n  include ./part.km\n")
+		var out, errOut bytes.Buffer
+		if status := runNativeCLIIn(t, dir, []string{"do", "plan", "./result.txt"}, nil, &out, &errOut); status != 0 {
+			t.Errorf("%s: status=%d stderr=%s", condition, status, errOut.String())
+		}
+		errOut.Reset()
+		if status := runNativeCLIIn(t, dir, []string{"--no-default-grants", "./result.txt"}, nil, &out, &errOut); status != 1 || !strings.Contains(errOut.String(), "CAP_DENIED") {
+			t.Errorf("%s without grants: status=%d stderr=%s", condition, status, errOut.String())
+		}
+	}
+}
+
 func TestNativeBatchIncludesShareDefinitionsBeforeRegisteringOutputs(t *testing.T) {
 	dir := t.TempDir()
 	nativeCLIWrite(t, filepath.Join(dir, "a.km"), `rule ${OUTPUT} = "shared definition"`)
 	nativeCLIWrite(t, filepath.Join(dir, "b.km"), `OUTPUT = ./result.txt`)
 	nativeCLIWrite(t, filepath.Join(dir, "Kamefile"), `FILES = files ${module/dir}/[ab].km
 if true
-  include ...FILES
+  include ...(concat
+    FILES
+    [])
 `)
 	var out, errOut bytes.Buffer
 	if status := runNativeCLIIn(t, dir, []string{"./result.txt"}, nil, &out, &errOut); status != 0 ||

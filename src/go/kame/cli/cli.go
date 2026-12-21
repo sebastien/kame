@@ -75,11 +75,13 @@ type Invocation struct {
 	Expand   bool
 	Affected bool
 	Targets  []string
-	Files    []string
-	Args     []string
-	Inputs   []RunInput
-	OK       bool
-	Error    Diagnostic
+	// positionalTargets counts the leading Targets written before `--`.
+	positionalTargets int
+	Files             []string
+	Args              []string
+	Inputs            []RunInput
+	OK                bool
+	Error             Diagnostic
 }
 
 // Free releases parser-owned arrays, normalized typed defines and HelpResult.
@@ -205,10 +207,14 @@ func parseCommand(command string, args []string) Invocation {
 		return inv
 	}
 	if command == "" && SelectsRun(args) {
-		return parseRun(args, false)
+		inv := parseRun(args, false)
+		inv.rejectMisplacedCommand()
+		return inv
 	}
 	if command == "" && AppendsCommands(args) {
-		return parseRun(args, true)
+		inv := parseRun(args, true)
+		inv.rejectMisplacedCommand()
+		return inv
 	}
 	if !isCommand(command) {
 		inv.fail("CMD_UNKNOWN", UnknownCommandMessage(command))
@@ -216,6 +222,7 @@ func parseCommand(command string, args []string) Invocation {
 	}
 	if command == "" || command == "build" {
 		parseBuild(&inv, args)
+		inv.rejectMisplacedCommand()
 		return inv
 	}
 	if command == "render" {
@@ -279,10 +286,30 @@ func UnknownCommandMessage(command string) string {
 	return message
 }
 
+// targetCommands are the `do` subcommands that share build options and targets.
+// Leading options would turn their names into build targets.
+var targetCommands = []string{"plan", "cat", "inputs", "outputs", "span", "tools", "list"}
+
+// rejectMisplacedCommand also replaces earlier parse errors: an option that the
+// build grammar rejects may be valid once it follows the subcommand.
+func (inv *Invocation) rejectMisplacedCommand() {
+	inv.rejectCommandWords(inv.Targets[:inv.positionalTargets])
+	for _, input := range inv.Inputs {
+		if input.Lang == "km" {
+			inv.rejectCommandWords(input.Entries[:input.positionalEntries])
+		}
+	}
+}
+
+func (inv *Invocation) rejectCommandWords(words []string) {
+	if len(words) >= 2 && words[0] == "do" && slices.Contains(targetCommands, words[1]) {
+		inv.fail("OPT_CONFLICT", "options must follow the subcommand; use 'kame do "+words[1]+" [OPTIONS]' (example: kame do plan --set NAME=VALUE TARGET)")
+	}
+}
+
 // parseBuild mirrors the primary and do-plan/cat/tools grammar.
 func parseBuild(inv *Invocation, args []string) {
 	afterOptions := false
-	literalInspectionTargets := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if afterOptions {
@@ -291,7 +318,6 @@ func parseBuild(inv *Invocation, args []string) {
 		}
 		if arg == "--" {
 			afterOptions = true
-			literalInspectionTargets = len(inv.Targets) < 2
 			continue
 		}
 		option := arg
@@ -368,14 +394,7 @@ func parseBuild(inv *Invocation, args []string) {
 			}
 		}
 		inv.Targets = append(inv.Targets, arg)
-	}
-	if (inv.Name == "" || inv.Name == "build") && !literalInspectionTargets && len(inv.Targets) >= 2 && inv.Targets[0] == "do" && inv.Targets[1] == "plan" {
-		for j := range inv.Defines {
-			if definition.ParseOverride(inv.Defines[j]).Typed {
-				inv.fail("OPT_CONFLICT", "inspection options must follow the subcommand; use 'kame do plan --set NAME=VALUE TARGET'")
-				return
-			}
-		}
+		inv.positionalTargets++
 	}
 	if inv.CancelOnChange && !inv.Watch {
 		inv.fail("OPT_CONFLICT", "--cancel requires --watch")

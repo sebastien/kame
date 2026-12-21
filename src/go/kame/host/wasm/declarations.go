@@ -19,7 +19,7 @@ func DeclarationPredicate(a mem.Allocator, data []byte) PureResult {
 
 // RunCompositionCondition accepts ordinary truth. Alongside the legacy predicate
 // descriptor it accepts declaration-only sources and a condition, each with
-// name/text/offset and optional includes. On failure Text carries diagnostic JSON.
+// name/text/offset and optional sourceDirectory and includes. On failure Text carries diagnostic JSON.
 func RunCompositionCondition(a mem.Allocator, data []byte) PureResult {
 	r, _ := runConfigurationCondition(a, data, false, nil)
 	return r
@@ -157,7 +157,7 @@ func validConditionSource(value core.Value) bool {
 			hasName = true
 		} else if f.Key == "text" {
 			hasText = true
-		} else if f.Key != "offset" && f.Key != "includes" && f.Key != "lang" {
+		} else if f.Key != "offset" && f.Key != "includes" && f.Key != "lang" && f.Key != "sourceDirectory" {
 			return false
 		}
 	}
@@ -165,7 +165,7 @@ func validConditionSource(value core.Value) bool {
 }
 
 func conditionSource(a mem.Allocator, value core.Value) program.CompileSource {
-	return program.CompileSource{Name: host.PayloadText(value, "name"), Text: host.PayloadText(value, "text"), Lang: host.PayloadText(value, "lang"), Offset: int(host.PayloadInt(value, "offset")), Includes: descriptorIncludes(a, value)}
+	return program.CompileSource{Name: host.PayloadText(value, "name"), Text: host.PayloadText(value, "text"), Lang: host.PayloadText(value, "lang"), SourceDirectory: host.PayloadText(value, "sourceDirectory"), Offset: int(host.PayloadInt(value, "offset")), Includes: descriptorIncludes(a, value)}
 }
 
 func freeConditionSources(a mem.Allocator, sources []program.CompileSource) {

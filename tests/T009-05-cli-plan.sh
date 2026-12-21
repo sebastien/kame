@@ -107,7 +107,7 @@ test-step "plan selects the default target when none is given"
 	cli_expect_stderr_empty
 )
 
-test-step "misplaced typed plan options cannot select build mode"
+test-step "misplaced plan options cannot select build mode"
 (
 	mkdir inspection-guard
 	cat >inspection-guard/Makefile.km <<'EOF'
@@ -117,7 +117,7 @@ task do
 task plan
 	touch ./misexecuted
 EOF
-	for option in '--set NAME=1' '--set=NAME=1' '--set NAME=1 --set=NAME=2'; do
+	for option in '--define NAME=1' '-f Makefile.km' '--set NAME=1' '--set=NAME=1' '--set NAME=1 --set=NAME=2'; do
 		read -r -a set_args <<<"$option"
 		cli_run -- -C inspection-guard "${set_args[@]}" do plan
 		cli_expect_status 2

@@ -297,6 +297,19 @@ if wildcard ./input/* == [./input/a.c, ./input/b.h, ./input/link, ./input/litera
     result = run(['--color', 'always', '--diagnostic-format', 'human', 'do', 'run', '-f', 'trace-main.km'], code='PAT_INVALID')
     for decoration in ['╭─', '├─', '╰─', '╯', '│', '\x1b[36m', '\x1b[33m', '\x1b[35m', '\x1b[1;31m']:
         assert decoration in result.stderr, (decoration, result.stderr)
+    # Definitions keep their own span and nested includes stay outermost, even
+    # when the included file is much longer than the selecting one.
+    (project / 'trace-long.km').write_text('BAD = pattern "{~[}"\n' + ''.join(f'V{i} = "padding"\n' for i in range(60)))
+    (project / 'trace-middle.km').write_text('include ./trace-long.km\n')
+    for selecting in ['if BAD\n\tinclude ./absent.km\n'] + (['include ...BAD\n'] if backend == 'native' else []):
+        (project / 'trace-nested.km').write_text('include ./trace-middle.km\n' + selecting)
+        result = run(['--json', 'do', 'run', '-f', 'trace-nested.km'], code='PAT_INVALID')
+        diagnostic = next(json.loads(line)['diagnostic'] for line in result.stdout.splitlines() if json.loads(line).get('type') == 'diagnostic')
+        frames = diagnostic['frames']
+        assert [(frame['kind'], Path(frame['source']).name) for frame in frames] == [
+            ('operation', 'trace-long.km'), ('definition', 'trace-long.km'), ('condition', 'trace-nested.km'),
+            ('include', 'trace-middle.km'), ('include', 'trace-nested.km')], diagnostic
+        assert frames[1]['span'] == {'start': 0, 'end': len('BAD = pattern "{~[}"')}, diagnostic
     # Earlier explicit inputs retain their own origins too, without an include.
     (project / 'trace-second.km').write_text('# later input\nif (selected ())\n\tinclude ./absent.km\n')
     result = run(['--json', 'do', 'run', '-f', 'trace-defs.km', '-f', 'trace-second.km'], code='PAT_INVALID')

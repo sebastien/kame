@@ -5,6 +5,7 @@ import (
 	"kame/core"
 	"kame/diagnostic"
 	"kame/internal/mem"
+	"kame/lang/definition"
 	"kame/lang/expr"
 	"kame/lang/rule"
 	"kame/lang/source"
@@ -99,6 +100,23 @@ func attachContextFrames(result *Result, context *Context) {
 	}
 }
 
+// attachDefinition locates a definition in its own source. The caller's context
+// can come from another file, whose offsets do not apply to the definition.
+func (p *Program) attachDefinition(result *Result, context *Context, d *definition.Definition) {
+	previousSource, previousEntry, previousOrigin := context.Source, context.EntrySource, context.SourceOrigin
+	if d.Expression != nil {
+		context.EntrySource, context.SourceOrigin = d.Expression.EntrySource, d.Expression.SourceOrigin
+		if context.EntrySource != nil {
+			context.Source = context.EntrySource.Name
+		} else if context.SourceOrigin > 0 && p.Script != nil {
+			context.Source = p.Script.Source.Name
+		}
+	}
+	attachNamedFrame(result, context, d.Span, "definition", d.Name)
+	attachSource(result, context)
+	context.Source, context.EntrySource, context.SourceOrigin = previousSource, previousEntry, previousOrigin
+}
+
 // EvaluateDefinition evaluates one lazy value definition in the caller's phase.
 // Planning uses it to resolve only definitions reached by its active expression.
 func (p *Program) EvaluateDefinition(key core.ResourceKey, context *Context) Result {
@@ -113,8 +131,7 @@ func (p *Program) EvaluateDefinition(key core.ResourceKey, context *Context) Res
 		previousEngine, previousScope, previousRequests := context.Engine, context.Scope, context.Requests
 		result := p.definitionValue(nil, d, p.Scope, context)
 		context.Engine, context.Scope, context.Requests = previousEngine, previousScope, previousRequests
-		attachNamedFrame(&result, context, d.Span, "definition", d.Name)
-		attachSource(&result, context)
+		p.attachDefinition(&result, context, d)
 		return result
 	}
 	return failure(context.Run, "REF_MISSING", source.Span{}, "unknown definition: "+key.Name)

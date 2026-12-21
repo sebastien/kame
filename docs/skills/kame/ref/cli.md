@@ -152,8 +152,9 @@ pure/declarative rules ignore unread inherited values.
 
 ## Inspect before executing
 
-Use inspection commands to verify a migration or diagnose a target without
-guessing how Kame selected it:
+Place build options after the inspection command, as in
+`kame do plan --set FLAG=false target`. Omitting `do` requests a build:
+`plan` can be a target name.
 
 ```sh
 kame do list                      # all declared targets and artifacts
@@ -263,7 +264,7 @@ kame do fmt -n Makefile.km       # report files that differ; exit 1 if any
 kame do fmt -i Makefile.km       # replace formatted files atomically
 kame do fmt < Makefile.km        # write canonical source to stdout
 kame do parse --lang km Makefile.km
-kame do parse --lang kash -c '$x/cp -pL -- $inputs.0 $outputs.0'
+kame do parse --lang kash -c '${x/cp} -pL -- $inputs.0 $outputs.0'
 kame do parse --lang expr --check -c '42'
 kame do fmt --lang expr -c '[1,   2]'
 ```

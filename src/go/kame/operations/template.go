@@ -53,7 +53,7 @@ func render(c *eval.Context, v []core.Value, include bool) eval.Result {
 			return invalidArgument(c, v, 0, "record")
 		}
 		if v[1].Kind != core.String {
-			return invalidArgument(c, v, 1, "string")
+			return invalidArgument(c, v, 1, eval.ExpectString)
 		}
 		payload, styleArg = &v[0], &v[1]
 	}
@@ -239,7 +239,7 @@ func opTemplateTrimEnd(c *eval.Context, state any, values []core.Value) eval.Res
 
 func opTemplateTrim(c *eval.Context, values []core.Value, trimStart bool) eval.Result {
 	if values[0].Kind != core.String {
-		return invalidArgument(c, values, 0, "string")
+		return invalidArgument(c, values, 0, eval.ExpectString)
 	}
 	text := values[0].Text
 	start, end := 0, len(text)

@@ -375,7 +375,11 @@ func opStat(c *eval.Context, s any, v []core.Value) eval.Result {
 }
 func opLstat(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
-	return fileRequest(c, host.OpLstat, v[0])
+	result := fileRequest(c, host.OpLstat, v[0])
+	if !result.Waiting && !result.Completed && result.Diagnostic.Code == "" && result.Value.Kind == core.Nil {
+		return failure("FS_ERR", "cannot stat file")
+	}
+	return result
 }
 func opReadlink(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
@@ -687,6 +691,10 @@ func filterWildcardKinds(c *eval.Context, matches core.Value, mask int) eval.Res
 			discardWildcard(c, state)
 			return result
 		}
+		if result.Value.Kind == core.Nil {
+			state.Index++
+			continue
+		}
 		regular, directory, link := false, false, false
 		fields := 0
 		for j := range result.Value.Record {
@@ -836,7 +844,7 @@ func writeBytes(c *eval.Context, path string, data []byte) eval.Result {
 func opEnv(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	if !c.Allows(eval.Env, v[0].Text) {
 		return c.EnvironmentDenied(v[0].Text)
@@ -875,7 +883,7 @@ func opSh(c *eval.Context, s any, v []core.Value) eval.Result {
 		return failure("PHASE_INVALID", "sh! is invalid outside evaluation")
 	}
 	if v[command].Kind != core.String {
-		return invalidArgument(c, v, command, "string")
+		return invalidArgument(c, v, command, eval.ExpectString)
 	}
 	if len(v) == 2 && v[0].Kind != core.Record {
 		return invalidArgument(c, v, 0, "record")

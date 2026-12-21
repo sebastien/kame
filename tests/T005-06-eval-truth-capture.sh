@@ -48,6 +48,9 @@ for backend in native wasm; do
 	check '[]' do run --lang expr -c '[] or (fail! "empty list became false")'
 	check '0' do run --lang expr -c '"" and [] and {} and 0'
 	check 'nil' do run --lang expr -c 'nil and (fail! "nil did not short-circuit")'
+	check 'nil' do run --lang expr -c "$(printf 'true and %.0s' {1..48})nil and missing"
+	check '42' do run --lang expr -c "$(printf 'false or %.0s' {1..48})42 or missing"
+	check '42' do run -C "$work" --allow-read=. --lang expr -c '(exists? ./empty) and (exists? ./nonempty) and 42'
 	check 'selected' do run --lang kash -c $'if (nop 0)\n\tprintf selected\nelse\n\tprintf forbidden'
 	check '"selected\n"' do run --lang expr -c 'render "plain" "@if 0\nselected\n@else\nforbidden\n@end if"'
 

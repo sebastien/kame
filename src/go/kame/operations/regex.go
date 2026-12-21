@@ -66,7 +66,7 @@ func opRegexMatch(c *eval.Context, state any, values []core.Value) eval.Result {
 		return invalidArgument(c, values, 0, "pattern")
 	}
 	if !values[1].IsPathText() {
-		return invalidArgument(c, values, 1, "string")
+		return invalidArgument(c, values, 1, eval.ExpectString)
 	}
 	entry := state.(*regexCache).lookup(values[0])
 	if !entry.valid {

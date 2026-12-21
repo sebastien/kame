@@ -129,6 +129,9 @@ A Kash recipe can also publish text or bytes to one output with
 in an expression body and interpolation in a foreign-shell recipe allow
 tracked reads and apply read-only phase restrictions. Put process and write
 effects in an action block or in the resulting foreign-shell script.
+Declaring a file input does not grant `read` access to it. A tracked
+`exists?` or `read` makes the path an input; replacing it in the same task
+can trigger `INPUT_UNSTABLE`.
 
 ## Inspect a build
 

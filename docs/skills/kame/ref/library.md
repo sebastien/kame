@@ -226,7 +226,7 @@ overrides, not recipe PATH, and track the chosen executable. Tool lookup needs
 a build/source session; internal metadata checks do not grant user read access.
 Interactive/login Kash sessions instead use their current session PATH, while
 retaining overrides, executable tracking and capability checks.
-`(tool NAME | ?)` (equivalently `(? (tool NAME))`) returns nil for ordinary
+`tool NAME ?? nil` returns nil for ordinary
 unavailability using the same resolver. Empty/NUL names and nonstrings are invalid; capability
 and operational failures remain errors. Absence is tracked and refreshed on
 resource revalidation, without granting filesystem or environment reads.
@@ -279,8 +279,10 @@ See [Scripting and publication](../../../spec/046-kash-scripting-and-publication
 
 A glob atom produces a `PathPattern`. Use `files ./src/**/*.c` for discovery,
 `wildcard` for unions and kind flags, or `pattern TEXT` to compile a constructed
-pattern. All three return sorted, duplicate-free paths. Flat lists of paths
-contribute existing members without globbing their filenames again.
+pattern. Discovery returns sorted, duplicate-free `Path` values. Use
+`map str` before joining paths as text. Flat lists contribute paths without
+globbing their filenames again. Kind filters skip missing entries and
+propagate permission and other filesystem errors.
 
 | Flags | Entry kind |
 | --- | --- |

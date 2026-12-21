@@ -356,6 +356,8 @@ but filtered consumer identity includes the normalized mask. Entry-kind and
 symlink-existence changes invalidate consumers even when path names are
 unchanged. Filtering respects read capabilities and propagates real metadata
 failures rather than treating them as absent entries.
+Kind filters skip confirmed missing entries, including members of explicit
+path lists, and track their absence. An unfiltered list needs no kind check.
 
 ## Action names and phase policy
 

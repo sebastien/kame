@@ -233,7 +233,7 @@ func textArgument(v core.Value) (string, bool) {
 func opParseUsage(c *eval.Context, _ any, v []core.Value) eval.Result {
 	text, ok := textArgument(v[0])
 	if !ok {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	spec, err := usage.ParseKDL(text)
 	if err != nil {
@@ -294,11 +294,11 @@ func opManRedirect(c *eval.Context, _ any, v []core.Value) eval.Result {
 
 func opParseFishCompletions(c *eval.Context, _ any, v []core.Value) eval.Result {
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	text, ok := textArgument(v[1])
 	if !ok {
-		return invalidArgument(c, v, 1, "string")
+		return invalidArgument(c, v, 1, eval.ExpectString)
 	}
 	spec, err := usage.ParseFish(v[0].Text, text)
 	if err != nil {

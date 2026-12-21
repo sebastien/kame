@@ -86,6 +86,24 @@ func cloneFailureText(a mem.Allocator, text string) string {
 	return string(b)
 }
 
+// Expectations shared by InvalidArgument and InvalidElement. Rejected paths get
+// a conversion tip only for these text-like values.
+const (
+	ExpectString = "string"
+	ExpectJSON   = "JSON-compatible value"
+)
+
+func (c *Context) addPathTip(result *Result, expected string, actual core.Kind, tip string) {
+	if actual == core.Path && (expected == ExpectString || expected == ExpectJSON) {
+		c.AddTip(result, tip)
+	}
+}
+
+// AddTip appends remediation advice to a failure created in this context.
+func (c *Context) AddTip(result *Result, tip string) {
+	result.Diagnostic.Tips = append(result.Diagnostic.Tips, owned(c.Run, tip))
+}
+
 // InvalidArgument identifies an operand without retaining its potentially
 // sensitive value. Indices are zero-based here and one-based in messages.
 func (c *Context) InvalidArgument(index int, expected string, actual core.Kind) Result {
@@ -96,6 +114,7 @@ func (c *Context) InvalidArgument(index int, expected string, actual core.Kind) 
 
 	number := strconv.FormatInt(int64(index+1), 10)
 	result := failure(c.Run, "EXPR_INVALID", span, "`"+c.OperationName+"` argument "+number+" expects "+expected+"; got "+core.KindName(actual))
+	c.addPathTip(&result, expected, actual, "Convert the path to text with (str path).")
 	attachSource(&result, c)
 	return result
 }
@@ -111,6 +130,7 @@ func (c *Context) InvalidElement(index int, item int, expected string, actual co
 	argNumber := strconv.FormatInt(int64(index+1), 10)
 	itemNumber := strconv.FormatInt(int64(item+1), 10)
 	result := failure(c.Run, "EXPR_INVALID", span, "`"+c.OperationName+"` argument "+argNumber+" item "+itemNumber+" expects "+expected+"; got "+core.KindName(actual))
+	c.addPathTip(&result, expected, actual, "Convert paths to text with (map str paths).")
 	attachSource(&result, c)
 	return result
 }

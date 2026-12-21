@@ -16,7 +16,7 @@ func opSubToken(c *eval.Context, state any, values []core.Value) eval.Result {
 	_ = state
 	for i := range values {
 		if values[i].Kind != core.String {
-			return invalidArgument(c, values, i, "string")
+			return invalidArgument(c, values, i, eval.ExpectString)
 		}
 	}
 	from, to, text := values[0].Text, values[1].Text, values[2].Text

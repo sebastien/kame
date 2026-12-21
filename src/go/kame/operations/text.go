@@ -15,7 +15,7 @@ func opJoin(c *eval.Context, s any, v []core.Value) eval.Result {
 		return invalidArgument(c, v, 1, "list of strings")
 	}
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	b := strings.Builder{}
 	defer b.Reset()
@@ -23,7 +23,7 @@ func opJoin(c *eval.Context, s any, v []core.Value) eval.Result {
 		item := v[1].ListAt(i)
 		if item.Kind != core.String {
 			discardArgCallables(c, v)
-			return c.InvalidElement(1, i, "string", item.Kind)
+			return c.InvalidElement(1, i, eval.ExpectString, item.Kind)
 		}
 		if i != 0 {
 			b.WriteString(v[0].Text)
@@ -36,7 +36,7 @@ func opSplit(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	left, ok := text(v[1])
 	if !ok {
-		return invalidArgument(c, v, 1, "string")
+		return invalidArgument(c, v, 1, eval.ExpectString)
 	}
 	if v[0].Kind != core.String || v[0].Text == "" {
 		return invalidArgument(c, v, 0, "non-empty string")
@@ -55,14 +55,14 @@ func opStrip(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	value, ok := text(v[0])
 	if !ok {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	return eval.Result{Value: core.NewString(c.Run, strings.TrimSpace(value))}
 }
 func opLine(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	return eval.Result{Value: core.NewString(c.Run, strings.TrimSuffix(v[0].Text, "\n"))}
 }
@@ -99,10 +99,10 @@ func opIncludes(c *eval.Context, s any, v []core.Value) eval.Result {
 	_, _ = c, s
 	left, ok := text(v[1])
 	if !ok {
-		return invalidArgument(c, v, 1, "string")
+		return invalidArgument(c, v, 1, eval.ExpectString)
 	}
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	return eval.Result{Value: core.Value{Kind: core.Bool, Bool: strings.Contains(left, v[0].Text)}}
 }
@@ -110,10 +110,10 @@ func opStarts(c *eval.Context, s any, v []core.Value) eval.Result {
 	_, _ = c, s
 	left, ok := text(v[1])
 	if !ok {
-		return invalidArgument(c, v, 1, "string")
+		return invalidArgument(c, v, 1, eval.ExpectString)
 	}
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	return eval.Result{Value: core.Value{Kind: core.Bool, Bool: strings.HasPrefix(left, v[0].Text)}}
 }
@@ -121,10 +121,10 @@ func opEnds(c *eval.Context, s any, v []core.Value) eval.Result {
 	_, _ = c, s
 	left, ok := text(v[1])
 	if !ok {
-		return invalidArgument(c, v, 1, "string")
+		return invalidArgument(c, v, 1, eval.ExpectString)
 	}
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	return eval.Result{Value: core.Value{Kind: core.Bool, Bool: strings.HasSuffix(left, v[0].Text)}}
 }
@@ -132,7 +132,7 @@ func opUppercase(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	value, ok := text(v[0])
 	if !ok {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	return eval.Result{Value: core.Value{Kind: core.String, Text: strings.ToUpper(value)}}
 }
@@ -140,7 +140,7 @@ func opLowercase(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	value, ok := text(v[0])
 	if !ok {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	return eval.Result{Value: core.Value{Kind: core.String, Text: strings.ToLower(value)}}
 }
@@ -171,7 +171,7 @@ func opTerminalStyle(c *eval.Context, state any, v []core.Value) eval.Result {
 		start, end = "\x1b[2m", "\x1b[22m"
 	}
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	b := strings.Builder{}
 	defer b.Reset()

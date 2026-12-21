@@ -35,7 +35,8 @@ func (s *Script) sourceDeclaration(lineStart, start, end int, inBlock bool) (Scr
 	switch word {
 	case "include", "include?":
 		end = physicalLineEnd(text, start)
-		return s.includeDeclaration(start, operand, end, word == "include?", inBlock || strings.HasPrefix(text[operand:end], "...")), nextLine(text, end), true
+		item := s.includeDeclaration(start, operand, end, word == "include?", inBlock || strings.HasPrefix(text[operand:end], "..."))
+		return item, nextLine(text, item.Span.End), true
 	case "import", "from", "export":
 		item := s.moduleDeclaration(word, start, operand, end)
 		if lineStart != start {
@@ -149,6 +150,9 @@ func (s *Script) includeDeclaration(start, operand, end int, optional, computed 
 		if strings.HasPrefix(text[operand:end], "...") {
 			item.BatchInclude = true
 			operand = trimStart(text, operand+3, end)
+			item.Expression, _, item.Span.End = s.declarationValue(operand)
+			item.Text = text[operand:item.Span.End]
+			return item
 		}
 		part := expr.ParseRange(s.Alloc, s.Source, operand, end, "")
 		s.takeDiagnostics(part.Diagnostics)

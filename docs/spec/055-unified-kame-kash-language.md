@@ -351,7 +351,8 @@ def compile source output
 - `def NAME PARAM… = EXPR` declares an expression-bodied function. A zero-argument
   function is declared with `def NAME () = EXPR` and called with `NAME ()`.
 - `def NAME PARAM…` (or `def NAME ()`) followed by an indented block declares a
-  block-bodied function. The body is in action context.
+  block-bodied function. The body uses action syntax. Calls during declaration
+  planning use pure value-block evaluation (`005-evaluation.md`, Functions).
 - `NAME =` (or `def NAME =`) followed by an indented block computes a lazy value
   from a block of `let`, `set`, control statements and `return`. The block takes
   the definition's context, so commands in it are context errors except when it

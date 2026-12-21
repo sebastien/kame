@@ -152,6 +152,9 @@ func ValueSignature(value Value) Signature {
 // caller-facing label, not a fact: resource keys already carry canonical path
 // identity, so relative and absolute probes agree.
 func MetadataSignature(value Value) Signature {
+	if value.Kind == Nil {
+		return Signature{Mode: SignatureMissing}
+	}
 	if value.Kind != Record || len(value.Record) > 6 {
 		return Signature{}
 	}

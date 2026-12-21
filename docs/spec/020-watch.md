@@ -30,7 +30,9 @@ content fingerprints between scans. The polling hint includes device/inode,
 mode, size, and nanosecond modification/change timestamps for both following and
 no-follow path views. It is not a content identity: the first scan still checks
 accepted bytes, metadata-view promotion forces a check, and changes during a
-read force another check. Missing/error transitions remain observable. Sources,
+read force another check. On Node/WASM, differing probes before and after a
+read queue a new scan immediately, even if no second notification arrives.
+Missing/error transitions remain observable. Sources,
 memory resources and hosts without reliable change timestamps retain full checks.
 
 Directory notifications are hints, not content identities: duplicate events and

@@ -79,6 +79,11 @@ include ...(files ${module/dir}/modules/*.km)
 
 The files are composed in list order into a shared scope before registering
 outputs. Imports stay literal, and per-iteration includes stay local.
+Grouped batch expressions can span lines. File-backed `if` conditions can
+use `module/dir` and tracked discovery under the invocation's read grants.
+Helpers called during source selection or output registration may use
+`let`, local control flow and `return` in an indented body. Reached commands,
+writes and environment assignments are invalid during planning.
 
 Imports load a module's exported names. The module declares its public
 bindings with `export NAME, …`. A plain import uses the source stem as a

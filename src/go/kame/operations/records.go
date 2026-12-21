@@ -58,7 +58,7 @@ func opEmpty(c *eval.Context, s any, v []core.Value) eval.Result {
 func opHasKey(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	if !validRecord(v[1]) {
 		return invalidArgument(c, v, 1, "record with unique keys")
@@ -117,7 +117,7 @@ func opPut(c *eval.Context, s any, v []core.Value) eval.Result {
 		return invalidArgument(c, v, 2, "record with unique keys")
 	}
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	var fields []core.RecordField
 	found := false

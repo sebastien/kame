@@ -11,6 +11,7 @@ import (
 	"kame/lang/source"
 	"kame/operations"
 
+	"slices"
 	"strings"
 )
 
@@ -53,7 +54,8 @@ type configurationConditionRequest struct {
 	PredicateOffset int
 	Located         bool
 	Discovery       *Options
-	Include         *CompileSource
+	SourceDirectory string
+	BatchInclude    bool
 }
 
 func configurationDiagnostic(a mem.Allocator, value diagnostic.Diagnostic, located bool) diagnostic.Diagnostic {
@@ -133,9 +135,7 @@ func trackedComposition(a mem.Allocator, sources []CompileSource, condition Comp
 		b.WriteByte('\n')
 	}
 	request := configurationConditionRequest{Name: condition.Name, Prefix: b.String(), Predicate: condition.Text, Defines: defines, Environment: environment, Directory: directory, Origins: sources, PredicateOffset: condition.Offset, Located: true, Discovery: discovery}
-	if include {
-		request.Include = &condition
-	}
+	request.SourceDirectory, request.BatchInclude = condition.SourceDirectory, include
 	result := configurationCondition(a, request)
 	if result.Diagnostic.Code == "" {
 		return result
@@ -203,14 +203,13 @@ func configurationCondition(a mem.Allocator, request configurationConditionReque
 		options.Host = request.Discovery.Host
 		options.Grants = request.Discovery.Grants
 	}
-	var origins []CompileSource
-	var lexicalOffsets []int
-	if request.Include != nil {
-		// Includes resolve lexical paths against their authors; conditions only
-		// retain provenance and still evaluate paths against the invocation cwd.
-		origins, lexicalOffsets = request.Origins, offsets
+	// trackedComposition adds include frames after the condition frame, so the
+	// trace stays innermost first. Evaluation needs only locations and directories.
+	origins := slices.Clone(request.Origins)
+	for i := range origins {
+		origins[i].Includes = nil
 	}
-	compiled := compileSources(a, parsed, registry, options, origins, lexicalOffsets)
+	compiled := compileSources(a, parsed, registry, options, origins, offsets)
 	defer compiled.Free(a)
 	if compiled.Program == nil {
 		if len(compiled.Diagnostics) != 0 {
@@ -226,12 +225,6 @@ func configurationCondition(a mem.Allocator, request configurationConditionReque
 	defer p.Free()
 	var expression *expr.Result
 	if request.Located {
-		if request.Include == nil {
-			for i := range request.Origins {
-				origin := request.Origins[i]
-				p.Eval.AddSourcePart(origin.Name, offsets[i], offsets[i]+len(origin.Text), origin.Offset)
-			}
-		}
 		// Parse the predicate in a disjoint range, so helper-body offsets cannot
 		// accidentally resolve against the predicate's source map.
 		combined := strings.Builder{}
@@ -244,8 +237,8 @@ func configurationCondition(a mem.Allocator, request configurationConditionReque
 		expression = mem.Alloc[expr.Result](a)
 		expression.Alloc, expression.Source, expression.Expr, expression.Diagnostics = a, src, part.Expr, part.Diagnostics
 		p.Eval.AddSourcePart(request.Name, len(request.Prefix)+1, len(src.Text), request.PredicateOffset)
-		if request.Include != nil && expression.Expr != nil {
-			p.Eval.SetSourcePartDirectory(request.Include.SourceDirectory)
+		if request.SourceDirectory != "" && expression.Expr != nil {
+			p.Eval.SetSourcePartDirectory(request.SourceDirectory)
 			scriptView := script.Script{Items: []script.ScriptItem{{Expression: expression.Expr, Span: expression.Expr.Span}}}
 			eval.SetScriptSourceOrigin(&scriptView, len(request.Prefix)+1, len(src.Text), len(p.Eval.SourceParts))
 		}
@@ -281,7 +274,7 @@ func configurationCondition(a mem.Allocator, request configurationConditionReque
 		return configurationResult{Pending: true}
 	}
 	if result.Diagnostic.Code != "" {
-		if request.Include != nil {
+		if request.BatchInclude || request.Discovery != nil && result.Diagnostic.Code == "CAP_DENIED" {
 			return configurationResult{Diagnostic: result.Diagnostic.Clone(a)}
 		}
 		return configurationResult{Diagnostic: configurationDiagnostic(a, result.Diagnostic, request.Located)}
@@ -294,30 +287,36 @@ func configurationCondition(a mem.Allocator, request configurationConditionReque
 		d := diagnostic.Diagnostic{Source: request.Name, Code: "EXPR_INVALID", Severity: diagnostic.Error, Span: diagnostic.Span{Start: expression.Expr.Span.Start, End: expression.Expr.Span.End}, Message: "configuration predicate must return bool; got " + core.KindName(result.Value.Kind), Tips: []string{"Use an explicit comparison that returns true or false."}}
 		return configurationResult{Diagnostic: configurationDiagnostic(a, d, request.Located)}
 	}
-	if request.Include != nil {
-		includeError := func(d diagnostic.Diagnostic) configurationResult {
-			d.Source = cloneText(a, request.Name)
-			d.Span = diagnostic.Span{Start: request.PredicateOffset, End: request.PredicateOffset + len(request.Predicate)}
-			return configurationResult{Diagnostic: d}
-		}
-		const expected = "batch include requires a list of rooted local paths"
-		if result.Value.Kind != core.List {
-			return includeError(failure(a, "EXPR_INVALID", expected))
-		}
-		paths := make([]string, 0, len(result.Value.List))
-		for _, value := range result.Value.List {
-			if !rootedIncludePath(value) {
-				freeStrings(a, paths)
-				return includeError(failure(a, "EXPR_INVALID", expected))
-			}
-			name, d := p.resolveDeclarationIncludePath(value.Text, request.Include.SourceDirectory, "batch include requires read access; grant the required path with --allow-read=ROOT")
-			if d.Code != "" {
-				freeStrings(a, paths)
-				return includeError(d)
-			}
-			paths = append(paths, name)
-		}
-		return configurationResult{Paths: paths}
+	if request.BatchInclude {
+		return p.selectedIncludePaths(request, result.Value)
 	}
 	return configurationResult{Selected: result.Value.Kind != core.Nil && !(result.Value.Kind == core.Bool && !result.Value.Bool)}
+}
+
+// selectedIncludePaths resolves a batch operand's list against its authored directory.
+func (p *Program) selectedIncludePaths(request configurationConditionRequest, value core.Value) configurationResult {
+	a := p.Alloc
+	includeError := func(d diagnostic.Diagnostic) configurationResult {
+		d.Source = cloneText(a, request.Name)
+		d.Span = diagnostic.Span{Start: request.PredicateOffset, End: request.PredicateOffset + len(request.Predicate)}
+		return configurationResult{Diagnostic: d}
+	}
+	const expected = "batch include requires a list of rooted local paths"
+	if value.Kind != core.List {
+		return includeError(failure(a, "EXPR_INVALID", expected))
+	}
+	paths := make([]string, 0, len(value.List))
+	for _, item := range value.List {
+		if !rootedIncludePath(item) {
+			freeStrings(a, paths)
+			return includeError(failure(a, "EXPR_INVALID", expected))
+		}
+		name, d := p.resolveDeclarationIncludePath(item.Text, request.SourceDirectory, "batch include requires read access; grant the required path with --allow-read=ROOT")
+		if d.Code != "" {
+			freeStrings(a, paths)
+			return includeError(d)
+		}
+		paths = append(paths, name)
+	}
+	return configurationResult{Paths: paths}
 }

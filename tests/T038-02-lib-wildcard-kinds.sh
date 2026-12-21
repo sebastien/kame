@@ -59,6 +59,10 @@ for backend in native wasm; do
 	check '[./assets/dangling]' '(wildcard :+symlinks (pattern "./assets/dangling"))'
 	check '[./assets/nested/dangling]' '(wildcard :+symlinks ./assets/*/dangling)'
 	check '[]' '(wildcard :+files ./absent/**)'
+	check '[./assets/file]' '(files [./assets/absent, ./assets/file])'
+	check '[./assets/dangling]' '(wildcard :+symlinks [./assets/absent, ./assets/dangling])'
+	reject FS_ERR '(lstat ./assets/absent)'
+	reject FS_ERR '(files [./assets/loop/file])'
 	check '[./assets/dirlink/secret]' '(wildcard :+files ./assets/dirlink/*)'
 	check 'true' '(get "regular" (lstat ./assets/file))'
 	check 'false' '(get "regular" (lstat ./assets/linkfile))'
@@ -146,5 +150,41 @@ KMK
 	else
 		test-ok "FIFO watch skipped: host does not support mkfifo"
 	fi
+fi
+test-step "wasm retries a file changed during its fingerprint scan"
+if [ "$(node -p 'process.platform')" != win32 ]; then
+	work="$TMPDIR/wasm-scan"
+	mkdir -p "$work"
+	printf before >"$work/input"
+	printf 'task report\n\t(write! ./report (read ./input))\n' >"$work/Kamefile"
+	# Deliver one hint. Change the bytes between the digest and the final
+	# metadata probe, without a second notification to rescue a missed scan.
+	cat >"$work/race.cjs" <<'JS'
+const fs = require('node:fs');
+const { watch, promises } = fs;
+const { stat } = promises;
+let probes = -1;
+fs.watch = (dir, notify) => watch(dir, (_, name) => {
+	if (name !== 'trigger' || probes !== -1) return;
+	fs.utimesSync(`${dir}/input`, 1, 1);
+	probes = 0;
+	notify();
+});
+promises.stat = (path, options) => {
+	if (options?.bigint && path.endsWith('/input') && probes >= 0 && ++probes === 2) {
+		fs.writeFileSync(path, 'after');
+	}
+	return stat(path, options);
+};
+require('node:module').syncBuiltinESMExports();
+JS
+	timeout -k 2 20 node --require "$work/race.cjs" "$wasm_runner" -C "$work" --json --watch report >"$work/log" 2>"$work/err" &
+	watcher=$!
+	for attempt in {1..200}; do grep -q '"type":"watch-idle"' "$work/log" && break; sleep .025; done
+	touch "$work/trigger"
+	for attempt in {1..200}; do grep -qs '^after$' "$work/report" && break; sleep .025; done
+	kill -TERM "$watcher" 2>/dev/null || true
+	wait "$watcher" 2>/dev/null || true
+	if grep -qs '^after$' "$work/report"; then test-ok "unstable scan retried before slow reconciliation"; else test-fail "missed mid-scan edit"; cat "$work/input" "$work/log" "$work/err"; fi
 fi
 test-end

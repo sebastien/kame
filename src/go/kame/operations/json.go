@@ -8,7 +8,7 @@ import (
 func opParseJSON(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	var value core.Value
 	if !core.ParseJSON(c.Run, []byte(v[0].Text), &value) {
@@ -20,7 +20,7 @@ func opParseJSON(c *eval.Context, s any, v []core.Value) eval.Result {
 func opFail(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	return ownedFailure(c.Run, "USER_ERROR", v[0].Text)
 }

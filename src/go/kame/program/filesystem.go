@@ -147,6 +147,10 @@ func (p *Program) fileCompletion(request host.Request, op string, name string) c
 		} else {
 			result = p.Host.Stat(filename)
 		}
+		if op == host.OpLstat && !result.Exists && !result.Failed {
+			completion.Value, completion.HasValue = core.Value{Kind: core.Nil}, true
+			return completion
+		}
 		if !result.Exists {
 			completion.Diagnostic = failure(p.Alloc, "FS_ERR", "cannot stat file")
 			return completion

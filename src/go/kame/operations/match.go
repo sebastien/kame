@@ -32,7 +32,7 @@ func opMatch(c *eval.Context, state any, values []core.Value) eval.Result {
 	}
 	if !values[1].IsPathText() {
 		parsed.Pattern.Free(c.Run)
-		return invalidArgument(c, values, 1, "string")
+		return invalidArgument(c, values, 1, eval.ExpectString)
 	}
 	result := matchCall(c, parsed.Pattern, values[1:])
 	parsed.Pattern.Free(c.Run)
@@ -45,7 +45,7 @@ func matchFree(a mem.Allocator, state any) {
 
 func matchCall(c *eval.Context, state any, values []core.Value) eval.Result {
 	if !values[0].IsPathText() {
-		return invalidArgument(c, values, 0, "string")
+		return invalidArgument(c, values, 0, eval.ExpectString)
 	}
 	pattern := state.(*expr.Pattern)
 	matched := pattern.MatchText(c.Run, values[0].Text)

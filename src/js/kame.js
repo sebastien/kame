@@ -2072,6 +2072,7 @@ class Module {
         if (kind === 30) { result.link = info.isSymbolicLink(); result.regular = info.isFile(); }
         return this.completeJSON(instance, request, result);
       } catch (error) {
+        if (kind === 30 && error.code === 'ENOENT') return this.exports.kame_wasm_complete_nil(instance, request);
         return this.completeFailure(instance, request, 'FS_ERR', context.inspection ? 'cannot stat file' : `cannot stat file: ${error.message}`);
       }
     }
@@ -5256,17 +5257,18 @@ async function expandSessionIncludes(module, sourceDirectory, name, text, lang, 
   }
   const bytes = new TextEncoder().encode(text);
   const sourceSignature = fileBacked ? createHash('sha256').update(sourceBytes ?? bytes).digest('hex') : null;
+  const origin = { name, ...(fileBacked ? { sourceDirectory: dirname(identity) } : {}), ...(includes.length ? { includes } : {}) };
   const parts = [];
   const slice = (span) => new TextDecoder().decode(bytes.subarray(span.start, span.end));
   const appendPart = (start, end, partLang) => {
-    parts.push({ name, text: slice({ start, end }), lang: partLang, offset: start, ...(fileBacked ? { sourceDirectory: dirname(identity) } : {}), ...(sourceSignature ? { sourceSignature } : {}), ...(includes.length ? { includes } : {}) });
+    parts.push({ ...origin, text: slice({ start, end }), lang: partLang, offset: start, ...(sourceSignature ? { sourceSignature } : {}) });
   };
   const append = (end) => {
     appendPart(start, end, lang);
     for (const item of document.ast.items) {
       if (item.span.start < start || item.span.end > end) continue;
       if (item.declaresRuleWork) selection.ruleWork = true;
-      if (item.kind === 'definition') selection.parts.push({ name, text: slice(item.span), lang, offset: item.span.start, ...(includes.length ? { includes } : {}) });
+      if (item.kind === 'definition') selection.parts.push({ ...origin, text: slice(item.span), lang, offset: item.span.start });
     }
   };
   const include = async (path, optional, span) => {
@@ -5322,7 +5324,7 @@ async function expandSessionIncludes(module, sourceDirectory, name, text, lang, 
       if (condition) {
         let selected;
         try {
-          selected = await module.compositionCondition({ sources: selection.parts, condition: { name, text: slice(condition.span), offset: condition.span.start, ...(includes.length ? { includes } : {}) }, defines: selection.defines, environment: selection.environment, directory: selection.context?.cwd ?? process.cwd() }, selection.context ?? selection.hostContext, selection.discoveries && ((observed) => {
+          selected = await module.compositionCondition({ sources: selection.parts, condition: { ...origin, text: slice(condition.span), offset: condition.span.start }, defines: selection.defines, environment: selection.environment, directory: selection.context?.cwd ?? process.cwd() }, selection.context ?? selection.hostContext, selection.discoveries && ((observed) => {
             selection.discoveries.push(...observed);
             selection.declarationState?.(observed);
           }));
@@ -5649,7 +5651,7 @@ async function watchProbe(name) {
   return JSON.stringify(views);
 }
 
-async function scanWatchFingerprint(record, module, watch) {
+async function scanWatchFingerprint(record, module, watch, notifications) {
   if (record.kind === 'declaration-source') {
     const stamp = await watchFingerprint(module.resources, 'file', record.name);
     return stamp === 'not-file' || stamp.startsWith('error:') ? 'unavailable' : stamp;
@@ -5667,7 +5669,9 @@ async function scanWatchFingerprint(record, module, watch) {
   if (probe !== null && probe === record.probe && record.probeMetadata === !!record.metadata) return record.stamp;
   const stamp = await watchFingerprint(module.resources, record.kind, record.name, record.metadata);
   const after = await watchProbe(record.name);
-  record.probe = probe !== null && probe === after ? probe : null;
+  // A coalesced notification may be the only hint for both edits.
+  if (probe !== after) notifications.changed();
+  record.probe = probe === after ? probe : null;
   record.probeMetadata = !!record.metadata;
   return stamp;
 }
@@ -5898,7 +5902,7 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
       }
       if (!tracked || tracked.stamp === null) {
         notifications.changed();
-        const stamp = resource.metadata ? 'unobserved' : resource.missing === true ? 'missing' : resource.signature ?? await scanWatchFingerprint(resource, module, watch);
+        const stamp = resource.metadata ? 'unobserved' : resource.missing === true ? 'missing' : resource.signature ?? await scanWatchFingerprint(resource, module, watch, notifications);
         if (!tracked) fingerprints.set(key, { ...resource, stamp });
         else tracked.stamp = stamp;
       }
@@ -5952,7 +5956,7 @@ async function runPrimaryWatch(module, inv, noArguments, sourceDirectory) {
         notifications.dirty = false;
         notifications.sync(fingerprints.values());
         for (const [key, record] of fingerprints) {
-          const stamp = await scanWatchFingerprint(record, module, watch);
+          const stamp = await scanWatchFingerprint(record, module, watch, notifications);
           if (record.stamp === null) { record.stamp = stamp; continue; }
           if (stamp !== record.stamp) {
             if (active && busy && !record.sourceFile && record.kind === 'file') {

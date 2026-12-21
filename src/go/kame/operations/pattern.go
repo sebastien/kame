@@ -17,7 +17,7 @@ import (
 func opPattern(c *eval.Context, state any, values []core.Value) eval.Result {
 	_ = state
 	if values[0].Kind != core.String {
-		return invalidArgument(c, values, 0, "string")
+		return invalidArgument(c, values, 0, eval.ExpectString)
 	}
 	parsed := expr.ParsePathPatternText(c.Run, values[0].Text)
 	defer parsed.Pattern.Free(c.Run)

@@ -47,6 +47,26 @@ func opStr(c *eval.Context, s any, v []core.Value) eval.Result {
 	return eval.Result{Value: core.Value{Kind: core.String, Text: b.String()}}
 }
 
+func containsPath(value core.Value) bool {
+	switch value.Kind {
+	case core.Path:
+		return true
+	case core.List:
+		for i := 0; i < value.ListLen(); i++ {
+			if containsPath(value.ListAt(i)) {
+				return true
+			}
+		}
+	case core.Record:
+		for i := range value.Record {
+			if containsPath(value.Record[i].Value) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func opJSON(c *eval.Context, s any, v []core.Value) eval.Result {
 	_ = s
 	var b strings.Builder
@@ -54,7 +74,23 @@ func opJSON(c *eval.Context, s any, v []core.Value) eval.Result {
 	ok := core.EncodeValueJSON(c.Run, &e, v[0])
 	e.Flush()
 	if !ok || e.Err() != nil {
-		return invalidArgument(c, v, 0, "JSON-compatible value without bytes, nonfinite numbers, patterns, resources, or callables")
+		if v[0].Kind == core.Path {
+			return invalidArgument(c, v, 0, eval.ExpectJSON)
+		}
+		if v[0].Kind == core.List {
+			for i := 0; i < v[0].ListLen(); i++ {
+				if v[0].ListAt(i).Kind == core.Path {
+					discardArgCallables(c, v)
+					return c.InvalidElement(0, i, eval.ExpectJSON, core.Path)
+				}
+			}
+		}
+		nestedPath := containsPath(v[0])
+		result := invalidArgument(c, v, 0, eval.ExpectJSON+" without paths, bytes, nonfinite numbers, patterns, resources, or callables")
+		if nestedPath {
+			c.AddTip(&result, "Convert nested paths to text with str before encoding.")
+		}
+		return result
 	}
 	return eval.Result{Value: core.Value{Kind: core.String, Text: b.String()}}
 }
@@ -187,7 +223,7 @@ func opGet(c *eval.Context, s any, v []core.Value) eval.Result {
 	record := len(v) - 1
 	if v[record].Kind == core.Module {
 		if v[0].Kind != core.String {
-			return invalidArgument(c, v, 0, "string")
+			return invalidArgument(c, v, 0, eval.ExpectString)
 		}
 		selected := c.ModuleField(v[record], v[0].Text, c.Span)
 		if selected.Found {
@@ -205,7 +241,7 @@ func opGet(c *eval.Context, s any, v []core.Value) eval.Result {
 		return invalidArgument(c, v, record, "record")
 	}
 	if v[0].Kind != core.String {
-		return invalidArgument(c, v, 0, "string")
+		return invalidArgument(c, v, 0, eval.ExpectString)
 	}
 	selected := -1
 	for i := range v[record].Record {

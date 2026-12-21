@@ -20,6 +20,8 @@ A statement beginning with `(EXPRESSION)` evaluates it for effects.
 Command words use the typed expansion rules below. Statements may end at
 a newline or a semicolon. Word-start `#` begins a comment.
 Use `$command` as a computed executable head.
+Use braces in qualified argument references, such as `${x/cp}`. To pass a
+literal backslash and zero to external `printf`, write `printf "%s\\0" $name`.
 
 ## Eager bindings
 

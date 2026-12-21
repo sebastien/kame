@@ -7,7 +7,7 @@ import (
 )
 
 type shortCircuitState struct {
-	UseRight   bool
+	Next       int
 	Attempt    int64
 	Effects    []Effect
 	WritePaths []string
@@ -45,11 +45,38 @@ func (p *Program) shortCircuitValue(scope *Scope, e *expr.Expr, c *Context) Resu
 	if lookupOnly || logical {
 		operands = operands[1:]
 	}
-	if state == nil || !state.UseRight {
+	// The parser nests left-associative chains. Resume at the first undecided
+	// operand without spending a recursive evaluation frame per operator.
+	if logical && operands[0].Infix == e.Infix {
+		n := 2
+		for left := operands[0]; left.Infix == e.Infix; left = left.Items[1] {
+			n++
+		}
+		operands = make([]*expr.Expr, n)
+		left := e
+		for i := n - 1; i > 0; i-- {
+			operands[i], left = left.Items[2], left.Items[1]
+		}
+		operands[0] = left
+	}
+	next := 0
+	if state != nil {
+		next = state.Next
+		if next > 0 && state.Attempt != c.Engine.Attempt() {
+			state.Attempt = c.Engine.Attempt()
+			for _, effect := range state.Effects {
+				c.Effects = append(c.Effects, effect.clone())
+			}
+			for _, path := range state.WritePaths {
+				c.WritePaths = append(c.WritePaths, owned(c.Run, path))
+			}
+		}
+	}
+	for ; next < len(operands)-1; next++ {
 		effects, paths := len(c.Effects), len(c.WritePaths)
 		previousRecovery := c.RecoverFailures
 		c.RecoverFailures = previousRecovery || !logical
-		r := p.evaluate(c.Engine, scope, operands[0], c)
+		r := p.evaluate(c.Engine, scope, operands[next], c)
 		c.RecoverFailures = previousRecovery
 		code := r.Diagnostic.Code
 		if r.Waiting || r.Completed || r.Diagnostic.Protected {
@@ -71,7 +98,7 @@ func (p *Program) shortCircuitValue(scope *Scope, e *expr.Expr, c *Context) Resu
 		}
 		r.Free(c.Run)
 		if state != nil {
-			state.UseRight = true
+			state.Next = next + 1
 			state.Attempt = c.Engine.Attempt()
 			for _, effect := range c.Effects[effects:] {
 				state.Effects = append(state.Effects, effect.clone())
@@ -80,14 +107,6 @@ func (p *Program) shortCircuitValue(scope *Scope, e *expr.Expr, c *Context) Resu
 				state.WritePaths = append(state.WritePaths, owned(p.Alloc, path))
 			}
 		}
-	} else if state.Attempt != c.Engine.Attempt() {
-		state.Attempt = c.Engine.Attempt()
-		for _, effect := range state.Effects {
-			c.Effects = append(c.Effects, effect.clone())
-		}
-		for _, path := range state.WritePaths {
-			c.WritePaths = append(c.WritePaths, owned(c.Run, path))
-		}
 	}
-	return p.evaluate(c.Engine, scope, operands[1], c)
+	return p.evaluate(c.Engine, scope, operands[next], c)
 }

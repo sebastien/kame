@@ -8,11 +8,20 @@ import (
 func TestTypedInspectionOptionsCannotBecomeBuildTargets(t *testing.T) {
 	invalid := [][]string{
 		{"--set", "NAME=1", "do", "plan"},
+		{"--define", "NAME=1", "do", "plan"},
+		{"-f", "project.km", "do", "plan"},
+		{"-C", "/project", "do", "inputs"},
+		{"--set=NAME=1", "do", "outputs"},
 		{"-C", "/project", "--set=NAME=1", "do", "plan"},
 		{"--set", "NAME=1", "--set=NAME=2", "do", "plan"},
 		{"--set=NAME=1", "do", "-j", "2", "plan"},
 		{"-C", "/project", "do", "plan", "--set=NAME=1"},
 		{"--set=NAME=1", "do", "plan", "--"},
+		{"-j", "2", "do", "cat"},
+		{"-f", "project.km", "do", "cat", "target"},
+		{"-j", "2", "do", "plan", "--depth=1"},
+		{"-f", "project.km", "do", "plan", "--depth=1"},
+		{"-c", "task q", "do", "plan"},
 	}
 	for i := range invalid {
 		inv := cli.Parse("", invalid[i])
@@ -26,6 +35,17 @@ func TestTypedInspectionOptionsCannotBecomeBuildTargets(t *testing.T) {
 		t.Error("explicit literal targets were rejected")
 	}
 	inv.Free()
+	for _, args := range [][]string{
+		{"-f", "project.km", "--entry", "do", "--entry", "plan"},
+		{"-f", "project.km", "do", "--entry=plan"},
+		{"-f", "project.km", "--entry=do", "plan"},
+	} {
+		inv = cli.Parse("", args)
+		if !inv.OK || len(inv.Inputs) != 1 || len(inv.Inputs[0].Entries) != 2 {
+			t.Error("explicit --entry targets were rejected")
+		}
+		inv.Free()
+	}
 	inv = cli.Parse("plan", []string{"--set=NAME=1", "do", "plan"})
 	if !inv.OK || len(inv.Targets) != 2 {
 		t.Error("correctly placed inspection options were rejected")

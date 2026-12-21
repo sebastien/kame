@@ -167,7 +167,8 @@ never opens includes to reconstruct it. Invalid fields fail `PARSE_ERR` before
 registration. Compilation errors map primary and related locations separately
 and retain both inclusion paths, including distinct sites loading the same file.
 
-Build source entries and session fragments may also carry `sourceDirectory`, an
+Build source entries, session fragments, source-selection definitions and
+their conditions may also carry `sourceDirectory`, an
 absolute lexical directory supplied by the file loader. An omitted or empty value
 provides no file-backed context. It is independent of the display `name`, cwd, and
 the session's `inline` entry-selection flag. `module/dir` uses this metadata at
@@ -379,9 +380,11 @@ runtime's stat-based responsibility, not the digest method's.
 
 No-follow user filesystem requests are ABI kinds 30 (`lstat`) and 31 (`readlink`),
 using a canonical path payload and read capability checks. Kind 30 completes with
-the metadata record defined in `007-library.md`, including `link` and `regular`; kind 31 with
-the exact validated UTF-8 target string. Failures complete with `FS_ERR`, never
-nil, truncated targets, or replacement-decoded text. Memory resources have no
+the metadata record defined in `007-library.md`, including `link` and `regular`,
+or nil for a confirmed missing entry. The evaluator tracks absence, omits the
+entry from kind filters and reports `FS_ERR` for a direct `lstat`. Kind 31
+returns the exact validated UTF-8 target string. Other failures complete with
+`FS_ERR`, including permission and encoding errors. Memory resources have no
 symlinks. Parent components still follow filesystem resolution.
 
 The portable `FileSystem` and flattened `ProgramHost` interfaces include

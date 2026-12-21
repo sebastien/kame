@@ -105,7 +105,7 @@ func opParseArgs(c *eval.Context, state any, values []core.Value) eval.Result {
 	for i := range values[1].List {
 		if values[1].List[i].Kind != core.String {
 			discardArgCallables(c, values)
-			return c.InvalidElement(1, i, "string", values[1].List[i].Kind)
+			return c.InvalidElement(1, i, eval.ExpectString, values[1].List[i].Kind)
 		}
 	}
 	schema, argv := values[0], values[1].List

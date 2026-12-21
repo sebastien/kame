@@ -23,6 +23,21 @@ run() {
 	set -e
 }
 
+test-step "conditional discovery uses each authoring directory"
+mkdir -p "$work/selection/modules"
+cat >"$work/selection/Kamefile" <<'EOF'
+include ./modules/config.km
+def one paths
+	let total = count paths
+	return total == 1
+if (one PARTS) and (one (files ${module/dir}/modules/p*.km))
+	include ./modules/part.km
+EOF
+echo 'PARTS = files ${module/dir}/p*.km' >"$work/selection/modules/config.km"
+echo 'task selected' >"$work/selection/modules/part.km"
+run do plan -C "$work/selection" selected
+if [ "$status" = 0 ]; then test-ok "file-backed predicate and definition"; else test-fail "conditional discovery"; cat "$work/err"; fi
+
 test-step "-C resolves relative explicit files in both option orders"
 mkdir -p "$work/project"
 cat > "$work/project/Makefile.km" <<'EOF'
@@ -59,7 +74,7 @@ task do
 task plan
 	touch ./misexecuted
 EOF
-for option in '--set NAME=1 do plan' '--set=NAME=1 do plan' '--set NAME=1 --set=NAME=2 do plan' '--set NAME=1 do -j 2 plan' 'do plan --set NAME=1' 'do plan --set NAME=1 --'; do
+for option in '--define NAME=1 do plan' '-f Makefile.km do plan' '--set NAME=1 do plan' '--set=NAME=1 do plan' '--set NAME=1 --set=NAME=2 do plan' '--set NAME=1 do -j 2 plan' 'do plan --set NAME=1' 'do plan --set NAME=1 --'; do
 	read -r -a set_args <<<"$option"
 	for runner in wasm native; do
 		rm -f "$work/project/misexecuted"

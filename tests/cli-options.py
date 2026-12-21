@@ -67,10 +67,15 @@ def checkHost(host: list[str], project: Path) -> None:
 			result = invoke(host, ["do", command, "--lang", language, "-c", "task default"], project, status=2)
 			assert "OPT_VALUE_INVALID" in result.stderr and not result.stdout, result
 	assert not invoke(host, ["do", "parse", "--lang", "expr", "--check", "-c", "42"], project).stdout
-	kash = '$x/cp -pL -- $inputs.0 $outputs.0'
+	kash = '${x/cp} -pL -- $inputs.0 $outputs.0'
 	inline = json.loads(invoke(host, ["do", "parse", "--lang", "kash", "--json", "-c", kash], project).stdout)
 	stdin = json.loads(invoke(host, ["do", "parse", "--lang", "kash", "--json", "-"], project, kash).stdout)
 	assert inline["ast"] == stdin["ast"] and inline["source"] == "<command:1>", inline
+	for expression, hint in [('join "," [./file]', "(map str paths)"), ('starts? "a" ./abc', "(str path)"),
+			('json ./file', "(str path)"), ('json [./file]', "(map str paths)"),
+			('json {a: ./file}', "nested paths"), ('json [[./file]]', "nested paths")]:
+		result = invoke(host, ["do", "run", "--lang", "expr", "-c", expression], project, status=1)
+		assert "EXPR_INVALID" in result.stderr and hint in result.stderr, result
 	invoke(host, ["do", "parse", "--lang", "expr", "--check", "-c", "["], project, status=1)
 	invoke(host, ["do", "fmt", "--lang", "expr", "--in-place"], project, "42", status=2)
 	invoke(host, ["do", "fmt", "--lang", "expr", "--check", "-c", "[1   2]"], project, status=1)

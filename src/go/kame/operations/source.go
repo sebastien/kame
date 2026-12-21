@@ -7,7 +7,7 @@ import (
 
 func opEval(c *eval.Context, _ any, values []core.Value) eval.Result {
 	if values[0].Kind != core.String {
-		return invalidArgument(c, values, 0, "string")
+		return invalidArgument(c, values, 0, eval.ExpectString)
 	}
 	return c.EvalText(values[0].Text)
 }

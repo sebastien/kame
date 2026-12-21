@@ -7,7 +7,8 @@ import (
 )
 
 func (p *Program) nativeKash(e *expr.Expr, scope *Scope, c *Context) Result {
-	if e.Kind == expr.ValueBlock && (c.Engine == nil || c.Phase != EvaluatePhase || c.PurePredicate) {
+	planningHelper := e.Kind == expr.KashFunction && c.Phase == PlanningPhase && c.Engine == nil
+	if planningHelper || e.Kind == expr.ValueBlock && (c.Engine == nil || c.Phase != EvaluatePhase || c.PurePredicate) {
 		previousBlock := c.pureValueBlock
 		c.pureValueBlock = true
 		if !previousBlock {
@@ -50,7 +51,11 @@ func (p *Program) evaluatePureValueBlock(e *expr.Expr, scope *Scope, c *Context)
 	r.Returned = false
 	if r.Value.HasTransientCallable() {
 		r.Free(c.Run)
-		return failure(c.Run, "EXPR_INVALID", e.Span, "value block cannot return a temporary callable")
+		owner := "value block"
+		if e.Kind == expr.KashFunction {
+			owner = "function called during planning"
+		}
+		return failure(c.Run, "EXPR_INVALID", e.Span, owner+" cannot return a temporary callable")
 	}
 	return r
 }
