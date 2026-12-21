@@ -39,7 +39,7 @@ directive. Directive lines disappear with their line endings.
 | `@for NAME… in EXPR [sep EXPR]` | Render each list element. Multiple parameters or a rest parameter destructure an element list positionally. |
 | `@with RECORD` | Bind fields while rendering the block. |
 | `@let NAME = EXPR` | Bind a value through the end of the enclosing block. |
-| `@include PATH [PAYLOAD]` | Load a template relative to the containing template. Group a path-producing call, as in `@include (str "pages/" name) payload`. |
+| `@include PATH [PAYLOAD]` | Load a template relative to the containing template. Group a path-producing call, as in `@include "pages/${name}" payload`. |
 | `@raw` | Emit verbatim text through `@end` or `@end raw`. |
 | `@match EXPR`, `@case PATTERN`, `@else` | Render the first matching branch with its named captures in scope. |
 | `@end [LABEL]` | Close the innermost block. A label must match its opening keyword. |

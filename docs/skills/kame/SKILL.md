@@ -24,11 +24,12 @@ help on the executable you intend to use. [CLI reference](./ref/cli.md)
 
 ```kame
 project = {name: "app", files: [./src/main.c, ./src/util.c]}
-rule ./summary.txt = str project.name ": " (count project.files) "\n"
+rule ./summary.txt = "${project.name}: ${(count project.files)}\n"
 ```
 
 Applications use whitespace. Use `(f x)` to group a call within a larger
-expression and `f ()` to call with no arguments. Lists and records use commas.
+expression and `f ()` to call with no arguments. Compose text with
+`"…${EXPR}…"` interpolation instead of `str` chains. Lists and records use commas.
 `nil` and `false` are false in conditionals. `value ?? fallback` takes the
 fallback for `nil`. Named predicates include `eq?`, `in?`, `has-key?`,
 `nil?`, and `empty?`. Use `|>` to pipe values between expressions and `|`

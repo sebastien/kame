@@ -120,7 +120,7 @@ the shell. [Templates](./templates.md)
 
 ```kame
 rule ./greeting.txt : ./name.txt =
-	str "Hello, " (strip (text (read inputs.0))) "!\n"
+	"Hello, ${(strip (text (read inputs.0)))}!\n"
 ```
 
 An expression body publishes the returned text or bytes to one file output.

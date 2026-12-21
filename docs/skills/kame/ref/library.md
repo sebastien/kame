@@ -17,7 +17,7 @@ left and right operands. Variadic operations such as `str`, `concat`,
 | --- | --- | --- |
 | `not` | `(not VALUE)` | Language boolean negation. |
 | `bool` | `(bool VALUE)` | Language truth value. |
-| `str` | `(str VALUE...)` | Concatenate textual scalars without separators; reject collections. |
+| `str` | `(str VALUE...)` | Concatenate textual scalars without separators; reject collections. Prefer `"…${EXPR}…"` interpolation for mixed literal/value text. |
 | `json` | `(json VALUE)` | Encode JSON-compatible values with stable lexical record key order. |
 | `parse-json` | `(parse-json TEXT)` | Parse JSON into typed Kame values; malformed input reports `JSON_INVALID`. |
 | `parse-usage`, `render-usage` | `(parse-usage KDL)`, `(render-usage SPEC)` | Convert between Usage KDL and command spec records (`name`, `help`, `aliases`, `flags`, `args`, `commands`). [Completion](../../../spec/058-kash-completion.md) |
@@ -94,7 +94,7 @@ Callbacks run in input order. `map` and `flatmap` require `(FUNCTION SUBJECT)`;
 receives the item alone; a callback declaring two or more parameters receives
 the item followed by its key (list position or record field name), with any
 further parameters nil. `map`, `filter`, and `filter-out` accept a record and
-return a record with the same field order: `map (v k => str k "=" v) {a: 1}`
+return a record with the same field order: `map (v k => "${k}=${v}") {a: 1}`
 returns `{a: "a=1"}`. `flatmap` and `reduce` take lists only.
 
 | Operation | Signature | Result |

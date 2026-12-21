@@ -97,7 +97,7 @@ func (e *editorReader) resetEditor() {
 	e.shell.Prompt.Primary(func() string { return e.prompt })
 	e.shell.Prompt.Right(func() string { return e.right })
 	e.shell.Hint.SetProvider(e.completionSeparator)
-	e.shell.HistorySearchLabel = func() string { return "history: " + e.historyScopeLabel() }
+	e.shell.HistorySearchLabel = e.historySearchLabel
 	e.shell.Keymap.Register(map[string]func(){
 		"kash-history-search-toggle": func() { e.shell.UpdateHistorySearch(e.switchHistoryScope) },
 		"kash-pick-history":          e.pickHistory,
@@ -201,6 +201,13 @@ func (e *editorReader) historyScopeLabel() string {
 		return "global"
 	}
 	return "local"
+}
+
+func (e *editorReader) historySearchLabel() string {
+	if e.history.global {
+		return "history: global"
+	}
+	return "history: local+global"
 }
 
 // bindPicker installs Ctrl-X r as the history picker, replacing readline's

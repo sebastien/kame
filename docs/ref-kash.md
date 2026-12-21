@@ -48,7 +48,7 @@ the session. [CLI reference](skills/kame/ref/cli.md)
 
 ```kash
 def name = "Ada Lovelace"
-def greet who = str "Hello, " who
+def greet who = "Hello, ${who}"
 let workspace = line $(mktemp -d)
 defer rm -rf $workspace
 
@@ -283,7 +283,7 @@ piped input, lines are read without prompts.
 
 ```text
 kash ~/src> let n = 3
-kash ~/src> (str "n=" n)
+kash ~/src> ("n=${n}")
 "n=3"
 kash ~/src> def hi who
 	echo hi $who
@@ -400,7 +400,8 @@ An interactive-only alias declaration in an ordinary script reports
   Both remove the shared record. `history clear local|global` deletes retained
   entries in bulk.
   Ctrl-X r opens the history picker (fzf, falling back to sk).
-- In Ctrl-R history search, Alt-G switches local/global without clearing the
+- In Ctrl-R history search, local mode shows local matches first and then
+  remaining global matches. Alt-G switches local/global without clearing the
   query. Results show when each command was submitted, in local time.
 - History defaults to 15 days and 1 MiB **per scope**, controlled by
   `KASH_HISTORY_MAX_AGE_DAYS` and `KASH_HISTORY_MAX_BYTES`.
@@ -479,8 +480,8 @@ receives the same record and returns a right prompt, drawn at the right edge
 of the entry's last line:
 
 ```kash
-def kash-prompt info = str info.name (if info.status == 0 then "" else " !") " $ "
-def kash-rprompt info = if info.jobs == 0 then "" else str "[" info.jobs " jobs]"
+def kash-prompt info = "${info.name}${(if info.status == 0 then "" else " !")} $ "
+def kash-rprompt info = if info.jobs == 0 then "" else "[${info.jobs} jobs]"
 ```
 
 ### Editing, completion and highlighting

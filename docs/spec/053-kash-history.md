@@ -81,8 +81,11 @@ Ctrl-X r presents the selected view's entries most recent first and replaces
 the edited entry with the chosen one, without executing it (`057`). Dismissal
 leaves the entry and cursor unchanged.
 
-Within Ctrl-R incremental history search, Alt-G switches scope without leaving
-search or clearing the query. The search label shows the current scope and
+Within Ctrl-R incremental history search in the local view, matching entries
+from the local recall view are shown first, followed by remaining matching
+entries from global recall when available. Global view search shows global
+recall only. Alt-G switches scope without leaving search or clearing the query.
+The search label shows the current scope (`local+global` for local search) and
 matches show their submission time in the local timezone. The timestamp is
 display-only; it is not searched or inserted into the command. To rebind
 Alt-G in `INPUTRC`, select `set keymap isearch` and bind
@@ -279,7 +282,8 @@ remain eligible for local fallback and global recall.
   and non-repository scope selection follow the rules above.
 - A submitted `cd` belongs to its original scope. The next prompt keeps the
   session's entries and uses the new scope for pre-session fallback. Local and
-  global navigation, search, and picking honor the selected view.
+  global navigation, search, and picking honor the selected view. Ctrl-R search
+  in the local view lists local matches before remaining global matches.
 - Concurrent writers preserve accepted additions without duplicating identities;
   clearing, expiration, and filtering cannot be undone by a stale session.
 - Faults during locking and replacement do not publish partial data, disclose

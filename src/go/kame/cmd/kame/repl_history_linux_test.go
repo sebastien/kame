@@ -217,9 +217,9 @@ func checkHistorySearchScope(t *testing.T, config, toggle string) {
 				strings.Contains(frame, "echo draft") != global
 		})
 	}
-	check("echo draft\x12needle-other", "local", false)
+	check("echo draft\x12needle-other", "local+global", true)
 	check(toggle, "global", true)
-	check(toggle, "local", false)
+	check(toggle, "local+global", true)
 	check(toggle, "global", true)
 	before := s.size()
 	s.send("\r")

@@ -542,6 +542,49 @@ func (h *replHistory) Description(index int) string {
 	return h.view[index].Time.Local().Format("2006-01-02 15:04:05 MST")
 }
 
+// SearchEntries orders incremental search as the selected view followed by the
+// rest of global history, so matches from other scopes remain reachable.
+func (h *replHistory) SearchEntries(forward bool) ([]string, []string) {
+	if h.disabled {
+		return nil, nil
+	}
+	now := h.now()
+	timestamp := func(entry historyEntry) string {
+		return entry.Time.Local().Format("2006-01-02 15:04:05 MST")
+	}
+	var local, global []historyEntry
+	ids := make(map[string]bool, len(h.view))
+	for _, entry := range h.view {
+		ids[entry.ID] = true
+		if h.current(entry, now) {
+			local = append(local, entry)
+		}
+	}
+	if !h.global {
+		for i := len(h.entries) - 1; i >= 0 && len(global) < replHistoryLength; i-- {
+			entry := h.entries[i]
+			if !ids[entry.ID] && h.current(entry, now) {
+				global = append(global, entry)
+			}
+		}
+		slices.Reverse(global)
+	}
+	// Complete scans backward for Ctrl-R, so global must precede local there.
+	ordered := [2][]historyEntry{local, global}
+	if !forward {
+		ordered = [2][]historyEntry{global, local}
+	}
+	lines := make([]string, 0, len(local)+len(global))
+	descriptions := make([]string, 0, len(local)+len(global))
+	for _, group := range ordered {
+		for _, entry := range group {
+			lines = append(lines, entry.Text)
+			descriptions = append(descriptions, timestamp(entry))
+		}
+	}
+	return lines, descriptions
+}
+
 func (h *replHistory) expireView() bool {
 	changed := false
 	now := h.now()

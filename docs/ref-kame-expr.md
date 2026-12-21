@@ -167,7 +167,7 @@ Call `pattern TEXT` to compile a pattern from a dynamic string.
 ```kame
 VERSION = "1.2.3"
 SOURCES = ./src/*.c
-def greet name = str "Hello, " name
+def greet name = "Hello, ${name}"
 MODE ?= "debug"
 CHECKS += [./tests/unit]
 ```

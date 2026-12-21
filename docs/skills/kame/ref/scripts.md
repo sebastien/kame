@@ -12,7 +12,7 @@ VERSION = "1.2.3"
 FLAGS = ["-Wall", "-Wextra"]
 SOURCES = ./src/*.c
 
-def greet name = str "Hello, " name
+def greet name = "Hello, ${name}"
 default = greet "Ada"
 ```
 

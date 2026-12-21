@@ -26,6 +26,39 @@ func TestHistoryRecallNewestLocalEntries(t *testing.T) {
 	}
 }
 
+func TestHistorySearchEntriesLocalThenGlobal(t *testing.T) {
+	h, root := historyFixture(t)
+	other := filepath.Join(root, "other")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := h.session.Started.Add(time.Minute)
+	h.now = func() time.Time { return now }
+	h.record("echo needle-local")
+	g := historyClone(h)
+	g.now = func() time.Time { return now.Add(time.Minute) }
+	g.refresh(other)
+	g.record("echo needle-global")
+	h.now = func() time.Time { return now.Add(3 * time.Minute) }
+	h.refresh(root)
+	lines, descriptions := h.SearchEntries(false)
+	if want := []string{"echo needle-global", "echo needle-local"}; !slices.Equal(lines, want) {
+		t.Fatalf("reverse search order: %q, want %q", lines, want)
+	}
+	if len(descriptions) != len(lines) || descriptions[1] != now.Local().Format("2006-01-02 15:04:05 MST") {
+		t.Fatalf("descriptions: %q", descriptions)
+	}
+	lines, _ = h.SearchEntries(true)
+	if want := []string{"echo needle-local", "echo needle-global"}; !slices.Equal(lines, want) {
+		t.Fatalf("forward search order: %q, want %q", lines, want)
+	}
+	h.command("history -g", &bytes.Buffer{}, &bytes.Buffer{})
+	lines, _ = h.SearchEntries(false)
+	if want := []string{"echo needle-local", "echo needle-global"}; !slices.Equal(lines, want) {
+		t.Fatalf("global-only search leaked local grouping: %q", lines)
+	}
+}
+
 func historyFixture(t *testing.T) (*replHistory, string) {
 	t.Helper()
 	root := t.TempDir()

@@ -83,10 +83,12 @@ can use eager `let` and mutable `set` bindings under lexical scoping rules.
 
 Use `${EXPR}` in ordinary strings and paths. For example,
 `"Count: ${count files}"` evaluates a call, and `"Version: ${version ()}"`
-calls with zero arguments. In strings, lists render with spaces between
-items and records use the standard display format. Use `join` for a
-custom separator. Triple-quoted strings preserve raw multiline contents.
-[Templates](./templates.md)
+calls with zero arguments. Prefer interpolation for composition, as in
+`"${dir}/out"` instead of `(str dir "/out")`. In strings, lists render with
+spaces between items and records use the standard display format. Use `join`
+for a custom separator. `str` remains for scalar conversion or concatenation
+where rejecting collections matters. Triple-quoted strings preserve raw
+multiline contents. [Templates](./templates.md)
 
 An explicit path is a value. A wildcard path such as `./src/**/*.c`
 is a path pattern. Use `files ./src/**/*.c` to discover matching files or

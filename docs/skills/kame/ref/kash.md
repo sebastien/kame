@@ -249,7 +249,9 @@ stays literal.
 Use braces to separate a reference from a suffix. `${name}.c` appends a
 suffix and `$name.c` accesses a field. An unbraced reference ends at `/`.
 Use `${lib/name}` for a qualified name. A missing uppercase binding can fall
-back to a permitted environment read.
+back to a permitted environment read. Compose text with `"…${EXPR}…"` in
+strings and words instead of `str` chains, such as `"${root}/${name}"` rather
+than `(str root "/" name)`.
 
 ```kash
 biome --config-path=(js-biome-config)
@@ -882,8 +884,8 @@ returns the prompt string; `kash-rprompt` receives the same record and returns
 a right prompt, drawn at the right edge of the entry's last line:
 
 ```kash
-def kash-prompt info = str info.name (if info.status == 0 then "" else " !") " $ "
-def kash-rprompt info = if info.jobs == 0 then "" else str "[" info.jobs " jobs]"
+def kash-prompt info = "${info.name}${(if info.status == 0 then "" else " !")} $ "
+def kash-rprompt info = if info.jobs == 0 then "" else "[${info.jobs} jobs]"
 ```
 
 Login invocation (`-kash` as argv[0], or standalone `kash -l`/`--login`) loads
@@ -928,7 +930,8 @@ Entries are syntax-highlighted, with unknown commands in red; `NO_COLOR`
 disables it. Local history recalls this session's commands across directories,
 then commands from before the session started in the current repository or,
 outside a repository, the current directory. Retention defaults to 15 days
-and 1 MiB per scope. Ctrl-X h toggles local/global recall; `history` lists the
+and 1 MiB per scope. Ctrl-R search shows local matches first and then remaining
+global matches; Ctrl-X h toggles local/global recall; `history` lists the
 current view with stable entry IDs and `history -l|--local` or
 `history -g|--global` selects and lists a view. `history off` and `history on`
 pause and resume recording for this session. `history redact` previews possible
