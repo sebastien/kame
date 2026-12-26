@@ -45,7 +45,7 @@ def protect(binary: str, root: Path, mode: str, name: str) -> None:
 def project(root: Path, body: str | None = None) -> None:
 	root.mkdir()
 	(root / "input").write_text("seed\n")
-	(root / "Makefile.km").write_text(body or "task default : ./build/out\nrule ./build/out : ./input\n\tcp $inputs.0 $outputs.0\n")
+	(root / "Makefile.km").write_text(body or "default : ./build/out\n./build/out : ./input\n\t$ cp $inputs[0] $outputs[0]\n")
 
 
 class Record:
@@ -98,7 +98,7 @@ def stop(process: subprocess.Popen[str]) -> tuple[str, str]:
 
 def live_boundaries(binary: str, base: Path) -> None:
 	root = base / "live-build"
-	project(root, "task default : ./build/out ./build/other\nrule ./build/out : ./input ; {shell: \"sh\"}\n\tcp @{inputs.0} @{outputs.0}\n\tprintf started > ./started\n\tread reply < ./gate\nrule ./build/other : ./input ; {shell: \"sh\"}\n\tcp @{inputs.0} @{outputs.0}\n\tprintf other-started > ./other-started\n\tread reply < ./other-gate\n")
+	project(root, "default : ./build/out ./build/other\n./build/out : ./input ; {shell = \"sh\"}\n\tcp @{inputs[0]} @{outputs[0]}\n\tprintf started > ./started\n\tread reply < ./gate\n./build/other : ./input ; {shell = \"sh\"}\n\tcp @{inputs[0]} @{outputs[0]}\n\tprintf other-started > ./other-started\n\tread reply < ./other-gate\n")
 	os.mkfifo(root / "gate")
 	os.mkfifo(root / "other-gate")
 	builder = subprocess.Popen([binary, "-C", str(root), "./build/out"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -144,7 +144,7 @@ def live_boundaries(binary: str, base: Path) -> None:
 	assert clean(binary, root)["removed"] == 2
 
 	root = base / "cancelled-build"
-	project(root, "task default : ./build/out\nrule ./build/out : ./input ; {shell: \"sh\"}\n\tcp @{inputs.0} @{outputs.0}\n\tprintf started > ./started\n\tread reply < ./gate\n")
+	project(root, "default : ./build/out\n./build/out : ./input ; {shell = \"sh\"}\n\tcp @{inputs[0]} @{outputs[0]}\n\tprintf started > ./started\n\tread reply < ./gate\n")
 	os.mkfifo(root / "gate")
 	builder = subprocess.Popen([binary, "-C", str(root)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 	try:
@@ -177,7 +177,7 @@ def managedSymlinks(binary: str, base: Path) -> None:
 	for kind in ('file', 'directory', 'dangling', 'external', 'long'):
 		root = base / f'symlink-{kind}'
 		target = {'file': '../input', 'directory': '../source', 'dangling': '../missing', 'external': str(base / 'external-referent'), 'long': '../' + 'missing/' * 80}[kind]
-		project(root, f'task default : ./build/out\nrule ./build/out : ./input\n\tln -s "{target}" $outputs.0\n')
+		project(root, f'default : ./build/out\n./build/out : ./input\n\t$ ln -s "{target}" $outputs[0]\n')
 		(root / 'source').mkdir()
 		(root / 'source/valuable').write_text('keep')
 		(base / 'external-referent').write_text('external')
@@ -197,7 +197,7 @@ def managedSymlinks(binary: str, base: Path) -> None:
 
 	for change in ('retarget', 'replace-link', 'replace-file', 'keep', 'release', 'failed'):
 		root = base / f'symlink-{change}'
-		project(root, 'task default : ./build/out\nrule ./build/out : ./input\n\tln -s ../input $outputs.0\n' + ('\texit 1\n' if change == 'failed' else ''))
+		project(root, 'default : ./build/out\n./build/out : ./input\n\t$ ln -s ../input $outputs[0]\n' + ('\texit 1\n' if change == 'failed' else ''))
 		run(binary, root, status=1 if change == 'failed' else 0)
 		output = root / 'build/out'
 		if change in ('retarget', 'replace-link', 'replace-file'):
@@ -224,7 +224,7 @@ def quotedInputs(binary: str, base: Path) -> None:
 		root = base / f'quoted-input-{index}'
 		inputPath = './' + name
 		quoted = json.dumps(inputPath).replace('@', '\\@')
-		project(root, f'task default : "./build/out file"\nrule "./build/out file" : {quoted}\n\treturn (read (first inputs))\n')
+		project(root, f'default : "./build/out file"\n${{joinpath[./build "out file"]}} : {quoted}\n\treturn read[first[inputs]]\n')
 		(root / name).write_text('quoted seed')
 		run(binary, root)
 		before = {p.name: p.read_bytes() for p in records(root)}
@@ -237,24 +237,24 @@ def quotedInputs(binary: str, base: Path) -> None:
 	root = base / 'quoted-external-input'
 	project(root)
 	run(binary, root)
-	(root / 'Makefile.km').write_text('task default :\ntask consumer : "./build/out"\n')
+	(root / 'Makefile.km').write_text('default :\nconsumer : "./build/out"\n')
 	assert reasons(clean(binary, root)) == {'current-source-or-external-input'}
 	assert (root / 'build/out').read_text() == 'seed\n'
 
 
 def contextBlockers(binary: str, base: Path) -> None:
 	cases = [
-		('target-arguments', 'task unused {variant} :\n', '{variant}'),
-		('computed-prerequisite', 'task unused : ${nop ./input}\n', '${nop ./input}'),
-		('interpolated-prerequisite', 'BASE = "./"\ntask unused : "${BASE}input"\n', '"${BASE}input"'),
-		('wildcard-prerequisite', 'task unused : ./sources/*.txt\n', './sources/*.txt'),
-		('capture-prerequisite', 'rule ./unused/{name} : ./source/{name}\n', './source/{name}'),
-		('generated-declarations', 'generate (task unused)\n', None),
+		('target-arguments', 'unused[variant] :\n', 'variant'),
+		('computed-prerequisite', 'unused : ${nop[./input]}\n', '${nop[./input]}'),
+		('interpolated-prerequisite', 'BASE = "./"\nunused : "${BASE}input"\n', '"${BASE}input"'),
+		('wildcard-prerequisite', 'unused : ./sources/*.txt\n', './sources/*.txt'),
+		('capture-prerequisite', './unused/{name} : ./source/{name}\n', './source/{name}'),
+		('generated-declarations', 'item = unused :\ngenerate item\n', 'generate item'),
 		('generated-declarations', 'generate []\n', None),
 	]
 	for index, (reason, declaration, token) in enumerate(cases):
 		root = base / f'{index}-{reason}'
-		project(root, 'include ./rules.km\ntask default : ./build/out\nrule ./build/out : ./input\n\tcp $inputs.0 $outputs.0\n')
+		project(root, 'include ./rules.km\ndefault : ./build/out\n./build/out : ./input\n\t$ cp $inputs[0] $outputs[0]\n')
 		text = 'SECRET = "cleanup-secret-must-not-appear"\n' + declaration
 		(root / 'rules.km').write_text(text)
 		run(binary, root)
@@ -282,7 +282,7 @@ def contextBlockers(binary: str, base: Path) -> None:
 def scopedConsumer(binary: str, base: Path) -> None:
 	# Base-scope evaluation would miss this external input selected by a parent.
 	root = base / 'scoped-consumer'
-	project(root, 'SOURCE ?= "./unselected"\ntask default : produce\ntask produce :\n\t(write! ./important "keep")\ntask scoped : reader ; {env: {KAME_SOURCE: "./important"}}\ntask reader : ${SOURCE}\n\t(out! SOURCE)\n')
+	project(root, 'SOURCE ?= "./unselected"\ndefault : produce\nproduce :\n\twrite![./important "keep"]\nscoped : reader ; {env = {KAME_SOURCE = "./important"}}\nreader : ${SOURCE}\n\tout![SOURCE]\n')
 	run(binary, root)
 	assert run(binary, root, 'scoped').stdout == './important'
 	before = {p.name: p.read_bytes() for p in records(root)}
@@ -331,7 +331,7 @@ def main(binary: str, wrapper: str = '') -> None:
 	with tempfile.TemporaryDirectory(prefix="automatic-clean-") as directory:
 		base = Path(directory)
 		root = base / "accumulation"
-		project(root, "task default : ./build/a\nrule ./build/{name} : ./input\n\tcp $inputs.0 $outputs.0\n")
+		project(root, "default : ./build/a\n./build/{name} : ./input\n\t$ cp $inputs[0] $outputs[0]\n")
 		run(binary, root)
 		run(binary, root, "./build/b")
 		(root / "build/unrelated").write_text("keep\n")
@@ -368,17 +368,17 @@ def main(binary: str, wrapper: str = '') -> None:
 		root = base / "changed-rules"
 		project(root)
 		run(binary, root)
-		(root / "Makefile.km").write_text("task default : ./build/out\n")
+		(root / "Makefile.km").write_text("default : ./build/out\n")
 		assert "current-source-or-external-input" in reasons(clean(binary, root))
 		assert (root / "build/out").read_text() == "seed\n"
-		(root / "Makefile.km").write_text("task default :\n")
+		(root / "Makefile.km").write_text("default :\n")
 		assert reasons(clean(binary, root)) == {"build-context-changed"}
 		assert len(records(root)) == 1
 
 		root = base / "recipe-edit"
 		project(root)
 		run(binary, root)
-		(root / "Makefile.km").write_text("task default : ./build/out\nrule ./build/out : ./input\n\tcp $inputs.0 $outputs.0 # changed\n")
+		(root / "Makefile.km").write_text("default : ./build/out\n./build/out : ./input\n\t$ cp $inputs[0] $outputs[0] # changed\n")
 		assert reasons(clean(binary, root)) == {"build-context-changed"}
 
 		root = base / "keep-release"
@@ -394,16 +394,16 @@ def main(binary: str, wrapper: str = '') -> None:
 		assert reasons(clean(binary, root)) == {"explicitly-protected"}
 
 		root = base / "partial-group"
-		project(root, "task default : ./a\nrule ./a ./b : ./input\n\tcp ./input ./a\n\texit 1\n")
+		project(root, "default : ./a\n./a ./b : ./input\n\t$ cp ./input ./a\n\texit 1\n")
 		run(binary, root, status=1)
 		assert (root / "a").exists()
 		assert reasons(clean(binary, root)) == {"uncertain-production"}
 		assert len(records(root)) == 2
 
 		root = base / "group-removal"
-		project(root, "task default : ./a\nrule ./a ./b : ./input\n\tcp ./input ./a\n\tcp ./input ./b\n")
+		project(root, "default : ./a\n./a ./b : ./input\n\t$ cp ./input ./a\n\t$ cp ./input ./b\n")
 		run(binary, root)
-		(root / "Makefile.km").write_text("task default : ./a\nrule ./a : ./input\n\tcp ./input ./a\n")
+		(root / "Makefile.km").write_text("default : ./a\n./a : ./input\n\t$ cp ./input ./a\n")
 		assert reasons(clean(binary, root)) == {"build-context-changed"}
 		assert (root / "a").exists() and (root / "b").exists()
 
@@ -465,7 +465,7 @@ def main(binary: str, wrapper: str = '') -> None:
 		assert clean(binary, root)["missing"] == 1 and not records(root)
 
 		root = base / "authored-clean"
-		project(root, "task default : ./build/out\nrule ./build/out : ./input\n\tcp $inputs.0 $outputs.0\ntask clean :\n\tprintf authored > ./marker\n")
+		project(root, "default : ./build/out\n./build/out : ./input\n\t$ cp $inputs[0] $outputs[0]\nclean :\n\t$ printf authored > ./marker\n")
 		run(binary, root)
 		run(binary, root, "clean")
 		assert (root / "marker").read_text() == "authored"
@@ -478,7 +478,7 @@ def main(binary: str, wrapper: str = '') -> None:
 		assert not (root / "build/out").exists()
 
 		root = base / "graph-clean-target"
-		project(root, "task default : ./build/out\nrule ./build/out : ./input\n\tcp $inputs.0 $outputs.0\ntask cleanup : clean\n")
+		project(root, "default : ./build/out\n./build/out : ./input\n\t$ cp $inputs[0] $outputs[0]\ncleanup : clean\n")
 		run(binary, root)
 		run(binary, root, "cleanup")
 		assert not (root / "build/out").exists(), "automatic target was not available in the graph"
@@ -492,7 +492,7 @@ def main(binary: str, wrapper: str = '') -> None:
 
 		root = base / "external-output"
 		external = base / "external-artifact"
-		project(root, f"task default : {external}\nrule {external} : ./input\n\tcp $inputs.0 $outputs.0\n")
+		project(root, f"default : {external}\n{external} : ./input\n\t$ cp $inputs[0] $outputs[0]\n")
 		run(binary, root)
 		assert len(records(root)) == 1, "external production was forgotten"
 		assert reasons(clean(binary, root)) == {"outside-cleanup-scope"}
@@ -501,21 +501,21 @@ def main(binary: str, wrapper: str = '') -> None:
 		assert not records(root) and external.exists()
 
 		root = base / "yield-and-write"
-		project(root, 'task default : ./empty\nrule ./empty : ./input\n\t(write! "./side" "side")\n\treturn ""\n')
+		project(root, 'default : ./empty\n./empty : ./input\n\twrite!["./side" "side"]\n\treturn ""\n')
 		run(binary, root)
 		assert (root / "empty").stat().st_size == 0 and (root / "side").read_text() == "side"
 		assert len(records(root)) == 2
 		assert clean(binary, root)["removed"] == 2
 
 		root = base / "unproduced-input"
-		project(root, "task default : ./input\n")
+		project(root, "default : ./input\n")
 		run(binary, root)
 		assert not records(root)
 		assert clean(binary, root)["removed"] == 0 and (root / "input").exists()
 
 		root = base / "include-edit"
 		project(root, "include ./rules.km\n")
-		(root / "rules.km").write_text("task default : ./build/out\nrule ./build/out : ./input\n\tcp $inputs.0 $outputs.0\n")
+		(root / "rules.km").write_text("default : ./build/out\n./build/out : ./input\n\t$ cp $inputs[0] $outputs[0]\n")
 		run(binary, root)
 		with (root / "rules.km").open("a") as source:
 			source.write("# authored formatting changed\n")
@@ -524,7 +524,7 @@ def main(binary: str, wrapper: str = '') -> None:
 		root = base / "invalid-current-source"
 		project(root)
 		run(binary, root)
-		(root / "Makefile.km").write_text("task default : (\n")
+		(root / "Makefile.km").write_text("default : (\n")
 		report = clean(binary, root, status=1)
 		assert "build-context-invalid" in reasons(report) and report["preserved"] == 1
 		assert (root / "build/out").exists()

@@ -19,12 +19,12 @@ printf literal >"$project/literal"
 printf spaced >"$project/src dir/space.txt"
 cat >"$project/Makefile.km" <<'KAME'
 root = "./src"
-left = (wildcard ./src/*.go)
-rule ./out : ${left} ./literal ${wildcard ./src/*.c} ${root}/extra.h
-	cat $...inputs > $outputs.0
-task quoted : "./src dir/space.txt" "${root}/a.go"
+left = wildcard[./src/*.go]
+./out : left ./literal wildcard[./src/*.c] ${root}/extra.h
+	$ cat $inputs > $outputs[0]
+quoted : "./src dir/space.txt" "${root}/a.go"
 REPOS = ./repos/*
-task repositories : ${(dirs REPOS)}
+repositories : dirs[REPOS]
 KAME
 for backend in native wasm; do
 	test-step "$backend mixes expression values, literal paths and interpolated paths"

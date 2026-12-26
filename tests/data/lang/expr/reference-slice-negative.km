@@ -1,1 +1,1 @@
-slice -3 -1 files
+slice[-3 -1 files]

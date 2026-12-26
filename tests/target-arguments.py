@@ -13,22 +13,22 @@ if not runner:
 with tempfile.TemporaryDirectory(prefix='kame-target-arguments-') as directory:
     project = Path(directory)
     (project / 'Makefile.km').write_text(
-        'task prepare {region=west} {zone=global} :\n'
-        '\tprintf %s $region >> dependency-log\n'
-        'task deploy {region=west} {zone=global} : "prepare region=${region} zone=${zone}"\n'
-        '\tprintf %s $region >> deploy-log\n'
-        'task required {environment} :\n'
-        '\tprintf %s $environment >> required-log\n'
-        'task literal {value=env/KAME_SPEC_055_DEFAULT}\n'
-        '\t(write! ./literal-log value)\n'
-        'task other :\n\ttrue\n'
-        'task cached memoized {region=west} {zone=global}\n'
-        '\tprintf "%s:%s\\n" $region $zone >> cache-log\n'
-        'task scoped {selector=west} : "./artifact/${selector}-file.txt"\n'
-        '\t(write! ./selector-log selector)\n'
-        'task forward {environment}\n'
-        '\t(out! environment)\n'
-        'rule ./artifact/{selector}.txt = selector\n'
+        'prepare[region?="west" zone?="global"] :\n'
+        '\t$ printf %s $region >> dependency-log\n'
+        'deploy[region?="west" zone?="global"] : prepare[region zone]\n'
+        '\t$ printf %s $region >> deploy-log\n'
+        'required[environment] :\n'
+        '\t$ printf %s $environment >> required-log\n'
+        'literal[value?="env/KAME_SPEC_055_DEFAULT"] :\n'
+        '\twrite![./literal-log value]\n'
+        'other :\n\t$ true\n'
+        'cached memoized[region?="west" zone?="global"] :\n'
+        '\t$ printf "%s:%s\\n" $region $zone >> cache-log\n'
+        'scoped[selector?="west"] : ./artifact/${selector}-file.txt\n'
+        '\twrite![./selector-log selector]\n'
+        'forward[environment] :\n'
+        '\tout![environment]\n'
+        './artifact/{selector}.txt : = selector\n'
     )
 
     def run(*args):
@@ -38,18 +38,21 @@ with tempfile.TemporaryDirectory(prefix='kame-target-arguments-') as directory:
     assert parsed.returncode == 0, parsed.stderr
     rule = json.loads(parsed.stdout)['ast']['items'][0]['rule']
     assert [(item['name'], item['optional'], item.get('default')) for item in rule['arguments']] == [
-        ('region', True, 'west'), ('zone', True, 'global')
+        ('region', True, '"west"'), ('zone', True, '"global"')
     ], rule
+
+    def strings(**values):
+        return {key: {'kind': 'string', 'data': value} for key, value in values.items()}
 
     missing_required = run('do', 'plan', 'required')
     assert missing_required.returncode == 1 and 'TGT_ARGUMENT' in missing_required.stderr, missing_required.stderr
     required_plan = run('do', 'plan', '--json', 'required', 'environment=production')
     assert required_plan.returncode == 0, required_plan.stderr
-    assert json.loads(required_plan.stdout)['producers'][0]['arguments'] == {'environment': 'production'}
+    assert json.loads(required_plan.stdout)['producers'][0]['arguments'] == strings(environment='production')
 
     literal_plan = run('do', 'plan', '--json', 'literal')
     assert literal_plan.returncode == 0, literal_plan.stderr
-    assert json.loads(literal_plan.stdout)['producers'][0]['arguments'] == {'value': 'env/KAME_SPEC_055_DEFAULT'}
+    assert json.loads(literal_plan.stdout)['producers'][0]['arguments'] == strings(value='env/KAME_SPEC_055_DEFAULT')
     assert not (project / 'literal-log').exists(), 'planning evaluated the literal task'
     literal_build = run('literal')
     assert literal_build.returncode == 0, literal_build.stderr
@@ -58,12 +61,12 @@ with tempfile.TemporaryDirectory(prefix='kame-target-arguments-') as directory:
     planned = run('do', 'plan', '--json', 'deploy', 'region=east', 'zone=eu')
     assert planned.returncode == 0, planned.stderr
     plan = json.loads(planned.stdout)
-    assert plan['producers'][0]['arguments'] == {'region': 'east', 'zone': 'eu'}, plan
+    assert plan['producers'][0]['arguments'] == strings(region='east', zone='eu'), plan
     assert any(resource['display'] == 'prepare region=east zone=eu' for resource in plan['resources']), plan
 
     default_plan = run('do', 'plan', '--json', 'deploy')
     assert default_plan.returncode == 0, default_plan.stderr
-    assert json.loads(default_plan.stdout)['producers'][0]['arguments'] == {'region': 'west', 'zone': 'global'}
+    assert json.loads(default_plan.stdout)['producers'][0]['arguments'] == strings(region='west', zone='global')
     assert not (project / 'dependency-log').exists(), 'planning ran a dependency recipe'
     dry_run = run('--dry-run', 'deploy', 'region=north', 'zone=ap')
     assert dry_run.returncode == 0, dry_run.stderr
@@ -81,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix='kame-target-arguments-') as directory:
     assert (project / 'artifact' / 'literal=token.txt').read_text() == 'literal=token'
 
     forwarded = run('do', 'run', 'Makefile.km', 'forward', 'environment=production',
-                    '--lang', 'kash', '-c', '(out! "|" args.0 "|" args.1)', '--',
+                    '--lang', 'kash', '-c', 'out!["|" args[0] "|" args[1]]', '--',
                     'environment=literal', '--dry-run')
     assert forwarded.returncode == 0, forwarded.stderr
     assert forwarded.stdout == 'production|environment=literal|--dry-run', forwarded.stdout
@@ -90,6 +93,9 @@ with tempfile.TemporaryDirectory(prefix='kame-target-arguments-') as directory:
         rejected = run('do', 'plan', 'deploy', *operands)
         assert rejected.returncode == 1, (operands, rejected.stdout, rejected.stderr)
         assert 'TGT_ARGUMENT' in rejected.stderr, rejected.stderr
+    for option in ('--define', '--set'):
+        rejected = run('do', 'plan', option, 'other=1', 'deploy')
+        assert rejected.returncode == 1 and 'DEF_INVALID' in rejected.stderr, rejected
     malformed = run('do', 'plan', 'deploy region')
     assert malformed.returncode == 1 and 'TGT_ARGUMENT' in malformed.stderr, malformed.stderr
     json_error = run('do', 'plan', '--json', 'deploy', 'other=bad')
@@ -126,7 +132,7 @@ with tempfile.TemporaryDirectory(prefix='kame-target-arguments-') as directory:
     assert scoped_plan.returncode == 0, scoped_plan.stderr
     producers = {entry['target']: entry for entry in json.loads(scoped_plan.stdout)['producers']}
     scoped = producers['scoped selector=east']
-    assert scoped['arguments'] == {'selector': 'east'}
+    assert scoped['arguments'] == strings(selector='east')
     assert scoped['captures'] == []
     dependency = producers['./artifact/east-file.txt']
     assert dependency['captures'] == [{'name': 'selector', 'value': 'east-file'}], dependency
@@ -141,7 +147,7 @@ with tempfile.TemporaryDirectory(prefix='kame-target-argument-watch-') as direct
     (project / 'input').write_text('before')
     (project / 'Makefile.km').write_text(
         'label ?= "authored"\n'
-        'task deploy {region=west} : ./input ; {shell: "sh"}\n'
+        'deploy[region?="west"] : ./input ; {shell = "sh"}\n'
         '\tprintf \'%s:%s:%s:\' \'@{region}\' \'@{label}\' "$HOST" >> watch-log; cat ./input >> watch-log\n'
     )
     process = subprocess.Popen([*runner, '--watch', 'deploy', 'region=east', 'label=override', 'env/HOST=local'], cwd=project, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

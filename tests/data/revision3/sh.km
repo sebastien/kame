@@ -1,0 +1,14 @@
+# Adapted from sdk.km's sh/config.km and sh/rules.km. Print the selected
+# arguments in place of invoking shellcheck on the fixture.
+CMD ?= ["env", "LC_ALL=C"]
+SOURCES_SH ?= files[./src/*.sh]
+TESTS_SH ?= files[./tests/*.test.sh]
+SH_CHECK_OPTS ?= []
+SH_SOURCES ?= concat[SOURCES_SH TESTS_SH]
+CHECK_TASKS += ["sh-audit"]
+
+sh-audit : ${SH_SOURCES}
+	if count[SH_SOURCES] > 0
+		$ $CMD $.printf "<%s>\n" $SH_CHECK_OPTS $SH_SOURCES
+
+check : ${CHECK_TASKS}

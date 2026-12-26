@@ -14,17 +14,17 @@ work="$TMPDIR/positional-captures"
 project="$work/project"
 mkdir -p "$project/src" "$project/refs"
 cat >"$project/Makefile.km" <<'KAME'
-rule ./{**}/{*}.c : ./{_0}/{_1}.h
-	cat $inputs.0 > $outputs.0
-rule ./{*}.name :
-	printf %s $_0 > $outputs.0
-rule ./repeat/{name}/{name}/{tail}.out : ./refs/{_0}-{_1}-{_2}.txt
-	cat $inputs.0 > $outputs.0
-rule ./kash/{*}
-	printf %s $captures.0 > $outputs.0
-rule ./expr/{*} = captures.0
-rule ./foreign/{*} ; {shell: "sh"}
-	printf %s '@{captures.0}' > '@{outputs.0}'
+./{**}/{*}.c : ./{_0}/{_1}.h
+	$ cat $inputs[0] > $outputs[0]
+./{*}.name :
+	$ printf %s $_0 > $outputs[0]
+./repeat/{name}/{name}/{tail}.out : ./refs/{_0}-{_1}-{_2}.txt
+	$ cat $inputs[0] > $outputs[0]
+./kash/{*} :
+	$ printf %s $captures[0] > $outputs[0]
+./expr/{*} = captures[0]
+./foreign/{*} : ; {shell = "sh"}
+	printf %s '@{captures[0]}' > '@{outputs[0]}'
 KAME
 printf 'positional-capture-ok\n' >"$project/src/demo.h"
 printf 'named-positions\n' >"$project/refs/a-a-b.txt"

@@ -39,7 +39,7 @@ with tempfile.TemporaryDirectory() as temporary:
     (project / 'input').write_text('unchanged')
     # Guarded reuse must skip derived-value evaluation, not merely publication.
     (project / 'extra.json').write_text('"A"')
-    guarded = 'PAYLOAD = parse-json (text (read ./extra.json))\nrule ./guarded : ./input = PAYLOAD\n'
+    guarded = 'PAYLOAD = parse-json[text[read[./extra.json]]]\n./guarded : ./input = PAYLOAD\n'
     first = reasons(run(guarded, ['--json', './guarded']))
     # Native file-context reads expose an opaque failure; forwarding establishes absence.
     assert any(e['reason'] in ('record-missing', 'proof-unverifiable') for e in first), first
@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert (project / 'guarded').read_text() == 'B'
 
     # Effective configuration changes invalidate the guard without leaking values.
-    configured = 'PAYLOAD ?= "default"\nrule ./configured : ./input\n\treturn PAYLOAD\n'
+    configured = 'PAYLOAD ?= "default"\n./configured : ./input\n\treturn PAYLOAD\n'
     config_args = ['--json', '--define', 'PAYLOAD=before-config', './configured']
     run(configured, config_args)
     assert not reasons(run(configured, config_args))
@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert not reasons(run(configured, config_args))
 
     # A child snapshot is aggregate evidence, not evidence about particular names.
-    explain = 'SHELL = "/bin/sh"\nENV_INPUTS = ["REASON_TEST"]\nrule ./explained : ./input\n\tcp input explained\n'
+    explain = 'SHELL = "/bin/sh"\nENV_INPUTS = ["REASON_TEST"]\n./explained : ./input\n\tcp input explained\n'
     first = reasons(run(explain, ['--json', './explained']))
     assert any(e['reason'] in ('record-missing', 'proof-unverifiable') for e in first), first
     stamp = (project / 'explained').stat().st_mtime_ns
@@ -108,10 +108,10 @@ with tempfile.TemporaryDirectory() as temporary:
     assert any(e['reason'] == 'forced' and e['decision'] == 'execute' for e in forced), forced
     human = run(explain, ['--output', 'text', '--force', './explained'])
     assert human.stdout == '' and '[./explained] execute: forced execution' in human.stderr, human
-    always = 'rule always ./explained : ./input\n\treturn "always"\n'
+    always = 'always ./explained : ./input\n\treturn "always"\n'
     selected = reasons(run(always, ['--json', './explained']))
     assert any(e['reason'] == 'always' for e in selected), selected
-    named = 'rule ./named-env : ./input\n\treturn env/REASON_NAMED\n'
+    named = './named-env : ./input\n\treturn env.REASON_NAMED\n'
     named_args = ['--json', '--allow-read', '--allow-write', '--allow-env=REASON_NAMED', './named-env']
     run(named, named_args, environment={'REASON_NAMED': 'before-secret'})
     changed = run(named, named_args, environment={'REASON_NAMED': 'after-secret'})
@@ -128,7 +128,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert not any(e['reason'] == 'input-changed' for e in selected), selected
     assert not reasons(run(explain, ['--json', './explained']))
     # Cached-task lookup must retain the same missing/invalid distinction.
-    cached_reason = 'task cached reason-cached\n\t(out! "cached reason")\n'
+    cached_reason = 'cached reason-cached :\n\tout!["cached reason"]\n'
     selected = reasons(run(cached_reason, ['--json', 'reason-cached']))
     assert [e['reason'] for e in selected] == ['record-missing'], selected
     assert not reasons(run(cached_reason, ['--json', 'reason-cached']))
@@ -143,26 +143,26 @@ with tempfile.TemporaryDirectory() as temporary:
     (project / 'variable').write_text('A1')
     (project / 'constant').write_text('B')
     (project / 'trigger').write_text('one')
-    grouped = '''task default : ./consumeA ./consumeB ./readB ./both ./ordered cache-b
-rule ./A ./B : ./variable ./constant ./trigger
-	cp ./variable $outputs.0
-	cp ./constant ./B
-	printf x >> producer.log
-rule ./consumeA : ./A
-	cp $inputs.0 $outputs.0
-	printf x >> consumeA.log
-rule ./consumeB : ./B
-	cp $inputs.0 $outputs.0
-	printf x >> consumeB.log
-rule ./readB : ./constant
-	return (text (read "./B"))
-rule ./both : ./A ./B
-	cat $...inputs > $outputs.0
-	printf x >> both.log
-rule ./ordered : ./constant | ./A
-	cp ./constant $outputs.0
-task cached cache-b : ./B
-	printf x >> cacheB.log
+    grouped = '''default : ./consumeA ./consumeB ./readB ./both ./ordered cache-b
+./A ./B : ./variable ./constant ./trigger
+	$ cp ./variable $outputs[0]
+	$ cp ./constant ./B
+	$ printf x >> producer.log
+./consumeA : ./A
+	$ cp $inputs[0] $outputs[0]
+	$ printf x >> consumeA.log
+./consumeB : ./B
+	$ cp $inputs[0] $outputs[0]
+	$ printf x >> consumeB.log
+./readB : ./constant
+	return text[read["./B"]]
+./both : ./A ./B
+	$ cat $inputs > $outputs[0]
+	$ printf x >> both.log
+./ordered : ./constant | ./A
+	$ cp ./constant $outputs[0]
+cached cache-b : ./B
+	$ printf x >> cacheB.log
 '''
     def executions():
         return [(project / (name + '.log')).read_text().count('x')
@@ -212,7 +212,7 @@ task cached cache-b : ./B
     assert (project / 'cacheB.log').read_text() == 'xxx'
     # Missing siblings prevent publication and all downstream recipe execution.
     (project / 'B').unlink()
-    broken = grouped.replace('\tcp ./constant ./B\n', '')
+    broken = grouped.replace('\t$ cp ./constant ./B\n', '')
     (project / 'Makefile.km').write_text(broken)
     result = subprocess.run(command + ['--json', 'default'], cwd=project,
                             text=True, capture_output=True, timeout=15)

@@ -94,16 +94,16 @@ predicate, not builtins. N means at least two connected endpoints.
 | `A \|(broadcast) (B, C)` | 1:N | Copy input to every destination; lossless by default. |
 | `A \|(balance) (B, C)` | 1:N | Assign each framed item to exactly one destination. |
 | `A \|(filter P \| B) \| C` | 1:2 | Selected items enter B; only the remainder continues to C. |
-| `A \|(frame :lines)` | 1:1 | Convert bytes into bounded line records. |
-| `A \|(encode :lines)` | 1:1 | Emit framed payload bytes without private envelopes. |
+| `A \|(frame "lines")` | 1:1 | Convert bytes into bounded line records. |
+| `A \|(encode "lines")` | 1:1 | Emit framed payload bytes without private envelopes. |
 | `A \|(each) command args` | 1:1 | Execute one prepared command per framed item; output bytes. |
-| `A \|(tee PATH)` | 1:1 | Copy the stream to PATH and to its continuation; `:append` keeps PATH. |
+| `A \|(tee PATH)` | 1:1 | Copy the stream to PATH and to its continuation; `append=true` keeps PATH. |
 
 `|(tee)` is a byte operator: it writes each chunk to PATH under `write`
 authority before forwarding it, so the file sees exactly the bytes the
 continuation sees. The continuation keeps the stage's presentation destination,
 including capture, and a file failure fails the graph like any operator I/O
-error. `:append` selects append instead of truncate. Tee never rewrites the
+error. `append=true` selects append instead of truncate. Tee never rewrites the
 upstream status: the copied graph reports its own exit. Resolved topology
 reports the host kind, so an inspected graph shows `copy` for a tee node.
 
@@ -120,7 +120,7 @@ A member beginning with `|(...)` receives input from its owning fan-out; a
 standalone group does not invent an upstream connection. For example:
 
 ```kash
-source |(frame :lines) |(balance) (
+$ source |(frame "lines") |(balance) (
     |(each) worker-a > ./left,
     |(each) worker-b > ./right
 )
@@ -178,14 +178,14 @@ effects (`PARSE_ERR` for invalid source syntax).
 
 | Option | Operators | Values/default |
 | --- | --- | --- |
-| `:buffer BYTES` | merge, broadcast, balance | Integer 1..65536; default 16384 for bytes, 65536 per framed input. |
-| `:overflow POLICY` | merge, broadcast, balance | `block` by default; only framed broadcast also allows `drop-new`, `drop-old`, `latest`. |
-| `:items N` | Explicitly lossy broadcast only | Integer 1..1024, default 64; `latest` defaults to and permits only 1. |
-| `:strategy round-robin` | balance | Optional spelling of the sole assignment strategy. |
-| `:order ORDER` | merge | `ready` by default; `round-robin` requires framing. |
-| `:failure POLICY` | merge, broadcast, balance | `fail-fast` or `collect`; graph-wide inheritance, default `fail-fast`. |
+| `buffer=BYTES` | merge, broadcast, balance | Integer 1..65536; default 16384 for bytes, 65536 per framed input. |
+| `overflow=POLICY` | merge, broadcast, balance | `block` by default; only framed broadcast also allows `drop-new`, `drop-old`, `latest`. |
+| `items=N` | Explicitly lossy broadcast only | Integer 1..1024, default 64; `latest` defaults to and permits only 1. |
+| `strategy=round-robin` | balance | Optional spelling of the sole assignment strategy. |
+| `order=ORDER` | merge | `ready` by default; `round-robin` requires framing. |
+| `failure=POLICY` | merge, broadcast, balance | `fail-fast` or `collect`; graph-wide inheritance, default `fail-fast`. |
 
-`frame`/`encode` accept exactly `:lines`; `filter` accepts one Kame predicate
+`frame`/`encode` accept exactly `"lines"`; `filter` accepts one Kame predicate
 expression and a selected branch; `each` has no policy options and consumes a
 following command template, not an arbitrary group or implicit pool.
 
@@ -227,7 +227,7 @@ dependencies remain engine edges, not process channels or progress events.
 ### 4.1 Line records
 
 External stdin/stdout/stderr are bytes. Read/write chunks are not records and
-must never define item boundaries. `frame :lines` incrementally assembles UTF-8
+must never define item boundaries. `frame "lines"` incrementally assembles UTF-8
 records ending in LF, retaining the exact payload including LF or CRLF. A
 nonempty partial final line is a complete item; empty input produces no items.
 No newline is synthesized, normalized, stripped from forwarded payloads, or
@@ -240,7 +240,7 @@ retains item boundaries, including partial final lines, using a four-byte
 envelope in addition to payload. That envelope is neither process input nor
 part of payload budgets/counters.
 
-`encode :lines` emits the original payload bytes. External stdin, live argument
+`encode "lines"` emits the original payload bytes. External stdin, live argument
 operands, terminal presentation, and capture automatically receive payload
 bytes through prepared encoding adapters, never private frame headers.
 External stdout is always bytes, even if it appears line-shaped. It must be
@@ -292,14 +292,14 @@ An inserted rejoin merger uses default ready ordering and requires compatible
 framing. For example:
 
 ```kash
-cat ./events.log |(frame :lines)
-    |(filter (includes? "ERROR" item) | normalize |(frame :lines) >&)
+$ cat ./events.log |(frame "lines")
+    |(filter includes?["ERROR" item] | normalize |(frame "lines") >&)
     |(filter is-invalid | report-invalid)
-    |(encode :lines) | archive
+    |(encode "lines") | archive
 ```
 
 Normalized records are screened by `is-invalid`; replacing `>&` with `>@`
-bypasses that filter and joins at `encode :lines`. A branch without rejoin
+bypasses that filter and joins at `encode "lines"`. A branch without rejoin
 remains a terminal side branch. Even a terminal filter retains a separate
 remainder output; neither output is silently discarded or concatenated.
 
@@ -374,7 +374,7 @@ file when needed.
 
 Every channel has bounded capacity; full channels backpressure producers.
 Lossless operators must not drop data or introduce unbounded queues.
-`:buffer` bounds **each operator input's working payload storage**, not OS pipes
+`buffer` bounds **each operator input's working payload storage**, not OS pipes
 or bounded host stream internals. Byte operators transfer at most that many
 bytes per turn. Framed operators assemble at most one record per input within
 that budget, plus its four-byte envelope. A larger record fails with
@@ -415,7 +415,7 @@ all input, and the slowest destination eventually backpressures the source.
 It uses one bounded transfer and no additional pending queue.
 
 Only framed broadcast permits explicit loss. Each output has its own pending
-queue, bounded by both `:buffer` payload bytes and `:items` records:
+queue, bounded by both `buffer` payload bytes and `items` records:
 
 | Policy | Full/pending queue behavior |
 | --- | --- |
@@ -423,7 +423,7 @@ queue, bounded by both `:buffer` payload bytes and `:items` records:
 | `drop-old` | Evict oldest pending records until the new record fits. |
 | `latest` | Replace all pending records with the newest; capacity is exactly one pending record. |
 
-Each output may additionally hold **one in-flight record**, at most `:buffer`
+Each output may additionally hold **one in-flight record**, at most `buffer`
 payload bytes. It must never be evicted, including when partially written.
 Input assembly, each pending queue, and each in-flight record are distinct
 bounded allocations. Four-byte headers, bounded queue metadata, kernel pipes,
@@ -443,7 +443,7 @@ including those assigned no records. No invisible per-item process is spawned.
 
 ### 7.5 Explicit per-item workers
 
-`source |(frame :lines) |(each) command args` starts one directly executed
+`source |(frame "lines") |(each) command args` starts one directly executed
 command per complete record, with its exact payload on stdin followed by EOF.
 Empty input starts no command. Prepare the template's argv, tracked tool,
 grants, cwd, environment, and redirections **once before graph launch**; record
@@ -494,7 +494,7 @@ its derived status. A function stage, including a generator, that is cancelled
 because its reader closed early is not a failure: its `defer` cleanup runs, its
 stage outcome has state `:cancelled`, and it contributes no failing status.
 
-`:failure collect` on any merge/broadcast/balance selects an **owner-wide**
+`failure=collect` on any merge/broadcast/balance selects an **owner-wide**
 policy, not branch isolation. Omitted annotations inherit it; all explicit
 annotations in one graph, including anonymous operands, must agree or fail
 statically with `KASH_FAILURE_POLICY`.
@@ -674,7 +674,7 @@ Acceptance must cover the following contracts:
 | Topology | Ordinary byte pipelines, function stages with derived status, value fragments and `\|>` value pipelines, typed argv, captures, outcomes, recovery and async keep their semantics; group discrimination/cardinality, no Bash duplication; invalid graphs launch/truncate nothing. | `tests/T042-01-kash-topology.sh`, `T017-*`, parser/evaluator suites |
 | Framing/branches | Exact LF/CRLF/partial EOF, empty input, UTF-8 and exact byte limits; Boolean host-free predicates; nested lexical next/otherwise joins, missing destinations and framed/raw mismatch; changed predicate context invalidates build reuse. | `tests/T042-02-kash-framing.sh`, stream-predicate tests |
 | Channels | One lexical writer/reader in one graph, inherited/body-local declarations, alias framing, terminal readers, duplicate/missing endpoints and cycles. | `tests/T042-03-kash-channels.sh` |
-| Tee | Exact copy to PATH with presentation preserved, truncate versus `:append`, missing/empty/NUL paths and denied `write` authority rejected before any file is opened or truncated, and upstream status unchanged. | `tests/T048-01-kash-stderr.sh`, evaluator suites |
+| Tee | Exact copy to PATH with presentation preserved, truncate versus `append=true`, missing/empty/NUL paths and denied `write` authority rejected before any file is opened or truncated, and upstream status unchanged. | `tests/T048-01-kash-stderr.sh`, evaluator suites |
 | Operands | Positional ownership distinct from stdin, list-spliced slots, concurrent anonymous/named producers, no capture/materialization; visible seek failure, unsupported-host preflight, early receiver/producer exit, cancellation and resource cleanup. | `tests/T042-04-kash-operands.sh` |
 | Scheduling/bounds | Slow-consumer lossless pressure, exactly-once round-robin balance, EOF for unassigned children; per-input payload budgets including delimiters; independent bounded lossy queues and non-evictable partial writes; strict merge turns, unequal/empty/slow producers. | `tests/T042-05-kash-scheduling.sh`, `T042-06-kash-lossy.sh`, `T042-09-kash-ordering.sh` |
 | Ownership/failure | Fatal/default failures cancel/reap all owned work, including anonymous producers and async graphs; collection preserves ordinary failed siblings and deterministic aggregate ordering but never masks fatal failures; explicit graph recovery/acceptance. | `tests/T042-01-kash-topology.sh`, `T042-10-kash-failure-policy.sh` |

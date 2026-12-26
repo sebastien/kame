@@ -283,6 +283,18 @@ fn Vm.entry_id(vm: Vm, kind: u8, name: str) -> str needs { std.os.Libc, Posix } 
     text_digest(joined(found, "\n"))
 }
 
+/// A lazy import can first be reached in a recipe, even one that fails.
+fn Vm.watch_source(mut vm: Vm, path: str) needs { Posix, std.os.Libc } {
+    if !vm.watch.on() { return }
+    if vm.trace.link >= 0 && vm.trace.on {
+        let _ = write_fd(vm.trace.link, "S\t${escape(path)}\t${content_id(path)}\n")
+        return
+    }
+    let muted = std.mem.replace(mut vm.watch.mute, false)
+    vm.watch_for('r', path, path)
+    vm.watch.mute = muted
+}
+
 /// Notes that the program itself depends on a file (`r`) or a glob (`g`).
 fn Vm.watch_for(mut vm: Vm, kind: u8, name: str, shown: str) needs { Posix, std.os.Libc } {
     if !vm.watch.on() || vm.watch.mute || (vm.forked && vm.watch.link < 0) { return }

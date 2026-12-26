@@ -85,22 +85,22 @@ def main():
         workloads = {}
 
         expression = root / 'rules-512.km'
-        expression.write_text(''.join(f'v{i} = {i}\n' for i in range(512)) + 'task default\n\tout! ok\n')
+        expression.write_text(''.join(f'v{i} = {i}\n' for i in range(512)) + 'default :\n\tout!["ok"]\n')
         workloads['parse-512-definitions'] = (['do', 'parse', '--json', '--lang', 'km', str(expression)], lambda p: b'v511' in p.stdout)
 
         wide = root / 'scope-1000.km'
         wide.write_text(''.join(f'v{i} = {i}\n' for i in range(1000)))
         workloads['scope-wide-1000'] = (['-f', str(wide), 'v999'], lambda p: p.stdout == b'999')
-        deep = '(item => ' * 16 + 'item' + ') 0' * 16
+        deep = '([item] => ' * 16 + 'item' + ')[0]' * 16
         workloads['scope-deep-16'] = (['do', 'run', '--lang', 'expr', '-c', deep], lambda p: p.stdout == b'0')
 
         graph = root / 'graph-512.km'
-        graph.write_text(''.join(f'task target{i}\n\tout! ok\n' for i in range(512)))
+        graph.write_text(''.join(f'target{i} :\n\tout!["ok"]\n' for i in range(512)))
         workloads['graph-lookup-512'] = (['do', 'plan', '--json', '-f', str(graph), 'target511'], lambda p: [producer['target'] for producer in json.loads(p.stdout)['producers']] == ['target511'])
 
         for count in (512, 2048):
             rules = root / f'file-rules-{count}.km'
-            rules.write_text(''.join(f'rule ./r{i} = "ok"\n' for i in range(count)))
+            rules.write_text(''.join(f'./r{i} = "ok"\n' for i in range(count)))
             target = f'./r{count - 1}'
             workloads[f'plan-literal-file-{count}'] = (
                 ['do', 'plan', '--json', '-f', str(rules), target],
@@ -112,7 +112,7 @@ def main():
             sibling.mkdir(parents=True)
             (sibling / ('hit.txt' if i == 127 else 'noise.txt')).write_text('x')
         pattern = str(tree / '*' / 'hit.txt')
-        invocation = ['do', 'run', '--lang', 'expr', '--allow-read', '-c', f'count (files {pattern})']
+        invocation = ['do', 'run', '--lang', 'expr', '--allow-read', '-c', f'count[files[{pattern}]]']
         workloads['glob-selective-128-siblings'] = (invocation, lambda p: p.stdout == b'1')
 
         for host, command, env in [('native', [str(native)], None), ('wasm', ['node', str(wrapper)], wasm_env)]:

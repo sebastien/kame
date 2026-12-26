@@ -1,7 +1,7 @@
 value = 42
 
-task default
-	echo hello
+default :
+	$ echo hello
 
-	echo world
+	$ echo world
 

@@ -1,1 +1,1 @@
-task output.o : ./input.c
+output.o : ./input.c

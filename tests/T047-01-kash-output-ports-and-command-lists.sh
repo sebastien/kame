@@ -37,72 +37,72 @@ for backend in native wasm; do
 		fi
 	}
 	test-step "$backend reserved presentation ports and capture"
-	check output warning $'printf output >&out\nprintf warning >&err'
-	check capture '' $'let value = $(printf capture >&out)\nprintf "%s" $value'
-	check inherited '' $'def helper ()\n\tlet value = $(printf inherited >&out)\n\tprintf "%s" $value\nhelper'
-	check '<>' warning $'let value = $(printf warning >&err)\nprintf "<%s>" $value'
-	check presentation executable-stderr 'sh -c "printf executable-stderr >&2; printf presentation" >&out'
-	check x x 'printf x |(broadcast) (>&out, >&err)'
+	check output warning $'$ printf output >&out\n$ printf warning >&err'
+	check capture '' $'value := $(printf capture >&out)\n$ printf "%s" $value'
+	check inherited '' $'helper[] =\n\tvalue := $(printf inherited >&out)\n\t$ printf "%s" $value\nhelper[]'
+	check '<>' warning $'value := $(printf warning >&err)\n$ printf "<%s>" $value'
+	check presentation executable-stderr '$ sh -c "printf executable-stderr >&2; printf presentation" >&out'
+	check x x '$ printf x |(broadcast) (>&out, >&err)'
 	status=0
-	invoke -l kash -c 'head -c 262144 /dev/zero >&err' >"$work/large.out" 2>"$work/large.err" || status=$?
+	invoke -l kash -c '$ head -c 262144 /dev/zero >&err' >"$work/large.out" 2>"$work/large.err" || status=$?
 	if [ "$status" = 0 ] && [ ! -s "$work/large.out" ] && [ "$(wc -c <"$work/large.err")" -eq 262144 ]; then test-ok "$backend large error-port output drains"; else test-fail "$backend large error-port output ($status)"; fi
 	status=0
-	invoke -l kash -c $'let value = $((printf left >&err, printf right >&err))\nprintf "<%s>" $value' >"$work/out" 2>"$work/err" || status=$?
+	invoke -l kash -c $'value := $((printf left >&err, printf right >&err))\n$ printf "<%s>" $value' >"$work/out" 2>"$work/err" || status=$?
 	if [ "$status" = 0 ] && [ "$(cat "$work/out")" = '<>' ] && grep -q left "$work/err" && grep -q right "$work/err"; then test-ok "$backend zero-output capture keeps error ports live"; else test-fail "$backend error-only capture"; cat "$work/out" "$work/err"; fi
-	check OK WARN $'printf "WARN\\nOK\\n" |(frame :lines) |(filter (includes? "WARN" item) | cat >&err) | cat'
-	check ab '' $'let value = $(printf a >&out && printf b >&out)\nprintf "%s" $value'
-	reject KASH_AMBIGUOUS_CAPTURE $'let value = $((printf a, printf b))\nprintf "%s" $value'
+	check OK WARN $'$ printf "WARN\\nOK\\n" |(frame "lines") |(filter includes?["WARN" item] | cat >&err) | cat'
+	check ab '' $'value := $(printf a >&out && printf b >&out)\n$ printf "%s" $value'
+	reject KASH_AMBIGUOUS_CAPTURE $'value := $((printf a, printf b))\n$ printf "%s" $value'
 	printf preserve >"$work/preserve"
-	reject PARSE_ERR 'printf changed > ./preserve >&err'
+	reject PARSE_ERR '$ printf changed > ./preserve >&err'
 	if [ "$(cat "$work/preserve")" = preserve ]; then test-ok "$backend conflict preflight preserves files"; else test-fail "$backend truncated a conflicting destination"; fi
 	test-step "$backend short-circuiting, recovery, and conditions"
 	marker="$work/skipped"
-	source="false && touch $marker || true"$'\n'"true || touch $marker"$'\n''printf done'
+	source="$ false && touch $marker || true"$'\n'"$ true || touch $marker"$'\n''$ printf done'
 	check done '' "$source"
 	if [ ! -e "$marker" ]; then test-ok "$backend skipped operands have no effects"; else test-fail "$backend ran a skipped operand"; fi
 	status=0
-	"${runner[@]}" do run -C "$work" --allow-run -l kash -c "true || touch $marker" >"$work/out" 2>"$work/err" || status=$?
+	"${runner[@]}" do run -C "$work" --allow-run -l kash -c "$ true || touch $marker" >"$work/out" 2>"$work/err" || status=$?
 	if [ "$status" = 0 ] && [ ! -e "$marker" ]; then test-ok "$backend skipped operand does not require write grant"; else test-fail "$backend checked skipped operand grant ($status)"; cat "$work/err"; fi
-	check '' '' 'true || ./not-installed-kame-test-command'
-	check C '' 'true || printf B && printf C'
-	check localaa '' $'def value = ((ignored => "a") (out! "local"))\nprintf "%s" $value && printf "%s" $value $(printf "")'
-	check fallback '' 'sh -c "exit 7" || printf fallback'
-	expect_status 7 RECIPE_FAIL $'sh -c "exit 7" && touch list-skipped\nprintf after-failure'
+	check '' '' '$ true || ./not-installed-kame-test-command'
+	check C '' '$ true || printf B && printf C'
+	check localaa '' $'value := ([ignored] => "a")[out!["local"]]\n$ printf "%s" $value && printf "%s" $value $(printf "")'
+	check fallback '' '$ sh -c "exit 7" || printf fallback'
+	expect_status 7 RECIPE_FAIL $'$ sh -c "exit 7" && touch list-skipped\n$ printf after-failure'
 	if [ ! -e "$work/list-skipped" ]; then test-ok "$backend failed list stops later statements"; else test-fail "$backend ran after failed list"; fi
-	check accepted '' 'sh -c "exit 7"? && printf accepted'
-	check yes '' $'if $?(sh -c "exit 7" ||\n\tsh -c "exit 0").ok\n\tprintf yes\nelse\n\tprintf no'
-	check yes '' $'if $?(test "$(printf x)" = x).ok\n\tprintf yes'
-	check yes '' $'if $?(false || test "$(printf x)" = x).ok\n\tprintf yes'
-	check '' '' $'while $?(test "$(printf x)" = y).ok\n\tprintf no'
-	reject PARSE_ERR $'printf a\n|| printf b'
-	reject PARSE_ERR $'printf a\n&& printf b'
-	malformed="touch $marker &&"
+	check accepted '' '$ sh -c "exit 7"? && printf accepted'
+	check yes '' $'if $?(sh -c "exit 7" ||\n\tsh -c "exit 0").ok\n\t$ printf yes\nelse\n\t$ printf no'
+	check yes '' $'if $?(test "$(printf x)" = x).ok\n\t$ printf yes'
+	check yes '' $'if $?(false || test "$(printf x)" = x).ok\n\t$ printf yes'
+	check '' '' $'while $?(test "$(printf x)" = y).ok\n\t$ printf no'
+	reject PARSE_ERR $'$ printf a\n|| printf b'
+	reject PARSE_ERR $'$ printf a\n&& printf b'
+	malformed="$ touch $marker &&"
 	expect_status 1 PARSE_ERR "$malformed"
 	if [ ! -e "$marker" ]; then test-ok "$backend malformed skipped syntax has no effects"; else test-fail "$backend ran before static validation"; fi
-	reject PARSE_ERR "defer touch $marker && touch $marker"
-	reject PARSE_ERR "touch $marker && touch $marker &"
+	reject PARSE_ERR "defer $ touch $marker && touch $marker"
+	reject PARSE_ERR "$ touch $marker && touch $marker &"
 	if [ ! -e "$marker" ]; then test-ok "$backend forbidden compound forms have no effects"; else test-fail "$backend ran a rejected compound form"; fi
-	expect_status 1 TOOL_MISSING "./missing-kame-command || touch $marker"
+	expect_status 1 TOOL_MISSING "$ ./missing-kame-command || touch $marker"
 	if [ ! -e "$marker" ]; then test-ok "$backend launch failure is not recoverable by ||"; else test-fail "$backend recovered a launch failure"; fi
 	status=0
-	invoke --timeout 100 -l kash -c 'sleep 2 || touch skipped-timeout' >"$work/out" 2>"$work/err" || status=$?
+	invoke --timeout 100 -l kash -c '$ sleep 2 || touch skipped-timeout' >"$work/out" 2>"$work/err" || status=$?
 	if [ "$status" = 1 ] && grep -q RECIPE_TIMEOUT "$work/err" && [ ! -e "$work/skipped-timeout" ]; then test-ok "$backend timeout is not recoverable by ||"; else test-fail "$backend timeout recovery"; cat "$work/err"; fi
 	test-step "$backend cumulative capture, signals, and cleanup status"
-	check beforeafter '' $'let value = $(sh -c "printf before; exit 7" || printf after)\nprintf "%s" $value'
+	check beforeafter '' $'value := $(sh -c "printf before; exit 7" || printf after)\n$ printf "%s" $value'
 	status=0
-	invoke --capture-limit 5 -l kash -c $'let value = $(printf 123 && printf 456 || touch capture-fallback)\nprintf "%s" $value' >"$work/out" 2>"$work/err" || status=$?
+	invoke --capture-limit 5 -l kash -c $'value := $(printf 123 && printf 456 || touch capture-fallback)\n$ printf "%s" $value' >"$work/out" 2>"$work/err" || status=$?
 	if [ "$status" = 1 ] && grep -q CAPTURE_LIMIT "$work/err" && [ ! -e "$work/capture-fallback" ]; then test-ok "$backend cumulative capture is fatal"; else test-fail "$backend capture overflow recovery ($status)"; cat "$work/err"; fi
-	check signal-recovered '' 'sh -c "kill -TERM \$\$" || printf signal-recovered'
-	expect_status 143 RECIPE_FAIL 'sh -c "kill -TERM \$\$"'
-	expect_status 42 RECIPE_FAIL 'sh -c "exit 42"'
-	expect_status 42 RECIPE_FAIL $'sh -c "exit 42"\ndefer sh -c "exit 9"'
-	expect_status 9 RECIPE_FAIL $'defer sh -c "exit 42"\ndefer sh -c "exit 9"'
-	printf 'sh -c "exit 42"\n' >"$work/nested.kash"
+	check signal-recovered '' '$ sh -c "kill -TERM \$\$" || printf signal-recovered'
+	expect_status 143 RECIPE_FAIL '$ sh -c "kill -TERM \$\$"'
+	expect_status 42 RECIPE_FAIL '$ sh -c "exit 42"'
+	expect_status 42 RECIPE_FAIL $'$ sh -c "exit 42"\ndefer $ sh -c "exit 9"'
+	expect_status 9 RECIPE_FAIL $'defer $ sh -c "exit 42"\ndefer $ sh -c "exit 9"'
+	printf '$ sh -c "exit 42"\n' >"$work/nested.kash"
 	if [ "$backend" = native ]; then nested="$CLI_BIN"; else nested="node $wasm_wrapper"; fi
-	expect_status 42 RECIPE_FAIL "$nested do run --allow-run ./nested.kash"
+	expect_status 42 RECIPE_FAIL "$ $nested do run --allow-run ./nested.kash"
 	test-step "$backend JSON summary preserves explicit process status"
 	status=0
-	invoke --json -l kash -c 'sh -c "exit 42"' >"$work/status.jsonl" 2>"$work/status.err" || status=$?
+	invoke --json -l kash -c '$ sh -c "exit 42"' >"$work/status.jsonl" 2>"$work/status.err" || status=$?
 	if [ "$status" = 42 ] && node --input-type=module - "$work/status.jsonl" <<'NODE'
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';

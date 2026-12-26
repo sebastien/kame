@@ -33,6 +33,6 @@ class Kame < Formula
 
   test do
     assert_match version.to_s, shell_output("#{bin}/kame --version")
-    assert_equal "kash\n", pipe_output("#{bin}/kash", "echo kash\n")
+    assert_equal "kash\n", pipe_output("#{bin}/kash", "$ echo kash\n")
   end
 end

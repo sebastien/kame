@@ -66,6 +66,10 @@ fn Heap.push_typed(h: Heap, mut out: std.bytes.Bytes, v: Val) {
             out.push_byte(']')
         }
         .Bytes(id) => push_data(mut out, h.blobs[id.to_u64()]),
+        .Path(id) => {
+            out.push_str(",\"data\":")
+            push_json_text(mut out, h.strs[id.to_u64()])
+        }
         .Sym(id) => {
             out.push_str(",\"data\":")
             push_json_text(mut out, h.names[id.to_u64()])

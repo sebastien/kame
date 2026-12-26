@@ -17,43 +17,44 @@ for backend in native wasm; do
 	mkdir -p "$project"
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_wrapper"); fi
 	cat >"$project/Makefile.km" <<'KAME'
-task parallel-a : ; {shell: "sh"}
+parallel-a : ; {shell = "sh"}
 	while [ ! -e ready ]; do sleep 0.05; done
-task parallel-b :
-	touch ready
-task parallel : parallel-a parallel-b
-task bounded-a :
+parallel-b :
+	$ touch ready
+parallel : parallel-a parallel-b
+bounded-a :
+	$ sleep 0.5
+bounded-b : ; {shell = "sh"}
 	sleep 0.5
-task bounded-b : ; {shell: "sh"}
-	sleep 0.5
-task bounded : bounded-a bounded-b
-rule ./generated :
-	printf generated > $outputs.0
-task dynamic-job :
-	printf '%s' (text (read ./generated)) | cat > ./dynamic-result
-task first :
-	touch first-done
-task second :
-	test -e first-done
-	touch second-done
-task sequenced : first, second
-task cached cache-sequence : first, second
-	printf c >> cache-sequence-runs
-task broken :
-	false
-task later :
-	touch later-ran
-task blocked : broken, later
-	touch forbidden
+bounded : bounded-a bounded-b
+./generated :
+	$ printf generated > $outputs[0]
+dynamic-job :
+	$ printf '%s' $text[read[./generated]] | cat > ./dynamic-result
+first :
+	$ touch first-done
+second :
+	$ test -e first-done
+	$ touch second-done
+sequenced : first, second
+cached cache-sequence : first, second
+	$ printf c >> cache-sequence-runs
+broken :
+	$ false
+later :
+	$ touch later-ran
+blocked : broken, later
+	$ touch forbidden
 PREP = ["first"]
 BUILD = ["second"]
-task computed : ${PREP}, ${BUILD}
-task computed-parallel : ${["parallel-a", "parallel-b"]}
-task empty-middle : ${PREP}, ${[]}, ${BUILD}
-rule ./membership :
-	printf second > $outputs.0
-task discovered : ${[./membership]}, ${text (read ./membership)}
-task computed-blocked : ${["broken"]}, ${text (read ./must-not-read)}
+computed : ${PREP}, ${BUILD}
+computed-parallel : ${["parallel-a", "parallel-b"]}
+empty-middle : ${PREP}, ${[]}, ${BUILD}
+empty-first : [], ${PREP} ${BUILD}, later
+./membership :
+	$ printf second > $outputs[0]
+discovered : ${[./membership]}, ${text[read[./membership]]}
+computed-blocked : ${["broken"]}, ${text[read[./must-not-read]]}
 KAME
 
 	test-step "$backend keeps whitespace dependencies parallel"
@@ -92,14 +93,20 @@ KAME
 	if timeout 30 "${runner[@]}" -j 2 -C "$project" computed-parallel >"$project/out" 2>"$project/err" &&
 		[ -e "$project/ready" ]; then test-ok "$backend computed list members remain parallel"; else test-fail "$backend serialized computed list members"; fi
 	"${runner[@]}" do plan --json -C "$project" empty-middle >"$project/empty-plan" 2>"$project/err"
-	if jq -e '[.dependencies[] | select(.producer == 1 and .group != null) | .group] == [1, 3]' "$project/empty-plan" >/dev/null; then test-ok "$backend retains authored groups across empty expansion"; else test-fail "$backend lost empty expansion barrier"; fi
+	if jq -e '[.dependencies[] | select(.producer == 1 and .group != null) | .group] == [1] and any(.deferred[]; .producer == 1 and .reason == "dependency-barrier")' "$project/empty-plan" >/dev/null; then test-ok "$backend defers groups beyond the first barrier"; else test-fail "$backend lost empty expansion barrier"; fi
+	if "${runner[@]}" do plan --json -C "$project" empty-first >"$project/empty-plan" 2>"$project/err" &&
+		jq -e '[.dependencies[] | select(.producer == 1 and .group != null) | .group] == [2,2] and any(.deferred[]; .producer == 1 and .reason == "dependency-barrier")' "$project/empty-plan" >/dev/null; then
+		test-ok "$backend resolves the entire first nonempty group"
+	else
+		test-fail "$backend split a parallel group after an empty expansion"
+	fi
 	if "${runner[@]}" -C "$project" computed-blocked >"$project/out" 2>"$project/err"; then test-fail "$backend accepted failed computed group";
 	elif ! grep -q 'must-not-read' "$project/err"; then test-ok "$backend did not evaluate the later group after failure";
 	else test-fail "$backend evaluated a later group before the barrier"; fi
 
 	test-step "$backend cache identity includes sequence boundaries"
 	"${runner[@]}" -C "$project" cache-sequence >"$project/out" 2>"$project/err"
-	sed -i 's/task cached cache-sequence : first, second/task cached cache-sequence : first second/' "$project/Makefile.km"
+	sed -i 's/cached cache-sequence : first, second/cached cache-sequence : first second/' "$project/Makefile.km"
 	"${runner[@]}" -C "$project" cache-sequence >"$project/out" 2>"$project/err"
 	if [ "$(cat "$project/cache-sequence-runs")" = cc ]; then test-ok "$backend invalidated cache when a sequence boundary changed"; else test-fail "$backend reused a task result across sequence semantics"; fi
 
@@ -114,7 +121,7 @@ KAME
 
 	"${runner[@]}" do fmt --lang km "$project/Makefile.km" >"$project/formatted" 2>"$project/err"
 	"${runner[@]}" do plan --json -C "$project" sequenced >"$project/plan" 2>"$project/err"
-	if rg -q '^task sequenced : first, second$' "$project/formatted" && jq -e '[.dependencies[] | select(.producer == 1 and .group != null) | .group] == [1, 2]' "$project/plan" >/dev/null; then test-ok "$backend formatter and plan preserve sequencing boundaries"; else test-fail "$backend sequencing inspection lost a boundary"; fi
+	if rg -q '^sequenced : first, second$' "$project/formatted" && jq -e '[.dependencies[] | select(.producer == 1 and .group != null) | .group] == [1] and any(.deferred[]; .producer == 1 and .reason == "dependency-barrier")' "$project/plan" >/dev/null; then test-ok "$backend formatter and plan preserve sequencing boundaries"; else test-fail "$backend sequencing inspection lost a boundary"; fi
 done
 
 test-end

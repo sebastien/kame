@@ -12,7 +12,7 @@ fn valid_alias(s: str) -> bool {
 }
 
 fn Vm.word_field(vm: Vm, r: Val, name: str) -> str {
-    if vm.h.field(r, name) is .Some(.Sym(id)) { vm.h.names[id.to_u64()].clone() } else { "" }
+    if vm.h.field(r, name) is .Some(.Str(id)) { vm.h.strs[id.to_u64()].clone() } else { "" }
 }
 
 /// Reads and validates the schema; `.None` when it is malformed.

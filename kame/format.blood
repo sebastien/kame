@@ -181,7 +181,7 @@ fn Language.format(o: Language, name: str, text: Vec<u8>, file: bool) -> Result<
                 indent = ""
                 for _ in 0..o.width { indent.push(" ") }
             }
-            let s = if o.lang == "kash" { p.kash_script(true) } else { p.program(file) }
+            let s = if o.lang == "kash" { p.kash_script(false) } else { p.program(file) }
             if o.lang != "kash" {
                 p.check_assignments(s)
                 p.inspect_recipes(mut s)

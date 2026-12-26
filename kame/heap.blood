@@ -22,10 +22,15 @@ pub enum Val {
     /// A pending generator call: a list of the function and its arguments.
     Stream(u32)
     Rule(u32)
+    Target(u32)
     Job(u32)
     Cell(u32)
     /// A reserved binding that has not been initialized.
     Unset
+}
+
+fn Val.applicable(v: Val) -> bool {
+    v is .Func(_) || v is .Op(_) || v is .List(_) || v is .Rec(_)
 }
 
 /// Names that a record key must quote.
@@ -37,12 +42,31 @@ fn guarded(s: str) -> bool {
 }
 
 /// Ordered record; keys are interned names.
-pub struct Rec { pub keys: Vec<u32>, pub vals: Vec<Val> }
+pub struct Rec {
+    module: u32 = NONE
+    pub keys: Vec<u32>
+    pub vals: Vec<Val>
+    fields: Vec<FieldBinding> = []
+}
+
+@derive(Copy)
+struct FieldBinding {
+    key: u32
+    init: Val
+    mode: u8
+    supplied: Val = Val.Unset
+    source: Val = Val.Nil
+    active: bool = false
+}
 
 /// A closure: a compiled prototype plus captured cells.
-pub struct Func { pub proto: u32, pub caps: Vec<Val> }
+pub struct Func { pub proto: u32, pub caps: Vec<Val>, target: u32 = NONE }
+
+struct Target { rule: u32, values: Vec<Val>, key: str, scheduled: bool = false }
 
 pub struct Heap {
+    targets: Vec<Target> = []
+    target_ids: Map<str, u32> = Map.new()
     /// JSON records keep their insertion order instead of sorting keys.
     pub keep_order: bool
     /// JSON text writes nil as `nil`.
@@ -55,8 +79,8 @@ pub struct Heap {
     pub cells: Vec<Val>
     pub names: Vec<str>
     name_ids: Map<str, u32>
-    free: [Vec<u32>; 6]
-    marks: [Vec<u8>; 6]
+    free: [Vec<u32>; 7]
+    marks: [Vec<u8>; 7]
     work: Vec<Val>
     /// Approximate allocation since the last collection, in bytes.
     pub debt: u64
@@ -69,13 +93,14 @@ const K_REC: u64 = 2
 const K_BLOB: u64 = 3
 const K_FUNC: u64 = 4
 const K_CELL: u64 = 5
+const K_TARGET: u64 = 6
 const GC_FLOOR: u64 = 4194304
 
 pub fn Heap.new() -> Heap {
     Heap {
         keep_order: false,
         strs: [], lists: [], recs: [], blobs: [], funcs: [], cells: [], names: [], name_ids: Map.new(),
-        free: [[], [], [], [], [], []], marks: [[], [], [], [], [], []], work: [], debt: 0, threshold: GC_FLOOR,
+        free: [[], [], [], [], [], [], []], marks: [[], [], [], [], [], [], []], work: [], debt: 0, threshold: GC_FLOOR,
     }
 }
 
@@ -106,7 +131,7 @@ pub fn Heap.list(mut h: Heap, move xs: Vec<Val>) -> Val {
 }
 
 pub fn Heap.rec(mut h: Heap, move r: Rec) -> Val {
-    h.debt += 48 + r.keys.len() * 20
+    h.debt += 72 + r.keys.len() * 20 + r.fields.len() * 64
     if h.free[K_REC].try_pop() is .Some(id) {
         h.recs[id.to_u64()] = r
         return Val.Rec(id)
@@ -217,6 +242,7 @@ pub fn Val.kind(v: Val) -> str {
         .Func(_) | .Op(_) => "callable",
         .Stream(_) => "stream",
         .Rule(_) => "rule",
+        .Target(_) => "target",
         .Job(_) => "process",
         .Cell(_) | .Unset => "uninitialized",
     }
@@ -402,7 +428,7 @@ pub fn Heap.push_source(h: Heap, mut out: std.bytes.Bytes, v: Val) -> bool {
                 if k > 0 { out.push_str(", ") }
                 let name = h.names[r.keys[k].to_u64()]
                 if is_name(name) && !guarded(name) { out.push_str(name) } else { push_quoted(mut out, name) }
-                out.push_str(": ")
+                out.push_str(" = ")
                 if !h.push_source(mut out, r.vals[k]) { return false }
             }
             out.push_byte('}')
@@ -417,9 +443,9 @@ pub fn Heap.push_source(h: Heap, mut out: std.bytes.Bytes, v: Val) -> bool {
         .Pat(id) => {
             let s = h.strs[id.to_u64()]
             if s.starts_with("./") || s.starts_with("../") || s.starts_with("/") || s.contains("://") { out.push_str(s) } else {
-                out.push_str("(std/pattern ")
+                out.push_str("std.pattern[")
                 push_quoted(mut out, s)
-                out.push_byte(')')
+                out.push_byte(']')
             }
         }
         .Path(id) => {
@@ -427,9 +453,9 @@ pub fn Heap.push_source(h: Heap, mut out: std.bytes.Bytes, v: Val) -> bool {
             if !(s.starts_with("/") || s.starts_with("./") || s.starts_with("../") || s.starts_with("~/")) {
                 // No literal spells a path without a root, but joining gives it.
                 if s.is_empty() || normalize(s) != s { return false }
-                out.push_str("(std/joinpath \"fmt-root\" ../$${")
+                out.push_str("std.joinpath[\"fmt-root\" ../$${")
                 push_quoted(mut out, s)
-                out.push_str("})")
+                out.push_str("}]")
                 return true
             }
             for c in std.bytes.of_str(s) {
@@ -615,6 +641,7 @@ pub fn Heap.equal(h: Heap, a: Val, b: Val) -> Option<bool> {
         _ => {}
     }
     .Some(match a {
+        .Target(x) => b is .Target(y) && x == y,
         .Nil => b is .Nil,
         .Bool(x) => if b is .Bool(y) { x == y } else { false },
         .Int(x) => match b {
@@ -662,12 +689,15 @@ pub fn Heap.should_collect(h: Heap) -> bool { h.debt > h.threshold }
 
 /// Starts a collection: clears marks. Follow with `mark` per root, `sweep`.
 pub fn Heap.begin(mut h: Heap) {
-    let sizes: [u64; 6] = [h.strs.len(), h.lists.len(), h.recs.len(), h.blobs.len(), h.funcs.len(), h.cells.len()]
-    for k in 0..6 {
+    let sizes: [u64; 7] = [h.strs.len(), h.lists.len(), h.recs.len(), h.blobs.len(), h.funcs.len(), h.cells.len(), h.targets.len()]
+    for k in 0..7 {
         h.marks[k].clear()
         h.marks[k].resize_u8(sizes[k], 0)
         // Free slots are treated as marked so that sweep skips them.
         for id in h.free[k] { h.marks[k][id.to_u64()] = 2 }
+    }
+    for i in 0..h.targets.len() {
+        if h.targets[i].scheduled { h.mark(Val.Target(i.to_u32())) }
     }
 }
 
@@ -677,6 +707,13 @@ pub fn Heap.mark(mut h: Heap, root: Val) {
         match v {
             .Str(id) | .Path(id) | .Pat(id) => { h.marks[K_STR][id.to_u64()] = 1 }
             .Bytes(id) => { h.marks[K_BLOB][id.to_u64()] = 1 }
+            .Target(id) => {
+                let i = id.to_u64()
+                if h.marks[K_TARGET][i] == 0 {
+                    h.marks[K_TARGET][i] = 1
+                    for x in h.targets[i].values { h.work.push(x) }
+                }
+            }
             .List(id) | .Stream(id) => {
                 let i = id.to_u64()
                 if h.marks[K_LIST][i] == 0 {
@@ -697,6 +734,11 @@ pub fn Heap.mark(mut h: Heap, root: Val) {
                 if h.marks[K_REC][i] == 0 {
                     h.marks[K_REC][i] = 1
                     for x in h.recs[i].vals { h.work.push(x) }
+                    for field in h.recs[i].fields {
+                        h.work.push(field.init)
+                        h.work.push(field.supplied)
+                        h.work.push(field.source)
+                    }
                 }
             }
             .Func(id) => {
@@ -720,7 +762,7 @@ pub fn Heap.mark(mut h: Heap, root: Val) {
 
 pub fn Heap.sweep(mut h: Heap) {
     let live: u64 = 0
-    for k in 0..6 {
+    for k in 0..7 {
         let i: u64 = 0
         let n = h.marks[k].len()
         while i < n {
@@ -732,6 +774,10 @@ pub fn Heap.sweep(mut h: Heap) {
                     2 => { h.recs[i] = Rec { keys: [], vals: [] } }
                     3 => { h.blobs[i] = [] }
                     4 => { h.funcs[i] = Func { proto: 0, caps: [] } }
+                    6 => {
+                        let _ = h.target_ids.remove(h.targets[i].key)
+                        h.targets[i] = Target { rule: NONE, values: [], key: "" }
+                    }
                     _ => { h.cells[i] = Val.Nil }
                 }
                 h.free[k].push(i.to_u32())

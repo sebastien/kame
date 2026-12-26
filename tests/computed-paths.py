@@ -45,10 +45,10 @@ def watch(command: list[str], project: Path, environment: dict[str, str]) -> int
 	(project / 'items').mkdir()
 	(project / 'other').mkdir()
 	(project / 'Makefile.km').write_text(
-		'root = "./items"\nmembers = files ${root}/*.txt\n'
-		'task one :\n\t(write! ./one (join "," (map str members)))\n'
-		'task two :\n\t(write! ./two (join "," (map str members)))\n'
-		'task isolated :\n\t(write! ./isolated (join "," (map str (files ./other/*.txt))))\n')
+		'root = "./items"\nmembers = files[${root}/*.txt]\n'
+		'one :\n\twrite![./one join["," map[str members]]]\n'
+		'two :\n\twrite![./two join["," map[str members]]]\n'
+		'isolated :\n\twrite![./isolated join["," map[str files[./other/*.txt]]]]\n')
 	with (project / 'watch-log').open('w') as log, (project / 'watch-err').open('w') as err:
 		process = subprocess.Popen(command + ['--json', '--watch', 'one', 'two', 'isolated'],
 			cwd=project, env=environment, stdout=log, stderr=err, start_new_session=True)
@@ -128,23 +128,23 @@ def main() -> None:
 			assert result.returncode == 1 and code in result.stdout + result.stderr, (source, result)
 			checks += 1
 		def with_root(body: str, root: str = '"./files"') -> str:
-			return f'((root => {body}) {root})'
+			return f'([root] => {body})[{root}]'
 
 		all_files = '[./files/a.txt, ./files/b.txt, ./files/literal\\*.txt, ./files/literal\\?.txt]'
-		value(with_root('files ${root}/*.txt'), all_files)
-		value('root = "./files"\nmembers = files ${root}/*.txt\n(out! (str (count members)))', '4', lang='km')
-		value('(count ' + with_root('files ${root}/*.txt') + ')', '4')
-		value(with_root('files ${root}/absent*'), '[]')
-		value(with_root('files ${root}/a.*'), '[./files/a.txt]')
-		value(with_root('[files ${root}/absent*, files ${root}/a.*]'), '[[], [./files/a.txt]]')
-		value(with_root('concat (files ${root}/a.*) (files ${root}/absent*) (files ${root}/b.*)'), '[./files/a.txt, ./files/b.txt]')
-		value(with_root('{selected: files ${root}/a.*, empty: files ${root}/absent*}'), '{selected: [./files/a.txt], empty: []}')
+		value(with_root('files[${root}/*.txt]'), all_files)
+		value('root = "./files"\nmembers = files[${root}/*.txt]\nout![str[count[members]]]', '4', lang='km')
+		value('count[' + with_root('files[${root}/*.txt]') + ']', '4')
+		value(with_root('files[${root}/absent*]'), '[]')
+		value(with_root('files[${root}/a.*]'), '[./files/a.txt]')
+		value(with_root('[files[${root}/absent*], files[${root}/a.*]]'), '[[], [./files/a.txt]]')
+		value(with_root('concat[files[${root}/a.*] files[${root}/absent*] files[${root}/b.*]]'), '[./files/a.txt, ./files/b.txt]')
+		value(with_root('{selected = files[${root}/a.*], empty = files[${root}/absent*]}'), '{selected = [./files/a.txt], empty = []}')
 		for name in ('literal*', 'literal?'):
-			value(f'((name => map str (files ./files/${{name}}.*)) {quote(name)})', f'["./files/{name}.txt"]')
-			value(f'((name => map str (concat (files ./files/${{name}}.*) [])) {quote(name)})', f'["./files/{name}.txt"]')
+			value(f'([name] => map[str files[./files/${{name}}.*]])[{quote(name)}]', f'["./files/{name}.txt"]')
+			value(f'([name] => map[str concat[files[./files/${{name}}.*] []]])[{quote(name)}]', f'["./files/{name}.txt"]')
 		for name in ('{evil:*}', '[]', 'back\\slash', '"quote"', '@()', 'café猫'):
 			(project / 'files' / (name + '.txt')).write_text('literal')
-			value(f'((name => map read (files ./files/${{name}}.*)) {quote(name)})', '[literal]')
+			value(f'([name] => map[read files[./files/${{name}}.*]])[{quote(name)}]', '[literal]')
 		for char in ('-', ']', '!', '^', '[', '\\'):
 			classRoot = project / ('class-' + str(ord(char)))
 			classRoot.mkdir()
@@ -152,30 +152,30 @@ def main() -> None:
 				(classRoot / name).write_text('x')
 			prefix = './' + classRoot.name
 			wanted = '[' + ', '.join(json.dumps(prefix + '/' + name) for name in sorted({'a', 'z', char})) + ']'
-			value(f'((root char => map str (files ${{root}}/[a${{char}}z])) {quote(prefix)} {quote(char)})', wanted)
+			value(f'([root char] => map[str files[${{root}}/[a${{char}}z]]])[{quote(prefix)} {quote(char)}]', wanted)
 		# An authored range may use an escaped closing bracket as its endpoint.
 		(project / 'range').mkdir()
 		for name in ('[', '\\', ']', '^'):
 			(project / 'range' / name).write_text('x')
-		value(with_root(r'map str (files ${root}/[\[-\]])', '"./range"'), '["./range/[", "./range/\\\\", "./range/]"]')
+		value(with_root(r'map[str files[${root}/[\[-\]]]]', '"./range"'), '["./range/[", "./range/\\\\", "./range/]"]')
 		for pathRoot in ('./files', '../' + project.name + '/files', str(project / 'files')):
-			value(f'((root ext => capture ${{root}}/{{name:*}}.${{ext}} ${{root}}/a.txt) {quote(pathRoot)} "txt")', '{name: "a"}', grant=False)
-		value('((root ext => ./files/a-b.txt |> capture ${root}/{first:*}-{second:*}.${ext} |> bind ./out/{second}/{first}) "./files" "txt")', './out/b/a', grant=False)
-		value('((root out => ./files/a-a |> capture ${root}/{name:*}-{name:*} |> bind ${out}/{name}) "./files" "./out")', './out/a', grant=False)
-		value(with_root('capture ${root}/{name:~[a-z]+} ./files/abc'), '{name: "abc"}', grant=False)
+			value(f'([root ext] => capture[${{root}}/{{name:*}}.${{ext}} ${{root}}/a.txt])[{quote(pathRoot)} "txt"]', '{name = "a"}', grant=False)
+		value('([root ext] => ./files/a-b.txt |> capture[${root}/{first:*}-{second:*}.${ext}] |> bind[./out/{second}/{first}])["./files" "txt"]', './out/b/a', grant=False)
+		value('([root out] => ./files/a-a |> capture[${root}/{name:*}-{name:*}] |> bind[${out}/{name}])["./files" "./out"]', './out/a', grant=False)
+		value(with_root('capture[${root}/{name:~[a-z]+} ./files/abc]'), '{name = "abc"}', grant=False)
 		for payload in ('{evil:*}', '*?[]\\"@()猫', '[a-z]+'):
-			value(f'((root ext => match? ${{root}}/{{name:*}}.${{ext}} {quote("./" + payload + "/demo." + payload)}) {quote("./" + payload)} {quote(payload)})', 'true', grant=False)
+			value(f'([root ext] => match?[${{root}}/{{name:*}}.${{ext}} {quote("./" + payload + "/demo." + payload)}])[{quote("./" + payload)} {quote(payload)}]', 'true', grant=False)
 		value(with_root('"${root}/{name:*}"'), '"./files/{name:*}"', grant=False)
 		value('"./files/literal*.txt"', '"./files/literal*.txt"', grant=False)
-		value('(if false then (files ./files/*) else "inactive")', '"inactive"', grant=False)
-		value('root = "./files"\nunused = files ${root}/*\n(out! "lazy")', 'lazy', lang='km', grant=False)
-		reject(with_root('files ${root}/*'), 'CAP_DENIED')
-		for operand in ('42', 'true', '[]', '{x: "./files"}', '"files"', '"file://files"', '(parse-json ' + json.dumps(json.dumps('\x00')) + ')'):
+		value('(if false then files[./files/*] else "inactive")', '"inactive"', grant=False)
+		value('root = "./files"\nunused = files[${root}/*]\nout!["lazy"]', 'lazy', lang='km', grant=False)
+		reject(with_root('files[${root}/*]'), 'CAP_DENIED')
+		for operand in ('42', 'true', '[]', '{x = "./files"}', '"files"', '"file://files"', 'parse-json[' + json.dumps(json.dumps('\x00')) + ']'):
 			reject(with_root('${root}/{name:*}', operand), 'EXPR_INVALID')
 		for operand in ('"files"', '[]'):
 			reject(with_root('${root}/*', operand), 'EXPR_INVALID')
-		reject('${nop 42}/{name:*}', 'EXPR_INVALID')
-		value(with_root('capture ${root}/{a:*}/{b} ./files/dir/item'), '{a: "dir", b: "item"}', grant=False)
+		reject('${nop[42]}/{name:*}', 'EXPR_INVALID')
+		value(with_root('capture[${root}/{a:*}/{b} ./files/dir/item]'), '{a = "dir", b = "item"}', grant=False)
 		for source in ('./{${NAME}:*}', './{name:${GLOB}}', './{name:~${REGEX}}', '${ROOT}/{name:~(a|)}'):
 			reject(source, 'PARSE_ERR', parse=True)
 		reject('root = "./"\ninclude ${root}/included.km', 'PARSE_ERR', lang='km', parse=True)
@@ -185,8 +185,8 @@ def main() -> None:
 		assert includedResult.returncode == 0 and not includedResult.stderr and includedResult.stdout == '"literal-include"', includedResult
 		checks += 1
 		for lang, boundarySource in (
-			('kash', 'printf ./{name:*}\n'),
-			('km', 'rule ./out/{name}.o : ./src/{name}.c\n\tprintf unchanged\n')):
+			('kash', '$ printf ./{name:*}\n'),
+			('km', './out/{name}.o : ./src/{name}.c\n\t$ printf unchanged\n')):
 			(project / 'boundary').write_text(boundarySource)
 			boundary = run(['do', 'parse', '--json', '--lang', lang, 'boundary'])
 			assert boundary.returncode == 0 and not boundary.stderr, boundary

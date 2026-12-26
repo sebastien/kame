@@ -1,2 +1,2 @@
-task where
-	(out! "src/km/main.km\n")
+where :
+	out!["src/km/main.km\n"]

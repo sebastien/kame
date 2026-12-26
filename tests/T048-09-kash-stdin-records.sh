@@ -4,8 +4,8 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T048-09 Kash stdin record loops"
 cli_build
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
@@ -36,42 +36,42 @@ for (const runner of runners) {
       if (code) assert.match(result.stderr, new RegExp(code));
       checks++;
     };
-    run('for line from :stdin :lines\n\tprintf "[%s]" $line', 'a\r\n\nlast', '[a][][last]');
-    run('for line from :stdin :nul\n\tprintf "[%s]" $line', Buffer.from('a\0\0b\n\r\0last'), '[a][][b\n\r][last]');
-    run('for line from :stdin :lines\n\tprintf forbidden\nprintf X', '', 'X');
-    run('for line from :stdin :lines\n\tprintf "[%s]" $line', '\n', '[]');
-    run('for line from :stdin :lines\n\tprintf "[%s]" $line', 'a\n', '[a]');
-    run('for line from :stdin :lines\n\tprintf "[%s]" $line', 'a\r', '[a\r]');
-    run('for line from :stdin :lines\n\tcat\n\tlet local = line\n\tprintf "[%s]" $local\n\tcontinue', 'a\nb\n', '[a][b]');
-    run('for line from :stdin :lines\n\tprintf %s $line\n\tbreak\ncat', 'one\ntwo\n', 'onetwo\n');
-    run('for line from :stdin :lines\n\tbreak\nfor line from :stdin :lines\n\tprintf "[%s]" $line', 'one\ntwo\n', '[two]');
-    run('for line from :stdin :lines\n\tprintf %s $line\n\tbreak', Buffer.from([97, 10, 255]), 'a');
-    run('for line from :stdin :lines\n\twith\n\t\tdefer printf D\n\t\tprintf %s $line\n\t\tcontinue\nprintf X', 'a\nb\n', 'aDbDX');
-    run('for line from :stdin :lines\n\tdefer printf %s $line\nprintf X', 'a\nb\n', 'Xba');
-    run('for line from :stdin :lines\n\tfor inner from :stdin :lines\n\t\tprintf forbidden', 'a\nb\n', '', 1, 'KASH_DOUBLE_CONSUME');
-    run('def helper ()\n\tfor inner from :stdin :lines\n\t\tprintf forbidden\nfor line from :stdin :lines\n\t(helper ())', 'a\nb\n', '', 1, 'KASH_DOUBLE_CONSUME');
-    run('def consume ()\n\tfor line from :stdin :lines\n\t\tprintf forbidden\n\treturn "C"\nprintf %s $(printf %s (consume ()))\nfor line from :stdin :lines\n\tprintf %s $line', 'a\nb\n', 'Cab');
-    run('def consume ()\n\tfor line from :stdin :lines\n\t\tprintf forbidden\n\treturn 0\ndefer (consume ())\nfor line from :stdin :lines\n\tprintf %s $line\n\tbreak', 'a\nb\n', 'a');
-    run('def consume ()\n\tfor line from :stdin :lines\n\t\tprintf forbidden\n\treturn ""\nlet job = $&(printf %s (consume ()))\nlet result = $?(wait $job)\nout! $result.value\nfor line from :stdin :lines\n\tprintf %s $line', 'a\nb\n', 'ab');
-    run('for line from :stdin :lines\n\tlet event = (parse-json line)\n\tif event.kind == "release"\n\t\tprintf %s $event.name', '{"kind":"skip"}\n{"kind":"release","name":"sdk"}\n', 'sdk');
-    run('for line from :stdin :lines\n\tprintf %s (count line)', 'x'.repeat(65536), '65536');
-    run('for line from :stdin :lines\n\tprintf %s (count line)', 'x'.repeat(65535) + '\n', '65535');
-    run('for line from :stdin :lines\n\tprintf forbidden', 'x'.repeat(65537), '', 1, 'KASH_RECORD_LIMIT');
-    run('for line from :stdin :lines\n\tprintf forbidden', 'x'.repeat(65536) + '\n', '', 1, 'KASH_RECORD_LIMIT');
-    run('for line from :stdin :lines\n\tprintf forbidden', Buffer.from([255, 10]), '', 1, 'KASH_FRAME_ENCODING');
-    run('for line from :stdin :lines\n\tprintf %s $line', Buffer.from('a\0b\n'), '', 1, 'EXPR_INVALID');
-    run('for line from :stdin :lines\n\tprintf forbidden', 'unused\n', '', 0, undefined, ['-n']);
+    run('for line from stdin "lines"\n\t$ printf "[%s]" $line', 'a\r\n\nlast', '[a][][last]');
+    run('for line from stdin "nul"\n\t$ printf "[%s]" $line', Buffer.from('a\0\0b\n\r\0last'), '[a][][b\n\r][last]');
+    run('for line from stdin "lines"\n\t$ printf forbidden\n$ printf X', '', 'X');
+    run('for line from stdin "lines"\n\t$ printf "[%s]" $line', '\n', '[]');
+    run('for line from stdin "lines"\n\t$ printf "[%s]" $line', 'a\n', '[a]');
+    run('for line from stdin "lines"\n\t$ printf "[%s]" $line', 'a\r', '[a\r]');
+    run('for line from stdin "lines"\n\t$ cat\n\tlocal := line\n\t$ printf "[%s]" $local\n\tcontinue', 'a\nb\n', '[a][b]');
+    run('for line from stdin "lines"\n\t$ printf %s $line\n\tbreak\n$ cat', 'one\ntwo\n', 'onetwo\n');
+    run('for line from stdin "lines"\n\tbreak\nfor line from stdin "lines"\n\t$ printf "[%s]" $line', 'one\ntwo\n', '[two]');
+    run('for line from stdin "lines"\n\t$ printf %s $line\n\tbreak', Buffer.from([97, 10, 255]), 'a');
+    run('for line from stdin "lines"\n\twith\n\t\tdefer $ printf D\n\t\t$ printf %s $line\n\t\tcontinue\n$ printf X', 'a\nb\n', 'aDbDX');
+    run('for line from stdin "lines"\n\tdefer $ printf %s $line\n$ printf X', 'a\nb\n', 'Xba');
+    run('for line from stdin "lines"\n\tfor inner from stdin "lines"\n\t\t$ printf forbidden', 'a\nb\n', '', 1, 'KASH_DOUBLE_CONSUME');
+    run('helper[] =\n\tfor inner from stdin "lines"\n\t\t$ printf forbidden\nfor line from stdin "lines"\n\thelper[]', 'a\nb\n', '', 1, 'KASH_DOUBLE_CONSUME');
+    run('consume[] =\n\tfor line from stdin "lines"\n\t\t$ printf forbidden\n\treturn "C"\n$ printf %s $(printf %s $consume[])\nfor line from stdin "lines"\n\t$ printf %s $line', 'a\nb\n', 'Cab');
+    run('consume[] =\n\tfor line from stdin "lines"\n\t\t$ printf forbidden\n\treturn 0\ndefer consume[]\nfor line from stdin "lines"\n\t$ printf %s $line\n\tbreak', 'a\nb\n', 'a');
+    run('consume[] =\n\tfor line from stdin "lines"\n\t\t$ printf forbidden\n\treturn ""\njob := $&(printf %s $consume[])\nresult := $?(wait $job)\nout![result.value]\nfor line from stdin "lines"\n\t$ printf %s $line', 'a\nb\n', 'ab');
+    run('for line from stdin "lines"\n\tevent := parse-json[line]\n\tif event.kind == "release"\n\t\t$ printf %s $event.name', '{"kind":"skip"}\n{"kind":"release","name":"sdk"}\n', 'sdk');
+    run('for line from stdin "lines"\n\t$ printf %s $count[line]', 'x'.repeat(65536), '65536');
+    run('for line from stdin "lines"\n\t$ printf %s $count[line]', 'x'.repeat(65535) + '\n', '65535');
+    run('for line from stdin "lines"\n\t$ printf forbidden', 'x'.repeat(65537), '', 1, 'KASH_RECORD_LIMIT');
+    run('for line from stdin "lines"\n\t$ printf forbidden', 'x'.repeat(65536) + '\n', '', 1, 'KASH_RECORD_LIMIT');
+    run('for line from stdin "lines"\n\t$ printf forbidden', Buffer.from([255, 10]), '', 1, 'KASH_FRAME_ENCODING');
+    run('for line from stdin "lines"\n\t$ printf %s $line', Buffer.from('a\0b\n'), '', 1, 'EXPR_INVALID');
+    run('for line from stdin "lines"\n\t$ printf forbidden', 'unused\n', '', 0, undefined, ['-n']);
   }
   // A borrowed regular file retains its shared position after an early break.
   const name = join(work, `borrowed-${next++}`); writeFileSync(name, 'one\ntwo\n');
   const fd = openSync(name, 'r');
   try {
-    const result = spawnSync(runner[0], [...runner.slice(1), 'do', 'run', '--allow-run', '-l', 'kash', '-c', 'for line from :stdin :lines\n\tbreak'], { stdio: [fd, 'pipe', 'pipe'], encoding: 'utf8', timeout: 6000 });
+    const result = spawnSync(runner[0], [...runner.slice(1), 'do', 'run', '--allow-run', '-l', 'kash', '-c', 'for line from stdin "lines"\n\tbreak'], { stdio: [fd, 'pipe', 'pipe'], encoding: 'utf8', timeout: 6000 });
     assert.equal(result.status, 0, result.stderr);
     const rest = Buffer.alloc(16), size = readSync(fd, rest, 0, rest.length, null);
     assert.equal(rest.subarray(0, size).toString(), 'two\n'); checks++;
   } finally { closeSync(fd); }
-  const sourceInput = spawnSync(runner[0], [...runner.slice(1), 'do', 'run', '-l', 'kash', '-'], { input: 'for line from :stdin :lines\n\tprintf forbidden\nprintf X', encoding: 'utf8', timeout: 6000 });
+  const sourceInput = spawnSync(runner[0], [...runner.slice(1), 'do', 'run', '-l', 'kash', '-'], { input: 'for line from stdin "lines"\n\t$ printf forbidden\n$ printf X', encoding: 'utf8', timeout: 6000 });
   assert.equal(sourceInput.status, 0, sourceInput.stderr); assert.equal(sourceInput.stdout, 'X'); checks++;
 }
 
@@ -92,7 +92,7 @@ async function waits() {
       const before = flags();
       // Node's spawnSync clears O_NONBLOCK on inherited stdio before exec.
       // Restore it in the launcher so this assertion measures the reader.
-      const result = spawnSync('python3', ['-c', 'import os,sys; os.set_blocking(0,False); os.execvp(sys.argv[1],sys.argv[1:])', ...runner, 'do', 'run', '--allow-run', '-l', 'kash', '-c', 'for line from :stdin :lines\n\tbreak'], { stdio: [fd, 'pipe', 'pipe'], encoding: 'utf8', timeout: 6000 });
+      const result = spawnSync('python3', ['-c', 'import os,sys; os.set_blocking(0,False); os.execvp(sys.argv[1],sys.argv[1:])', ...runner, 'do', 'run', '--allow-run', '-l', 'kash', '-c', 'for line from stdin "lines"\n\tbreak'], { stdio: [fd, 'pipe', 'pipe'], encoding: 'utf8', timeout: 6000 });
       assert.equal(result.status, 0, result.stderr);
       const rest = Buffer.alloc(4); assert.equal(readSync(fd, rest, 0, 4, null), 4);
       assert.equal(rest.toString(), 'two\n'); assert.equal(flags(), before); checks++;
@@ -101,7 +101,7 @@ async function waits() {
       const fd = fifo();
       try {
         // Leave time to start the WASM reactor before exercising the blocked read.
-        const child = spawn(runner[0], [...runner.slice(1), 'do', 'run', '--timeout', signal ? '10000' : '3000', '-l', 'kash', '-c', 'defer (out! "D")\nout! "R"\nfor line from :stdin :lines\n\tprintf forbidden'], { stdio: [fd, 'pipe', 'pipe'] });
+        const child = spawn(runner[0], [...runner.slice(1), 'do', 'run', '--timeout', signal ? '10000' : '3000', '-l', 'kash', '-c', 'defer out!["D"]\nout!["R"]\nfor line from stdin "lines"\n\t$ printf forbidden'], { stdio: [fd, 'pipe', 'pipe'] });
         let output = '', error = '', sent = false;
         child.stdout.on('data', (chunk) => {
           output += chunk;
@@ -121,7 +121,7 @@ async function waits() {
     }
   }
   // spawnSync gives its input through a socket.
-  const socket = spawnSync(process.execPath, [process.env.WASM_RUNNER, 'do', 'run', '-l', 'kash', '-c', 'for line from :stdin :lines\n\tprintf "<$line>"'], { input: 'socket input\n', encoding: 'utf8', timeout: 6000 });
+  const socket = spawnSync(process.execPath, [process.env.WASM_RUNNER, 'do', 'run', '-l', 'kash', '-c', 'for line from stdin "lines"\n\t$ printf "<$line>"'], { input: 'socket input\n', encoding: 'utf8', timeout: 6000 });
   assert.equal(socket.status, 0, socket.stderr); assert.equal(socket.stdout, '<socket input>'); checks++;
   console.log(`${checks} native/Node stdin-record checks passed`);
 }

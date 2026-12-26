@@ -195,6 +195,7 @@ fn Vm.command_statement(mut vm: Vm, id: u32) needs { std.sys.Env, std.os.Libc, s
 /// `||`, `&&` and `?` can handle them; the original failure stays in `fault`.
 fn Vm.run(mut vm: Vm, id: u32) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let n = vm.code.nodes[id.to_u64()]
+    if !vm.computing.is_empty() { fail vm.err("PHASE_INVALID", "a reactive definition cannot launch a process", n.pos) }
     if vm.pure > 0 { fail vm.err("KASH_PREDICATE_EFFECT", "stream predicates cannot execute processes", n.pos) }
     if vm.planning && vm.selecting_sources {
         let e = vm.err("PHASE_INVALID", "configuration conditions must be pure; runtime effects are not allowed", n.pos)
@@ -418,6 +419,20 @@ pub fn Vm.expand_glob(mut vm: Vm, pat: str, all: bool, mut out: Vec<str>) needs 
     vm.globs.insert(key, made)
 }
 
+fn Vm.expand_words(mut vm: Vm, id: u32, pos: u32, mut argv: Vec<str>) fails { Err } {
+    let i = id.to_u64()
+    if argv.is_empty() && vm.h.lists[i].is_empty() { fail vm.word_err("empty command head", pos) }
+    for j in 0..vm.h.lists[i].len() {
+        let v = vm.h.lists[i][j]
+        if v is .Nil { fail vm.word_err("command argument list requires scalar elements", pos) }
+        let text = vm.text_of(v, pos)?
+        if argv.is_empty() && (!(v is .Str(_) || v is .Path(_)) || text.is_empty()) {
+            fail vm.word_err("executable requires a nonempty string or path", pos)
+        }
+        argv.push(move text)
+    }
+}
+
 fn Vm.push_argv(mut vm: Vm, kind: u32, node: u32, mut argv: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     if kind == ITEM_TEXT {
         argv.push(if argv.is_empty() { vm.word_for(node, "command head")? } else { vm.word(node)? })
@@ -432,10 +447,7 @@ fn Vm.push_argv(mut vm: Vm, kind: u32, node: u32, mut argv: Vec<str>) needs { st
         match vm.stack[k] {
             .List(id) => {
                 if kind == ITEM_SPREAD { fail vm.word_err("command argument requires a scalar without NUL bytes", pos) }
-                for j in 0..vm.h.lists[id.to_u64()].len() {
-                    let x = vm.h.lists[id.to_u64()][j]
-                    argv.push(vm.text_of(x, pos)?)
-                }
+                vm.expand_words(id, pos, mut argv)?
             }
             .Nil => { if kind == ITEM_SPREAD { fail vm.word_err("command argument requires a scalar without NUL bytes", pos) } }
             .Job(j) => {
@@ -484,7 +496,7 @@ fn Vm.accept_list(mut vm: Vm, v: Val, pos: u32) -> Vec<i64> fails { Err } {
 }
 
 /// Validates an environment record and appends its entries.
-pub fn Vm.env_pairs(mut vm: Vm, r: Val, what: str, mut out: Vec<(str, Option<str>)>, pos: u32) fails { Err } {
+pub fn Vm.env_pairs(mut vm: Vm, r: Val, what: str, mut out: Vec<(str, Option<str>)>, pos: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let good = r is .Rec(_)
     if r is .Rec(id) {
         for k in 0..vm.h.recs[id.to_u64()].keys.len() {
@@ -493,8 +505,9 @@ pub fn Vm.env_pairs(mut vm: Vm, r: Val, what: str, mut out: Vec<(str, Option<str
             let valid = b.len > 0 && !std.text.is_ascii_digit(b[0])
             for c in b { if !std.text.is_ascii_alnum(c) && c != '_' { valid = false } }
             // A dry run does not know denied variables.
-            if valid && vm.dry && vm.guessed && vm.h.recs[id.to_u64()].vals[k] is .Nil { continue }
-            if valid && vm.h.recs[id.to_u64()].vals[k] is .Str(s) && !vm.h.strs[s.to_u64()].contains("\0") { out.push((name, .Some(vm.h.strs[s.to_u64()].clone()))) } else { good = false }
+            let value = vm.record_member(id, vm.h.recs[id.to_u64()].keys[k], pos)? ?? Val.Nil
+            if valid && vm.dry && vm.guessed && value is .Nil { continue }
+            if valid && value is .Str(s) && !vm.h.strs[s.to_u64()].contains("\0") { out.push((name, .Some(vm.h.strs[s.to_u64()].clone()))) } else { good = false }
         }
     }
     if !good { fail vm.err("EXPR_INVALID", "$what env requires a record of valid environment names and string values without NUL", pos) }
@@ -1195,7 +1208,13 @@ fn Vm.simple(mut vm: Vm, id: u32, n: Node) -> Exit needs { std.sys.Env, std.os.L
         if words == 0 && kind == ITEM_SUB {
             // A computed head may be a callable value.
             let v = vm.eval(node)?
-            if v is .Func(_) || v is .Op(_) { callee = v } else if v is .List(_) { fail vm.word_err("executable requires one nonempty string or path without NUL", vm.code.nodes[node.to_u64()].pos) } else { p.argv.push(vm.text_of(v, n.pos)?) }
+            if v is .Func(_) || v is .Op(_) { callee = v }
+            else if v is .List(id) { vm.expand_words(id, vm.code.nodes[node.to_u64()].pos, mut p.argv)? }
+            else {
+                let text = vm.text_of(v, n.pos)?
+                if !(v is .Str(_) || v is .Path(_)) || text.is_empty() { fail vm.word_err("executable requires a nonempty string or path", n.pos) }
+                p.argv.push(move text)
+            }
         } else if words == 0 && kind == ITEM_TEXT {
             if !(callee is .Nil || callee is .Func(_) || callee is .Op(_)) {
                 let e = vm.err("EXPR_INVALID", "command head must be callable", n.pos)
@@ -1204,12 +1223,6 @@ fn Vm.simple(mut vm: Vm, id: u32, n: Node) -> Exit needs { std.sys.Env, std.os.L
             }
             if callee is .Nil {
                 p.argv.push(vm.word_for(node, "command head")?)
-                if n.b == NONE && n.flag == HEAD_AUTO && p.argv.len() == 1 {
-                    // Functions included after this source was resolved.
-                    if vm.h.name_ids_find(p.argv[0]) is .Some(name) {
-                        if vm.find_name(vm.module_at(n.pos), name) is .Some(slot) { callee = vm.global(slot, n.pos)? }
-                    }
-                }
                 // Neither a missing nor a denied command evaluates its arguments.
                 if callee is .Nil && !vm.dry && vm.effects_among(n, k + 3) && !(n.flag == HEAD_AUTO && is_special(p.argv[0])) && vm.desk.alias(p.argv[0]) == vm.desk.aliases.len() {
                     if vm.executable(p.argv[0]).is_none() { fail vm.missing_tool(p.argv[0], n.pos) }
@@ -2148,7 +2161,7 @@ fn Vm.outcome(mut vm: Vm, id: u32, pos: u32) -> Val needs { std.sys.Env, std.os.
     r.put(vm.h.name("stderrCaptured"), Val.Bool(false))
     r.put(vm.h.name("effectiveStatus"), Val.Int(effective.status))
     r.put(vm.h.name("effectiveSignal"), Val.Int(effective.signal))
-    r.put(vm.h.name("state"), Val.Sym(vm.h.name(if cancelled { "cancelled" } else if effective.status == 0 { "completed" } else { "failed" })))
+    r.put(vm.h.name("state"), vm.h.str(if cancelled { "cancelled" } else if effective.status == 0 { "completed" } else { "failed" }))
     r.put(vm.h.name("ok"), Val.Bool(raw.status == 0 && effective.status == 0))
     r.put(vm.h.name("value"), value)
     r.put(vm.h.name("error"), failure)
@@ -2172,6 +2185,7 @@ fn Vm.error_record(mut vm: Vm, e: Err) -> Val {
 
 /// Starts a unit of work; a kept one hands its output to whoever waits for it.
 pub fn Vm.background(mut vm: Vm, id: u32, pos: u32, keep: bool) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if !vm.computing.is_empty() { fail vm.err("PHASE_INVALID", "a reactive definition cannot launch a process", pos) }
     if vm.inert || vm.deciding { fail vm.err("PHASE_INVALID", "process execution is invalid in this phase", pos) }
     if vm.dry { return Val.Nil }
     vm.hold_stage()

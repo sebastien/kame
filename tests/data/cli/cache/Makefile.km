@@ -1,14 +1,14 @@
 # Cached-task fixture. Records live under .kame/cache.
-task cached report : ./config.txt
-	echo report >> ./runs.log
-	cat $inputs.0
+cached report : ./config.txt
+	$ echo report >> ./runs.log
+	$ cat $inputs[0]
 
-task default : report
+default : report
 
-task cached env-report
-	echo (str "env=" env/CACHE_VALUE) >> ./runs.log
-	(out! (str "env=" env/CACHE_VALUE "\n"))
+cached env-report :
+	$ echo ${str["env=" env.CACHE_VALUE]} >> ./runs.log
+	out![str["env=" env.CACHE_VALUE "\n"]]
 
-task cached alt-report : ./config.txt
-	echo alt >> ./runs.log
-	(out! "alt\n")
+cached alt-report : ./config.txt
+	$ echo alt >> ./runs.log
+	out!["alt\n"]

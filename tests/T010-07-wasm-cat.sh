@@ -18,11 +18,12 @@ project="$TMPDIR/wasm-cat"
 mkdir -p "$project/out"
 cat >"$project/Makefile.km" <<'EOF'
 GREETING = "hello"
-SHELLVAL = (sh! "printf hi")
-rule ./out/greeting.txt
-	printf hello > $outputs.0
-task run
-	true
+SHELLVAL = {status=0, stdout="hi", stderr="", signal=0, effectiveStatus=0, effectiveSignal=0}
+FORBIDDEN = sh!["touch side-effect"]
+./out/greeting.txt :
+	$ printf hello > $outputs[0]
+run :
+	$ true
 EOF
 printf 'plain bytes' >"$project/plain.txt"
 
@@ -66,7 +67,13 @@ else
 	test-fail "cat arity: status=$status"
 fi
 
-test-step "cat prints a collected shell definition as JSON"
+test-step "cat rejects reactive effects and prints a result record as JSON"
+wasm do cat FORBIDDEN
+if [ "$status" = 1 ] && grep -q PHASE_INVALID "$project/err.txt" && [ ! -e "$project/side-effect" ]; then
+	test-ok "cat refuses reactive shell execution"
+else
+	test-fail "cat allowed a reactive shell effect"
+fi
 (cd "$project" && "$CLI_BIN" do cat SHELLVAL) >"$project/native.shell" 2>/dev/null
 wasm do cat SHELLVAL
 if [ "$status" = 0 ] && cmp -s "$project/out.txt" "$project/native.shell"; then

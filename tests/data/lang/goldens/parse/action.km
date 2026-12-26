@@ -1,2 +1,2 @@
-def value = 1
-echo $value
+value = 1
+$ echo $value

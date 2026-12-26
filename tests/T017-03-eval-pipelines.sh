@@ -6,7 +6,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T017-03 embedded Kash pipeline parity"
 test-step "build artifacts"
 cd "$CLI_ROOT"
-if [ -n "${KAME_WASM:-}" ]; then wasm_cli="$CLI_ROOT/dist/kame.js"; else make dist-wasm >/dev/null; wasm_cli="$CLI_ROOT/dist/kame.js"; fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make dist-wasm >/dev/null; fi
+wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 cli_build
 work="$TMPDIR/pipelines"
 mkdir -p "$work"
@@ -32,8 +33,8 @@ parity '$(printf "abc\n"|tr a-z A-Z|cat)' 0
 grep -q '"ABC' "$work/native.out"
 parity '$(printf "a|b" | cat)' 0
 parity '$(printf "%s" $(printf nested | tr a-z A-Z) | cat)' 0
-parity '(map (x => $(printf "%s" $x | tr a-z A-Z)) ["a", "b"])' 0
-parity '(str $(printf a | cat) $(printf b | cat))' 0
+parity 'map[([x] => $(printf "%s" $x | tr a-z A-Z)) ["a", "b"]]' 0
+parity 'str[$(printf a | cat) $(printf b | cat)]' 0
 
 test-step "all stages contribute to failure"
 parity '$(sh -c "exit 7" | cat)' 7 RECIPE_FAIL
@@ -62,7 +63,7 @@ done
 
 test-step "invalid arguments and denied later stages launch nothing"
 marker="$work/should-not-exist"
-expression="\$(sh -c \"touch '$marker'\" | printf (nop {invalid: 1}))"
+expression="\$(sh -c \"touch '$marker'\" | printf \$nop[{invalid=1}])"
 parity "$expression" 1 EXPR_INVALID
 if [ ! -e "$marker" ]; then test-ok "all argv validated before launch"; else test-fail "invalid later stage launched earlier work"; fi
 for backend in native wasm; do
@@ -75,7 +76,7 @@ for backend in native wasm; do
 done
 
 test-step "pipeline syntax and formatting parity"
-printf '%s\n' '$(printf "a|b"|tr ("a" |> uppercase) X|cat)' >"$work/expression.km"
+printf '%s\n' '$(printf "a|b"|tr ${"a" |> uppercase} X|cat)' >"$work/expression.km"
 for operation in parse fmt; do
 	"$CLI_BIN" do "$operation" --lang expr "$work/expression.km" >"$work/native.out"
 	node "$wasm_cli" do "$operation" --lang expr "$work/expression.km" >"$work/wasm.out"
@@ -95,9 +96,9 @@ for backend in native wasm; do
 		last="$work/$backend-$scenario-last.pid"
 		# Overflow must reach capture processing before the invocation deadline.
 		if [ "$scenario" = timeout ]; then producer='sleep 30'; code=RECIPE_TIMEOUT; budget=200; else producer=yes; code=CAPTURE_LIMIT; budget=5000; fi
-		printf '%s\n' "def result = \$(sh -c \"printf '%s' $pid_token > '$first'; exec $producer\" | sh -c \"printf '%s' $pid_token > '$last'; exec cat\")" >"$work/cleanup.km"
+		printf '%s\n' "result := \$(sh -c \"printf '%s' $pid_token > '$first'; exec $producer\" | sh -c \"printf '%s' $pid_token > '$last'; exec cat\")" >"$work/cleanup.kash"
 		set +e
-		"${command[@]}" do run --allow-run --timeout "$budget" --capture-limit 32 "$work/cleanup.km" result >"$work/$backend.out" 2>"$work/$backend.err"
+		"${command[@]}" do run --allow-run --timeout "$budget" --capture-limit 32 "$work/cleanup.kash" >"$work/$backend.out" 2>"$work/$backend.err"
 		status=$?
 		set -e
 		if [ "$status" = 1 ] && grep -q "$code" "$work/$backend.err"; then test-ok "$backend $scenario reports $code"; else test-fail "$backend $scenario cleanup failed: $(cat "$work/$backend.err")"; fi

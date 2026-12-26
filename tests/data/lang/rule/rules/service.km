@@ -1,2 +1,2 @@
 service server : ./bin/server
-	./bin/server --watch
+	$ ./bin/server --watch

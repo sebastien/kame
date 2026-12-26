@@ -1,2 +1,2 @@
-task where
-	printf 'make.km\n'
+where :
+	$ printf 'make.km\n'

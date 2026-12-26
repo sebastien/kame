@@ -8,6 +8,8 @@ pub const BOXED: u8 = 16
 pub const LENT: u8 = 64
 /// Marks a binding whose cell was created when its block was entered.
 pub const HOISTED: u8 = 32
+/// A subsequent local contribution shares the first declaration's slot.
+pub const CONTRIBUTION: u8 = 64
 pub const BOXED_SLOT: u32 = 2147483648
 
 pub struct Globals {
@@ -103,7 +105,7 @@ pub fn Globals.alias(mut g: Globals, module: u32, name: u32, target: u32) { g.id
 struct Var { name: u32, slot: u32, level: u64, boxed: bool, refs: Vec<u32>, decl: u32, extra: u32, param: bool, lazy: bool, pending: bool, early: bool, hoists: bool }
 struct FnScope { proto: u32, next: u32, most: u32, cap_vars: Vec<u64>, caps: Vec<u32>, generator: bool }
 
-struct Resolver { vars: Vec<Var>, fns: Vec<FnScope>, module: u32, names: Known, hoists: bool, entries: Vec<u32>, bound: Vec<u32>, floor: u64 }
+struct Resolver { vars: Vec<Var>, scopes: Vec<u64> = [0], fns: Vec<FnScope>, module: u32, names: Known, hoists: bool, entries: Vec<u32>, bound: Vec<u32>, floor: u64 }
 
 @derive(Copy)
 struct Known { args: u32, item: u32, env: u32, std: u32, fields: u32, unit: u32 }
@@ -131,6 +133,10 @@ fn Resolver.function(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Global
     r.fns.push(FnScope { proto: id, next: 0, most: 0, cap_vars: [], caps: [], generator: false })
     for p in 0..code.protos[k].params.len() {
         let name = code.protos[k].params[p]
+        if p < code.protos[k].defaults.len() {
+            let value = code.protos[k].defaults[p]
+            if value != NONE { r.walk(mut code, mut h, mut g, value) }
+        }
         let _ = r.declare(name, NONE, NONE, true)
     }
     r.walk(mut code, mut h, mut g, code.protos[k].body)
@@ -312,65 +318,56 @@ fn Code.refuse_process(mut code: Code, mut h: Heap, id: u32, staged: bool) -> bo
     let count = code.count(n.b)
     let capture = code.is_op(n.a, Lib.RunCapture)
     if !capture && !code.is_op(n.a, Lib.Run) { return false }
-    if capture && count < 2 {
-        code.refuse(mut h, id, "capture! requires a policy and executable")
-        return true
-    }
-    let k: u64 = if capture { 1 } else { 0 }
-    let keys: Vec<str> = []
-    while k < count {
+    let keys: Vec<u32> = []
+    let executable = false
+    for k in 0..count {
         let at = code.item(n.b, k)
         let x = code.nodes[at.to_u64()]
-        if x.op != Op.Const { return false }
-        let .Sym(s) = code.consts[x.a.to_u64()] else { return false }
-        let key = h.names[s.to_u64()].clone()
-        let problem = if !valid_setup(key) || ((staged || capture) && key == "async") { "invalid process setup key" } else if keys.contains(key) { "duplicate process setup key" } else if k + 1 == count { "process setup requires a value" } else { "" }
+        let problem = ""
+        if x.op == Op.Spread && x.flag == 1 {
+            let key = h.names[x.b.to_u64()]
+            let policy = capture && (key == "stdout" || key == "stderr" || key == "stdoutLimit" || key == "stderrLimit")
+            if keys.contains(x.b) { problem = "duplicate process setup key" }
+            else if !policy && (!valid_setup(key) || ((staged || capture) && key == "async")) { problem = "invalid process setup key" }
+            keys.push(x.b)
+        } else if !keys.is_empty() { problem = "positional argument after named argument" }
+        else { executable = true }
         if !problem.is_empty() {
             code.refuse(mut h, id, problem.clone())
             code.nodes[id.to_u64()].pos = x.pos
             code.nodes[id.to_u64()].c = 0
             return true
         }
-        keys.push(key)
-        k += 2
     }
-    if k < count { return false }
-    code.refuse(mut h, id, "run! requires an executable")
+    if executable { return false }
+    code.refuse(mut h, id, "expected executable")
     true
 }
 
 fn valid_setup(key: str) -> bool {
-    if key == "accept-exit" { return true }
-    let b: [u8] = key
-    if b.len == 0 || std.text.is_ascii_digit(b[0]) { return false }
-    for c in b { if !std.text.is_ascii_alnum(c) && c != '_' { return false } }
-    true
+    key == "cwd" || key == "env" || key == "timeout" || key == "accept-exit" || key == "async" || is_env_name(key)
 }
 
 /// The `run!` call `id` as a pipeline stage.
-fn Code.stage_of(mut code: Code, id: u32) -> u32 {
+fn Code.stage_of(mut code: Code, h: Heap, id: u32) -> u32 {
     let n = code.nodes[id.to_u64()]
     let items: Vec<u32> = []
-    let k: u64 = 0
-    while k < code.count(n.b) {
+    for k in 0..code.count(n.b) {
         let at = code.item(n.b, k)
         let x = code.nodes[at.to_u64()]
-        let name = NONE
-        if x.op == Op.Const { if code.consts[x.a.to_u64()] is .Sym(s) { name = s } }
-        if name == NONE { break }
-        items.push(ITEM_SET)
-        items.push(code.item(n.b, k + 1))
-        items.push(name)
-        k += 2
-    }
-    while k < code.count(n.b) {
+        if x.op == Op.Spread {
+            if x.flag == 1 {
+                items.push(if h.names[x.b.to_u64()] == "env" { ITEM_ENV } else { ITEM_SET })
+            } else { items.push(ITEM_SPREAD) }
+            items.push(x.a)
+            items.push(x.b)
+            continue
+        }
         // A literal program starts without an intermediate process.
-        let x = code.nodes[code.item(n.b, k).to_u64()]
         let plain = x.op == Op.Const && code.consts[x.a.to_u64()] is .Str(_)
         items.push(if plain { ITEM_TEXT } else { ITEM_SUB })
-        items.push(code.item(n.b, k))
+        items.push(at)
         items.push(0)
-        k += 1
     }
     let list = code.extra.len().to_u32()
     code.extra.push(items.len().to_u32())
@@ -423,10 +420,12 @@ fn Resolver.walk(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, i
         }
         .While => {
             r.walk(mut code, mut h, mut g, n.a)
-            r.walk(mut code, mut h, mut g, n.b)
+            r.scoped(mut code, mut h, mut g, n.b)
         }
         .Call => {
-            r.walk(mut code, mut h, mut g, n.a)
+            let base = code.nodes[n.a.to_u64()]
+            if base.op == Op.Name && base.a == r.names.std { code.operation(mut h, n.a, Lib.Std) }
+            else { r.walk(mut code, mut h, mut g, n.a) }
             r.list(mut code, mut h, mut g, n.b)
             let f = code.nodes[n.a.to_u64()]
             if f.op == Op.Refuse && f.b != NONE && code.count(n.b) > 0 {
@@ -457,7 +456,7 @@ fn Resolver.walk(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, i
                         code.nodes[i].c = x.c
                         return
                     }
-                    stages.push(code.stage_of(s))
+                    stages.push(code.stage_of(h, s))
                 }
                 let list = code.extra.len().to_u32()
                 code.extra.push(stages.len().to_u32())
@@ -467,7 +466,20 @@ fn Resolver.walk(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, i
                 code.nodes[i].a = list
             }
         }
-        .Field | .Return | .Exit => r.walk(mut code, mut h, mut g, n.a),
+        .Field => {
+            if n.flag == 0 && r.qualified(mut code, mut h, mut g, id) { return }
+            let base = code.nodes[n.a.to_u64()]
+            if n.flag == 0 && base.op == Op.Name {
+                let s = h.names[base.a.to_u64()]
+                if s == "std" || s == "env" || s == "module" {
+                    code.nodes[i] = Node { op: Op.Qual, flag: 0, a: base.a, b: n.b, c: 0, pos: base.pos }
+                    r.walk(mut code, mut h, mut g, id)
+                    return
+                }
+            }
+            r.walk(mut code, mut h, mut g, n.a)
+        }
+        .Return | .Exit => r.walk(mut code, mut h, mut g, n.a),
         .Yield => {
             r.fns[r.fns.len() - 1].generator = true
             r.walk(mut code, mut h, mut g, n.a)
@@ -494,7 +506,11 @@ fn Resolver.walk(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, i
             code.nodes[i].c = r.declare(r.names.unit, id, NONE, false)
             r.walk(mut code, mut h, mut g, n.a)
         }
-        .Lambda | .Section => r.function(mut code, mut h, mut g, n.a),
+        .Lambda | .Section => {
+            r.scopes.push(r.vars.len())
+            r.function(mut code, mut h, mut g, n.a)
+            let _ = r.scopes.try_pop()
+        }
         .MatchE => {
             r.walk(mut code, mut h, mut g, n.a)
             let k: u64 = 0
@@ -510,7 +526,9 @@ fn Resolver.walk(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, i
                     let slot = r.declare(code.extra[at.to_u64()], NONE, at, false)
                     code.extra[at.to_u64()] = slot
                 }
+                r.scopes.push(mark)
                 r.walk(mut code, mut h, mut g, code.item(n.b, k + 2))
+                let _ = r.scopes.try_pop()
                 r.pop(mut code, mark)
                 k += 3
             }
@@ -539,13 +557,14 @@ fn Resolver.walk(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, i
             r.walk(mut code, mut h, mut g, n.b)
         }
         .Lazy => {
-            if r.top() { r.global(mut code, mut g, id) } else {
+            if r.top() { r.global(mut code, mut g, id) } else if n.flag & CONTRIBUTION == 0 {
                 code.nodes[i].c = r.reach(n.a, id)
                 r.vars[r.vars.len() - 1].lazy = r.vars[r.vars.len() - 1].lazy || r.vars[r.vars.len() - 1].decl == id
             }
             r.check_shadow(mut code, n.b)
             if r.top() && code.nodes[n.b.to_u64()].op == Op.Lambda { code.protos[code.nodes[n.b.to_u64()].a.to_u64()].value = true }
-            r.walk(mut code, mut h, mut g, n.b)
+            // A memoization thunk introduces no lexical frame.
+            r.function(mut code, mut h, mut g, code.nodes[n.b.to_u64()].a)
         }
         .Set => {
             r.walk(mut code, mut h, mut g, n.b)
@@ -559,7 +578,7 @@ fn Resolver.walk(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, i
             } else if g.find(r.module, n.a) is .Some(k) {
                 code.nodes[i].c = k
                 code.nodes[i].flag = 1
-                if !g.session && g.eager[k.to_u64()] { g.sets.push((k, n.pos)) }
+                if n.flag == 0 && !g.session && g.eager[k.to_u64()] { g.sets.push((k, n.pos)) }
             } else { code.nodes[i].flag = 3 }
         }
         .For | .ForFrom => {
@@ -576,7 +595,9 @@ fn Resolver.walk(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, i
                 code.nodes[i].b = n.b
             }
             r.conflicts(mut code, n.b, [code.item(n.a, 0)], "PARSE_ERR", "body definition conflicts with loop binding")
-            r.scoped(mut code, mut h, mut g, n.b)
+            r.scopes.push(mark)
+            r.walk(mut code, mut h, mut g, n.b)
+            let _ = r.scopes.try_pop()
             r.pop(mut code, mark)
         }
         .Stream => {}
@@ -603,6 +624,7 @@ fn Resolver.walk(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, i
         .Cmd => r.command(mut code, mut h, mut g, id),
         .RuleE => {
             code.nodes[i].c = r.module
+            if n.flag == 1 && n.b != NONE { r.walk(mut code, mut h, mut g, n.b) }
             r.list(mut code, mut h, mut g, code.item(n.a, R_OUTPUTS))
             r.walk(mut code, mut h, mut g, code.item(n.a, R_INPUTS))
             r.walk(mut code, mut h, mut g, code.item(n.a, R_BODY))
@@ -744,6 +766,15 @@ fn Resolver.duplicates(mut r: Resolver, mut code: Code, list: u32, mark: u64) {
         for j in mark..r.vars.len() {
             if r.vars[j].name != s.a { continue }
             known = true
+            if s.op == Op.Lazy && s.flag & 6 == 4 {
+                code.nodes[id.to_u64()].op = Op.Nop
+                continue
+            }
+            if s.op == Op.Lazy && s.flag & 6 == 2 && r.vars[j].lazy {
+                code.nodes[id.to_u64()].flag = s.flag | CONTRIBUTION
+                code.nodes[id.to_u64()].c = r.vars[j].slot
+                continue
+            }
             if s.op != Op.Let || code.nodes[r.vars[j].decl.to_u64()].op != Op.Let { code.faults.push(Fault { code: "PARSE_ERR", message: "duplicate Kash definition name", pos: s.pos }) }
         }
         if known { continue }
@@ -762,10 +793,20 @@ fn Resolver.program(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals
     let seen: Vec<(u32, bool)> = []
     for k in 0..code.count(list) {
         let s = code.nodes[code.item(list, k).to_u64()]
+        if s.op == Op.Declare {
+            let rule = code.nodes[s.a.to_u64()]
+            if rule.flag == 1 && code.item(rule.a, R_FLAGS) & 3 != RULE_FILE {
+                let subject = code.nodes[code.item(code.item(rule.a, R_OUTPUTS), 0).to_u64()]
+                if subject.op == Op.Const && code.consts[subject.a.to_u64()] is .Str(text) {
+                    let name = h.name(h.strs[text.to_u64()].clone())
+                    let _ = g.declare(r.module, name)
+                }
+            }
+        }
         if !declares(s.op) { continue }
         let slot = g.declare(r.module, s.a)
         if s.op == Op.Let { g.eager[slot.to_u64()] = true }
-        if kame { continue }
+        if kame || (s.op == Op.Lazy && s.flag & 6 != 0) { continue }
         for x in seen { if x.0 == s.a && (s.op != Op.Let || !x.1) { code.faults.push(Fault { code: "PARSE_ERR", message: "duplicate Kash definition name", pos: s.pos }) } }
         seen.push((s.a, s.op == Op.Let))
     }
@@ -802,12 +843,51 @@ fn Resolver.conflicts(r: Resolver, mut code: Code, body: u32, names: Vec<u32>, k
     }
 }
 
+fn Resolver.qualified(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, id: u32) -> bool {
+    let n = code.nodes[id.to_u64()]
+    let base = code.nodes[n.a.to_u64()]
+    let depth: u64 = 0
+    while base.op == Op.Field && base.flag == 0 && h.names[base.b.to_u64()] == "outer" {
+        depth += 1
+        base = code.nodes[base.a.to_u64()]
+    }
+    if base.op != Op.Name { return false }
+    let root = h.names[base.a.to_u64()]
+    if root == "outer" { depth += 1 } else if root != "self" || depth != 0 { return false }
+    if depth >= r.scopes.len() {
+        code.refuse(mut h, id, "no enclosing lexical scope")
+        code.nodes[id.to_u64()].c = n.pos + 1
+        return true
+    }
+    let scope = r.scopes.len() - depth - 1
+    let start = r.scopes[scope]
+    let end = if depth == 0 { r.vars.len() } else { r.scopes[scope + 1] }
+    if start < end && r.vars[start].name == r.names.fields {
+        let _ = r.bind_below(mut code, r.names.fields, n.a, start + 1)
+        return true
+    }
+    code.nodes[id.to_u64()] = Node { op: Op.Name, flag: 0, a: n.b, b: 0, c: 0, pos: n.pos }
+    for k in start..end {
+        if r.vars[k].name != n.b { continue }
+        r.name_below(mut code, mut h, mut g, id, end)
+        return true
+    }
+    if scope == 0 { r.free_name(mut code, mut h, mut g, id) }
+    else {
+        code.refuse(mut h, id, "no binding in the selected lexical scope: ${h.names[n.b.to_u64()]}")
+        code.nodes[id.to_u64()].c = n.pos + 1
+    }
+    true
+}
+
 fn Resolver.scoped(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, id: u32) {
     if id == NONE { return }
     // A nested block at the top level must not publish globals.
     let mark = r.vars.len()
     if r.fns.len() == 1 && mark == 0 { let _ = r.hidden() }
+    r.scopes.push(mark)
     r.walk(mut code, mut h, mut g, id)
+    let _ = r.scopes.try_pop()
     r.pop(mut code, mark)
 }
 
@@ -823,36 +903,10 @@ fn Resolver.command(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals
     let i = id.to_u64()
     let n = code.nodes[i]
     let k: u64 = 0
-    let head = true
     while k < code.count(n.a) {
         let kind = code.item(n.a, k)
         let node = code.item(n.a, k + 1)
-        let extra = code.item(n.a, k + 2)
-        if has_node(kind) {
-            if head && kind == ITEM_TEXT {
-                head = false
-                // An unquoted word naming a lexical binding calls it.
-                if extra == 0 && n.flag == HEAD_AUTO && n.b == NONE {
-                    let c = code.nodes[node.to_u64()]
-                    if c.op == Op.Const {
-                        if code.consts[c.a.to_u64()] is .Str(s) {
-                            let text = h.strs[s.to_u64()].clone()
-                            if is_name(text) || text.ends_with("?") || text.ends_with("!") {
-                                let name = h.name(text)
-                                code.nodes.push(Node { op: Op.Name, flag: 0, a: name, b: r.module, c: 0, pos: c.pos })
-                                let callee = (code.nodes.len() - 1).to_u32()
-                                if r.bind(mut code, name, callee) { code.nodes[i].b = callee } else if g.find(r.module, name) is .Some(slot) {
-                                    code.nodes[callee.to_u64()].op = Op.Global
-                                    code.nodes[callee.to_u64()].a = slot
-                                    code.nodes[i].b = callee
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if kind == ITEM_TEXT || kind == ITEM_SUB || kind == ITEM_SPREAD || kind == ITEM_GLOB { head = false }
-            r.walk(mut code, mut h, mut g, node)
-        }
+        if has_node(kind) { r.walk(mut code, mut h, mut g, node) }
         k += 3
     }
     if n.b != NONE { r.walk(mut code, mut h, mut g, n.b) }

@@ -10,6 +10,7 @@ pub fn Vm.module_at(vm: Vm, pos: u32) -> u32 {
 pub fn Vm.compile(mut vm: Vm, name: str, move text: Vec<u8>, kame: bool, module: u32) -> u32 needs { Posix, std.os.Libc } fails { Err } {
     let code = std.mem.replace(mut vm.code, Code.new())
     let p = Parser.new(move code, name, move text, kame)
+    p.interactive = vm.desk.on && name.starts_with("<kash:")
     let r = try p.program(mut vm.h, mut vm.errs)
     vm.code = p.finish()
     if r is .Err(e) { vm.reparse(e, vm.code.sources.len() - 1, kame) }
@@ -48,8 +49,9 @@ pub const PARSED: str = ".kame/parsed"
 fn Vm.vet(mut vm: Vm, source: u64, builds: bool) needs { Posix, std.os.Libc } fails { Err } {
     let text = vm.code.sources[source].text.view_of()
     let digest = ""
-    if text.len > LARGE {
-        digest = "${if builds { "m" } else { "s" }}${std.text.to_hex(std.crypto.sha256(text).to_vec())}\n"
+    let interactive = vm.desk.on && vm.code.sources[source].name.starts_with("<kash:")
+    if text.len > LARGE && !interactive {
+        digest = "3${if builds { "m" } else { "s" }}${std.text.to_hex(std.crypto.sha256(text).to_vec())}\n"
         if slurp(PARSED) is .Some(known) && std.bytes.find(known.view_of(), 0, known.view_of().len, digest) < known.view_of().len { return }
     }
     let p = kame.syntax.Px.new(vm.code.sources[source].text.clone())
@@ -60,8 +62,8 @@ fn Vm.vet(mut vm: Vm, source: u64, builds: bool) needs { Posix, std.os.Libc } fa
     if !builds {
         for k in 0..vm.g.vals.len() { if vm.g.eager[k] && vm.g.owners[k] == 0 { p.lets.push(vm.h.names[vm.g.names[k].to_u64()].clone()) } }
     }
-    p.lean = !builds && std.bytes.find(text, 0, text.len, "set") >= text.len
-    let s = if builds { p.program(!vm.code.sources[source].name.starts_with("<")) } else { p.kash_script(false) }
+    p.lean = !builds && std.bytes.find(text, 0, text.len, "<-") >= text.len
+    let s = if builds { p.program(!vm.code.sources[source].name.starts_with("<")) } else { p.kash_script(interactive) }
     p.check_assignments(s)
     if p.diags.any({ d => !d.warning }) {
         let e = vm.err("PARSE_ERR", "", 0)
@@ -196,7 +198,7 @@ fn Vm.load(mut vm: Vm, path: str, module: u32, pos: u32) needs { std.sys.Env, st
         vm.whole_line(e, pos)
         fail e
     }
-    vm.watch_for('r', full, full)
+    vm.watch_source(full)
     let .Some(text) = slurp(path) else { fail vm.err("FS_ERR", "cannot read source: $full", pos) }
     vm.loading.push(full.clone())
     let kame = !kash_path(path)
@@ -241,6 +243,7 @@ fn Vm.only_definitions(mut vm: Vm, proto: u32) fails { Err } {
     for k in 0..vm.code.count(list) {
         let n = vm.code.nodes[vm.code.item(list, k).to_u64()]
         match n.op {
+            .Let if vm.importing => {}
             .Def | .Lazy | .Include | .Import | .FromImport | .Export | .Nop | .Default => {}
             _ => {
                 let e = vm.err("DEF_INVALID", "Kash modules allow only definitions, comments, and top-level source declarations", n.pos)
@@ -297,7 +300,7 @@ fn Vm.include(mut vm: Vm, n: Node) needs { std.sys.Env, std.os.Libc, std.sys.Pro
     }
     let batch: Vec<str> = []
     for path in paths {
-        vm.watch_for('r', path, normalize(absolute(vm.dir, path)))
+        vm.watch_source(normalize(absolute(vm.dir, path)))
         if n.flag == 1 && !exists(path) { continue }
         batch.push(path.clone())
     }
@@ -441,7 +444,7 @@ fn Vm.module(mut vm: Vm, v: Val, pos: u32) -> u32 needs { std.sys.Env, std.os.Li
         if source_suffix(path) { tried.push(full.clone()) } else { for suffix in [".km", ".kame", ".kash", ".ksh"] { tried.push("$full$suffix") } }
         let found: Vec<str> = []
         for k in 0..tried.len() {
-            vm.watch_for('r', tried[k], tried[k])
+            vm.watch_source(tried[k])
             if !source_suffix(path) && exists(tried[k]) && !is_dir(tried[k]) { found.push("$path${[".km", ".kame", ".kash", ".ksh"][k]}") }
         }
         if found.is_empty() { fail vm.err("FS_ERR", "cannot find module; tried ${joined(tried, ", ")}", pos) }
@@ -472,7 +475,7 @@ fn Vm.module(mut vm: Vm, v: Val, pos: u32) -> u32 needs { std.sys.Env, std.os.Li
         let known = false
         if vm.g.find(m, e.1) is .Some(k) {
             let i = k.to_u64()
-            known = vm.g.owners[i] == m && !(vm.g.vals[i] is .Unset && vm.g.lazy[i] == NONE && vm.g.more[i].is_empty())
+            known = vm.g.owners[i] == m && (vm.g.eager[i] || vm.g.known(k))
         }
         if !known {
             let e = vm.err("DEF_INVALID", "cannot export unknown definition: ${vm.h.names[e.1.to_u64()]}", e.2)
@@ -481,11 +484,23 @@ fn Vm.module(mut vm: Vm, v: Val, pos: u32) -> u32 needs { std.sys.Env, std.os.Li
         }
     }
     // Importing a module registers none of its declarations.
-    while vm.declared.len() > declared {
-        let .Some(id) = vm.declared.try_pop() else { break }
-        for s in vm.rules[id.to_u64()].outputs { let _ = vm.claimed.remove(claim_key(s)) }
-    }
+    vm.rollback_rules(declared)
     m
+}
+
+fn Vm.initialize_module(mut vm: Vm, m: u32, pos: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if vm.initializing.contains(m) { fail vm.err("DEP_CYCLE", "cyclic module initialization", pos) }
+    vm.initializing.push(m)
+    for k in 0..vm.module_eager.len() {
+        let entry = vm.module_eager[k]
+        if entry.0 != m { continue }
+        let n = vm.code.nodes[entry.1.to_u64()]
+        let value = try vm.operand(n.b)
+        if value is .Err(e) { let _ = vm.initializing.try_pop(); fail e }
+        vm.assign(n, value?)
+        vm.module_eager[k] = (NONE, NONE)
+    }
+    let _ = vm.initializing.try_pop()
 }
 
 fn Vm.import(mut vm: Vm, n: Node) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
@@ -630,7 +645,7 @@ fn fixed_path(code: Code, parts: u32) -> bool {
 }
 
 /// Whether a node is a literal: no names, interpolation, patterns or calls.
-fn literal(code: Code, id: u32) -> bool {
+fn literal(mut code: Code, id: u32) -> bool {
     let n = code.nodes[id.to_u64()]
     match n.op {
         .Const => !(code.consts[n.a.to_u64()] is .Pat(_) || code.consts[n.a.to_u64()] is .Op(_)),
@@ -639,14 +654,21 @@ fn literal(code: Code, id: u32) -> bool {
         .PathE => fixed_path(code, n.a),
         .Tilde => true,
         .ListE => {
-            for k in 0..code.count(n.a) { if !literal(code, code.item(n.a, k)) { return false } }
+            for k in 0..code.count(n.a) {
+                let item = code.item(n.a, k)
+                if !literal(mut code, item) { return false }
+            }
             true
         }
         .RecE => {
             let k: u64 = 1
             while k < code.count(n.a) {
-                if !literal(code, code.item(n.a, k)) { return false }
-                for j in 0..k / 2 { if code.item(n.a, j * 2) == code.item(n.a, k - 1) { return false } }
+                // CLI data has no lexical scope. Strip only ordinary field thunks.
+                let field = code.nodes[code.item(n.a, k).to_u64()]
+                if code.item(n.a, k - 1) == NONE || field.op != Op.Lambda || field.flag != 1 { return false }
+                let body = code.protos[field.a.to_u64()].body
+                if !literal(mut code, body) { return false }
+                code.extra[n.a.to_u64() + 1 + k] = body
                 k += 2
             }
             true
@@ -662,7 +684,7 @@ pub fn Vm.eval_literal(mut vm: Vm, text: str) -> Option<Val> needs { std.sys.Env
     let r = try p.single(mut vm.h, mut vm.errs)
     vm.code = p.finish()
     let .Ok(node) = r else { return .None }
-    if !literal(vm.code, node) { return .None }
+    if !literal(mut vm.code, node) { return .None }
     let v: Result<Val, Err> = try vm.eval(node)
     v.ok()
 }
@@ -702,6 +724,7 @@ fn Vm.make_rule(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, st
     vm.declaring = saved.1
     r?
     if outputs.is_empty() { fail vm.err("EXPR_INVALID", "a rule needs at least one output", n.pos) }
+    if n.flag == 1 && flags == RULE_FILE && outputs.len() == 1 && !pathlike(outputs[0]) { flags = RULE_TASK }
     let word = match flags & 3 {
         RULE_FILE => "rule",
         RULE_SERVICE => "service",
@@ -747,7 +770,10 @@ fn Vm.make_rule(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, st
     let end = std.bytes.find_byte(text, from, text.len, '\n')
     while end + 1 < text.len && (is_blank(text[end + 1]) || text[end + 1] == '\n') { end = std.bytes.find_byte(text, end + 1, text.len, '\n') }
     let body_text = std.text.from_utf8_lossy(text[from..end])
+    let constructor = if n.flag == 1 && n.b != NONE { vm.eval(n.b)? } else { Val.Nil }
+    if constructor is .Func(f) { vm.h.funcs[f.to_u64()].target = vm.rules.len().to_u32() }
     vm.rules.push(RuleDef {
+        header: n.a, constructor,
         flags, outputs, inputs: part[0], body: part[1], meta: part[2], kind: vm.code.item(n.a, R_KIND), args, defaults, captures, pos: n.pos,
         body_text: body_text.trim_end(),
     })
@@ -808,6 +834,7 @@ fn Vm.rule_outputs(mut vm: Vm, outs: u32, mut outputs: Vec<str>) needs { std.sys
     for k in 0..vm.code.count(outs) {
         let node = vm.code.item(outs, k)
         let n = vm.code.nodes[node.to_u64()]
+        if n.op == Op.Group && n.flag == 1 { n = vm.code.nodes[n.a.to_u64()] }
         if (n.op == Op.Interp && n.flag == 0) || (n.op == Op.PathE && vm.pattern_part(n.a)?) {
             // Patterns keep their meaning inside a quoted output.
             let buf = std.bytes.Bytes.new()
@@ -815,6 +842,7 @@ fn Vm.rule_outputs(mut vm: Vm, outs: u32, mut outputs: Vec<str>) needs { std.sys
                 let id = vm.code.item(n.a, j)
                 let v = vm.eval(id)?
                 let text = std.bytes.Bytes.new()
+                vm.force_data(v, vm.code.nodes[id.to_u64()].pos, 0)?
                 if !vm.h.push_interp(mut text, v) { fail vm.err("EXPR_INVALID", "cannot convert ${vm.h.kind(v)} to text", vm.code.nodes[id.to_u64()].pos) }
                 let s = text.to_str() ?? ""
                 buf.push_str(if v is .Pat(_) { s } else if v is .Path(_) { escape_glob(s) } else { s.replace("\\", "\\\\") })
@@ -834,18 +862,66 @@ fn Vm.add_output(mut vm: Vm, v: Val, pos: u32, mut out: Vec<str>) fails { Err } 
         // Outputs are templates, where a backslash escapes.
         .Str(id) | .Path(id) => out.push(vm.h.strs[id.to_u64()].replace("\\", "\\\\")),
         .List(id) => {
+            if vm.h.lists[id.to_u64()].is_empty() { fail vm.err("EXPR_INVALID", "output lists must not be empty", pos) }
             for k in 0..vm.h.lists[id.to_u64()].len() {
                 let x = vm.h.lists[id.to_u64()][k]
+                if x is .List(_) { fail vm.err("EXPR_INVALID", "output lists must be flat", pos) }
+                if x is .Str(_) { fail vm.err("PARSE_ERR", "output lists require paths or patterns", pos) }
                 vm.add_output(x, pos, mut out)?
             }
         }
-        .Nil => {}
         _ => { fail vm.err("EXPR_INVALID", "a rule output expects a path; got ${vm.h.kind(v)}", pos) }
     }
 }
 
 /// One name for all spellings of an output. The file `./x` is not the task `x`.
 fn claim_key(s: str) -> str { if pathlike(s) { "file ${normalize(s)}" } else { s.clone() } }
+
+fn Vm.rollback_rules(mut vm: Vm, from: u64) {
+    while vm.declared.len() > from {
+        let .Some(id) = vm.declared.try_pop() else { break }
+        for s in vm.rules[id.to_u64()].outputs {
+            if !has_glob(s) { let _ = vm.claimed.remove(claim_key(s)) }
+        }
+    }
+}
+
+fn Vm.bind_target(mut vm: Vm, id: u32, module: u32, pos: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let r = id.to_u64()
+    if vm.rules[r].flags & 3 == RULE_FILE || templated(vm.rules[r].outputs[0]) { return }
+    let name = vm.h.name(vm.rules[r].outputs[0].clone())
+    let slot = vm.g.declare(module, name)
+    if vm.g.known(slot) || vm.g.eager[slot.to_u64()] { fail vm.err("DEF_INVALID", "duplicate target binding", pos) }
+    if vm.rules[r].constructor is .Nil { vm.rules[r].constructor = vm.target_ref(id, [], pos)? }
+    vm.g.vals[slot.to_u64()] = vm.rules[r].constructor
+}
+
+struct Generation { rules: u64, items: u64, bytes: u64 }
+
+fn Vm.check_generation(mut vm: Vm, v: Val, pos: u32) fails { Err } {
+    let total = vm.generation.lookup(pos) ?? Generation { rules: 0, items: 0, bytes: 0 }
+    let count = if v is .List(xs) { vm.h.lists[xs.to_u64()].len() } else { 1 }
+    total.rules += count
+    if total.rules > 4096 { fail vm.err("EVAL_LIMIT", "generate exceeds 4096 declarations", pos) }
+    for k in 0..count {
+        let value = if v is .List(xs) { vm.h.lists[xs.to_u64()][k] } else { v }
+        let .Rule(id) = value else { fail vm.err("EXPR_INVALID", "generate requires a declaration or flat list of declarations", pos) }
+        let r = id.to_u64()
+        let header = vm.rules[r].header
+        total.items += vm.code.item(header, R_ITEMS).to_u64()
+        total.bytes += vm.code.item(header, R_BYTES).to_u64()
+        let longest = vm.code.item(header, R_LONGEST).to_u64()
+        for s in vm.rules[r].outputs {
+            total.bytes += s.len()
+            longest = std.num.max(longest, s.len())
+        }
+        if total.items > 4096 || total.bytes > 1048576 || longest > 65536 {
+            fail vm.err("EVAL_LIMIT", "generate exceeds declaration data limits", pos)
+        }
+        vm.rules[r].origin.push(Frame { kind: "generate", label: "registration", pos })
+    }
+    vm.generation.insert(pos, total)
+}
 
 fn Vm.register(mut vm: Vm, v: Val, pos: u32) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     match v {
@@ -862,9 +938,13 @@ fn Vm.register(mut vm: Vm, v: Val, pos: u32) needs { std.os.Libc, std.sys.ProcSy
             vm.declared.push(id)
         }
         .List(id) => {
+            let from = vm.declared.len()
             for k in 0..vm.h.lists[id.to_u64()].len() {
                 let x = vm.h.lists[id.to_u64()][k]
-                vm.register(x, pos)?
+                if (try vm.register(x, pos)) is .Err(e) {
+                    vm.rollback_rules(from)
+                    fail e
+                }
             }
         }
         _ => {

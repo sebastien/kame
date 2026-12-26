@@ -7,7 +7,8 @@ test-step "build artifacts"
 cli_require_tools
 cli_build
 cd "$CLI_ROOT"
-if [ -n "${KAME_WASM:-}" ]; then wasm_cli="$CLI_ROOT/dist/kame.js"; else make dist-wasm >/dev/null; wasm_cli="$CLI_ROOT/dist/kame.js"; fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi
+wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 for backend in native wasm; do
  project="$TMPDIR/$backend"
  mkdir -p "$project"
@@ -15,26 +16,26 @@ for backend in native wasm; do
  printf source > "$project/input"
  printf ordered > "$project/ordered-source"
  cat > "$project/Makefile.km" <<'KMK'
-rule ./out : ./input | prepare ./ordered
-	cat $...inputs > $outputs.0; printf x >> runs
-task prepare
-	printf p >> prepares
-rule ./ordered : ./ordered-source
-	cat $inputs.0 > $outputs.0
-task cached cached-output : ./input | prepare ./ordered
-	printf c >> cache-runs
-rule ./read-out : ./input | ./ordered
-	printf '%s' (text (read ./ordered)) > $outputs.0; printf r >> read-runs
-task read-cached : ./input | ./ordered
-	printf %s (text (read ./ordered)) > cached-read; printf q >> cached-read-runs
-rule ./duplicate : ./ordered | ./ordered
-	cat $...inputs > $outputs.0; printf d >> duplicate-runs
-task broken
-	false
-rule ./blocked : ./input | broken
-	touch forbidden
-rule ./computed : ./input | ${[./ordered]}
-	cat $...inputs > $outputs.0; printf e >> computed-runs
+./out : ./input | prepare ./ordered
+	$ cat $inputs > $outputs[0]; $ printf x >> runs
+prepare :
+	$ printf p >> prepares
+./ordered : ./ordered-source
+	$ cat $inputs[0] > $outputs[0]
+cached cached-output : ./input | prepare ./ordered
+	$ printf c >> cache-runs
+./read-out : ./input | ./ordered
+	$ printf '%s' $text[read[./ordered]] > $outputs[0]; $ printf r >> read-runs
+read-cached : ./input | ./ordered
+	$ printf %s $text[read[./ordered]] > cached-read; $ printf q >> cached-read-runs
+./duplicate : ./ordered | ./ordered
+	$ cat $inputs > $outputs[0]; $ printf d >> duplicate-runs
+broken :
+	$ false
+./blocked : ./input | broken
+	$ touch forbidden
+./computed : ./input | ${[./ordered]}
+	$ cat $inputs > $outputs[0]; $ printf e >> computed-runs
 KMK
  test-step "$backend schedules order-only producers and omits them from selectors"
  "${runner[@]}" -C "$project" ./out > "$project/log" 2> "$project/err"
@@ -78,6 +79,6 @@ KMK
  "${runner[@]}" do plan --json -C "$project" ./out > "$project/plan" 2> "$project/err"
   "${runner[@]}" do parse --json --lang km "$project/Makefile.km" > "$project/ast" 2> "$project/err"
  "${runner[@]}" do fmt --lang km "$project/Makefile.km" > "$project/fmt" 2> "$project/err"
- if jq -e '. as $doc | [.dependencies[] | select(.producer == 1 and .orderOnly) | .resource as $id | $doc.resources[] | select(.id == $id) | .display] == ["prepare", "./ordered"]' "$project/plan" >/dev/null && jq -e '.. | objects | select(.orderOnly? == true)' "$project/ast" >/dev/null && rg -q '^rule ./out : ./input \| prepare ./ordered$' "$project/fmt"; then test-ok "$backend ordering metadata preserved"; else test-fail "$backend ordering inspection"; fi
+ if jq -e '. as $doc | [.dependencies[] | select(.producer == 1 and .orderOnly) | .resource as $id | $doc.resources[] | select(.id == $id) | .display] == ["prepare", "./ordered"]' "$project/plan" >/dev/null && jq -e '.. | objects | select(.orderOnly? == true)' "$project/ast" >/dev/null && rg -q '^./out : ./input \| prepare ./ordered$' "$project/fmt"; then test-ok "$backend ordering metadata preserved"; else test-fail "$backend ordering inspection"; fi
 done
 test-end

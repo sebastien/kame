@@ -37,18 +37,18 @@ RELEASE_SIGNING_KEY ?= ""
 RELEASE_REVISION ?= ""
 
 # CLI assignment of the KAME_* name wins; otherwise the KAME_ environment alias.
-def configured primary alias = if blank? primary then alias else primary
+configured[primary alias] = if blank?[primary] then alias else primary
 
 # --- Source sets ------------------------------------------------------------
 #
 # Globs are tracked, so adding or removing a source invalidates consumers.
 # build.sh fills in kame/version.blood while it runs, so that file is no input.
 
-KAME_INPUTS = concat [
+KAME_INPUTS = concat[[
     ./workspace.blood,
     ./build.sh,
     ./VERSION,
-] (filter-out ./kame/version.blood (files ./kame/*.blood)) (files ./reactive/*.blood)
+] filter-out[./kame/version.blood files[./kame/*.blood]] files[./reactive/*.blood]]
 
 RUNNER_SOURCES = [
     ./wasm/pack.mjs,
@@ -75,6 +75,7 @@ TEST_WASM = [
     ./tests/T046-01-kash-scripting.sh,
     ./tests/T055-01-kash-generators.sh,
     ./tests/T055-02-kash-callable-stages.sh,
+    ./tests/T055-03-lang-unified.sh,
     ./tests/T047-01-kash-output-ports-and-command-lists.sh,
     ./tests/T048-01-kash-stderr.sh,
     ./tests/T043-01-lang-finalization.sh,
@@ -186,59 +187,58 @@ TEST_WASM = [
 #
 # With no target, Kame runs `default`. That is Make's first target, `build`.
 
-task default : build
+default : build
 
-task build : dist
+build : dist
 
-task dist : ./dist/kame ./dist/kash
+dist : ./dist/kame ./dist/kash
 
 # --- Native binaries --------------------------------------------------------
 #
 # Blood 0.0.19 links release builds only, so there is one native binary.
 
-rule ./dist/kame : ${KAME_INPUTS}
-	./build.sh --output ./dist/kame
+./dist/kame : KAME_INPUTS
+	$ ./build.sh --output ./dist/kame
 
 # The same binary under its interpreter name: `kash FILE` runs Kash, and bare
 # `kash` on a terminal starts the interactive REPL. A relative link keeps the
 # pair relocatable.
-rule ./dist/kash : ./dist/kame
-	ln -sf kame ./dist/kash
+./dist/kash : ./dist/kame
+	$ ln -sf kame ./dist/kash
 
-RELEASE_SYSTEMS = {Linux: "linux", Darwin: "darwin"}
-RELEASE_ARCHES = {x86_64: "x86_64", amd64: "x86_64", aarch64: "arm64", arm64: "arm64"}
-BLOOD_TARGETS = {x86_64: "x86_64-unknown-linux-gnu", arm64: "aarch64-unknown-linux-gnu"}
+RELEASE_SYSTEMS = {Linux = "linux", Darwin = "darwin"}
+RELEASE_ARCHES = {x86_64 = "x86_64", amd64 = "x86_64", aarch64 = "arm64", arm64 = "arm64"}
+BLOOD_TARGETS = {x86_64 = "x86_64-unknown-linux-gnu", arm64 = "aarch64-unknown-linux-gnu"}
 
-def host-arch () = get (lowercase (line $(uname -m))) RELEASE_ARCHES
+host-arch[] = get[lowercase[line[$(uname -m)]] RELEASE_ARCHES]
 
 # Release binaries. Blood compiles for both, and needs a C compiler of the other
 # architecture to link: name it in KAME_CROSS_CC.
 KAME_CROSS_CC ?= ""
 
-rule ./dist/kame-linux-{arch:~x86_64|arm64} : ${KAME_INPUTS}
-	mkdir -p ./dist
-	if (eq? arch (host-arch))
-		./build.sh --output (first outputs)
+./dist/kame-linux-{arch:~x86_64|arm64} : KAME_INPUTS
+	$ mkdir -p ./dist
+	if arch == host-arch[]
+		$ ./build.sh --output $outputs[0]
 	else
-		if (blank? KAME_CROSS_CC)
-			(fail! "set KAME_CROSS_CC to a C compiler for ${arch} Linux")
-		BLOOD_CC: $KAME_CROSS_CC BLOOD_RELEASE_CC: $KAME_CROSS_CC ./build.sh --stamp blood build kame.main --release --target (get arch BLOOD_TARGETS) -o (first outputs)
+		if blank?[KAME_CROSS_CC]
+			fail!["set KAME_CROSS_CC to a C compiler for ${arch} Linux"]
+		$ BLOOD_CC=$KAME_CROSS_CC BLOOD_RELEASE_CC=$KAME_CROSS_CC ./build.sh --stamp blood build kame.main --release --target $BLOOD_TARGETS[arch] -o $outputs[0]
 
 # Preserve a host-native CLI under a stable release platform identifier.
-rule ./dist/native/{platform}/kame : ./dist/kame
-	mkdir -p (dirname (first outputs))
-	cp (first inputs) (first outputs)
-	chmod +x (first outputs)
+./dist/native/{platform}/kame : ./dist/kame
+	$ mkdir -p $dirname[outputs[0]]
+	$ cp $inputs[0] $outputs[0]
+	$ chmod +x $outputs[0]
 
-task dist-native : ./dist/kame
-	let platform = configured KAME_PLATFORM PLATFORM
-	if blank? platform
-		let host-system = line $(uname -s)
-		let system = get host-system RELEASE_SYSTEMS
-		let arch = (host-arch)
-		set platform = if system and arch then "${system}-${arch}" else fail! "unsupported native platform: ${host-system}"
-	let dest = (joinpath "./dist/native" platform "kame")
-	(stat dest)
+dist-native : ./dist/kame
+	platform := configured[KAME_PLATFORM PLATFORM]
+	if blank?[platform]
+		host-system := line[$(uname -s)]
+		system := get[host-system RELEASE_SYSTEMS]
+		arch := host-arch[]
+		platform <- if system and arch then "${system}-${arch}" else fail!["unsupported native platform: ${host-system}"]
+	stat[joinpath["./dist/native" platform "kame"]]
 
 # --- WebAssembly ------------------------------------------------------------
 #
@@ -246,29 +246,29 @@ task dist-native : ./dist/kame
 # Needs wasm-ld (LLVM) and wasm-opt (binaryen); KAME_WASM_LD and KAME_WASM_OPT
 # name them when they are not on PATH.
 
-rule ./dist/kame.wasm : ${KAME_INPUTS} ./wasm/build.sh ./wasm/link.sh
-	./wasm/build.sh
+./dist/kame.wasm : KAME_INPUTS ./wasm/build.sh ./wasm/link.sh
+	$ ./wasm/build.sh
 
-rule ./dist/kame.js : ${RUNNER_SOURCES}
-	mkdir -p ./dist
-	node ./wasm/pack.mjs ./dist/kame.js
+./dist/kame.js : RUNNER_SOURCES
+	$ mkdir -p ./dist
+	$ node ./wasm/pack.mjs ./dist/kame.js
 
-task wasm : ./dist/kame.wasm
+wasm : ./dist/kame.wasm
 
-task dist-wasm : ./dist/kame.wasm ./dist/kame.js
+dist-wasm : ./dist/kame.wasm ./dist/kame.js
 
 # Formats and parses sources from JavaScript, see wasm/kame.mjs.
-LANGUAGE_SOURCES = files ./wasm/*.blood
+LANGUAGE_SOURCES = files[./wasm/*.blood]
 
-rule ./dist/kame-language.wasm : ${KAME_INPUTS} ${LANGUAGE_SOURCES} ./wasm/language.sh
-	./wasm/language.sh
+./dist/kame-language.wasm : KAME_INPUTS LANGUAGE_SOURCES ./wasm/language.sh
+	$ ./wasm/language.sh
 
 # --- Windows ----------------------------------------------------------------
 
-rule ./dist/kame-windows-x64.zip : ./dist/kame.js ./dist/kame.wasm ./wasm/kame.cmd ./wasm/bundle.sh ./VERSION
-	./wasm/bundle.sh
+./dist/kame-windows-x64.zip : ./dist/kame.js ./dist/kame.wasm ./wasm/kame.cmd ./wasm/bundle.sh ./VERSION
+	$ ./wasm/bundle.sh
 
-task dist-windows : ./dist/kame-windows-x64.zip
+dist-windows : ./dist/kame-windows-x64.zip
 
 # --- Release staging --------------------------------------------------------
 #
@@ -281,27 +281,27 @@ RELEASE_BINARIES = [
     ./dist/kame-linux-arm64,
 ]
 
-task release-assets : dist-wasm ${RELEASE_BINARIES} ./dist/kame-windows-x64.zip
+release-assets : dist-wasm RELEASE_BINARIES ./dist/kame-windows-x64.zip
 
-task dist-release : release-assets ./VERSION ./src/kash/release.kash
-	let public_key = (configured KAME_RELEASE_PUBLIC_KEY RELEASE_PUBLIC_KEY)
-	let signing_key = (configured KAME_RELEASE_SIGNING_KEY RELEASE_SIGNING_KEY)
-	let git_revision = $(git rev-parse HEAD) ?? "unknown"
-	let revision = (if (blank? (configured KAME_RELEASE_REVISION RELEASE_REVISION)) then (strip git_revision) else (configured KAME_RELEASE_REVISION RELEASE_REVISION))
-	let version = (strip (text (read ./VERSION)))
-	if (blank? public_key)
-		(fail! "set KAME_RELEASE_PUBLIC_KEY to the release verification key")
-	if (blank? signing_key)
-		(fail! "set KAME_RELEASE_SIGNING_KEY to the release signing key")
-	cp ./VERSION ./dist/VERSION
-	(release-manifest "./dist/release" version revision public_key signing_key "./dist")
+dist-release : release-assets ./VERSION ./src/kash/release.kash
+	public_key := configured[KAME_RELEASE_PUBLIC_KEY RELEASE_PUBLIC_KEY]
+	signing_key := configured[KAME_RELEASE_SIGNING_KEY RELEASE_SIGNING_KEY]
+	git_revision := $(git rev-parse HEAD) ?? "unknown"
+	revision := configured[configured[KAME_RELEASE_REVISION RELEASE_REVISION] strip[git_revision]]
+	version := strip[text[read[./VERSION]]]
+	if blank?[public_key]
+		fail!["set KAME_RELEASE_PUBLIC_KEY to the release verification key"]
+	if blank?[signing_key]
+		fail!["set KAME_RELEASE_SIGNING_KEY to the release signing key"]
+	$ cp ./VERSION ./dist/VERSION
+	release-manifest["./dist/release" version revision public_key signing_key "./dist"]
 
 # Explicitly refresh checked-in package definitions before committing a release.
 # Not a file rule: the outputs are tracked source, and release staging must not
 # claim them.
 
-task package-manifests : release-assets ./VERSION ./src/kash/release.kash ./src/kash/templates/kame.rb ./src/kash/templates/kame.json
-	(package-manifests "./dist" "./etc" (strip (text (read ./VERSION))))
+package-manifests : release-assets ./VERSION ./src/kash/release.kash ./src/kash/templates/kame.rb ./src/kash/templates/kame.json
+	render-package-manifests["./dist" "./etc" strip[text[read[./VERSION]]]]
 
 # --- Release publication ----------------------------------------------------
 #
@@ -316,43 +316,45 @@ task package-manifests : release-assets ./VERSION ./src/kash/release.kash ./src/
 # refs/notes/release git note. The metadata lends foreground commands the
 # terminal, so npm can prompt for authentication.
 
-task release {repo=} {notes=} : release-assets ./VERSION ./package.json ./src/kash/release.kash ; {tty: true, foreground: true}
-	(release-publish (abspath ".") repo (release-path notes) (release-path (configured KAME_RELEASE_PUBLIC_KEY RELEASE_PUBLIC_KEY)) (release-path (configured KAME_RELEASE_SIGNING_KEY RELEASE_SIGNING_KEY)))
+release[repo?="" notes?=""] : release-assets ./VERSION ./package.json ./src/kash/release.kash ; {tty = true, foreground = true}
+	public_key := release-path[configured[KAME_RELEASE_PUBLIC_KEY RELEASE_PUBLIC_KEY]]
+	signing_key := release-path[configured[KAME_RELEASE_SIGNING_KEY RELEASE_SIGNING_KEY]]
+	release-publish[abspath["."] repo release-path[notes] public_key signing_key]
 
 # --- Tests ------------------------------------------------------------------
 #
 # Bare tasks always run. Do not cache them: a green record is not a reason to
 # skip a test, and an input list would not cover the compiler or the host.
 
-task test : test-unit test-cli
+test : test-unit test-cli
 
-task check : test-unit
+check : test-unit
 
-task test-unit
-	blood check
-	blood test --release
-	node --test ./wasm/claims.test.mjs ./wasm/windows.test.mjs
+test-unit :
+	$ blood check
+	$ blood test --release
+	$ node --test ./wasm/claims.test.mjs ./wasm/windows.test.mjs
 
-task test-cli : dist dist-wasm ./tests/harness.sh
-	KAME_TEST_PREBUILT: (abspath ".") ./tests/harness.sh
+test-cli : dist dist-wasm ./tests/harness.sh
+	$ KAME_TEST_PREBUILT=$abspath["."] ./tests/harness.sh
 
 # Run each script in order and stop at the first failure.
-task test-wasm : dist dist-wasm ${TEST_WASM}
+test-wasm : dist dist-wasm TEST_WASM
 	for script in TEST_WASM
-		KAME_TEST_PREBUILT: (abspath ".") $script
+		$ KAME_TEST_PREBUILT=$abspath["."] $script
 
 # Performance samples are opt-in and always rerun against the native build.
-task bench : dist
-	python3 ./src/sh/benchmark-kash.py
+bench : dist
+	$ python3 ./src/sh/benchmark-kash.py
 
-task bench-watch : dist dist-wasm
-	python3 ./src/sh/benchmark-watch.py
+bench-watch : dist dist-wasm
+	$ python3 ./src/sh/benchmark-watch.py
 
 # --- Formatting and cleanup -------------------------------------------------
 
-task fmt : ./dist/kame
-	git ls-files -z -- "*.sh" | xargs -0r shfmt -w
-	./dist/kame do fmt -i Kamefile
+fmt : ./dist/kame
+	$ git ls-files -z -- "*.sh" | xargs -0r shfmt -w
+	$ ./dist/kame do fmt -i Kamefile
 
-task clean
-	rm -rf ./build ./dist
+clean :
+	$ rm -rf ./build ./dist

@@ -1,1 +1,1 @@
-map (file => {name: file.name, size: file.size}) (slice 0 2 project.files)
+map[([file] => {name = file.name, size = file.size}) slice[0 2 project.files]]

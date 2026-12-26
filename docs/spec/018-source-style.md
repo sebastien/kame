@@ -56,11 +56,11 @@ embedded in templates (`.kmt`).
 - Predicates end in `?`: `valid-page?`, `contains?`. Their result answers a
   yes-or-no question; a function that returns the matching item is not a predicate.
 - Import aliases and namespace names are short lowercase names that identify the
-  module: `import ./lib/docker as docker`.
+  module: `docker = import[./lib/docker]`.
 - Names describe domain concepts. Prefer `page-outputs` to vague names such as
   `result` or `data` when a more precise name is available.
 
-Literal symbol values such as `:debug` retain their domain spelling.
+Use strings for labels such as `"debug"`.
 
 Suffixes communicate intent, not authority or evaluation policy. They do not
 grant capabilities, introduce effects, or change lazy evaluation. Standard
@@ -111,20 +111,22 @@ not itself prohibit CLI overrides.
   control blocks, `match` arms and expression continuation lines each add one
   tab to the indentation of the line that opens them. Spaces never indent a
   block or a continuation line. Blank lines carry no indentation.
-- Use one space around `=`, `?=`, `+=`, `=>`, `|>`, `??`, `:` in rule headers,
+- Use one space around binding operators `=`, `:=`, `<-`, `?=`, `+=`,
+  around `=>`, `|>`, `??`, `:` in rule headers,
   and every binary operator: `a + b`, `a == b`, `a and b`, `a / b`. Spaces are
   required around `-` and `/` (`055` §3.2) and canonical around the others.
-- Separate inline list elements, record fields, import names and export names
-  with `, `. Write record fields as `key: value`, with no space before `:`.
+- Separate inline list elements, record fields and export names with `, `.
+  Write record fields as `key = value`. Keep `f[key=value]` and `f[key?=value]`
+  tight in applications and signatures respectively.
 - Expanded lists use newlines between elements. Expanded records end each
   field with a comma. Process groups never take a trailing comma.
-- Write no space inside brackets, braces or parentheses: `[a, b]`, `{a: 1}`,
-  `(x => x + 1)`. Empty collections are `[]` and `{}`.
-- Write zero-argument calls as `f ()`, with one space before `()`.
+- Write no space inside brackets, braces or parentheses: `[a, b]`, `{a = 1}`,
+  `([x] => x + 1)`. Empty collections are `[]` and `{}`.
+- Write zero-argument calls as `f[]`.
 - Write field access, spreads, qualified names and placeholders without inner
-  spaces: `page.name`, `...flags`, `std/map`, `_1`.
-- Block headers (`def`, `if`, `elif`, `else`, `for`, `while`, `match`, rule
-  headers) have no trailing `:`.
+  spaces: `page.name`, `...flags`, `std.map`, `_1`.
+- Control blocks have no trailing `:`. Declarations retain their `:` even
+  when their dependency list is empty.
 - Target an 80-column line width, including the enclosing indentation and any
   definition prefix. Count Unicode code points, not UTF-8 bytes; tabs advance to
   the next multiple-of-eight column.
@@ -154,11 +156,11 @@ continuations. It never:
 - inserts, removes or moves `_` placeholders;
 - converts between an `if` expression and an `if` statement, or between a
   lambda and a section;
-- changes literal kinds: path atoms, quoted strings, raw strings, symbols and
+- changes literal kinds: path atoms, quoted strings, raw strings and
   numbers keep their authored kind and spelling.
 
-Formatting joins authored backslash continuations when possible and emits a
-continuation when a list item or record field contains a wrapped application.
+Formatting joins authored backslash continuations when possible. An expanded
+bracket application needs no backslash continuations.
 
 Because newlines end an expression except where `055` §4.1 allows continuation,
 an expanded layout only breaks a line at a point where the expression continues:
@@ -176,31 +178,18 @@ width target.
 Short applications remain inline:
 
 ```kame
-map (page => page.name) pages
+map[([page] => page.name) pages]
 ```
 
-An application outside any open delimiter cannot place its arguments on
-separate lines. When it does not fit, its delimited arguments (parenthesized
-groups, lists, records, `$(…)`) expand in place, starting with the last one,
-until the application fits or none remain:
+An expanded application keeps `[` adjacent to the head and places each argument
+on its own line one tab deeper. The closing bracket returns to the indentation
+of the opening line. Keep named arguments attached to their names.
 
 ```kame
-navigation = map (page =>
-	navigation-item page.name (page-url page.name) page.published-at
-) published-pages
-```
-
-Inside an open delimiter, an expanded application keeps its head on the opening
-line and puts each argument on its own line, one tab deeper. At list or record
-depth, the formatter adds explicit backslash continuations when it wraps the
-application:
-
-```kame
-items = [
-	navigation-item \
-		section.metadata.navigation-title \
-		(page-url section.parent.name) \
-		section.order
+navigation-item[
+	section.metadata.navigation-title
+	page-url[section.parent.name]
+	order=section.order
 ]
 ```
 
@@ -219,26 +208,26 @@ together on one line (`})`):
 
 ```kame
 entry = {
-	name: page.name,
-	href: page-url page.name,
-	sections: sections-of page.name,
+	name = page.name,
+	href = page-url[page.name],
+	sections = sections-of[page.name],
 }
 ```
 
 Short collections remain inline: `[./src/main.c, ./src/util.c]`,
-`{name: page.name, href: page-url page.name}`. Keep a record key and value
+`{name = page.name, href = page-url[page.name]}`. Keep a record key and value
 together when they fit. Otherwise put the value on the next line, one tab
 deeper than the key. Shorthand fields (`{name, file}`) and spreads
-(`{...base, mode: "debug"}`) keep their authored form. Preserve item and field
+(`{...base, mode = "debug"}`) keep their authored form. Preserve item and field
 order.
 
 ### Lambdas and sections
 
 ```kame
-(page => page.name)
-(a b => a * b)
-(() => now ())
-(join __ _)
+([page] => page.name)
+([a b] => a * b)
+([] => now[])
+(join[__ _])
 ```
 
 An expanded lambda keeps its parameters and `=>` on the opening line, puts its
@@ -246,8 +235,8 @@ body on the next line one tab deeper, and returns the closing `)` to the opening
 line's indentation:
 
 ```kame
-(page =>
-	navigation-item page.title (page-url page.name)
+([page] =>
+	navigation-item[page.title page-url[page.name]]
 )
 ```
 
@@ -262,7 +251,7 @@ a continuation line one tab deeper:
 
 ```kame
 publishable = page.published
-	and not page.draft
+	and not[page.draft]
 	and page.date <= build-date
 ```
 
@@ -274,8 +263,8 @@ stay on that operand's line.
 Preserve the authored choice between a pipe chain and nested applications:
 
 ```kame
-help |> map std-help-line |> join "\n"
-join "\n" (map std-help-line help)
+help |> map[std-help-line] |> join["\n"]
+join["\n" map[std-help-line help]]
 ```
 
 Both are canonical. Formatting changes only spacing and line breaks, never
@@ -291,9 +280,9 @@ one tab deeper, beginning with `|>` and one space:
 
 ```kame
 navigation = published-pages
-	|> filter (item => item.visible)
-	|> map navigation-item
-	|> join "\n"
+	|> filter[([item] => item.visible)]
+	|> map[navigation-item]
+	|> join["\n"]
 ```
 
 Stage operands use the ordinary layouts at their actual columns. Compact
@@ -313,12 +302,12 @@ parenthesis, and each result is indented one tab deeper than its header:
 
 ```kame
 output = (
-	if valid-page? page then
-		page-output page
-	elif draft? page then
+	if valid-page?[page] then
+		page-output[page]
+	elif draft?[page] then
 		nil
 	else
-		fail! "Invalid page: ${page.name}"
+		fail!["Invalid page: ${page.name}"]
 )
 ```
 
@@ -333,10 +322,10 @@ line containing `match`, as `PATTERN => EXPR`. Within one `match`, the `=>` of
 consecutive single-line arms is aligned by padding the patterns with spaces:
 
 ```kame
-def object-path source = match source
+object-path[source] = match source
 	./src/{path:**}.c => ./build/${path}.o
 	./gen/{name}.c    => ./build/gen/${name}.o
-	else              => fail! "not a source: ${source}"
+	else              => fail!["not a source: ${source}"]
 ```
 
 An arm whose result does not fit ends with `=>` and puts the result on the next
@@ -355,8 +344,8 @@ matching precedence.
 Short definitions remain inline:
 
 ```kame
-page-names = map page-name pages
-def page-url name = "/${name}/"
+page-names = map[page-name pages]
+page-url[name] = "/${name}/"
 ```
 
 If a definition does not fit inline, end the line with `=` and put the value on
@@ -364,12 +353,12 @@ the next line, one tab deeper. Recompute the value's layout at that column;
 moving a value below `=` does not by itself require expanding it internally:
 
 ```kame
-def section-nav name =
-	sections-of name |> map (section => navigation-item section)
+section-nav[name] =
+	sections-of[name] |> map[([section] => navigation-item[section])]
 ```
 
 After a parameterless `=`, the indented lines form a block only when the first
-begins with `let`, `set`, `return`, `for`, `while`, `defer`, a statement `if`
+begins with a binding, mutation, `return`, `for`, `while`, `defer`, a statement `if`
 (no `then` on that line) or a statement `match`; otherwise they continue the
 expression (`055` §5.1). The formatter relies on this rule and never produces
 an ambiguous layout: when a continued expression's first line would begin with
@@ -378,33 +367,33 @@ would not share that line), it
 keeps the value on the `=` line. An author who wants it below `=` parenthesizes
 it, which removes the ambiguity.
 
-Apply the same rule to `?=` defaults, `+=` contributions, `let` and `set`.
+Apply the same rule to `?=` defaults, `+=` contributions, `:=` and `<-`.
 Preserve parameter order, rest parameters, operator spelling and authored
-names. A `def` header with its parameters is never split, and the formatter
+names. A function header with its parameters is never split, and the formatter
 never emits a backslash continuation.
 
-A block-bodied `def`, and a top-level `NAME =` with a block, put the block on
+A block-bodied function and a top-level `NAME =` with a block put the block on
 the following lines one tab deeper:
 
 ```kash
-def compile source output
-	mkdir -p (dirname output)
-	cc -c $source -o $output
+compile[source output] =
+	$ mkdir -p $dirname[output]
+	$ cc -c $source -o $output
 ```
 
 ### Blocks
 
-Block statements (`let`, `set`, `if`/`elif`/`else`, `for … in …`, `while`,
+Block statements (bindings, mutations, `if`/`elif`/`else`, `for … in …`, `while`,
 `match`, `return`, `yield`, `break`, `continue`, `exit`, `defer`, commands) each
 start a line at their block's indentation. `elif` and `else` align with their
 `if`. Conditions are expressions and use the expression layouts:
 
 ```kash
-for source in files ./src/*.c
-	let object = object-path source
+for source in files[./src/*.c]
+	object := object-path[source]
 	if $?(test -f $object).ok
 		continue
-	compile $source $object
+	compile[source object]
 ```
 
 A blank line between statements keeps its count; a blank line directly after a
@@ -412,30 +401,27 @@ block header is removed.
 
 ### Modules
 
-`import`, `from`, `export` and `include` statements are single-line: one space
-between their parts and `, ` between names, as in
-`from ./lib/c import compile, object-path as obj`. Formatting never splits,
-merges or sorts them; split a long list into several statements by hand.
+Format `c = import[./lib/c]` as a binding and `c.compile` as field access.
+Keep `include` and `export` statements on one line in source order.
 
 ## Rule Declarations
 
 A rule header is one line:
 
 ```kame
-rule ./build/{name}.o : ./src/{name}.c ./src/{name}.h, ./gen/config.h | ./build/dir
-	cc -c $inputs.0 -o $outputs.0
+./build/{name}.o : ./src/{name}.c ./src/{name}.h, ./gen/config.h | ./build/dir
+	$ cc -c $inputs[0] -o $outputs[0]
 
-task cached lint : ./src/*.c ; {env: {MODE: mode}}
-	lint $...inputs
+cached lint : ./src/*.c ; {env = {MODE = mode}}
+	$ lint $inputs
 ```
 
-- One space after `rule`, `task`, `service`, `always` and `cached`, and between
+- One space after `service`, `always` and `cached`, and between
   output items.
 - One space on each side of the `:` and of the `|` that begins order-only
   prerequisites; whitespace between items of a parallel group; a comma attached
   to the last item of a sequenced group followed by one space.
-- A rule, task or service with no inputs, including a file rule, has no `:`:
-  `task clean`, `rule ./build/stamp`.
+- Keep `:` with no inputs: `clean :`, `./build/stamp :`.
 - Apart from an expanded metadata record, the header stays on one line even
   beyond the width target; the formatter joins authored backslash
   continuations and never emits them.
@@ -450,14 +436,14 @@ task cached lint : ./src/*.c ; {env: {MODE: mode}}
   the header ends with `=` and the expression continues on the next line one
   tab deeper.
 
-Declaration-time `if`/`for` blocks and `rule` expressions in value position use
+Declaration-time `if`/`for` blocks and declarations in value position use
 the same block and header layouts.
 
 ## Kash Commands and Process Graphs
 
 A command statement keeps its words on one line, separated by one space; word
-fragments (`prefix-(name)-suffix`, `${env/HOME}/x`) are never respaced. A value
-fragment `(EXPR)` inside a word uses compact inline expression formatting.
+fragments (`prefix-${name}-suffix`, `${env.HOME}/x`) are never respaced. A value
+fragment `${EXPR}` inside a word uses compact inline expression formatting.
 
 A Kash statement stays on one line unless its process graph nests a group or a
 `|(filter …)` branch. Expansion is structural, not width-driven: a graph with
@@ -470,16 +456,16 @@ keeps its subject and operators on the opening line; only nested groups and
 line with following operators:
 
 ```kash
-printf "a\nb\n" |(frame :lines) |(balance) (|(each) cat > ./first.txt, |(each) cat > ./second.txt) |(merge :order round-robin) cat
+$ printf "a\nb\n" |(frame "lines") |(balance) (|(each) cat > ./first.txt, |(each) cat > ./second.txt) |(merge order=round-robin) cat
 ```
 
 becomes
 
 ```kash
-printf "a\nb\n" |(frame :lines) |(balance) (
+$ printf "a\nb\n" |(frame "lines") |(balance) (
 	|(each) cat > ./first.txt,
 	|(each) cat > ./second.txt
-) |(merge :order round-robin) cat
+) |(merge order=round-robin) cat
 ```
 
 A group's opening `(` ends the operator line. Each member goes on its own line
@@ -495,17 +481,17 @@ implicit-stage command carries no structural meaning, so formatting canonicalize
 it to the space form. The authored statement
 
 ```kash
-printf "a\n" |(frame :lines) |(each) | cat
+$ printf "a\n" |(frame "lines") |(each) | cat
 ```
 
 is formatted as
 
 ```kash
-printf "a\n" |(frame :lines) |(each) cat
+$ printf "a\n" |(frame "lines") |(each) cat
 ```
 
 An operator's own spelling stays on its line: `|(tee PATH)` and
-`|(tee :append PATH)` are written as authored, and a `2>&1` written after
+`|(tee append=true PATH)` are written as authored, and a `2>&1` written after
 `>&channel` follows that writer because the alias copies the channel
 destination. Statement suffixes `?`, `? fallback`, `&`, `>&` and `>@` stay
 attached to their own statement.
@@ -538,35 +524,29 @@ This illustrative Kame program shows imports, compact definitions, conceptual
 groups, a larger definition whose structure is visible, and rules at the end:
 
 ```kame
-import ./lib/site as site
+site = import[./lib/site]
 
 # Content discovery
-content = files ./src/pages/*.md
-pages = map site/page-data content
+content = files[./src/pages/*.md]
+pages = map[site.page-data content]
 
 # Navigation
-page-names = pages |> map (page => page.name)
-navigation = map navigation-item pages
+page-names = pages |> map[([page] => page.name)]
+navigation = map[navigation-item pages]
 
 # Page transformations
-def page-url name = "/${name}/"
-def publishable? page = not page.draft
+page-url[name] = "/${name}/"
+publishable?[page] = not[page.draft]
 
-def navigation-item page = {label: page.title, href: page-url page.name}
+navigation-item[page] = {label = page.title, href = page-url[page.name]}
 
-def section-nav name =
-	sections-of name
-		|> map (section => {
-			label: section.metadata.navigation-title,
-			href: page-url section.parent.name,
-			order: section.order,
-		})
+section-nav[name] = sections-of[name] |> map[navigation-item]
 
 # Rules
-task default : ./www/index.html
+default : ./www/index.html
 
-rule ./www/{name}.html : ./src/pages/{name}.md
-	site/render-page! $inputs.0 $outputs.0
+./www/{name}.html : ./src/pages/{name}.md
+	site.render-page![inputs[0] outputs[0]]
 ```
 
 Helper names in this example are illustrative, not additional library APIs.

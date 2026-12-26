@@ -623,19 +623,14 @@ fn Vm.render_source(mut vm: Vm, mark: u64, argc: u64, pos: u32) -> Val needs { s
 /// Renders with the fields of `payload` over a lent scope.
 fn Vm.render_in(mut vm: Vm, name: str, move text: Vec<u8>, style: u8, payload: Val, names: Vec<u32>, vals: Vec<Val>, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     if names.is_empty() { return vm.render_text(name, move text, style, payload, pos)? }
-    let all = names.clone()
-    let values = vals.clone()
-    if payload is .Rec(id) {
-        for k in 0..vm.h.recs[id.to_u64()].keys.len() {
-            let key = vm.h.recs[id.to_u64()].keys[k]
-            let v = vm.h.recs[id.to_u64()].vals[k]
-            if all.find_index({ x => x == key }) is .Some(j) { values[j] = v } else {
-                all.push(key)
-                values.push(v)
-            }
-        }
+    let scope = Rec.new()
+    let fields = vm.h.name("$$fields")
+    for k in 0..names.len() {
+        if names[k] == fields && vals[k] is .Rec(id) { scope.spread(vm.h, id) }
+        else { scope.put(names[k], vals[k]) }
     }
-    let merged = vm.h.rec(Rec { keys: move all, vals: move values })
+    if payload is .Rec(id) { scope.spread(vm.h, id) }
+    let merged = vm.h.rec(move scope)
     vm.stack.push(merged)
     let v = vm.render_text(name, move text, style, merged, pos)?
     let _ = vm.stack.try_pop()
@@ -647,7 +642,7 @@ pub fn Vm.render_text(mut vm: Vm, name: str, move text: Vec<u8>, style: u8, payl
     let f = vm.compile_template(name, move text, style, payload, pos)?
     vm.stack.push(f)
     let at = vm.stack.len()
-    if payload is .Rec(id) { for k in 0..vm.h.recs[id.to_u64()].vals.len() { vm.stack.push(vm.h.recs[id.to_u64()].vals[k]) } }
+    if payload is .Rec(_) { vm.stack.push(payload) }
     vm.rendering += 1
     let r = try vm.apply(at, pos)
     vm.rendering -= 1
@@ -662,7 +657,7 @@ pub fn Vm.compile_template(mut vm: Vm, name: str, move text: Vec<u8>, style: u8,
     if r is .Err(e) { vm.vet_text(.Some(e), .Some(style_label(style)), "")? }
     let node = r?
     let params: Vec<u32> = []
-    if payload is .Rec(id) { for k in 0..vm.h.recs[id.to_u64()].keys.len() { params.push(vm.h.recs[id.to_u64()].keys[k]) } }
+    if payload is .Rec(_) { params.push(vm.h.name("$$fields")) }
     let proto = resolve_with(mut vm.code, mut vm.h, mut vm.g, vm.module_at(pos), node, move params)
     vm.code.protos[proto.to_u64()].block = false
     vm.h.func(proto, [])
@@ -676,7 +671,7 @@ fn Vm.call_advice(vm: Vm, pos: u32) -> str {
     let end = std.bytes.find_byte(src, at, src.len, '}')
     if at >= 2 && end < src.len && src[at - 1] == '{' {
         let name = std.bytes.to_str(src[at..end]) ?? ""
-        if is_name(name) { return "Use ${std.bytes.to_str(src[at - 2..at]) ?? ""}$name ()} to invoke it without arguments." }
+        if is_name(name) { return "Use ${std.bytes.to_str(src[at - 2..at]) ?? ""}${name}[]} to invoke it without arguments." }
     }
     "Invoke the callable explicitly before rendering its result."
 }

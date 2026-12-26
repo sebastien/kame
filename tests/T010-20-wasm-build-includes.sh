@@ -14,19 +14,19 @@ cat >"$work/project/Makefile.km" <<'KM'
 include ./nested/values.km
 include ./nested/rules.km
 
-task default : leaf
-	(out! "${message}\n")
+default : leaf
+	out!["${message}\n"]
 KM
-printf 'include ./base.km\nmessage = (str greeting " include")\n' >"$work/project/nested/values.km"
+printf 'include ./base.km\nmessage = str[greeting " include"]\n' >"$work/project/nested/values.km"
 printf 'greeting = "nested"\n' >"$work/project/nested/base.km"
 cat >"$work/project/nested/rules.km" <<'KM'
-task leaf
-	(out! "leaf\n")
-rule ./artifact.txt = message
-task tooled
-	x/sh -c true
-task broken
-	(out! missing)
+leaf :
+	out!["leaf\n"]
+./artifact.txt = message
+tooled :
+	$ $.sh -c true
+broken :
+	out![missing]
 KM
 
 compare() {
@@ -57,7 +57,7 @@ reject() {
 
 test-step "Kamefile discovery and explicit rule-language selection"
 mkdir -p "$work/kamefile"
-printf 'task default\n\t(out! "Kamefile\\n")\n' >"$work/kamefile/Kamefile"
+printf 'default :\n\tout!["Kamefile\\n"]\n' >"$work/kamefile/Kamefile"
 printf 'invalid fallback (\n' >"$work/kamefile/Makefile.km"
 compare -C "$work/kamefile"
 compare -C "$work/kamefile" default
@@ -98,7 +98,7 @@ printf 'include ./nested/invalid.km\n' >"$work/project/invalid.km"
 printf 'name = [\n' >"$work/project/nested/invalid.km"
 printf 'include ./nested/duplicate.km\ninclude ./nested/duplicate.km\n' >"$work/project/duplicate.km"
 printf 'name = "duplicate"\n' >"$work/project/nested/duplicate.km"
-printf 'include ./empty.km\ninclude ./empty.km\ntask default\n\t(out! "ok")\n' >"$work/project/repeated.km"
+printf 'include ./empty.km\ninclude ./empty.km\ndefault :\n\tout!["ok"]\n' >"$work/project/repeated.km"
 : >"$work/project/empty.km"
 test-step "include preflight rejects cycles, missing and malformed sources, and duplicates"
 reject DEP_CYCLE -C "$work/project" -f cycle.km
@@ -158,7 +158,7 @@ for backend in native wasm; do
 	done
 done
 printf 'ITEMS ?= []\nITEMS += ["x"]\n' >"$work/project/contributions.km"
-printf 'ITEMS = []\ninclude ./contributions.km\ninclude ./contributions.km\ntask default\n\t(out! (json ITEMS))\n' >"$work/project/consumer.km"
+printf 'ITEMS = []\ninclude ./contributions.km\ninclude ./contributions.km\ndefault :\n\tout![json[ITEMS]]\n' >"$work/project/consumer.km"
 compare -C "$work/project" -f consumer.km default
 if [ "$(cat "$work/native.out")" = '["x","x"]' ]; then test-ok "consumer defaults and repeated contributions retain source semantics"; else test-fail "repeated inclusion was silently deduplicated"; fi
 

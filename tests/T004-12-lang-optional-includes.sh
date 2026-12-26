@@ -14,8 +14,8 @@ mkdir -p "$project"
 cat >"$project/Makefile.km" <<'KM'
 include? ./missing.km
 include? ./present.km
-task default
-	(out! GREETING)
+default :
+	out![GREETING]
 KM
 printf 'GREETING = "hello"\n' >"$project/present.km"
 printf 'include? ./absent.km\ndefault = "okay"\n' >"$project/value.km"
@@ -30,7 +30,7 @@ for backend in native wasm; do
  if cmp -s "$project/Makefile.km" "$project/fmt"; then test-ok "$backend optional include formatting"; else test-fail "$backend optional format"; fi
   "${runner[@]}" --print-result -C "$project" ./value.km >"$project/value" 2>"$project/error"
  if [ "$(cat "$project/value")" = '"okay"' ]; then test-ok "$backend value source optional include"; else test-fail "$backend optional value fragment"; fi
- printf 'task later\n\t(out! "loaded")\n' >"$project/missing.km"
+ printf 'later :\n\tout!["loaded"]\n' >"$project/missing.km"
  "${runner[@]}" -C "$project" later >"$project/value" 2>"$project/error"
  if [ "$(cat "$project/value")" = loaded ]; then test-ok "$backend newly present optional include registers declarations"; else test-fail "$backend newly present include"; fi
  printf '(\n' >"$project/missing.km"
@@ -42,7 +42,7 @@ for backend in native wasm; do
  "${runner[@]}" -C "$project" default >"$project/value" 2>"$project/error" || status=$?
  if [ "$status" = 1 ] && grep -q DEP_CYCLE "$project/error"; then test-ok "$backend optional include cycles fail"; else test-fail "$backend optional cycle"; fi
  rm "$project/missing.km"
-  printf 'include? ./present-directory\ntask default\n\ttrue\n' >"$project/invalid.km"
+  printf 'include? ./present-directory\ndefault :\n\t$ true\n' >"$project/invalid.km"
  mkdir -p "$project/present-directory"
  status=0
  "${runner[@]}" -C "$project" -f invalid.km default >"$project/value" 2>"$project/error" || status=$?
@@ -60,7 +60,7 @@ binary, folder, wrapper = sys.argv[1:]
 for backend, command in [('native', [binary]), ('WASM', ['node', wrapper])]:
     root = Path(folder) / ('watch-' + backend)
     root.mkdir()
-    (root / 'Makefile.km').write_text('include? ./config.km\ntask default\n\tprintf "run\\n" >> ./runs\n')
+    (root / 'Makefile.km').write_text('include? ./config.km\ndefault :\n\t$ printf "run\\n" >> ./runs\n')
     with (root / 'stdout').open('wb') as out, (root / 'stderr').open('wb') as err:
         process = subprocess.Popen([*command, '-C', str(root), '--watch', 'default'], stdout=out, stderr=err)
         def wait_for_runs(wanted):

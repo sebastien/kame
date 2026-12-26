@@ -15,9 +15,9 @@ run_graph() {
 	local name="$1" body="$2" directory="$work/$backend-$1" status=0
 	mkdir -p "$directory"
 	cat >"$directory/Makefile.km" <<KM
-task probe
-	let result = \$?($body)
-	(out! (json result.graph))
+probe :
+	result := \$?($body)
+	out![json[result.graph]]
 KM
 	timeout 30 "${command[@]}" -C "$directory" probe >"$directory/graph.json" 2>"$directory/error" || status=$?
 	if [ "$status" -eq 0 ]; then test-ok "$backend $name completed"; else test-fail "$backend $name status $status: $(cat "$directory/error")"; fi
@@ -78,13 +78,13 @@ NODE
 for backend in native wasm; do
 	if [ "$backend" = native ]; then command=("$CLI_BIN"); else command=(node "$KAME_TEST_WASM_WRAPPER"); fi
 	test-step "$backend: terminal node outcomes and payload-only counters"
-	run_graph lossless 'printf "a\nbb\nlast" |(frame :lines) |(broadcast) (cat > ./left, cat > ./right)'
+	run_graph lossless 'printf "a\nbb\nlast" |(frame "lines") |(broadcast) (cat > ./left, cat > ./right)'
 	run_graph direct '(printf abc | cat, printf def) |(merge) cat > ./output'
 	run_graph failed '(sh -c "exit 7", printf x) |(merge) cat > ./output ?'
 	test-step "$backend: bounded queue high-water marks and per-destination conservation"
 	mkdir -p "$work/$backend-lossy"
 	awk 'BEGIN {for(i=0;i<1016;i++)pad=pad"x";for(i=1;i<=512;i++)printf "%06d:%s\n",i,pad}' >"$work/$backend-lossy/input"
-	run_graph lossy 'cat < ./input |(frame :lines) |(broadcast :buffer 4096 :items 2 :overflow drop-old) (sh -c "while [ ! -e done ]; do sleep 0.01; done; cat" > ./left, sh -c "while [ ! -e done ]; do sleep 0.01; done; cat" > ./right, sh -c "cat > /dev/null; touch done")'
+	run_graph lossy 'cat < ./input |(frame "lines") |(broadcast buffer=4096 items=2 overflow=drop-old) (sh -c "while [ ! -e done ]; do sleep 0.01; done; cat" > ./left, sh -c "while [ ! -e done ]; do sleep 0.01; done; cat" > ./right, sh -c "cat > /dev/null; touch done")'
 done
 
 test-end

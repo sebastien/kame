@@ -11,11 +11,8 @@ test-start "T010-17 wasm human build output"
 cd "$CLI_ROOT"
 
 test-step "build artifacts"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
-	make dist-wasm >/dev/null
-	wasm_runner="$CLI_ROOT/dist/kame.js"
-fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make dist-wasm >/dev/null; fi
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 cli_build
 
 project="$TMPDIR/wasm-human"
@@ -47,10 +44,10 @@ compare() {
 }
 
 cat >"$project/Makefile.km" <<'EOF'
-rule ./out.txt
-	echo recipe-stdout
-	echo recipe-stderr >&err
-	printf x > ./out.txt
+./out.txt :
+	$ echo recipe-stdout
+	$ echo recipe-stderr >&err
+	$ printf x > ./out.txt
 EOF
 
 test-step "a successful primary build matches native progress and streams"
@@ -60,16 +57,16 @@ if [ "$(cat "$project/wasm.out")" = recipe-stdout ] && grep -qx recipe-stderr "$
 
 test-step "a recipe failure matches native diagnostic and summary"
 cat >"$project/Makefile.km" <<'EOF'
-rule ./bad.txt
-	printf partial > ./bad.txt
-	false
+./bad.txt :
+	$ printf partial > ./bad.txt
+	$ false
 EOF
 compare "recipe failure" ./bad.txt
 
 test-step "a missing target matches native failure diagnostic"
 cat >"$project/Makefile.km" <<'EOF'
-rule ./out.txt
-	printf x > ./out.txt
+./out.txt :
+	$ printf x > ./out.txt
 EOF
 compare "missing target" ./nope.txt
 
@@ -81,11 +78,11 @@ EOF
 compare "parse error" ./out.txt
 
 test-step "operand diagnostics after multibyte text retain native columns"
-compare "Unicode operand failure" -l km -c $'task root\n\tprintf "界e\u0301" (first 1)\n' root
+compare "Unicode operand failure" -l km -c $'root :\n\t$ printf "界e\u0301" $first[1]\n' root
 
 test-step "source-backed frames keep markers aligned after clipping and across lines"
-compare "wrapped operand failure" -l km -c $'task root\n\tprintf "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" (first 1)\n' root
-compare "multiline operand failure" -l km -c $'value = (first\n  1)\ntask root\n\tprintf $value\n' root
-compare "coloured Unicode trace" --diagnostic-format human --color always -l km -c $'value = (first 1)\ntask root\n\tprintf $value\n' root
+compare "wrapped operand failure" -l km -c $'root :\n\t$ printf "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" $first[1]\n' root
+compare "multiline operand failure" -l km -c $'value = (first\n  1)\nroot :\n\t$ printf $value\n' root
+compare "coloured Unicode trace" --diagnostic-format human --color always -l km -c $'value = $first[1]\nroot :\n\t$ printf $value\n' root
 
 test-end

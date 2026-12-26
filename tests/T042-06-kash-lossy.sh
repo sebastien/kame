@@ -43,7 +43,7 @@ for backend in native wasm; do
 		# input is processed before either blocked destination can consume.
 		# A lossless broadcaster deadlocks here; lossy queues must stay bounded
 		# and continue reading without a permanent dummy pipe reader/writer.
-		run_case "cat < $work/source |(frame :lines) |(broadcast :buffer 4096 :items $items :overflow $policy) (sh -c \"while [ ! -e '$done' ]; do sleep 0.01; done; cat\" > $left, sh -c \"while [ ! -e '$done' ]; do sleep 0.01; done; cat\" > $right, sh -c \"cat > /dev/null; touch '$done'\")" 0
+		run_case "$ cat < $work/source |(frame \"lines\") |(broadcast buffer=4096 items=$items overflow=$policy) (sh -c \"while [ ! -e '$done' ]; do sleep 0.01; done; cat\" > $left, sh -c \"while [ ! -e '$done' ]; do sleep 0.01; done; cat\" > $right, sh -c \"cat > /dev/null; touch '$done'\")" 0
 		expect "$policy drains its producer before blocked readers are released" test -e "$done"
 		expect "$policy first output contains whole ordered records" records_valid "$left" 1024 2048
 		expect "$policy second output contains whole ordered records" records_valid "$right" 1024 2048
@@ -59,33 +59,33 @@ for backend in native wasm; do
 
 	test-step "$backend: partially written large records cannot be evicted"
 	done="$work/$backend-large-done"
-	run_case "cat < $work/large |(frame :lines) |(broadcast :buffer 65536 :overflow latest) (sh -c \"while [ ! -e '$done' ]; do sleep 0.01; done; cat\" > $left, sh -c \"while [ ! -e '$done' ]; do sleep 0.01; done; cat\" > $right, sh -c \"cat > /dev/null; touch '$done'\")" 0
+	run_case "$ cat < $work/large |(frame \"lines\") |(broadcast buffer=65536 overflow=latest) (sh -c \"while [ ! -e '$done' ]; do sleep 0.01; done; cat\" > $left, sh -c \"while [ ! -e '$done' ]; do sleep 0.01; done; cat\" > $right, sh -c \"cat > /dev/null; touch '$done'\")" 0
 	expect "first output preserves full 64 KiB envelopes during replacement" records_valid "$left" 65536 16
 	expect "second output preserves full 64 KiB envelopes during replacement" records_valid "$right" 65536 16
 	expect "latest flushes the final large record after EOF" test "$(tail -n 1 "$left" | cut -c 1-6)" = 000016
 
 	test-step "$backend: EOF, framing limits, composed graphs, and failure ownership"
-	run_case "printf \"\" |(frame :lines) |(broadcast :overflow latest) (cat > $left, cat > $right)" 0
+	run_case "$ printf \"\" |(frame \"lines\") |(broadcast overflow=latest) (cat > $left, cat > $right)" 0
 	expect "empty input closes the first queue" test ! -s "$left"
 	expect "empty input closes every queue" test ! -s "$right"
-	run_case "printf \"a\\nb\\n\" |(frame :lines) |(broadcast :overflow latest) (cat > $left, cat > $right) &" 0
+	run_case "$ printf \"a\\nb\\n\" |(frame \"lines\") |(broadcast overflow=latest) (cat > $left, cat > $right) &" 0
 	expect "async graph joins its retained first queue" test "$(tail -n 1 "$left")" = b
 	expect "async graph joins every retained queue" test "$(tail -n 1 "$right")" = b
-	run_case 'printf "a\nb\n" |(frame :lines) |(broadcast :overflow latest) (cat |(frame :lines), cat |(frame :lines)) |(merge) |(encode :lines)' 0
+	run_case '$ printf "a\nb\n" |(frame "lines") |(broadcast overflow=latest) (cat |(frame "lines"), cat |(frame "lines")) |(merge) |(encode "lines")' 0
 	expect "lossy fan-out composes with frame-safe explicit merging" awk '!/^[ab]$/ {exit 1} END {if(NR<2||NR>4) exit 1}' "$work/$backend.out"
-	run_case "printf \"abc\\n\" |(frame :lines) |(broadcast :buffer 2 :overflow drop-new) (cat > $left, cat > $right)" 1 KASH_BUFFER_LIMIT
-	run_case "yes |(frame :lines) |(broadcast :overflow latest) (head -n 1 > $left, cat > /dev/null)" 141 RECIPE_FAIL
+	run_case "$ printf \"abc\\n\" |(frame \"lines\") |(broadcast buffer=2 overflow=drop-new) (cat > $left, cat > $right)" 1 KASH_BUFFER_LIMIT
+	run_case "$ yes |(frame \"lines\") |(broadcast overflow=latest) (head -n 1 > $left, cat > /dev/null)" 141 RECIPE_FAIL
 	status=0
-	timeout 10 "${command[@]}" 'do' run --lang kash --allow-run --timeout=200 -c 'yes |(frame :lines) |(broadcast :overflow drop-old :buffer 64 :items 2) (sleep 30, sleep 30)' >"$work/$backend.out" 2>"$work/$backend.err" || status=$?
+	timeout 10 "${command[@]}" 'do' run --lang kash --allow-run --timeout=200 -c '$ yes |(frame "lines") |(broadcast overflow=drop-old buffer=64 items=2) (sleep 30, sleep 30)' >"$work/$backend.out" 2>"$work/$backend.err" || status=$?
 	if [ "$status" -eq 1 ] && grep -q RECIPE_TIMEOUT "$work/$backend.err"; then test-ok "$backend timeout cancels pressured lossy queues"; else test-fail "$backend pressured queue timeout: $status $(cat "$work/$backend.err")"; fi
 
 	test-step "$backend: invalid lossy policies cannot launch or truncate outputs"
 	marker="$work/$backend-invalid"
 	printf preserve >"$left"
-	run_case "sh -c \"touch '$marker'\" |(broadcast :overflow latest) (cat > $left, cat > $right)" 1 KASH_FRAME_REQUIRED
-	run_case "sh -c \"touch '$marker'\" |(frame :lines) |(balance :overflow drop-old) (cat > $left, cat > $right)" 1 PARSE_ERR
-	run_case "sh -c \"touch '$marker'\" |(frame :lines) |(broadcast :overflow latest :items 2) (cat > $left, cat > $right)" 1 PARSE_ERR
-	run_case "sh -c \"touch '$marker'\" |(frame :lines) |(broadcast :overflow drop-old :items 1025) (cat > $left, cat > $right)" 1 PARSE_ERR
+	run_case "$ sh -c \"touch '$marker'\" |(broadcast overflow=latest) (cat > $left, cat > $right)" 1 KASH_FRAME_REQUIRED
+	run_case "$ sh -c \"touch '$marker'\" |(frame \"lines\") |(balance overflow=drop-old) (cat > $left, cat > $right)" 1 PARSE_ERR
+	run_case "$ sh -c \"touch '$marker'\" |(frame \"lines\") |(broadcast overflow=latest items=2) (cat > $left, cat > $right)" 1 PARSE_ERR
+	run_case "$ sh -c \"touch '$marker'\" |(frame \"lines\") |(broadcast overflow=drop-old items=1025) (cat > $left, cat > $right)" 1 PARSE_ERR
 	expect "invalid lossy policy starts no source" test ! -e "$marker"
 	expect "invalid lossy policy preserves output bytes" test "$(cat "$left")" = preserve
 done

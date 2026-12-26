@@ -101,7 +101,7 @@ test-step "failed cached tasks do not commit a record"
 (
 	cd cache-hit
 	rm -rf .kame
-	printf 'task cached failing\n\tfalse\n' >Kamefile
+	printf 'cached failing :\n\t$ false\n' >Kamefile
 	cli_run -- failing
 	cli_expect_status 1
 	records="$(find .kame -name '*.kmkr' -type f 2>/dev/null | wc -l | tr -d ' ')" || true

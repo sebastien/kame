@@ -6,6 +6,9 @@ test-start "T009-14 native watch source graph and active inputs"
 test-step "build native CLI"
 cli_build
 test-step "source reload, scoped environments, repair, bounded output, invalidation and cancellation"
-python3 "$CLI_ROOT/tests/watch-runtime.py" "$CLI_BIN"
-test-ok "native watch tracks active inputs and reaps children on cancellation"
+if python3 "$CLI_ROOT/tests/watch-runtime.py" "$CLI_BIN"; then
+	test-ok "native watch tracks active inputs and reaps children on cancellation"
+else
+	test-fail "native watch scenarios"
+fi
 test-end

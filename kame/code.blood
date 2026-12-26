@@ -34,6 +34,9 @@ pub struct Node { pub op: Op, pub flag: u8, pub a: u32, pub b: u32, pub c: u32, 
 pub struct Proto {
     pub name: u32
     pub params: Vec<u32>
+    pub defaults: Vec<u32> = []
+    pub params_start: u32 = 0
+    pub params_end: u32 = 0
     pub rest: bool
     /// The body of a value definition, which has no arguments of its own.
     value: bool = false

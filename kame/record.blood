@@ -1,0 +1,134 @@
+namespace kame
+
+// Value consumers walk the data. Shape queries deliberately skip this step.
+fn Vm.force_data(mut vm: Vm, v: Val, pos: u32, depth: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if depth > DEPTH { fail vm.err("DEP_CYCLE", "cyclic or deeply nested data", pos) }
+    if v is .Rec(id) {
+        let i = id.to_u64()
+        if vm.h.recs[i].module != NONE { fail vm.err("EXPR_INVALID", "select a module export before serialization", pos) }
+        for j in 0..vm.h.recs[i].keys.len() {
+            let key = vm.h.recs[i].keys[j]
+            let value = vm.record_member(id, key, pos)? ?? Val.Nil
+            vm.force_data(value, pos, depth + 1)?
+        }
+    } else if v is .List(id) {
+        for j in 0..vm.h.lists[id.to_u64()].len() {
+            vm.force_data(vm.h.lists[id.to_u64()][j], pos, depth + 1)?
+        }
+    }
+}
+
+fn Rec.spread(mut r: Rec, h: Heap, id: u32) {
+    let source = h.recs[id.to_u64()]
+    for j in 0..source.keys.len() {
+        let key = source.keys[j]
+        r.replace_field(key)
+        if source.fields.is_empty() && source.module == NONE {
+            r.put(key, source.vals[j])
+        } else {
+            r.put(key, Val.Unset)
+            r.fields.push(FieldBinding { key, mode: 0, init: Val.Nil, source: Val.Rec(id) })
+        }
+    }
+}
+
+fn Rec.replace_field(mut r: Rec, key: u32) {
+    let kept: u64 = 0
+    for k in 0..r.fields.len() {
+        if r.fields[k].key == key { continue }
+        if kept != k { r.fields[kept] = r.fields[k] }
+        kept += 1
+    }
+    r.fields.truncate(kept)
+}
+
+fn Vm.instance(mut vm: Vm, move r: Rec, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let v = vm.h.rec(move r)
+    let .Rec(id) = v else { return v }
+    let i = id.to_u64()
+    if vm.h.recs[i].fields.is_empty() { return v }
+    vm.stack.push(v)
+    for k in 0..vm.h.recs[i].fields.len() {
+        let field = vm.h.recs[i].fields[k]
+        if field.mode == 3 {
+            let result = vm.force_field(id, field.key, pos)?
+            vm.h.recs[i].put(field.key, result)
+        }
+    }
+    let _ = vm.stack.try_pop()
+    v
+}
+
+fn Vm.specialize(mut vm: Vm, id: u32, named: Rec, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let i = id.to_u64()
+    if vm.h.recs[i].module != NONE { fail vm.err("EXPR_INVALID", "modules require an export name", pos) }
+    let r = Rec { keys: vm.h.recs[i].keys.clone(), vals: vm.h.recs[i].vals.clone(), fields: vm.h.recs[i].fields.clone() }
+    let used: u64 = 0
+    for k in 0..r.fields.len() {
+        let key = r.fields[k].key
+        r.fields[k].active = false
+        r.put(key, Val.Unset)
+        if r.fields[k].mode == 2 && named.find(key) is .Some(v) {
+            r.fields[k].supplied = v
+            used += 1
+        }
+    }
+    if used != named.keys.len() { fail vm.err("EXPR_INVALID", "only default fields can be specialized", pos) }
+    vm.instance(move r, pos)?
+}
+
+fn Vm.record_member(mut vm: Vm, id: u32, key: u32, pos: u32) -> Option<Val> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let i = id.to_u64()
+    let found = vm.h.recs[i].find(key)
+    let module = vm.h.recs[i].module
+    if module != NONE && found.is_some() {
+        vm.initialize_module(module, pos)?
+        let .Some(slot) = vm.g.find(module, key) else { fail vm.err("REF_MISSING", "unknown module export", pos) }
+        return .Some(vm.global(slot, pos)?)
+    }
+    if found.is_some() && !vm.h.recs[i].fields.is_empty() { vm.observe_binding(Binding.Field(id, key)) }
+    if !(found is .Some(.Unset)) { return found }
+    for field in vm.h.recs[i].fields {
+        if field.key == key && field.mode == 3 { fail vm.too_early(pos) }
+    }
+    vm.computing.push(Binding.Field(id, key))
+    let forced = try vm.force_field(id, key, pos)
+    let _ = vm.computing.try_pop()
+    let value = forced?
+    vm.h.recs[i].put(key, value)
+    .Some(value)
+}
+
+fn Vm.force_field(mut vm: Vm, id: u32, key: u32, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let i = id.to_u64()
+    let result = Val.Unset
+    let parts: Vec<Val> = []
+    for k in 0..vm.h.recs[i].fields.len() {
+        let field = vm.h.recs[i].fields[k]
+        if field.key != key { continue }
+        if field.active { fail vm.err("DEP_CYCLE", "cyclic field: ${vm.h.names[key.to_u64()]}", pos) }
+        vm.h.recs[i].fields[k].active = true
+        let value = try vm.field_value(id, field, pos)
+        vm.h.recs[i].fields[k].active = false
+        let v = value?
+        if field.mode == 4 {
+            if !(result is .Unset) {
+                let .List(xs) = result else { fail vm.err("EXPR_INVALID", "field contribution expects a list", pos) }
+                for x in vm.h.lists[xs.to_u64()] { parts.push(x) }
+                result = Val.Unset
+            }
+            let .List(xs) = v else { fail vm.err("EXPR_INVALID", "field contribution expects a list", pos) }
+            for x in vm.h.lists[xs.to_u64()] { parts.push(x) }
+        } else { result = v }
+    }
+    if result is .Unset { vm.h.list(move parts) } else { result }
+}
+
+fn Vm.field_value(mut vm: Vm, id: u32, field: FieldBinding, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if field.source is .Rec(origin) { return vm.record_member(origin, field.key, pos)? ?? Val.Nil }
+    if !(field.supplied is .Unset) { return field.supplied }
+    vm.stack.push(field.init)
+    let mark = vm.stack.len()
+    vm.stack.push(Val.Rec(id))
+    vm.apply(mark, pos)?
+}

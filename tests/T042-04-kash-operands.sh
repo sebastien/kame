@@ -43,14 +43,14 @@ for backend in native wasm; do
 	expect "independent stdin may follow a current stream operand" grep -Fq '"stdinupstream"' "$work/$backend.out"
 	run_case "\$(cat < $work/input | cat - <& < $work/input)" 0
 	expect "producer and receiver have independent stdin redirections" grep -Fq '"stdinstdin"' "$work/$backend.out"
-	run_case '$(cat (nop ["--"]) <(printf abc))' 0
+	run_case '$(cat $nop[["--"]] <(printf abc))' 0
 	expect "argument ports follow actual list splicing" grep -Fq '"abc"' "$work/$backend.out"
 	run_case '$(cat <((printf a, printf b) |(merge) cat) | wc -c)' 0
 	expect "nested producer graph is one live input" grep -Fq '"2\n"' "$work/$backend.out"
 	run_case "\$(cat <((printf log > $work/$backend-log, printf payload)))" 0
 	expect "explicit side sinks do not make producer capture ambiguous" grep -Fq '"payload"' "$work/$backend.out"
 	expect "anonymous producer owns its explicit side sink" test "$(cat "$work/$backend-log")" = log
-	run_case '$(cat <(printf "a\n" |(frame :lines)) | wc -l)' 0
+	run_case '$(cat <(printf "a\n" |(frame "lines")) | wc -l)' 0
 	expect "external operands receive bytes, not private frame headers" grep -Fq '"1\n"' "$work/$backend.out"
 	run_case '$(cat <(head -c 4194304 /dev/zero) | wc -c)' 0
 	expect "producer data streams beyond capture bounds" grep -Fq '"4194304\n"' "$work/$backend.out"
@@ -58,9 +58,9 @@ for backend in native wasm; do
 	test-step "$backend: named arguments and one graph owner"
 	run_case 'stream left
 stream right
-(printf a >&left, printf b >&right, cat <&left <&right)' 0 '' kash
+$ (printf a >&left, printf b >&right, cat <&left <&right)' 0 '' kash
 	expect "named positional streams do not conflate stdin" grep -qx ab "$work/$backend.out"
-	run_case 'diff -u <(printf same) <(printf same)' 0 '' kash
+	run_case '$ diff -u <(printf same) <(printf same)' 0 '' kash
 	run_case '$(node -e "const fs = require(\"node:fs\"); fs.readSync(fs.openSync(process.argv[1], \"r\"), Buffer.alloc(1), 0, 1, 0)" <(printf a))' 1 RECIPE_FAIL
 	expect "seekability requirements fail visibly instead of materializing a file" grep -q ESPIPE "$work/$backend.err"
 	run_case '$(head -c 1 <(yes))' 141 RECIPE_FAIL
@@ -70,23 +70,23 @@ stream right
 	expect "receiver may open its operand after the producer exits" grep -Fq '"early"' "$work/$backend.out"
 	run_case '$(cat <(yes))' 1 CAPTURE_LIMIT
 	run_case 'stream terminal
-(&terminal, printf abc >&terminal)' 0 '' kash
+$ (&terminal, printf abc >&terminal)' 0 '' kash
 	expect "a native node may precede the first executable" grep -qx abc "$work/$backend.out"
 
 	test-step "$backend: static validation has no launch or truncation effects"
 	marker="$work/$backend-marker"
 	output="$work/$backend-output"
 	printf preserve >"$output"
-	run_case "sh -c \"touch $marker\" <& > $output" 1 KASH_CHANNEL_UNBOUND kash
+	run_case "$ sh -c \"touch $marker\" <& > $output" 1 KASH_CHANNEL_UNBOUND kash
 	expect "unbound current input starts nothing" test ! -e "$marker"
 	expect "unbound current input preserves output" test "$(cat "$output")" = preserve
 	run_case '$(printf a | cat <& <&)' 1 KASH_DOUBLE_CONSUME
 	run_case '$(cat <((printf a, printf b)))' 1 KASH_AMBIGUOUS_CAPTURE
-	run_case "sh -c \"touch $marker\" <(no-such-kash-tool) > $output" 1 TOOL_MISSING kash
+	run_case "$ sh -c \"touch $marker\" <(no-such-kash-tool) > $output" 1 TOOL_MISSING kash
 	expect "missing producer starts no receiver" test ! -e "$marker"
 	expect "missing producer preserves output" test "$(cat "$output")" = preserve
 	run_case 'stream reports
-(printf a >&reports, cat <&reports <&reports)' 1 KASH_CHANNEL_DUP_READER kash
+$ (printf a >&reports, cat <&reports <&reports)' 1 KASH_CHANNEL_DUP_READER kash
 	run_case '$(cat prefix<(printf a))' 1 PARSE_ERR
 	run_case '$(cat <(printf a)suffix)' 1 PARSE_ERR
 
@@ -94,7 +94,7 @@ stream right
 	pid="$work/$backend.pid"
 	pid_token='\$\$'
 	status=0
-	timeout 10 "${command[@]}" 'do' run --lang kash --allow-run --timeout=200 -c "cat <(sh -c \"echo $pid_token > '$pid'; exec sleep 30\")" >"$work/$backend.out" 2>"$work/$backend.err" || status=$?
+	timeout 10 "${command[@]}" 'do' run --lang kash --allow-run --timeout=200 -c "$ cat <(sh -c \"echo $pid_token > '$pid'; exec sleep 30\")" >"$work/$backend.out" 2>"$work/$backend.err" || status=$?
 	if [ "$status" -eq 1 ] && grep -q RECIPE_TIMEOUT "$work/$backend.err" && { [ ! -e "$pid" ] || ! kill -0 "$(cat "$pid")" 2>/dev/null; }; then test-ok "$backend timeout reaped producer graph"; else test-fail "$backend timeout cleanup failed"; fi
 
 	test-step "$backend: generated producer inputs gate launch, reuse, and invalidation"
@@ -102,10 +102,10 @@ stream right
 	mkdir -p "$build"
 	printf 'first\n' >"$build/seed"
 	cat >"$build/Makefile.km" <<'KM'
-rule ./generated : ./seed
-	cat < ./seed > $outputs.0
-rule ./result
-	cat <(sh -c "echo run >> runs; cat" < ./generated) > $outputs.0
+./generated : ./seed
+	$ cat < ./seed > $outputs[0]
+./result :
+	$ cat <(sh -c "echo run >> runs; cat" < ./generated) > $outputs[0]
 KM
 	for attempt in first cached changed; do
 		if [ "$attempt" = changed ]; then printf 'changed\n' >"$build/seed"; fi

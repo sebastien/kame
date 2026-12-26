@@ -98,35 +98,53 @@ fn Px.take_text(mut p: Px, at: u64, end: u64) -> str { trim_end(p.slice(at, end)
 // ---------------------------------------------------------------------------
 // Definitions
 
-fn Px.def_word(p: Px, at: u64, end: u64) -> bool { at + 3 < end && p.has(at, "def") && blank(p.s[at + 3]) }
 
 // A name with its `?` or `!`: its end, or `start`.
 fn Px.plain_name(p: Px, start: u64, end: u64) -> u64 {
     if start >= end || !name_start(p.s[start]) { return start }
     let k = start + 1
     while k < end && name_next(p.s[k]) { k += 1 }
-    if k < end && (p.s[k] == '?' || p.s[k] == '!') { k += 1 }
+    if k < end && (p.s[k] == '?' || p.s[k] == '!') && p.at(k + 1) != '=' { k += 1 }
     k
 }
 
-/// Position after the `=` of a definition header, or 0. Only Kash needs the
-/// operator to stand apart.
+pub fn bracket_end(s: Vec<u8>, start: u64, end: u64) -> u64 {
+    let i = start
+    let depth: u64 = 0
+    let quote: u8 = 0
+    while i < end {
+        let c = s[i]
+        i += 1
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            else if quote == '"' && c == '\\' && i < end { i += 1 }
+        } else if c == '"' || c == '\'' { quote = c }
+        else if c == '#' { while i < end && s[i] != '\n' { i += 1 } }
+        else if c == '[' { depth += 1 }
+        else if c == ']' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    end
+}
+
+fn Px.after_signature(p: Px, start: u64) -> u64 { p.past(bracket_end(p.s, start, p.n), p.n) }
+
+/// Position after the `=` of a definition header, or 0.
 pub fn Px.header_end(p: Px, start: u64, defaults: bool) -> u64 {
     if start >= p.n { return 0 }
-    if p.def_word(start, p.n) {
-        let end = p.logical_end(start)
-        if top_level(p.s, start, end, '#') is .Some(at) { end = at }
-        let .Some(at) = top_level(p.s, start, end, '=') else { return 0 }
-        return if p.at(at + 1) == '=' && at + 1 < end { 0 } else { at + 1 }
-    }
     let end = p.plain_name(start, p.n)
     if end == start { return 0 }
+    if p.at(end) == '[' {
+        let at = p.after_signature(end)
+        return if p.at(at) == '=' && !p.has(at, "==") && !p.has(at, "=>") { at + 1 } else { 0 }
+    }
     let k = end
     while k < p.n && white(p.s[k]) { k += 1 }
-    let compound = (p.at(k) == '+' || (defaults && p.at(k) == '?')) && p.at(k + 1) == '='
+    let compound = (p.at(k) == '+' || p.at(k) == '?') && p.at(k + 1) == '='
     if compound { k += 1 }
-    if (!defaults && k == end && !compound) || p.at(k) != '=' { return 0 }
-    if !defaults && k + 1 < p.n && !white(p.s[k + 1]) && p.s[k + 1] != ';' { return 0 }
+    if p.at(k) != '=' || p.has(k, "==") || p.has(k, "=>") { return 0 }
     k + 1
 }
 
@@ -143,36 +161,6 @@ fn Px.check_names(mut p: Px, d: Def) {
     }
 }
 
-fn Px.named_head(mut p: Px, mut d: Def, start: u64, limit: u64) {
-    for k in start..limit { if p.s[k] == '\n' { return p.error(start, limit, "def header must fit on one line") } }
-    let r = p.trim_white(start, limit)
-    let end = r.end
-    let pos = p.plain_name(r.start, end)
-    if pos == r.start { return p.error(r.start, end, "expected function name") }
-    d.name = p.slice(r.start, pos)
-    d.name_span = Sp { start: r.start, end: pos }
-    let rest = p.trim_white(pos, end)
-    if rest.start > pos && p.slice(rest.start, rest.end) == "()" {
-        d.function = true
-        return
-    }
-    while pos < end {
-        if !white(p.s[pos]) { return p.error(pos, pos + 1, "function parameters need whitespace") }
-        while pos < end && white(p.s[pos]) { pos += 1 }
-        if pos == end { break }
-        let from = pos
-        pos = p.plain_name(from, end)
-        if pos == from { return p.error(pos, end, "invalid function parameter") }
-        let name = p.slice(from, pos)
-        let rest = p.within(pos, end, "...")
-        if rest { pos += 3 }
-        d.function = true
-        d.params.push(Prm { name, span: Sp { start: from, end: pos }, rest })
-        if rest && pos < end { return p.error(pos, end, "rest parameter must be last") }
-    }
-}
-
-/// Reads a definition's left side, up to the `=` at `equals`.
 fn Px.binding_head(mut p: Px, start: u64, equals: u64, end: u64, kash: bool) -> Def {
     let d = Def.new(start, end)
     let r = p.trim_white(start, equals)
@@ -183,16 +171,20 @@ fn Px.binding_head(mut p: Px, start: u64, equals: u64, end: u64, kash: bool) -> 
     if equals > r.start && p.s[equals - 1] == '+' {
         d.contribution = true
         r = p.trim_white(r.start, r.end - 1)
-        if kash { p.error(r.start, equals + 1, "+= contributions require a Kame program") }
     }
     if r.start == r.end {
         p.error(start, equals, "expected definition name")
         return d
     }
-    if p.def_word(r.start, r.end) {
-        d.explicit_def = true
-        if d.default || d.contribution { p.error(r.start, equals + 1, "def requires =") }
-        p.named_head(mut d, r.start + 3, r.end)
+    let open = p.plain_name(r.start, r.end)
+    if open < r.end && p.at(open) == '[' {
+        d.name = p.slice(r.start, open)
+        d.name_span = Sp { start: r.start, end: open }
+        d.function = true
+        let old = std.mem.replace(mut p.pos, open)
+        d.params = p.signature()
+        if p.pos != r.end { p.error(open, r.end, "invalid function parameters") }
+        p.pos = old
     } else if p.plain_name(r.start, r.end) != r.end || r.start == r.end { p.error(r.start, r.end, "invalid definition name") } else {
         d.name = p.slice(r.start, r.end)
         d.name_span = r
@@ -202,6 +194,16 @@ fn Px.binding_head(mut p: Px, start: u64, equals: u64, end: u64, kash: bool) -> 
 }
 
 /// Parses the definition in `start..end`, or the prefix that Kash allows.
+fn Px.declaration_value(mut p: Px, first: u64) -> Option<u32> {
+    if first >= p.n || (!p.subject_ahead(first) && p.declaration_word(first) == 0) || top_level(p.s, first, p.line_end(first), ':').is_none() { return .None }
+    let rule = p.rule_value(first, false)
+    let span = p.rules[rule.to_u64()].span
+    let value = p.make(K.RuleVal, span)
+    p.x[value.to_u64()].rule = rule
+    p.x[value.to_u64()].text = p.slice(first, span.end)
+    .Some(value)
+}
+
 fn Px.definition(mut p: Px, start: u64, end: u64, kash: bool) -> Option<Def> {
     let .Some(equals) = top_level(p.s, start, end, '=') else {
         p.error(start, end, "expected definition equals")
@@ -216,13 +218,18 @@ fn Px.definition(mut p: Px, start: u64, end: u64, kash: bool) -> Option<Def> {
         from = p.trim_white(next, end).start
     }
     if kash {
-        let got = if d.explicit_def { p.value_prefix(from, true) } else { p.kash_value(from) }
+        let got = p.value_prefix(from, true)
         d.span.end = got.end
         d.value = p.take(move got)
         return .Some(d)
     }
     if from == end {
         p.error(equals + 1, end, "expected definition value")
+        return .Some(d)
+    }
+    if p.declaration_value(from) is .Some(value) {
+        d.value = value
+        d.span.end = p.pos
         return .Some(d)
     }
     let whole = p.n
@@ -265,14 +272,10 @@ pub fn Px.format_definition(p: Px, d: Def, compact: bool) -> str {
     if d.eager { return p.compact(d.value) }
     if d.value != NO && p.kind(d.value) == K.Func { return p.format_control(d.value, "\t") }
     let b = std.bytes.Bytes.new()
-    if d.explicit_def || d.function { b.push_str("def ") }
+    if d.explicit_def { b.push_str("def ") }
     b.push_str(d.name)
-    if d.function && d.params.is_empty() { b.push_str(" ()") }
-    for x in d.params {
-        b.push_byte(' ')
-        b.push_str(x.name)
-        if x.rest { b.push_str("...") }
-    }
+    if d.function && d.explicit_def { b.push_byte(' ') }
+    if d.function { p.write_params(mut b, d.params, !d.explicit_def) }
     b.push_str(if d.default { " ?=" } else if d.contribution { " +=" } else { " =" })
     let value = p.compact(d.value)
     let column = columns(b.view_of(), 0) + 1
@@ -348,8 +351,9 @@ fn Px.indentation(mut p: Px, mut k: Kp, start: u64, end: u64, level: u64) -> i64
 fn item(kind: SK, span: Sp, value: u32) -> Item { Item { kind, span, value } }
 fn defined(move d: Def) -> Item { Item { kind: SK.Defn, span: d.span, def: .Some(d) } }
 
-fn Px.reject_duplicate(mut p: Px, items: Vec<Item>, name: str, start: u64, lets: bool) {
-    for x in items { if x.def is .Some(d) && d.name == name && (lets || !d.eager) { p.error(start, p.pos, "duplicate Kash definition name") } }
+fn Px.reject_duplicate(mut p: Px, items: Vec<Item>, next: Def, start: u64) {
+    if next.default || next.contribution { return }
+    for x in items { if x.def is .Some(d) && d.name == next.name { p.error(start, p.pos, "duplicate Kash definition name") } }
 }
 
 /// Reads the statements of one block at `level`, from `p.pos`.
@@ -392,7 +396,7 @@ fn Px.statement(mut p: Px, mut k: Kp, mut items: Vec<Item>, level: u64) -> bool 
     let header = p.header_end(start, false)
     let top = !k.recipe && level == 0 && leading
     match word {
-        "import" | "from" | "export" => {
+        "export" => {
             if !top {
                 p.error(start, end, "module declarations require a top-level line")
                 return false
@@ -422,29 +426,11 @@ fn Px.statement(mut p: Px, mut k: Kp, mut items: Vec<Item>, level: u64) -> bool 
                 return true
             }
         }
-        "let" => {
-            let .Some(d) = p.eager_binding(k, start, end) else { return false }
-            p.reject_duplicate(items, d.name, start, false)
-            items.push(defined(d))
-            return true
-        }
-        "set" | "yield" => {
+        "yield" => {
             let e = p.value_statement(k, word, start, end)
             p.set_channels(e, k.channels)
             items.push(item(SK.Expr, p.x[e.to_u64()].span, e))
             return true
-        }
-        "def" => {
-            if header == 0 {
-                if !leading {
-                    p.error(start, end, "function header must occupy its own line")
-                    return false
-                }
-                let d = p.function_block(mut k, level, start)
-                p.reject_duplicate(items, d.name, start, true)
-                items.push(defined(d))
-                return true
-            }
         }
         "stream" => { return p.stream_declaration(mut k, mut items, start, end) }
         "elif" | "else" => {
@@ -465,14 +451,40 @@ fn Px.statement(mut p: Px, mut k: Kp, mut items: Vec<Item>, level: u64) -> bool 
         }
         _ => {}
     }
+    let name_end = p.plain_name(start, p.n)
+    let op = p.past(name_end, p.n)
+    if p.has(start, "env.") || p.has(start, "env[") {
+        let after = if p.at(name_end) == '[' { p.after_signature(name_end) } else { p.past(p.plain_name(name_end + 1, p.n), p.n) }
+        if p.has(after, "<-") { name_end = p.trim_sp(start, after).end; op = after }
+    }
+    if name_end > start && (p.has(op, ":=") || p.has(op, "<-")) {
+        let got = p.value_prefix(p.binding_value(start, op + 2), true)
+        p.pos = got.end
+        let span = Sp { start, end: p.pos }
+        let e = p.make(if p.at(op) == ':' { K.Let } else { K.Set }, span)
+        p.x[e.to_u64()].text = p.slice(start, name_end)
+        p.x[e.to_u64()].infix = p.slice(op, op + 2)
+        p.child(e, p.take(move got))
+        if p.at(op) == ':' {
+            let d = Def.new(start, p.pos)
+            d.name = p.slice(start, name_end)
+            d.name_span = Sp { start, end: name_end }
+            d.eager = true
+            d.value = e
+            items.push(defined(d))
+        } else { items.push(item(SK.Expr, span, e)) }
+        p.statement_end(p.pos, "unexpected text after binding")
+        return true
+    }
     if header != 0 {
-        if word != "def" {
-            p.error(start, header, "bare binding requires def, let, or set")
-            return false
+        if p.at(name_end) == '[' && p.closed(p.past(header, p.n)) {
+            let d = p.function_block(mut k, level, start)
+            items.push(defined(d))
+            return true
         }
         if level == 0 && leading {
             if p.value_definition(mut k, start, header) is .Some(d) {
-                p.reject_duplicate(items, d.name, start, true)
+                p.reject_duplicate(items, d, start)
                 items.push(defined(d))
                 return true
             }
@@ -483,10 +495,9 @@ fn Px.statement(mut p: Px, mut k: Kp, mut items: Vec<Item>, level: u64) -> bool 
             return false
         }
         let .Some(d) = p.definition(start, p.n, true) else { return false }
-        if d.default || d.contribution { p.error(start, d.span.end, "Kash def requires a non-reserved name and =") }
         p.pos = d.span.end
         p.set_channels(d.value, k.channels)
-        p.reject_duplicate(items, d.name, start, true)
+        p.reject_duplicate(items, d, start)
         items.push(defined(d))
         p.statement_end(p.pos, "unexpected Kash definition value; expected statement separator")
         return true
@@ -502,7 +513,7 @@ fn Px.statement(mut p: Px, mut k: Kp, mut items: Vec<Item>, level: u64) -> bool 
             if e == NO { return false }
         }
         _ => {
-            if p.s[start] == '(' && !p.is_group(start) {
+            if p.call_ahead(start) || (p.s[start] == '(' && !p.is_group(start)) {
                 let got = p.kash_value(start)
                 p.pos = got.end
                 e = p.take(move got)
@@ -511,9 +522,18 @@ fn Px.statement(mut p: Px, mut k: Kp, mut items: Vec<Item>, level: u64) -> bool 
                 p.statement_end(p.pos, "expression statement requires a statement separator")
                 return true
             }
-            let got = p.command_prefix(start)
+            let explicit = word == "$"
+            if !explicit && !(k.interactive && level == 0) {
+                p.error(start, end, "source commands require a leading `$$ `")
+                return false
+            }
+            let got = p.command_prefix(if explicit { p.past(end, p.n) } else { start })
             p.pos = got.end
             e = p.take(move got)
+            if explicit && e != NO {
+                p.x[e.to_u64()].explicit = true
+                p.x[e.to_u64()].span.start = start
+            }
         }
     }
     p.set_channels(e, k.channels)
@@ -559,11 +579,14 @@ fn Px.defer_statement(mut p: Px, start: u64, end: u64) -> u32 {
             return NO
         }
     }
-    let got = if p.s[at] == '(' && !p.is_group(at) { p.kash_value(at) } else { p.command_prefix(at) }
+    let explicit = p.at(at) == '$' && blank(p.at(at + 1))
+    let got = if explicit { p.command_prefix(p.past(at + 1, p.n)) }
+        else { p.kash_value(at) }
     let to = got.end
     let v = p.take(move got)
     if v != NO {
         let i = v.to_u64()
+        if explicit { p.x[i].explicit = true; p.x[i].span.start = at }
         match p.x[i].kind {
             .Recovery => { p.error(start, to, "defer requires one parenthesized Kame expression, not a Kash value recovery") }
             .CmdList => { p.error(start, to, "defer requires one process graph; defer a Kash callable for a command list") }
@@ -679,38 +702,6 @@ fn Px.value_statement(mut p: Px, k: Kp, word: str, start: u64, after: u64) -> u3
     e
 }
 
-fn Px.eager_binding(mut p: Px, k: Kp, start: u64, end: u64) -> Option<Def> {
-    let at = p.past(end, p.n)
-    let header = p.header_end(at, true)
-    if header == 0 {
-        p.error(start, at, "let requires NAME = VALUE")
-        return .None
-    }
-    let from = p.binding_value(start, header)
-    if p.closed(from) {
-        p.error(header, from, "let requires an initializer")
-        return .None
-    }
-    let d = p.binding_head(at, header - 1, header, false)
-    if d.explicit_def || d.function || d.default || d.contribution { p.error(start, d.span.end, "let requires one non-reserved value name and =") }
-    let got = p.value_prefix(from, true)
-    d.span = Sp { start, end: got.end }
-    d.eager = true
-    let v = p.take(move got)
-    d.value = p.make(K.Let, d.span)
-    let i = d.value.to_u64()
-    p.x[i].text = d.name.clone()
-    p.x[i].kash = true
-    p.child(d.value, v)
-    p.set_channels(d.value, k.channels)
-    p.pos = d.span.end
-    p.statement_end(p.pos, "unexpected let initializer; expected statement separator")
-    .Some(d)
-}
-
-// ---------------------------------------------------------------------------
-// Kash blocks
-
 fn Px.block_body(mut p: Px, mut k: Kp, branch: u32, level: u64) {
     let i = branch.to_u64()
     let any = false
@@ -723,6 +714,7 @@ fn Px.block_body(mut p: Px, mut k: Kp, branch: u32, level: u64) {
                 p.x[j].text = d.name.clone()
                 p.x[j].flag = d.function
                 p.x[j].explicit = d.explicit_def
+                p.x[j].brackets = d.function && !d.explicit_def
                 p.x[j].params = d.params.clone()
                 p.x[j].items = [d.value]
             }
@@ -839,7 +831,7 @@ fn Px.for_block(mut p: Px, mut k: Kp, level: u64, start: u64, after: u64) -> u32
         let head = end
         while end < p.n && !white(p.s[end]) && p.s[end] != '#' { end += 1 }
         let frame = p.slice(head, end)
-        if frame == ":lines" || frame == ":nul" { p.x[e.to_u64()].frame = frame } else { p.error(head, end, "record loop frame must be literal :lines or :nul") }
+        if frame == "\"lines\"" || frame == "\"nul\"" { p.x[e.to_u64()].frame = frame } else { p.error(head, end, "record loop frame must be \"lines\" or \"nul\"") }
         end = p.past(end, p.n)
     }
     if end < p.n && p.s[end] != '\n' && p.s[end] != '#' { p.error(end, end + 1, "loop header must occupy its own line") }
@@ -870,7 +862,7 @@ fn Px.with_block(mut p: Px, mut k: Kp, level: u64, start: u64, after: u64) -> u3
         let key = p.setup_key(pos)
         pos = key.1
         if key.0 != "cwd" && key.0 != "env" {
-            p.error(from, std.num.max(pos, from + 1), "with accepts only cwd: and env: setup pairs on its header line")
+            p.error(from, std.num.max(pos, from + 1), "with accepts only cwd= and env= settings")
             break
         }
         if !seen.insert(key.0.clone()) { p.error(from, pos, "duplicate with setup key") }
@@ -883,6 +875,7 @@ fn Px.with_block(mut p: Px, mut k: Kp, level: u64, start: u64, after: u64) -> u3
         let to = got.end
         let v = p.take(move got)
         let s = p.make(K.Setup, Sp { start: from, end: to })
+        p.x[s.to_u64()].explicit = true
         p.x[s.to_u64()].text = key.0.clone()
         p.child(s, v)
         p.child(e, s)
@@ -967,18 +960,35 @@ fn Px.match_block(mut p: Px, mut k: Kp, level: u64, start: u64, after: u64) -> u
 }
 
 fn Px.function_block(mut p: Px, mut k: Kp, level: u64, start: u64) -> Def {
-    let end = p.line_end(start)
-    let d = Def.new(start, end)
-    d.explicit_def = true
-    let before = p.diags.len()
-    if !p.def_word(start, end) { p.error(start, end, "expected def and a function name") } else {
-        let to = end
-        if p.find(start, end, "#") is .Some(at) { if at > start && white(p.s[at - 1]) { to = at } }
-        p.named_head(mut d, start + 3, to)
-        if !d.name.is_empty() && !d.function && p.diags.len() == before { p.error(d.name_span.end, to, "expected parameters or () in a function header") }
-        p.check_names(d)
+    let header = p.header_end(start, true)
+    let end = p.line_end(header)
+    let d = p.binding_head(start, header - 1, end, false)
+    let first = p.binding_value(start, header)
+    if !k.kash && p.declaration_value(first) is .Some(value) {
+        d.value = value
+        d.span.end = p.pos
+        if p.pos != p.line_start(p.pos) { p.pos = p.next_line(p.line_end(p.pos)) }
+        return d
+    }
+    if first > end && first < p.n && !p.opens_value_block(first, p.line_end(first)) {
+        let size = p.x.len()
+        let got = p.value_prefix(first, k.kash)
+        let next = p.next_line(p.line_end(got.end))
+        while next < p.n {
+            let at = p.past(next, p.n)
+            if p.at(at) != '\n' && p.at(at) != '#' { break }
+            next = p.next_line(p.line_end(at))
+        }
+        if got.diags.is_empty() && p.closed(p.past(got.end, p.n)) && (next == p.n || p.past(next, p.n) - next < first - p.line_start(first)) {
+            d.value = got.node
+            d.span.end = got.end
+            p.pos = p.next_line(p.line_end(got.end))
+            return d
+        }
+        p.x.truncate(size)
     }
     let e = p.make(K.Func, d.span)
+    p.x[e.to_u64()].brackets = !d.explicit_def
     let i = e.to_u64()
     p.x[i].text = d.name.clone()
     p.x[i].params = d.params.clone()
@@ -1036,7 +1046,7 @@ fn Px.value_definition(mut p: Px, mut k: Kp, start: u64, equals: u64) -> Option<
         if at == pos || !p.opens_value_block(at, to) { return .None }
         let before = p.diags.len()
         let d = p.binding_head(start, equals - 1, equals, false)
-        if d.function || d.default || d.contribution || (k.kash && !d.explicit_def) {
+        if d.function || d.default || d.contribution {
             p.diags.truncate(before)
             return .None
         }
@@ -1062,9 +1072,11 @@ fn Px.value_definition(mut p: Px, mut k: Kp, start: u64, equals: u64) -> Option<
 }
 
 fn Px.opens_value_block(mut p: Px, start: u64, end: u64) -> bool {
+    let op = p.past(p.plain_name(start, end), end)
+    if p.has(op, ":=") || p.has(op, "<-") || p.header_end(start, true) != 0 { return true }
     let w = p.declared_word(start, end)
     match w.0 {
-        "let" | "set" | "return" | "for" | "while" | "defer" | "match" => true
+        "$" | "return" | "for" | "while" | "defer" | "match" | "with" | "yield" | "exit" | "stream" => true
         "if" => {
             let whole = p.n
             p.n = end
@@ -1272,6 +1284,17 @@ fn Px.declared_value(mut p: Px, start: u64) -> (u32, str, u64) {
 }
 
 fn Px.source_declaration(mut p: Px, line: u64, start: u64, limit: u64, inner: bool) -> Option<(Item, u64)> {
+    let name = p.plain_name(start, limit)
+    let op = p.past(name, limit)
+    if name > start && p.has(op, ":=") {
+        let k = Kp.new(false, false, false)
+        let items: Vec<Item> = []
+        p.pos = start
+        if p.statement(mut k, mut items, if inner { 1 } else { 0 }) && !items.is_empty() {
+            return .Some((items[0].clone(), p.next_line(p.line_end(p.pos))))
+        }
+        return .None
+    }
     let w = p.declared_word(start, limit)
     let from = w.1
     let past = start + w.0.len()
@@ -1282,17 +1305,13 @@ fn Px.source_declaration(mut p: Px, line: u64, start: u64, limit: u64, inner: bo
             let next = p.next_line(it.span.end)
             .Some((it, next))
         }
-        "import" | "from" | "export" => {
+        "export" => {
             let it = p.module(w.0, start, from, limit)
             if line != start { p.error(start, from, "module declarations require a top-level line") }
             .Some((it, p.next_line(limit)))
         }
         "if" => .Some(p.conditional_declaration(line, start, from, limit)),
         "for" => .Some(p.loop_declaration(line, start, from, limit)),
-        "let" => {
-            if !inner { p.error(start, past, "let requires an enclosing declaration or action block") }
-            .Some(p.let_declaration(start, from, limit))
-        }
         "generate" => {
             let r = p.declared_value(from)
             let next = p.next_line(r.2)
@@ -1304,22 +1323,6 @@ fn Px.source_declaration(mut p: Px, line: u64, start: u64, limit: u64, inner: bo
         }
         _ => .None
     }
-}
-
-fn Px.let_declaration(mut p: Px, start: u64, from: u64, end: u64) -> (Item, u64) {
-    let header = p.header_end(from, true)
-    if header == 0 || header > end {
-        p.error(from, end, "let requires NAME = VALUE")
-        return (item(SK.Let, Sp { start, end }, NO), p.next_line(end))
-    }
-    let d = p.binding_head(from, header - 1, header, false)
-    if d.explicit_def || d.function || d.default || d.contribution || !binding_name(d.name) { p.error(from, header, "let requires one non-reserved value name and =") }
-    let r = p.declared_value(p.past(header, end))
-    d.eager = true
-    d.span.end = r.2
-    d.value = r.0
-    let next = p.next_line(r.2)
-    (Item { kind: SK.Let, span: Sp { start, end: r.2 }, text: r.1.clone(), def: .Some(d) }, next)
 }
 
 // A comment after the header value `e`.
@@ -1403,7 +1406,7 @@ fn Px.declaration_body(mut p: Px, indent: str, end: u64, mut b: Branched) -> u64
             any = true
             continue
         }
-        if p.declaration_word(r.start) == 0 {
+        if p.declaration_word(r.start) == 0 && !p.subject_ahead(r.start) {
             p.error(r.start, to, "expected a declaration statement")
             pos = p.next_line(to)
             continue
@@ -1451,7 +1454,7 @@ pub fn Px.program(mut p: Px, file: bool) -> Script {
             pos = got.1
             continue
         }
-        if p.declaration_word(pos) > 0 {
+        if p.declaration_word(pos) > 0 || p.subject_ahead(pos) {
             let it = p.rule_item(pos)
             pos = p.next_line(it.span.end)
             items.push(it)
@@ -1459,7 +1462,7 @@ pub fn Px.program(mut p: Px, file: bool) -> Script {
         }
         let header = p.header_end(pos, true)
         let k = Kp.new(false, false, false)
-        if p.declared_word(pos, line).0 == "def" && header == 0 {
+        if header != 0 && p.at(p.plain_name(pos, line)) == '[' && p.closed(p.past(header, line)) {
             let d = p.function_block(mut k, 0, pos)
             items.push(defined(d))
             pos = p.pos
@@ -1470,7 +1473,6 @@ pub fn Px.program(mut p: Px, file: bool) -> Script {
             pos = p.pos
             continue
         }
-        let head = false
         if header != 0 {
             if header > line { line = p.logical_end(header) }
             let end = p.definition_end(pos, line)
@@ -1481,13 +1483,11 @@ pub fn Px.program(mut p: Px, file: bool) -> Script {
             let got = p.operand_prefix(pos)
             pos = got.end
             let v = p.take(move got)
-            head = v != NO && (p.kind(v) == K.Name || p.kind(v) == K.Path)
             items.push(item(SK.Expr, Sp { start: from, end: pos }, v))
         }
         pos = p.past(pos, p.n)
         if pos < p.n && p.s[pos] != '\n' {
-            let missing = head && p.s[pos] == ':' && (pos + 1 == p.n || sp(p.s[pos + 1])) && top_level(p.s, from, line, ':') is .Some(at) && at == pos
-            p.error(pos, pos + 1, if missing { "expected a declaration keyword before the target" } else { "expected statement separator" })
+            p.error(pos, pos + 1, if p.at(pos) == ':' { "invalid declaration subject; use ./ for a file path" } else { "expected statement separator" })
         }
         if !p.diags.is_empty() || pos <= from { break }
     }
@@ -1512,6 +1512,10 @@ fn loads_bindings(items: Vec<Item>) -> bool {
 fn Px.names_kash(p: Px, e: u32) -> bool {
     let k = e
     while k != NO && p.kind(k) == K.Group && p.x[k.to_u64()].items.len() == 1 { k = p.x[k.to_u64()].items[0] }
+    if k != NO && p.kind(k) == K.App && p.x[k.to_u64()].items.len() == 2 {
+        let head = p.x[k.to_u64()].items[0]
+        if p.kind(head) == K.Name && p.x[head.to_u64()].text == "nop" { k = p.x[k.to_u64()].items[1] }
+    }
     k != NO && p.kind(k) == K.Name && p.x[k.to_u64()].text == "kash"
 }
 
@@ -1681,6 +1685,7 @@ fn put_comment_tail(mut b: std.bytes.Bytes, comment: str) {
 
 fn Px.put_declaration(p: Px, mut b: std.bytes.Bytes, x: Item, indent: str, depth: u64) {
     match x.kind {
+        .Defn => { if x.def is .Some(d) { put_lines(mut b, p.format_definition(d, false), indent, depth) } }
         .Rule => { put_lines(mut b, p.format_rule_item(x, indent), indent, depth) }
         .Include => {
             b.push_str(if x.optional { "include? " } else { "include " })
@@ -1784,7 +1789,7 @@ fn Px.release(mut p: Px, mut items: Vec<Item>, nodes: u64, from: u64) {
         p.walk(mut a, items[k].value, root)
     }
     // A session command may be the name of a later definition.
-    if !a.commands.is_empty() { return }
+    if !a.commands.is_empty() || !a.sets.is_empty() { return }
     items.truncate(from)
     p.x.truncate(nodes)
 }
@@ -1816,7 +1821,7 @@ pub fn Px.check_assignments(mut p: Px, s: Script) {
     if !p.session { for c in a.commands { p.error(c.start, c.end, "command requires an interactive session") } }
     for r in a.sets {
         if r.1 == NO && p.lets.any({ s => p.assigns(r.0, s) }) { continue }
-        if r.1 == NO { p.error(r.0.start, r.0.end, "set requires an existing let in the same invocation") } else if a.bounds[r.1.to_u64()].captured {
+        if r.1 == NO { p.error(r.0.start, r.0.end, "assignment requires an eager binding in the same invocation") } else if a.bounds[r.1.to_u64()].captured && p.has(r.0.start, "set ") {
             p.error(r.0.start, r.0.end, "set cannot assign a captured let")
         }
     }
@@ -1876,7 +1881,7 @@ fn Px.walk(p: Px, mut a: Asg, e: u32, outer: u32) {
             }
         }
         .Set => {
-            if !p.x[i].text.starts_with("env/") {
+            if !p.x[i].text.starts_with("env/") && !p.x[i].text.starts_with("env.") && !p.x[i].text.starts_with("env[") {
                 let b = a.find(scope, p.x[i].text, at.start)
                 if b != NO {
                     let j = b.to_u64()

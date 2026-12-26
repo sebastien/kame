@@ -182,6 +182,7 @@ pub fn Vm.lib(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
 
 fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let argc = vm.stack.len() - mark
+    if !vm.computing.is_empty() && acts(op) { fail vm.err("PHASE_INVALID", "`${op.name()}` cannot run in a reactive definition", pos) }
     if vm.pure > 0 && (acts(op) || looks(op)) { fail vm.err("KASH_PREDICATE_EFFECT", "stream predicates cannot call effectful or unclassified operations", pos) }
     if vm.planning && unplanned(op) && !vm.declaring { fail vm.phase_error(op, pos) }
     if vm.deciding && acts(op) {
@@ -227,6 +228,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             vm.want(op, mark, 1, pos)?
             let buf = std.bytes.Bytes.new()
             let v = vm.stack[mark]
+            vm.force_data(v, pos, 0)?
             if !vm.h.push_json(mut buf, v) {
                 fail vm.expects("json", 1, "JSON-compatible value without bytes, nonfinite numbers, patterns, resources, or callables", v, pos)
             }
@@ -234,6 +236,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
         }
         .Fmt => {
             vm.want(op, mark, 1, pos)?
+            vm.force_data(vm.stack[mark], pos, 0)?
             let buf = std.bytes.Bytes.new()
             if !vm.h.push_source(mut buf, vm.stack[mark]) { fail vm.err("EXPR_INVALID", "`fmt` cannot format callable as value source", pos) }
             vm.h.str((try buf.to_str()).ok() ?? "")
@@ -252,7 +255,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             if argc != 2 && argc != 3 { vm.want(op, mark, 2, pos)? }
             let key = vm.arg_text(op, mark, 0, pos)?
             let r = vm.arg_rec(op, mark, argc - 1, pos)?
-            let found: Option<Val> = if vm.h.name_ids_find(vm.h.strs[key.to_u64()]) is .Some(k) { vm.h.recs[r].find(k) } else { .None }
+            let found: Option<Val> = if vm.h.name_ids_find(vm.h.strs[key.to_u64()]) is .Some(k) { vm.record_member(r.to_u32(), k, pos)? } else { .None }
             found ?? (if argc == 3 { vm.stack[mark + 1] } else { Val.Nil })
         }
         .HasKey => {
@@ -267,7 +270,9 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             let key = vm.arg_text(op, mark, 0, pos)?
             let text = vm.h.strs[key.to_u64()].clone()
             let k = vm.h.name(text)
-            let out = vm.copy_rec(r)
+            let out = Rec.new()
+            out.spread(vm.h, r.to_u32())
+            out.replace_field(k)
             out.put(k, vm.stack[mark + 1])
             vm.h.rec(move out)
         }
@@ -275,9 +280,20 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             let out = Rec.new()
             for k in 0..argc {
                 let r = vm.arg_unique(op, mark, k, pos)?
-                for j in 0..vm.h.recs[r].keys.len() { out.put(vm.h.recs[r].keys[j], vm.h.recs[r].vals[j]) }
+                out.spread(vm.h, r.to_u32())
             }
             vm.h.rec(move out)
+        }
+        .Keys | .Values => {
+            vm.want(op, mark, 1, pos)?
+            let r = vm.arg_rec(op, mark, 0, pos)?
+            let out: Vec<Val> = []
+            for j in 0..vm.h.recs[r].keys.len() {
+                let key = vm.h.recs[r].keys[j]
+                if op == Lib.Keys { out.push(vm.h.str(vm.h.names[key.to_u64()].clone())) }
+                else { out.push(vm.record_member(r.to_u32(), key, pos)? ?? Val.Nil) }
+            }
+            vm.h.list(move out)
         }
         .Items => {
             vm.want(op, mark, 1, pos)?
@@ -289,7 +305,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
                 let text = vm.h.names[vm.h.recs[r].keys[j].to_u64()].clone()
                 let e = Rec.new()
                 e.put(key, vm.h.str(move text))
-                e.put(value, vm.h.recs[r].vals[j])
+                e.put(value, vm.record_member(r.to_u32(), vm.h.recs[r].keys[j], pos)? ?? Val.Nil)
                 out.push(vm.h.rec(move e))
             }
             vm.h.list(move out)
@@ -313,13 +329,16 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             vm.apply(at, pos)?
         }
         .Finally => {
-            if argc < 2 { vm.want(op, mark, 2, pos)? }
+            if argc != 3 { vm.want(op, mark, 2, pos)? }
             if vm.rendering > 0 { fail vm.err("PHASE_INVALID", "finally! is invalid in this execution phase", pos) }
             let body = vm.stack[mark + argc - 2]
             let clean = vm.stack[mark + argc - 1]
             let limit: i64 = 5000
             if argc > 2 {
-                if vm.h.field(vm.stack[mark], "timeout-ms") is .Some(v) {
+                let .Rec(options) = vm.stack[mark] else { fail vm.expects("finally!", 1, "options record", vm.stack[mark], pos) }
+                let key = vm.h.name("timeout-ms")
+                if vm.h.recs[options.to_u64()].keys.any({ k => k != key }) { fail vm.err("EXPR_INVALID", "unknown finally! option", pos) }
+                if vm.record_member(options, key, pos)? is .Some(v) {
                     limit = if v is .Int(n) { n } else { 0 }
                     if limit < 1 || limit > 60000 { fail vm.err("EXPR_INVALID", "timeout-ms must be an integer from 1 through 60000", vm.operand_pos(pos, 0)) }
                 }
@@ -391,8 +410,9 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
         .IsSuccess => {
             vm.want(op, mark, 1, pos)?
             let v = vm.stack[mark]
-            let status = vm.h.field(v, "status")
-            let signal = vm.h.field(v, "signal")
+            let .Rec(id) = v else { fail vm.expects("success?", 1, "process result", v, pos) }
+            let status = vm.record_member(id, vm.h.name("status"), pos)?
+            let signal = vm.record_member(id, vm.h.name("signal"), pos)?
             if !(status is .Some(.Int(_))) || !(signal is .Some(.Int(_))) { fail vm.expects("success?", 1, "process result", v, pos) }
             Val.Bool(status is .Some(.Int(0)) && signal is .Some(.Int(0)))
         }
@@ -451,7 +471,9 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             vm.want(op, mark, 2, pos)?
             let xs = vm.arg_list(op, mark, 1, pos)?
             let hit = false
+            vm.force_data(vm.stack[mark], pos, 0)?
             for k in 0..vm.h.lists[xs].len() {
+                vm.force_data(vm.h.lists[xs][k], pos, 0)?
                 let .Some(same) = vm.h.equal(vm.stack[mark], vm.h.lists[xs][k]) else { fail vm.incomparable("in?", vm.stack[mark], vm.stack[mark + 1], pos) }
                 if same { hit = true }
             }
@@ -469,7 +491,10 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
                 k = 1
             }
             let wide = false
-            if f is .Func(id) { wide = vm.code.protos[vm.h.funcs[id.to_u64()].proto.to_u64()].params.len() > 2 }
+            if f is .Func(id) {
+                let p = vm.h.funcs[id.to_u64()].proto.to_u64()
+                wide = vm.code.protos[p].params.len() > 2 && (vm.code.protos[p].defaults.len() < 3 || vm.code.protos[p].defaults[2] == NONE)
+            }
             while k < vm.h.lists[xs].len() {
                 vm.stack.push(f)
                 let at = vm.stack.len()
@@ -664,6 +689,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
         .PipeRun => { fail vm.err("EXPR_INVALID", if argc == 0 { "special form is not a callable value: pipe!" } else { "pipe! stages must be run! applications" }, pos) }
         .ParseArgs => {
             vm.want(op, mark, 2, pos)?
+            vm.force_data(vm.stack[mark], pos, 0)?
             vm.parse_args(vm.stack[mark], vm.stack[mark + 1], pos)?
         }
         .Await => {
@@ -687,7 +713,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             let caps: Vec<(str, str)> = []
             for k in 0..vm.h.recs[r.to_u64()].keys.len() {
                 let name = vm.h.names[vm.h.recs[r.to_u64()].keys[k].to_u64()].clone()
-                let v = vm.h.recs[r.to_u64()].vals[k]
+                let v = vm.record_member(r, vm.h.recs[r.to_u64()].keys[k], pos)? ?? Val.Nil
                 caps.push((name, vm.text_of(v, pos)?))
             }
             let s = vm.fill(template, caps, pos)?
@@ -879,6 +905,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
                 match vm.stack[mark + k] {
                     .Nil => buf.push_str("nil"),
                     .List(_) | .Rec(_) => {
+                        vm.force_data(vm.stack[mark + k], pos, 0)?
                         let text = std.bytes.Bytes.new()
                         vm.h.nils = true
                         let good = vm.h.push_json(mut text, vm.stack[mark + k])
@@ -941,6 +968,13 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             if !path.starts_with("/") && !path.starts_with(".") { path = "./$path" }
             vm.stack[last] = Val.Path(vm.h.text(move path))
             vm.render_source(mark, argc, pos)?
+        }
+        .Std => {
+            vm.want(op, mark, 1, pos)?
+            let name = vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()].clone()
+            let .Some(member) = lib_find(name) else { fail vm.err("REF_MISSING", "unknown standard operation: $name", pos) }
+            if member.is_form() { fail vm.err("EXPR_INVALID", "special form is not a callable value: $name", pos) }
+            Val.Op(member)
         }
         .Env => {
             vm.want(op, mark, 1, pos)?
@@ -1054,7 +1088,7 @@ fn Vm.is_kind(vm: Vm, op: Lib, v: Val) -> bool {
         .IsBytes => v is .Bytes(_),
         .IsList => v is .List(_),
         .IsRecord => v is .Rec(_),
-        .IsCallable => v is .Func(_) || v is .Op(_),
+        .IsCallable => v.applicable(),
         .IsPath => v is .Path(_),
         .IsSymbol => v is .Sym(_),
         .IsPattern => v is .Pat(_),
@@ -1076,15 +1110,6 @@ fn Vm.is_kind(vm: Vm, op: Lib, v: Val) -> bool {
 
 /// Text of the same kind (path or string) as `model`.
 fn Vm.like(mut vm: Vm, model: Val, move s: str) -> Val { if model is .Path(_) { Val.Path(vm.h.text(move s)) } else { vm.h.str(move s) } }
-
-fn Vm.copy_rec(vm: Vm, r: u64) -> Rec {
-    let out = Rec.new()
-    for j in 0..vm.h.recs[r].keys.len() {
-        out.keys.push(vm.h.recs[r].keys[j])
-        out.vals.push(vm.h.recs[r].vals[j])
-    }
-    out
-}
 
 fn Vm.nth(mut vm: Vm, k: i64, v: Val, op: Lib, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     match v {
@@ -1113,14 +1138,15 @@ fn Vm.nth(mut vm: Vm, k: i64, v: Val, op: Lib, pos: u32) -> Val needs { std.sys.
 /// `map`, `filter` and `filter-out` over lists and records.
 fn Vm.traverse(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let f = vm.stack[mark]
-    let callable = f is .Func(_) || f is .Op(_)
+    // In filters a list or record is an equality operand, even though it supports indexing.
+    let callable = if op == Lib.Map { f.applicable() } else { f is .Func(_) || f is .Op(_) }
     if op == Lib.Map && !callable { fail vm.expects("map", 1, "callable", f, pos) }
     if vm.stack[mark + 1] is .Rec(id) {
         let r = id.to_u64()
         let out = Rec.new()
         for k in 0..vm.h.recs[r].keys.len() {
             let key = vm.h.recs[r].keys[k]
-            let x = vm.h.recs[r].vals[k]
+            let x = vm.record_member(id, key, pos)? ?? Val.Nil
             let name = vm.h.str(vm.h.names[key.to_u64()].clone())
             if op == Lib.Map { out.put(key, vm.callback(f, x, name, 1, pos)?) } else if vm.selects(f, callable, op == Lib.Filter, x, name, pos)? == (op == Lib.Filter) { out.put(key, x) }
         }
@@ -1142,12 +1168,12 @@ fn Vm.traverse(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.
 fn Vm.need_alike(mut vm: Vm, op: str, a: Val, b: Val, pos: u32) fails { Err } {
     if !vm.h.mixes(a, b, 0) { return }
     let e = vm.err("EXPR_INVALID", "`$op` cannot compare a path with a string", pos)
-    vm.errs.all[e.id.to_u64()].tips.push("Compare two paths (./name) or convert the path to text with (str path), which keeps its ./ prefix.")
+    vm.errs.all[e.id.to_u64()].tips.push("Compare two paths (./name) or convert the path to text with str[path], which keeps its ./ prefix.")
     fail e
 }
 
 fn Vm.incomparable(mut vm: Vm, op: str, a: Val, b: Val, pos: u32) -> Err {
-    vm.err("EXPR_INVALID", "`$op` cannot compare equality of ${vm.h.kind(a)} and ${vm.h.kind(b)}; expects nil, bool, number, string, symbol, bytes, path, or recursively comparable lists/records (unique keys, nesting below 256)", pos)
+    vm.err("EXPR_INVALID", "`$op` cannot compare equality of ${vm.h.kind(a)} and ${vm.h.kind(b)}; expects nil, bool, number, string, bytes, path, or recursively comparable lists/records (unique keys, nesting below 256)", pos)
 }
 
 /// Whether a path in one value meets a string in the other. No path is empty,
@@ -1178,6 +1204,8 @@ fn Heap.mixes(h: Heap, a: Val, b: Val, depth: u64) -> bool {
 
 fn Vm.selects(mut vm: Vm, f: Val, callable: bool, keep: bool, x: Val, key: Val, pos: u32) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     if callable { return vm.callback(f, x, key, 1, pos)?.truthy() }
+    vm.force_data(f, pos, 0)?
+    vm.force_data(x, pos, 0)?
     if !vm.h.comparable(f) { fail vm.expects("filter", 1, "equality-comparable value", f, pos) }
     let op = if keep { "filter" } else { "filter-out" }
     let same: Option<bool> = .None
@@ -1790,11 +1818,9 @@ fn Vm.run_values(mut vm: Vm, op: Lib, mark: u64, argc: u64, pos: u32) -> Val nee
         }
         from += 2
     }
-    if from < argc && vm.stack[mark + from] is .List(_) && op != Lib.Sh { fail vm.err("EXPR_INVALID", "executable requires one nonempty string or path without NUL", vm.operand_pos(pos, from)) }
     for k in from..argc {
         if vm.stack[mark + k] is .List(id) {
-            // A flat list contributes one argument per element.
-            for j in 0..vm.h.lists[id.to_u64()].len() { argv.push(vm.argument_text(vm.h.lists[id.to_u64()][j], vm.operand_pos(pos, k))?) }
+            vm.expand_words(id, vm.operand_pos(pos, k), mut argv)?
             continue
         }
         argv.push(vm.argument_text(vm.stack[mark + k], vm.operand_pos(pos, k))?)

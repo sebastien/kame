@@ -2,4 +2,4 @@
 OUTPUT = ./dist/app
 
 # Function definition
-def build target = run! make target
+build[target] = run![make target]

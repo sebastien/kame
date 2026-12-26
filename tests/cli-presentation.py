@@ -98,7 +98,7 @@ def check_host(host: list[str], root: Path, part: str = 'all') -> None:
 	native = len(host) == 1
 	project = root / ("native" if len(host) == 1 else "wasm")
 	project.mkdir()
-	(project / "Makefile.km").write_text('type = "debug"\nschema = "v1"\ntask default :\n\tsleep 0.4\n')
+	(project / "Makefile.km").write_text('type = "debug"\nschema = "v1"\ndefault :\n\t$ sleep 0.4\n')
 	(project / "source.km").write_text("v=42\n")
 	(project / "artifact").write_bytes(b"\xff\x00unterminated")
 	large_artifact = bytes(range(256)) * 1024 + b"unterminated"
@@ -175,7 +175,7 @@ def check_host(host: list[str], root: Path, part: str = 'all') -> None:
 					assert sum(row.get("type") == kind for row in rows) > 1, rows
 			else:
 				assert result.stdout == expected and not result.stderr, result
-		effects = invoke(host, args + ["do", "run", "-c", '(out! "raw-out")', "-c", '(err! "raw-err")'], project)
+		effects = invoke(host, args + ["do", "run", "-c", 'out!["raw-out"]', "-c", 'err!["raw-err"]'], project)
 		if mode == "json":
 			rows = records(effects)
 			assert payload_bytes(rows, "stdout") == b"raw-out" and payload_bytes(rows, "stderr") == b"raw-err", rows
@@ -251,34 +251,34 @@ def check_lifecycle(host: list[str], project: Path) -> None:
 	assert b"\x1b" not in re.sub(rb"\x1b\]9;4;\d;\d+\x1b\\", b"", small), small
 	# Both backends publish actual dispatch before synchronous Kame work, even
 	# when the target never emits process-started.
-	(project / "Makefile.km").write_text("task default :\n")
+	(project / "Makefile.km").write_text("default :\n")
 	pure = terminal(host, project, "ansi")
 	assert b"evaluating" in pure and b"kame" in pure, pure
 	assert re.search(rb"\[default\] +\d+\.\ds - \xe2\x9c\x93", pure), pure
-	(project / "Makefile.km").write_text("task default :\n\tsleep 0.4\n")
+	(project / "Makefile.km").write_text("default :\n\t$ sleep 0.4\n")
 	fallback = invoke(host, ["--output", "ansi", "--force"], project)
 	assert b"started [" not in fallback.stderr and b"process [" not in fallback.stderr and b"info [" not in fallback.stderr, fallback.stderr
-	(project / "Makefile.km").write_text("task default : broken\ntask broken :\n\texit 7\n")
+	(project / "Makefile.km").write_text("default : broken\nbroken :\n\texit 7\n")
 	failed = invoke(host, ["--output", "ansi", "--color", "always"], project, status=1)
 	assert b"\x1b[35mbroken\x1b[0m" in failed.stderr and b" - \x1b[1;31mfailed\x1b[0m" in failed.stderr, failed.stderr
 	clean = re.sub(rb"\x1b\[[0-9;]*m", b"", failed.stderr)
 	assert clean.count(b"RECIPE_FAIL") == 1 and clean.count(b"status 7") == 1, failed.stderr
 	assert b"error[RECIPE_FAIL]: [broken] recipe exited unsuccessfully" in clean, failed.stderr
 	assert b"started [" not in failed.stderr and b"finished in" not in failed.stderr, failed.stderr
-	(project / "Makefile.km").write_text('task root : broken\ntask broken :\n\tsh -c "exit 123"\n')
+	(project / "Makefile.km").write_text('root : broken\nbroken :\n\t$ sh -c "exit 123"\n')
 	for mode in ["ansi", "text"]:
 		for diagnostic_format in ["human", "plain"]:
 			capture = invoke(host, ["--output", mode, "--diagnostic-format", diagnostic_format, "--color", "never", "root"], project, status=1)
 			assert capture.stderr.count(b"RECIPE_FAIL") == 1 and capture.stderr.count(b"status 123") == 1, capture.stderr
 			assert b"error[RECIPE_FAIL]: [broken] command substitution exited unsuccessfully" in capture.stderr, capture.stderr
 			assert b"caused by: process exited (status 123)" in capture.stderr, capture.stderr
-	(project / "Makefile.km").write_text("task default :\n\tsleep 0.4\n")
+	(project / "Makefile.km").write_text("default :\n\t$ sleep 0.4\n")
 	# A child can own cursor state; once that reaches the terminal, the presenter
 	# must stop rewriting. The row of its worker shows the line without controls.
-	(project / "Makefile.km").write_text("task default :\n\tsleep 0.15; printf '\\033[2Jraw-control' >&err; sleep 0.15\n")
+	(project / "Makefile.km").write_text("default :\n\t$ sleep 0.15; $ printf '\\033[2Jraw-control' >&err; $ sleep 0.15\n")
 	raw = terminal(host, project, "ansi")
 	assert b"\x1b[2Jraw-control" in raw and b"\x1b[1A" not in raw.split(b"\x1b[2Jraw-control", 1)[1], raw
-	(project / "Makefile.km").write_text("task default :\n\tsleep 0.4\n")
+	(project / "Makefile.km").write_text("default :\n\t$ sleep 0.4\n")
 	watch = subprocess.Popen(host + ["--json", "--watch"], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENVIRONMENT, bufsize=0)
 	try:
 		rows = []
@@ -295,7 +295,7 @@ def check_lifecycle(host: list[str], project: Path) -> None:
 		(project / "Makefile.km").write_text("value = [\n")
 		wait_idle(2)
 		assert rows[-1]["status"] == "failure", rows
-		(project / "Makefile.km").write_text("task default :\n\tsleep 0.1\n")
+		(project / "Makefile.km").write_text("default :\n\t$ sleep 0.1\n")
 		wait_idle(3)
 		assert rows[-1]["status"] == "success", rows
 		assert [row["completed"] for row in rows if row["type"] == "watch-cycle-finished"] == [1, 0, 1], rows

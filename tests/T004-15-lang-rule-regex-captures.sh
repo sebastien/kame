@@ -14,10 +14,10 @@ work="$TMPDIR/rule-regex-captures"
 project="$work/project"
 mkdir -p "$project/src"
 cat >"$project/Makefile.km" <<'KAME'
-rule ./src/{name:~[a-z]+}.c : ./src/{name}.h
-	cat $inputs.0 > $outputs.0
-rule ./{name:~[a-z]+}.name :
-	printf %s $_0 > $outputs.0
+./src/{name:~[a-z]+}.c : ./src/{name}.h
+	$ cat $inputs[0] > $outputs[0]
+./{name:~[a-z]+}.name :
+	$ printf %s $_0 > $outputs[0]
 KAME
 printf 'regex-rule-capture-ok\n' >"$project/src/demo.h"
 

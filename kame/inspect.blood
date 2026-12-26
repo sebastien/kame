@@ -9,7 +9,7 @@ struct LRes {
     kind: str, name: str, display: str, request: str, depth: i64, producer: u64, root: bool, input: bool, artifact: bool, between: bool
     product: bool, config: bool, potential: bool, status: str
 }
-struct LIn { kind: str, text: str, order: bool, computed: bool, group: i64 }
+struct LIn { kind: str, text: str, order: bool, computed: bool, group: i64, target: u32 = NONE }
 struct LProd {
     /// Rule instance, or `NONE` for a definition.
     inst: u32
@@ -128,7 +128,7 @@ fn Vm.split_request(mut vm: Vm, s: str) -> (str, Vec<(str, str)>) {
 }
 
 /// The rule instance producing a request, or `NONE`.
-fn Look.select(mut g: Look, mut vm: Vm, request: str) -> u32 needs { std.os.Libc } fails { Err } {
+fn Look.select(mut g: Look, mut vm: Vm, request: str) -> u32 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let r = vm.split_request(request)
     if !pathlike(r.0) && vm.choose(r.0, false)?.is_none() {
         if first_space(r.0) is .Some(at) && vm.choose(r.0[..at].clone(), false)? is .Some(c) { let _ = vm.target_words(r.0, at, c.rule, true)? }
@@ -143,12 +143,13 @@ fn Look.select(mut g: Look, mut vm: Vm, request: str) -> u32 needs { std.os.Libc
 fn Look.known_name(vm: Vm, name: str) -> bool { !pathlike(name) && vm.defined(name).is_some() }
 
 /// Kind and canonical name of a requested target.
-fn Look.key_of(mut g: Look, mut vm: Vm, name: str) -> (str, str) needs { std.os.Libc } {
+fn Look.key_of(mut g: Look, mut vm: Vm, name: str) -> (str, str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     if pathlike(name) && !name.contains(" ") { return ("file", normalize(absolute(vm.dir, vm.homed(name)))) }
     let i = (try g.select(mut vm, name)).ok() ?? NONE
     if i != NONE {
         let k = i.to_u64()
         let r = g.b.insts[k].rule.to_u64()
+        if g.b.insts[k].target != NONE { return (rule_kind(vm.rules[r].flags), g.b.full_name(vm, k)) }
         let key = if vm.rules[r].args.is_empty() { name.clone() } else { vm.split_request(name).0 }
         for a in g.arguments(vm, i) { key.push("\u{0}${a.0}\u{0}${a.1}") }
         return (rule_kind(vm.rules[r].flags), key)
@@ -171,7 +172,7 @@ fn Look.arguments(g: Look, vm: Vm, inst: u32) -> Vec<(str, str)> {
     out
 }
 
-fn Look.add_request(mut g: Look, mut vm: Vm, name: str, depth: i64) -> u64 needs { std.os.Libc } {
+fn Look.add_request(mut g: Look, mut vm: Vm, name: str, depth: i64) -> u64 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     let key = g.key_of(mut vm, name)
     g.resource(vm, key.0, key.1, name, depth)
 }
@@ -250,7 +251,7 @@ fn Vm.end_look(mut vm: Vm) -> Vec<Seen> {
     out
 }
 
-fn Vm.input_texts(mut vm: Vm, b: Build, inst: u32, v: Val, pos: u32, mut out: Vec<(str, bool)>) needs { Posix, std.os.Libc } fails { Err } {
+fn Vm.input_texts(mut vm: Vm, b: Build, inst: u32, v: Val, pos: u32, mut out: Vec<(str, bool, u32)>) needs { Posix, std.os.Libc } fails { Err } {
     match v {
         .Nil => {}
         .List(id) => {
@@ -263,13 +264,14 @@ fn Vm.input_texts(mut vm: Vm, b: Build, inst: u32, v: Val, pos: u32, mut out: Ve
             let raw = vm.h.strs[id.to_u64()].clone()
             let i = inst.to_u64()
             let pat = vm.bound_captures(raw, b.insts[i].scope, b.insts[i].caps, pos)?
-            if pat != raw && !has_glob(pat) { return out.push((unescape(pat), true)) }
+            if pat != raw && !has_glob(pat) { return out.push((unescape(pat), true, NONE)) }
             let found: Vec<str> = []
             vm.expand_glob(pat, true, mut found)
-            for s in found { out.push((s.clone(), true)) }
+            for s in found { out.push((s.clone(), true, NONE)) }
         }
-        .Str(id) | .Path(id) => { out.push((vm.h.strs[id.to_u64()].clone(), v is .Path(_))) }
-        .Sym(id) => { out.push((vm.h.names[id.to_u64()].clone(), false)) }
+        .Str(id) | .Path(id) => { out.push((vm.h.strs[id.to_u64()].clone(), v is .Path(_), NONE)) }
+        .Sym(id) => { out.push((vm.h.names[id.to_u64()].clone(), false, NONE)) }
+        .Target(id) => { out.push((vm.rules[vm.h.targets[id.to_u64()].rule.to_u64()].outputs[0].clone(), false, id)) }
         _ => { fail vm.err("EXPR_INVALID", "rule input expression must produce strings, resources, lists, or nil", pos) }
     }
 }
@@ -293,9 +295,13 @@ pub fn Vm.shown_source(vm: Vm, s: u64) -> str {
     if vm.shown_dir.is_empty() || name.starts_with("<") || name.starts_with("/") { name } else { normalize("${vm.shown_dir}/$name") }
 }
 
-struct LPlan { inputs: Vec<LIn>, computed: bool }
+struct LPlan { inputs: Vec<LIn>, computed: bool, barrier: bool = false }
 
-fn computes(k: kame.syntax.OK) -> bool { k == kame.syntax.OK.Expression || k == kame.syntax.OK.String || k == kame.syntax.OK.Wildcard }
+fn computes(vm: Vm, k: kame.syntax.OK, text: str) -> bool {
+    // A bare task binding already holds its reference, including forward declarations.
+    if k == kame.syntax.OK.Expression && vm.targets.tasks.lookup_str(text) is .Some(r) && vm.rules[r.to_u64()].constructor is .Target(_) { return false }
+    k == kame.syntax.OK.Expression || k == kame.syntax.OK.String || k == kame.syntax.OK.Wildcard
+}
 
 /// Inputs of an instance. `expand` evaluates the computed ones, traced.
 fn Look.inputs(mut g: Look, mut vm: Vm, inst: u32, expand: bool) -> LPlan needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
@@ -306,7 +312,7 @@ fn Look.inputs(mut g: Look, mut vm: Vm, inst: u32, expand: bool) -> LPlan needs 
     let at = g.authored(vm, rule)
     let shapes: Vec<(bool, bool, bool, str)> = []
     if at.1 != NONE && g.trees[at.0] is .Some(t) {
-        for x in t.px.rules[at.1.to_u64()].inputs { shapes.push((computes(x.kind), x.order_only, x.sequence_end, x.text.clone())) }
+        for x in t.px.rules[at.1.to_u64()].inputs { shapes.push((computes(vm, x.kind, x.text), x.order_only, x.sequence_end, x.text.clone())) }
     }
     let plan = LPlan { inputs: [], computed: false }
     for s in shapes { if s.0 { plan.computed = true } }
@@ -327,14 +333,19 @@ fn Look.inputs(mut g: Look, mut vm: Vm, inst: u32, expand: bool) -> LPlan needs 
     let group: i64 = 1
     for k in 0..std.num.max(entries.len(), shapes.len()) {
         let order = false
-        let texts: Vec<(str, bool)> = []
+        let texts: Vec<(str, bool, u32)> = []
         let own = k < shapes.len()
         let computed = own && shapes[k].0
+        // A comma gates the whole next group, even when its names are static.
+        if own && k > 0 && shapes[k - 1].2 && !plan.inputs.is_empty() {
+            plan.barrier = true
+            break
+        }
         if own { order = shapes[k].1 }
         if own && !computed {
             let s = shapes[k].3.clone()
             if has_braces(s) { s = vm.fill(s, [g.b.insts[i].scope[j].clone() for j in 0..g.b.insts[i].caps], pos)? }
-            texts.push((unescape(s), false))
+            texts.push((unescape(s), false, NONE))
         } else if k < entries.len() && entries[k] is .List(id) {
             let e = id.to_u64()
             if vm.h.lists[e].len() == 3 {
@@ -345,6 +356,10 @@ fn Look.inputs(mut g: Look, mut vm: Vm, inst: u32, expand: bool) -> LPlan needs 
                 let x = vm.h.lists[e][2]
                 if x is .Func(_) {
                     // A group after a comma is computed when its turn comes.
+                    if !own && group > 1 && !plan.inputs.is_empty() {
+                        plan.barrier = true
+                        break
+                    }
                     let mark = vm.stack.len()
                     vm.stack.push(x)
                     let made = try vm.apply(mark + 1, pos)
@@ -360,14 +375,14 @@ fn Look.inputs(mut g: Look, mut vm: Vm, inst: u32, expand: bool) -> LPlan needs 
                 vm.input_texts(g.b, inst, x, pos, mut texts)?
             }
         }
-        for s in texts { plan.inputs.push(LIn { kind: if s.1 { "file" } else { "target" }, text: s.0.clone(), order, computed, group }) }
+        for s in texts { plan.inputs.push(LIn { kind: if s.1 { "file" } else { "target" }, text: s.0.clone(), order, computed, group, target: s.2 }) }
         if own && shapes[k].2 && (!computed || expand) { group += 1 }
     }
     plan
 }
 
 /// Adds what the evaluation of `producer`'s inputs looked at.
-fn Look.observed(mut g: Look, mut vm: Vm, producer: u64, seen: Vec<Seen>, depth: i64) needs { std.os.Libc } {
+fn Look.observed(mut g: Look, mut vm: Vm, producer: u64, seen: Vec<Seen>, depth: i64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     let own = g.prods[producer - 1].target.clone()
     let level: u32 = 0
     let deepest: u32 = 0
@@ -380,6 +395,14 @@ fn Look.observed(mut g: Look, mut vm: Vm, producer: u64, seen: Vec<Seen>, depth:
             if x.kind == 'd' {
                 let f = fields(std.bytes.of_str(name))
                 name = if f.len() > 1 { f[1].clone() } else { "" }
+                if !name.is_empty() && f[0] != "0" {
+                    let resource = g.resource(vm, kind, x.name, name, depth)
+                    g.res[resource - 1].config = true
+                    let _ = g.depend(producer, resource, "computed", false, 0)
+                    continue
+                }
+                // Target bindings contribute the bound edge below, never a second argumentless request.
+                if vm.targets.tasks.contains(name) { continue }
                 if name.is_empty() || (g.prods[producer - 1].kind == "definition" && name == own) { continue }
             } else if x.kind == 'g' || x.kind == 'r' { name = normalize(absolute(vm.dir, name)) } else if x.kind == 't' { name = basename(name) }
             let id = g.resource(vm, kind, name, name, depth)
@@ -470,8 +493,11 @@ fn Look.visit(mut g: Look, mut vm: Vm, id: u64, limit: i64) needs { std.sys.Env,
     if g.res[id - 1].producer != 0 { return }
     let request = g.res[id - 1].request.clone()
     let depth = g.res[id - 1].depth
-    let picked = try g.select(mut vm, request)
-    let inst = g.checked(picked, id)?
+    let inst = g.b.index.lookup_str(g.res[id - 1].name) ?? NONE
+    if inst == NONE || g.b.insts[inst.to_u64()].target == NONE {
+        let picked = try g.select(mut vm, request)
+        inst = g.checked(picked, id)?
+    }
     let known = Look.known_name(vm, request)
     if limit != -1 && depth >= limit && !g.res[id - 1].root {
         g.res[id - 1].potential = inst != NONE
@@ -526,10 +552,17 @@ fn Look.has_inputs(g: Look, vm: Vm, inst: u32) -> bool {
     false
 }
 
-fn Look.link_inputs(mut g: Look, mut vm: Vm, producer: u64, plan: LPlan, depth: i64) needs { std.os.Libc } {
+fn Look.link_inputs(mut g: Look, mut vm: Vm, producer: u64, plan: LPlan, depth: i64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     g.prods[producer - 1].inputs = plan.inputs.clone()
+    if plan.barrier { g.gap(producer, 0, "dependency-barrier") }
     for x in plan.inputs {
-        let id = g.add_request(mut vm, x.text, depth)
+        let id = if x.target == NONE { g.add_request(mut vm, x.text, depth) } else {
+            let node = g.b.bound_target(mut vm, mut g.e, x.target, NONE)
+            let key = g.e.key(node)
+            let i = (g.b.index.lookup_str(key) ?? NONE).to_u64()
+            let kind = rule_kind(vm.rules[g.b.insts[i].rule.to_u64()].flags)
+            g.resource(vm, kind, key, g.b.insts[i].name.clone(), depth)
+        }
         let _ = g.depend(producer, id, if x.computed { "computed" } else { "declared" }, x.order, x.group)
     }
 }
@@ -758,16 +791,28 @@ fn Look.settle(mut g: Look, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sy
 // Tools
 
 /// Name a command stage starts, or "".
-fn stage_tool(p: kame.syntax.Px, stage: u32) -> (str, u32) {
+fn executable_name(p: kame.syntax.Px, i: u64) -> str {
+    if p.x[i].kind != kame.syntax.K.Name || !p.x[i].text.starts_with("$$.") { return "" }
+    let name = p.x[i].text[2..].clone()
+    if name.starts_with("\"") && name.ends_with("\"") && name.len() >= 2 { return name[1..name.len() - 1].clone() }
+    name
+}
+
+fn stage_tool(p: kame.syntax.Px, stage: u32, stages: bool) -> (str, u32) {
     let kash = p.x[stage.to_u64()].kash
     for w in p.x[stage.to_u64()].items {
         let i = w.to_u64()
         if p.x[i].kind != kame.syntax.K.Word { continue }
-        if p.x[i].parts.len() != 1 || p.x[i].parts[0].node != NONE { break }
+        if p.x[i].parts.len() != 1 { break }
+        let node = p.x[i].parts[0].node
+        if node != NONE {
+            // The full expression walk also visits this word's substitution.
+            if stages { return (executable_name(p, node.to_u64()), w) }
+            break
+        }
         let name = p.x[i].parts[0].text.clone()
         if !kash { return (name, w) }
-        if name.starts_with("std/") || name == "out!" || name == "err!" || name == "cd" || name == "wait" || name == "kill" { break }
-        if name.starts_with("x/") { name = name[2..].clone() }
+        if name == "cd" || name == "wait" || name == "kill" { break }
         return (name, w)
     }
     ("", NONE)
@@ -795,11 +840,12 @@ fn literal_tool(p: kame.syntax.Px, e: u32, mut out: Vec<LUse>) {
 fn expression_tools(p: kame.syntax.Px, e: u32, stages: bool, direct: bool, mut out: Vec<LUse>) {
     if e == NONE { return }
     let i = e.to_u64()
-    if !stages && p.x[i].kind == kame.syntax.K.Name && p.x[i].text.starts_with("x/") {
-        out.push(LUse { name: p.x[i].text[2..].clone(), start: p.x[i].span.start, end: p.x[i].span.end, direct })
+    if !stages && p.x[i].kind == kame.syntax.K.Name && p.x[i].text.starts_with("$$.") {
+        let name = executable_name(p, i)
+        out.push(LUse { name, start: p.x[i].span.start, end: p.x[i].span.end, direct })
     }
     if p.x[i].kind == kame.syntax.K.Stage {
-        let t = stage_tool(p, e)
+        let t = stage_tool(p, e, stages)
         if !t.0.is_empty() { out.push(LUse { name: t.0.clone(), start: p.x[t.1.to_u64()].span.start, end: p.x[t.1.to_u64()].span.end, direct: false }) }
     }
     if !stages && p.x[i].kind == kame.syntax.K.App && p.x[i].items.len() > 1 && p.x[p.x[i].items[0].to_u64()].kind == kame.syntax.K.Name {
@@ -807,9 +853,7 @@ fn expression_tools(p: kame.syntax.Px, e: u32, stages: bool, direct: bool, mut o
         let head = p.x[items[0].to_u64()].text.clone()
         if head == "tool" && items.len() == 2 { literal_tool(p, items[1], mut out) }
         if head == "run!" || head == "capture!" {
-            let k: u64 = if head == "run!" { 1 } else { 2 }
-            while k < items.len() && p.x[items[k].to_u64()].kind == kame.syntax.K.Symbol { k += 2 }
-            if k < items.len() { literal_tool(p, items[k], mut out) }
+            literal_tool(p, items[1], mut out)
         }
     }
     let joins = p.x[i].kind == kame.syntax.K.App && !p.x[i].items.is_empty() && p.x[p.x[i].items[0].to_u64()].text == "template-cat"
@@ -1011,7 +1055,15 @@ fn Look.facts(mut g: Look, mut vm: Vm, p: u64) -> Vec<LFact> needs { std.os.Libc
     out.push(fact_of("captures", caps.clone(), caps == "[]"))
     if inst != NONE {
         let args = g.arguments(vm, inst)
-        if !args.is_empty() { out.push(fact_of("arguments", json_record(args), false)) }
+        let target = g.b.insts[inst.to_u64()].target
+        if target != NONE && !args.is_empty() {
+            let data = "{"
+            for k in 0..args.len() {
+                if k > 0 { data.push(",") }
+                data.push("${json_text(args[k].0)}:${vm.typed(vm.h.targets[target.to_u64()].values[k])}")
+            }
+            out.push(fact_of("arguments", "$data}", false))
+        } else if !args.is_empty() { out.push(fact_of("arguments", json_record(args), false)) }
     }
     if !g.settings.is_empty() {
         let s = "{"
@@ -1262,7 +1314,7 @@ test "tools come from sources included anywhere" {
     let found: Vec<str> = []
     for x in px.program(true).items { for p in included_in(x) { found.push(p.clone()) } }
     assert found == ["./a.km", "./b.kash"]
-    let lib = kame.syntax.Px.new(std.bytes.of_str("def f path\n\tlet r = line $$(awk $$path)\n\tmktemp x\n"))
+    let lib = kame.syntax.Px.new(std.bytes.of_str("f[path] =\n\tr := line[$$(awk $$path)]\n\t$$ mktemp x\n"))
     let uses: Vec<LUse> = []
     for x in lib.kash_script(false).items { if x.def is .Some(d) { expression_tools(lib, d.value, false, false, mut uses) } }
     assert [u.name.clone() for u in uses] == ["awk", "mktemp"]

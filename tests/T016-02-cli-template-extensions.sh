@@ -7,8 +7,8 @@ test-start "T016-02 template extensions"
 test-step "build native and WASM runners"
 cli_build
 cd "$CLI_ROOT"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
@@ -32,34 +32,34 @@ batch_source='REM @if true
 yes
 :: @end if
 '
-list_loop='render """@for i x in indexed xs
+list_loop='render[{xs = ["a", "b"]} """@for i x in indexed[xs]
 @{i}:@{x};
 @end for
-""" {xs: ["a", "b"]}'
-record_loop='render {xs: {first: "A", second: "B"}} """@for entry in items xs
+"""]'
+record_loop='render[{xs = {first = "A", second = "B"}} """@for entry in items[xs]
 @{entry.key}:@{entry.value};
 @end for
-"""'
-inline_plain='render "Hi @if true there @end!"'
-inline_html='render "html" "a<!-- @if true -->b<!-- @end if -->c"'
-inline_c='render "c" "x/* @if true */y/* @end if */z"'
-inline_powershell='render "powershell" "x<# @if true #>y<# @end if #>z"'
-inline_for='render {xs: ["x", "y"]} "html" """<<!-- @for x in xs -->@{x}<!-- @end for -->>!"""'
-inline_with='render "html" """x<!-- @with {name: "A"} -->@{name}<!-- @end with -->z"""'
-inline_match='render {path: "./a.md"} "html" """x<!-- @match path --><!-- @case ./{slug:*}.md -->@{slug}<!-- @else --> other<!-- @end match -->z"""'
-inline_raw='render "html" """a<!-- @raw --> @{name}<!-- @end raw -->c"""'
-trim_markers='render "left   \r\n  @-if true -\r\n  right  \r\n  @-end if - \r\n\t tail"'
-trim_else='render "html" "A<!-- @if false --> B<!-- @else - -->  C<!-- @end if -->D"'
+"""]'
+inline_plain='render["Hi @if true there @end!"]'
+inline_html='render["html" "a<!-- @if true -->b<!-- @end if -->c"]'
+inline_c='render["c" "x/* @if true */y/* @end if */z"]'
+inline_powershell='render["powershell" "x<# @if true #>y<# @end if #>z"]'
+inline_for='render[{xs = ["x", "y"]} "html" """<<!-- @for x in xs -->@{x}<!-- @end for -->>!"""]'
+inline_with='render["html" """x<!-- @with {name = "A"} -->@{name}<!-- @end with -->z"""]'
+inline_match='render[{path = "./a.md"} "html" """x<!-- @match path --><!-- @case ./{slug:*}.md -->@{slug}<!-- @else --> other<!-- @end match -->z"""]'
+inline_raw='render["html" """a<!-- @raw --> @{name}<!-- @end raw -->c"""]'
+trim_markers='render["left   \r\n  @-if true -\r\n  right  \r\n  @-end if - \r\n\t tail"]'
+trim_else='render["html" "A<!-- @if false --> B<!-- @else - -->  C<!-- @end if -->D"]'
 format_source=$'@if   true\nyes\n@end'
 format_expected=$'@if true\nyes\n@end if'
-nested_loop='render {groups: [["a", "b"], ["c"]], index: "scope"} """@for i group in indexed groups
+nested_loop='render[{groups = [["a", "b"], ["c"]], index = "scope"} """@for i group in indexed[groups]
 outer:@{i}[
-@for i x in indexed group
+@for i x in indexed[group]
 @{i}:@{x},
 @end for
 ]@{i}:@{index}
 @end for
-"""'
+"""]'
 
 for host in native wasm; do
 	if [ "$host" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_runner"); fi

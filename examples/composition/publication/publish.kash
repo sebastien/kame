@@ -1,8 +1,8 @@
 # Run the project's build and verification as subprocesses.
-kame
-kame check
+$ kame
+$ kame check
 
-let pages = files ./public/*.txt
-echo "Publication files:" (count pages)
-wc -l $...pages
-cat ./public/index.txt | sort | uniq
+pages := files[./public/*.txt]
+$ echo "Publication files:" ${count[pages]}
+$ wc -l $pages
+$ cat ./public/index.txt | sort | uniq

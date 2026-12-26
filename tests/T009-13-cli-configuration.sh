@@ -17,24 +17,24 @@ mkdir -p "$shorthand"
 cat >"$shorthand/Makefile.km" <<'KAME'
 SHELL = "sh"
 port ?= "3000"
-task default
+default :
 	printf '%s:%s' "$HOST" '@{port}'
-task serve {address=localhost}
+serve[address?="localhost"] :
 	printf '%s:%s:%s' "$HOST" '@{port}' '@{address}'
 KAME
 arguments="$TMPDIR/default-arguments"
 mkdir -p "$arguments"
 cat >"$arguments/Makefile.km" <<'KAME'
 SHELL = "sh"
-task default {port=3000}
+default[port?="3000"] :
 	printf '%s:%s' "$HOST" '@{port}'
 KAME
 cat >"$project/Makefile.km" <<'KAME'
 SDK ?= "./default"
-SDK ?= (read "must-not-be-read")
+SDK ?= read["must-not-be-read"]
 normal = "authored"
-task default
-	(out! SDK)
+default :
+	out![SDK]
 KAME
 typed="$TMPDIR/typed"
 mkdir -p "$typed"
@@ -44,14 +44,14 @@ SDK_MODULES = []
 VALUE = nil
 if FLAG
 	include ./must-not-be-loaded.km
-task default ; {env: {KAME_SDK_MODULES: "ambient", MODE: "per-rule"}}
-	(out! (json {flag: FLAG, modules: SDK_MODULES, member: in? "py" SDK_MODULES, blank: blank? "", path: str (joinpath ./sdk "src")}))
-rule ${joinpath ./build (join "-" SDK_MODULES)}
-	printf artifact > $outputs.0
-rule ${joinpath ./build "joined"} : ${joinpath ./ "input"}
-	cat $inputs.0 > $outputs.0
-rule ./typed-output : ./input
-	return (json VALUE)
+default : ; {env = {KAME_SDK_MODULES="ambient", MODE="per-rule"}}
+	out![json[{flag=FLAG, modules=SDK_MODULES, member=in?["py" SDK_MODULES], blank=blank?[""], path=str[joinpath[./sdk "src"]]}]]
+${joinpath[./build join["-" SDK_MODULES]]} :
+	$ printf artifact > $outputs[0]
+${joinpath[./build "joined"]} : ${joinpath[./ "input"]}
+	$ cat $inputs[0] > $outputs[0]
+./typed-output : ./input
+	return json[VALUE]
 KAME
 printf input >"$typed/input"
 for backend in native wasm; do
@@ -113,8 +113,8 @@ PY
   if [ "$(cat "$typed/typed-output")" = 'false' ]; then test-ok "$backend changing only override type invalidates file freshness"; else test-fail "$backend typed configuration reused a stale string"; fi
   "${runner[@]}" -C "$typed" --set FLAG=false --define VALUE=false ./typed-output >"$project/value" 2>"$project/error"
   if [ "$(cat "$typed/typed-output")" = '"false"' ]; then test-ok "$backend changing back to literal configuration invalidates freshness"; else test-fail "$backend literal configuration reused a stale boolean"; fi
-  "${runner[@]}" do run --lang km -c 'value = nil' value --set 'value={a: false, b: [1, 1.5, nil, ""]}' >"$project/value" 2>"$project/error"
-  if [ "$(cat "$project/value")" = '{a: false, b: [1, 1.5, nil, ""]}' ]; then test-ok "$backend typed record and nested scalar literals"; else test-fail "$backend typed record"; cat "$project/value" "$project/error"; fi
+  "${runner[@]}" do run --lang km -c 'value = nil' value --set 'value={a = false, b = [1, 1.5, nil, ""]}' >"$project/value" 2>"$project/error"
+  if [ "$(cat "$project/value")" = '{a = false, b = [1, 1.5, nil, ""]}' ]; then test-ok "$backend typed record and nested scalar literals"; else test-fail "$backend typed record"; cat "$project/value" "$project/error"; fi
   "${runner[@]}" do run --lang km -c 'value = nil' value --set value=false --define value=true >"$project/value" 2>"$project/error"
   if [ "$(cat "$project/value")" = '"true"' ]; then test-ok "$backend later literal option retains string semantics"; else test-fail "$backend mixed override order"; fi
   "${runner[@]}" do run --lang km -c 'value = nil' value --define value=true --set value=false >"$project/value" 2>"$project/error"
@@ -123,9 +123,9 @@ PY
   if [ "$(cat "$project/value")" = '[]' ]; then test-ok "$backend empty typed list"; else test-fail "$backend empty typed value"; fi
   "${runner[@]}" do run --lang km -c 'value = nil' value --set 'value="""$(touch forbidden) @{missing}"""' >"$project/value" 2>"$project/error"
   if grep -Fq '$(touch forbidden) @{missing}' "$project/value" && [ ! -e "$CLI_ROOT/forbidden" ]; then test-ok "$backend typed verbatim data remains inert"; else test-fail "$backend typed data was reparsed"; fi
-  for value in '(out! "forbidden")' '$(printf forbidden)' '[1, env/HOME]' 'missing' '"${missing}"' './*' '{x: 1, x: 2}' ''; do
+  for value in 'out!["forbidden"]' '$(printf forbidden)' '[1, env.HOME]' 'missing' '"${missing}"' './*' '{x=1, x=2}' '{x=env.HOME}' '{x?=1}' '{x[]=1}' '{...{x=1}}' ''; do
     status=0
-    "${runner[@]}" do run --lang km -c '(out! "forbidden")' --set "value=$value" >"$project/value" 2>"$project/error" || status=$?
+    "${runner[@]}" do run --lang km -c 'out!["forbidden"]' --set "value=$value" >"$project/value" 2>"$project/error" || status=$?
     if [ "$status" = 2 ] && grep -q OPT_VALUE_INVALID "$project/error" && [ ! -s "$project/value" ]; then test-ok "$backend rejects executable typed input before effects"; else test-fail "$backend typed validation ($status)"; cat "$project/value" "$project/error"; fi
   done
    test-step "$backend removed typed option recovery"
@@ -135,22 +135,22 @@ PY
       options=(--color=never --diagnostic-format="$format")
       report="$project/error"
       if [ "$format" = json ]; then options=(--json); report="$project/value"; fi
-      "${runner[@]}" "${options[@]}" do run --lang km -c '(out! "forbidden")' "$removed" >"$project/value" 2>"$project/error" || status=$?
+      "${runner[@]}" "${options[@]}" do run --lang km -c 'out!["forbidden"]' "$removed" >"$project/value" 2>"$project/error" || status=$?
       if [ "$status" = 2 ] && grep -q OPT_UNKNOWN "$report" && grep -q -- '--set NAME=LITERAL' "$report" && { [ "$format" = json ] || [ ! -s "$project/value" ]; }; then test-ok "$backend removed option gives $format recovery before effects"; else test-fail "$backend removed option recovery ($format/$status)"; cat "$project/value" "$project/error"; fi
    done
   done
    test-step "$backend authored setting checks are lazy, pure and name constraints without disclosing values"
-   checks=$'ITEMS ?= []\ndef checked-items! () = if list? ITEMS then (if (count (filter-out string? ITEMS)) == 0 then ITEMS else (fail! "ITEMS must contain strings")) else (fail! "ITEMS must be a list")\n'
-   "${runner[@]}" do run --print-result --lang km -c "$checks" -c '(checked-items! ())' --set 'ITEMS=["two words", ""]' >"$project/value" 2>"$project/error"
+   checks=$'ITEMS ?= []\nchecked-items![] = if list?[ITEMS] then (if count[filter-out[string? ITEMS]] == 0 then ITEMS else fail!["ITEMS must contain strings"]) else fail!["ITEMS must be a list"]\n'
+   "${runner[@]}" do run --print-result --lang km -c "$checks" -c 'checked-items![]' --set 'ITEMS=["two words", ""]' >"$project/value" 2>"$project/error"
    if [ "$(cat "$project/value")" = '["two words", ""]' ]; then test-ok "$backend checked list retains element boundaries"; else test-fail "$backend checked list"; fi
    "${runner[@]}" do run --print-result --lang km -c "$checks" -c ITEMS --set ITEMS=42 >"$project/value" 2>"$project/error"
    if [ "$(cat "$project/value")" = 42 ]; then test-ok "$backend valid literal is not an inferred setting schema"; else test-fail "$backend validation became eager"; fi
    for value in '"validation-secret"' '[1]'; do
      status=0
-     "${runner[@]}" do run --lang km -c "$checks" -c '(checked-items! ())' --set "ITEMS=$value" >"$project/value" 2>"$project/error" || status=$?
+     "${runner[@]}" do run --lang km -c "$checks" -c 'checked-items![]' --set "ITEMS=$value" >"$project/value" 2>"$project/error" || status=$?
      if [ "$status" = 1 ] && grep -q USER_ERROR "$project/error" && grep -q 'ITEMS must' "$project/error" && ! grep -q validation-secret "$project/error"; then test-ok "$backend demanded check reports constraint, not rejected data"; else test-fail "$backend authored constraint ($value)"; cat "$project/error"; fi
    done
-   for registration in $'if (count (checked-items! ())) > 0\n\tinclude ./must-not-be-loaded.km\ntask default\n' $'rule ${joinpath ./build (join "-" (checked-items! ()))}\n'; do
+   for registration in $'if count[checked-items![]] > 0\n\tinclude ./must-not-be-loaded.km\ndefault :\n' $'${joinpath[./build join["-" checked-items![]]]} :\n'; do
      status=0
      "${runner[@]}" do plan --json -c "$checks$registration" --set 'ITEMS="validation-secret"' default >"$project/plan" 2>"$project/error" || status=$?
      if [ "$status" = 1 ] && grep -q USER_ERROR "$project/plan" && grep -q 'ITEMS must be a list' "$project/plan" && ! grep -q validation-secret "$project/plan"; then test-ok "$backend pure registration demands authored check before work"; else test-fail "$backend pure authored check"; cat "$project/plan" "$project/error"; fi

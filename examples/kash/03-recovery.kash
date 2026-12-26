@@ -1,24 +1,24 @@
 #!/usr/bin/env -S kame do kash
 # Accept the expected nonzero status and continue.
-grep -q needle ./sample.txt ?
-echo "continued after an accepted non-match"
+$ grep -q needle ./sample.txt ?
+$ echo "continued after an accepted non-match"
 
-grep -q needle ./sample.txt || echo "no needle in the sample"
-let found = $?(grep -m1 needle ./sample.txt)
-let result = (if found.ok then found.value else nil) ?? "no result"
-echo $result
+$ grep -q needle ./sample.txt || echo "no needle in the sample"
+found := $?(grep -m1 needle ./sample.txt)
+result := (if found.ok then found.value else nil) ?? "no result"
+$ echo $result
 
-let mode = "preview"
+mode := "preview"
 if mode == "preview"
-	echo "preview only"
+	$ echo "preview only"
 elif mode == "check"
-	echo "validation only"
+	$ echo "validation only"
 else
-	no-such-publication-command
+	$ no-such-publication-command
 if $?(grep -q hello ./sample.txt && test -s ./sample.txt).ok
-	echo "sample validated"
+	$ echo "sample validated"
 match ./notes/intro.txt
 	./notes/{name:*}.txt =>
-		printf "note=%s\n" $name
+		$ printf "note=%s\n" $name
 	else =>
-		echo "not a note"
+		$ echo "not a note"

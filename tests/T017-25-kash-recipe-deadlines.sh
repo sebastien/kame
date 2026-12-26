@@ -5,7 +5,8 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T017-25 Kash recipe deadlines"
 cli_build
-if [ -n "${KAME_WASM:-}" ]; then wasm_cli="$CLI_ROOT/dist/kame.js"; else make -C "$CLI_ROOT" dist-wasm >/dev/null; wasm_cli="$CLI_ROOT/dist/kame.js"; fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi
+wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 for backend in native wasm; do
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_cli"); fi
 	test-step "$backend recipe deadlines and failed background-work cleanup"
@@ -15,9 +16,9 @@ for backend in native wasm; do
 	test-step "$backend mixed-session and expression process deadlines"
 	for source in session expression; do
 		if [ "$source" = session ]; then
-			arguments=(--timeout 250 -l km -c $'task default : second\ntask first\n\tsleep 0.15\ntask second : first\n\tsleep 0.15\n' default)
+			arguments=(--timeout 250 -l km -c $'default : second\nfirst :\n\t$ sleep 0.15\nsecond : first\n\t$ sleep 0.15\n' default)
 		else
-			arguments=(--allow-run -l expr -c '(run! :timeout 0.05 "sleep" "30")')
+			arguments=(--allow-run -l expr -c 'run!["sleep" "30" timeout=0.05]')
 		fi
 		status=0
 		timeout -k 2 15 "${runner[@]}" "do" run "${arguments[@]}" >"$TEST_PATH/out" 2>"$TEST_PATH/err" || status=$?

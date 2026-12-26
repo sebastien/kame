@@ -7,8 +7,8 @@ test-step "build native and WASM artifacts"
 cli_require_tools
 cli_build
 cd "$CLI_ROOT"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_WASM:-}${KAME_TEST_WASM_WRAPPER:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
@@ -22,16 +22,16 @@ flag = true
 nothing = nil
 text = "line\n\"quoted\" ${number}"
 raw = """@{missing} {(missing)}"""
-unused = (fail! "unused definition evaluated")
+unused = fail!["unused definition evaluated"]
 fallback ?= number
-fallback ?= (fail! "skipped default evaluated")
-def identity value = value
-result = [(identity alias), fraction, flag, nothing, ["word", alias], {answer: fallback}, text, raw]
+fallback ?= fail!["skipped default evaluated"]
+identity[value] = value
+result = [identity[alias], fraction, flag, nothing, ["word", alias], {answer = fallback}, text, raw]
 KM
-# Kash uses def for top-level definitions.
-sed -e '/fallback ?=/d' -e '/^def /!s/^/def /' "$work/values.km" >"$work/values.kash"
-printf '\ndef fallback = number\n(out! result)\n' >>"$work/values.kash"
-expected='[42, 1.5, true, nil, ["word", 42], {answer: 42}, "line\n\"quoted\" 42", "@{missing} {(missing)}"]'
+# Both entry modes accept the same definitions.
+cp "$work/values.km" "$work/values.kash"
+printf '\nout![result]\n' >>"$work/values.kash"
+expected='[42, 1.5, true, nil, ["word", 42], {answer = 42}, "line\n\"quoted\" 42", "@{missing} {(missing)}"]'
 kash_expected='[42,1.5,true,nil,["word",42],{"answer":42},"line\n\"quoted\" 42","@{missing} {(missing)}"]'
 for backend in native wasm; do
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_runner"); fi
@@ -62,16 +62,16 @@ for backend in native wasm; do
 	reject REF_MISSING do run -c $'text = unbound\ntext'
 	reject DEF_INVALID do run -c $'x = 1\nx = 2\nx'
 	cat >"$work/callable.km" <<'KM'
-BUILD_JSON = subst ./{prefix:**}/{name:*}.txto ./build/{prefix}/{name}.json
+BUILD_JSON = subst[./{prefix:**}/{name:*}.txto ./build/{prefix}/{name}.json]
 KM
 	local_status=0
 	timeout 20 "${runner[@]}" do cat -f "$work/callable.km" BUILD_JSON >"$work/out" 2>"$work/err" || local_status=$?
 	location_ok=1
 	if [ "$backend" = native ]; then grep -q 'callable.km:1:' "$work/err" || location_ok=0; fi
 	if [ "$local_status" = 1 ] && grep -q EXPR_INVALID "$work/err" && grep -q 'invocation-scoped' "$work/err" && grep -q 'map' "$work/err" && [ "$location_ok" = 1 ]; then test-ok "$backend explains invocation-scoped callable definitions"; else test-fail "$backend callable boundary diagnostic"; cat "$work/out" "$work/err"; fi
-	for rhs in '1 +' '[1, 2' '{answer:}' '(broken'; do
+	for rhs in '1 +' '[1, 2' '{answer=}' '(broken'; do
 		reject PARSE_ERR do run --lang km -c "value = $rhs"
-		reject PARSE_ERR do run --lang kash -c "def value = $rhs"
+		reject PARSE_ERR do run --lang kash -c "value = $rhs"
 	done
 	test-step "$backend expression formatting and parser parity"
 	for lang in km kash; do
@@ -83,8 +83,8 @@ KM
 	cat >"$work/Kamefile" <<'KAME'
 alias = number
 number = 42
-task default
-	printf "%s" $alias
+default :
+	$ printf "%s" $alias
 KAME
 	check 42 -C "$work" default
 done

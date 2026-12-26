@@ -1,1 +1,1 @@
-([rest... rest...] (body))
+([rest... rest...] => body)

@@ -16,7 +16,7 @@ test-step "discovery order: Kamefile, then Makefile.km, then make.km, then src/k
 fixture_copy discovery order
 (
 	cd order
-	printf 'task where\n\t(out! "Kamefile\\n")\ntask default : where\n' > Kamefile
+	printf 'where :\n\tout!["Kamefile\\n"]\ndefault : where\n' > Kamefile
 	cli_run -- where
 	cli_expect_status 0
 	cli_expect_stdout $'Kamefile\n'
@@ -74,7 +74,7 @@ fixture_copy discovery explicit
 )
 
 test-step "inline source with -c and --command="
-INLINE=$'task hi\n\t(out! "inline\\n")'
+INLINE=$'hi :\n\tout!["inline\\n"]'
 cli_run -- -l km -c "$INLINE" hi
 cli_expect_status 0
 cli_expect_stdout "inline
@@ -84,13 +84,13 @@ test-step "file includes merge rules and definitions in source order"
 mkdir -p includes
 cat > includes/child.km <<'EOF'
 name = "included"
-task child
-	(out! "child\n")
+child :
+	out!["child\n"]
 EOF
 cat > includes/Makefile.km <<'EOF'
 include ./child.km
-task default : child
-	(out! "${name}\n")
+default : child
+	out!["${name}\n"]
 EOF
 (
 	cd includes
@@ -122,7 +122,7 @@ cli_expect_stdout "inline
 "
 
 test-step "--file and --command compose in input order"
-cli_run -- -f explicit/make.km where -c '(out! "after")'
+cli_run -- -f explicit/make.km where -c 'out!["after"]'
 cli_expect_status 0
 cli_expect_stdout $'make.km\nafter'
 
@@ -134,7 +134,7 @@ test-step "default grants follow the first fragment"
 cli_run -- -f explicit/make.km where
 cli_expect_status 0
 cli_expect_stdout $'make.km\n'
-cli_run -- -c '(nop nil)' -f explicit/make.km where
+cli_run -- -c 'nop[nil]' -f explicit/make.km where
 cli_expect_status 1
 cli_expect_stderr_contains CAP_DENIED
 cli_run -- --allow-read=. -f explicit/make.km where

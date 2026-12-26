@@ -63,14 +63,14 @@ cli_expect_status 2
 cli_expect_stderr_contains "OPT_VALUE_INVALID"
 
 test-step "targets after -- are not options"
-cli_run -- do plan -c "task default :" -- --force
+cli_run -- do plan -c "default :" -- --force
 cli_expect_status 1
 cli_expect_stderr_contains "TGT_NO_RULE"
 
 test-step "success is 0, build failure is 1, usage error is 2"
 cli_run -- --version
 cli_expect_status 0
-cli_run -- -c "task default :" -j 0
+cli_run -- -c "default :" -j 0
 cli_expect_status 2
 fixture_copy errors errors
 (
@@ -131,11 +131,11 @@ test-step "-j 2 keeps concurrent recipe output line-integral"
 	cd interleaving
 	cat >Makefile.km <<'EOF'
 SHELL = "sh"
-task first
+first :
 	for n in 1 2 3; do printf 'first-%s\n' "$n"; sleep 0.01; done
-task second
+second :
 	for n in 1 2 3; do printf 'second-%s\n' "$n"; sleep 0.01; done
-task default : first second
+default : first second
 EOF
 	cli_run -- -j 2 default
 	cli_expect_status 0

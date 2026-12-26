@@ -465,6 +465,7 @@ fn Vm.pack(vm: Vm, mut b: std.bytes.Bytes, mut seen: Vec<(u8, u32)>, v: Val) {
         b.push_byte(at.0)
     }
     match v {
+        .Unset => b.push_byte('v'),
         .Nil => b.push_byte('n'),
         .Bool(x) => b.push_byte(if x { 't' } else { 'u' }),
         .Int(x) => {
@@ -510,6 +511,15 @@ fn Vm.pack(vm: Vm, mut b: std.bytes.Bytes, mut seen: Vec<(u8, u32)>, v: Val) {
                 pack_text(mut b, vm.h.names[vm.h.recs[x.to_u64()].keys[k].to_u64()])
                 vm.pack(mut b, mut seen, vm.h.recs[x.to_u64()].vals[k])
             }
+            // Keep lazy initializers and spread origins without demanding unused fields.
+            push_word(mut b, vm.h.recs[x.to_u64()].fields.len())
+            for field in vm.h.recs[x.to_u64()].fields {
+                pack_text(mut b, vm.h.names[field.key.to_u64()])
+                b.push_byte(field.mode)
+                vm.pack(mut b, mut seen, field.init)
+                vm.pack(mut b, mut seen, field.supplied)
+                vm.pack(mut b, mut seen, field.source)
+            }
         }
         .Func(x) => {
             push_word(mut b, vm.h.funcs[x.to_u64()].proto.to_u64())
@@ -550,6 +560,7 @@ fn Unpacker.text(mut u: Unpacker) -> str { std.text.from_utf8_lossy(std.bytes.By
 
 fn Vm.unpack(mut vm: Vm, mut u: Unpacker) -> Val {
     match u.byte() {
+        'v' => Val.Unset,
         't' => Val.Bool(true),
         'u' => Val.Bool(false),
         'i' => Val.Int(parse_int(u.text()) ?? 0),
@@ -573,6 +584,14 @@ fn Vm.unpack(mut vm: Vm, mut u: Unpacker) -> Val {
             for _ in 0..u.word() {
                 let key = u.text()
                 r.put(vm.h.name(key), vm.unpack(mut u))
+            }
+            for _ in 0..u.word() {
+                let key = vm.h.name(u.text())
+                let mode = u.byte()
+                let init = vm.unpack(mut u)
+                let supplied = vm.unpack(mut u)
+                let source = vm.unpack(mut u)
+                r.fields.push(FieldBinding { key, mode, init, supplied, source })
             }
             if v is .Rec(x) { vm.h.recs[x.to_u64()] = r }
             v
@@ -681,7 +700,7 @@ fn Vm.gauge_records(mut vm: Vm) -> (Vec<Val>, Val) needs { Posix } {
         s.put(vm.h.name("effectiveStatus"), Val.Int(row[3].to_i64()))
         if g.calls[i] {
             let left = vm.gauge_value(i)
-            s.put(vm.h.name("state"), Val.Sym(vm.h.name(state)))
+            s.put(vm.h.name("state"), vm.h.str(state.clone()))
             s.put(vm.h.name("error"), if row[0] == S_FAILED { left.0 } else { Val.Nil })
             s.put(vm.h.name("value"), if row[0] == S_COMPLETED { left.1 } else { Val.Nil })
         }

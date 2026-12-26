@@ -45,7 +45,7 @@ for backend in native wasm; do
 	test-step "$backend: bounded lossless broadcast with a slow consumer"
 	left="$work/$backend-left"
 	right="$work/$backend-right"
-	run_case "head -c 4194304 /dev/zero |(broadcast) (cat > $left, sh -c \"sleep 0.1; cat\" > $right)" 0 '' kash
+	run_case "$ head -c 4194304 /dev/zero |(broadcast) (cat > $left, sh -c \"sleep 0.1; cat\" > $right)" 0 '' kash
 	if cmp -s "$left" "$right" && [ "$(wc -c <"$left")" -eq 4194304 ]; then test-ok "$backend lossless fan-out"; else test-fail "$backend lost broadcast bytes"; fi
 	run_case "\$(printf abc |(broadcast) (cat > $left, wc -c))" 0
 	expect "one designated capture" grep -Fq '"3\n"' "$work/$backend.out"
@@ -66,11 +66,11 @@ for backend in native wasm; do
 	expect "missing tool preserves output" test "$(cat "$left")" = preserve
 	run_case "\$((cat < $work/missing-input, printf a) |(merge) cat > $left)" 1
 	expect "missing input preserves output" test "$(cat "$left")" = preserve
-	run_case "printf a |(broadcast) (cat > $left, cat > $work/missing-directory/out)" 1 HOST_FAIL kash
+	run_case "$ printf a |(broadcast) (cat > $left, cat > $work/missing-directory/out)" 1 HOST_FAIL kash
 	expect "bad later sink preserves earlier output" test "$(cat "$left")" = preserve
 
 	test-step "$backend: one owned async graph and acceptance"
-	run_case "printf abc |(broadcast) (cat > $left, cat > $right) &" 0 '' kash
+	run_case "$ printf abc |(broadcast) (cat > $left, cat > $right) &" 0 '' kash
 	expect "async graph joined its first branch" test "$(cat "$left")" = abc
 	expect "async graph joined both branches" cmp -s "$left" "$right"
 	run_case '$((sh -c "exit 7", sleep 30) |(merge) cat)' 7 RECIPE_FAIL
@@ -84,7 +84,7 @@ for backend in native wasm; do
 	pid="$work/$backend.pid"
 	pid_token='\$\$'
 	status=0
-	timeout 10 "${command[@]}" 'do' run --lang kash --allow-run --timeout=200 -c "(sh -c \"echo $pid_token > '$pid'; exec sleep 30\", sleep 30) |(merge) cat" >"$work/$backend.out" 2>"$work/$backend.err" || status=$?
+	timeout 10 "${command[@]}" 'do' run --lang kash --allow-run --timeout=200 -c "$ (sh -c \"echo $pid_token > '$pid'; exec sleep 30\", sleep 30) |(merge) cat" >"$work/$backend.out" 2>"$work/$backend.err" || status=$?
 	if [ "$status" -eq 1 ] && grep -q RECIPE_TIMEOUT "$work/$backend.err" && { [ ! -e "$pid" ] || ! kill -0 "$(cat "$pid")" 2>/dev/null; }; then test-ok "$backend timeout reaped graph"; else test-fail "$backend timeout cleanup failed"; fi
 
 	test-step "$backend: discovered generated inputs still gate graph launch and reuse"
@@ -92,12 +92,12 @@ for backend in native wasm; do
 	mkdir -p "$build"
 	printf 'seed\n' >"$build/seed"
 	cat >"$build/Makefile.km" <<'KM'
-rule ./source : ./seed
-	cat < ./seed > $outputs.0
-rule ./combined
-	(sh -c "echo run >> runs; cat" < ./source, printf "extra\n") |(merge) sort > $outputs.0
-rule ./linear
-	sh -c "echo run >> linear-runs; cat" < ./source > $outputs.0
+./source : ./seed
+	$ cat < ./seed > $outputs[0]
+./combined :
+	$ (sh -c "echo run >> runs; cat" < ./source, printf "extra\n") |(merge) sort > $outputs[0]
+./linear :
+	$ sh -c "echo run >> linear-runs; cat" < ./source > $outputs[0]
 KM
 	for attempt in first cached changed; do
 		if [ "$attempt" = changed ]; then printf 'changed\n' >"$build/seed"; fi

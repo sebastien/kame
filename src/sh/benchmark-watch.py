@@ -17,12 +17,12 @@ def run(command, backend, debounce, samples, workload="input"):
 	with tempfile.TemporaryDirectory(prefix="kame-watch-perf-") as tmp:
 		root = Path(tmp)
 		def source(i):
-			return f'rule ./output = "{i}"\n'
-		fixture = 'rule ./output : ./input = text (read ./input)\n'
+			return f'./output = "{i}"\n'
+		fixture = './output : ./input = text[read[./input]]\n'
 		if workload == "reload":
 			fixture = source(0)
 		if workload == "cancel":
-			fixture = ('rule ./output : ./input ; {shell: "sh"}\n'
+			fixture = ('./output : ./input ; {shell = "sh"}\n'
 				'\tif grep -q busy ./input; then touch active; exec sleep 60; fi; cp ./input ./output\n')
 		(root / "Kamefile").write_text(fixture)
 		(root / "input").write_text("0")

@@ -24,14 +24,12 @@ pub fn channel_name(s: str) -> bool {
     true
 }
 
-/// `KEY:` at `at`: its name and the position after the colon, or empty.
+/// `KEY=` at `at`: its name and the position after the equals sign, or empty.
 pub fn Px.setup_key(p: Px, at: u64) -> (str, u64) {
     let k = at
     while k < p.n && setup_byte(p.s[k], false) { k += 1 }
-    if k == at || p.at(k) != ':' { return ("", at) }
-    let c = p.at(k + 1)
-    if k + 1 < p.n && !white(c) && c != ')' && c != ',' { return ("", at) }
-    (p.slice(at, k), k + 1)
+    if k > at && p.at(k) == '=' { return (p.slice(at, k), k + 1) }
+    ("", at)
 }
 
 /// Whether `key` may set up a stage. `async` is only for `with`.
@@ -232,7 +230,7 @@ fn Px.runs(p: Px, stage: u32) -> bool {
         .CmdGroup => { return p.x[i].items.len() >= 2 }
         _ => {}
     }
-    for k in p.x[i].items { if p.kind(k) == K.Word { return true } }
+    for k in p.x[i].items { if p.kind(k) == K.Word || p.kind(k) == K.App { return true } }
     false
 }
 
@@ -569,6 +567,12 @@ fn Px.stages(mut p: Px, e: u32, first: u32, start: u64, capture: bool, grouped: 
             continue
         }
         if !p.runs(stage) {
+            if p.call_ahead(at) {
+                let call = p.operand()
+                if call == NO { break }
+                p.child(stage, call)
+                continue
+            }
             if c == ':' {
                 p.error(at, at + 1, "invalid Kash stage setup key")
                 break
@@ -592,6 +596,7 @@ fn Px.stages(mut p: Px, e: u32, first: u32, start: u64, capture: bool, grouped: 
                     break
                 }
                 let s = p.add(K.Setup, at)
+                p.x[s.to_u64()].explicit = p.at(key.1 - 1) == '='
                 let v = p.setup_value(key.0)
                 p.x[s.to_u64()].text = key.0
                 p.child(s, v)
@@ -670,7 +675,7 @@ fn Px.stream_operator(mut p: Px) -> u32 {
         .Lines => {
             let a = p.operand()
             if a != NO { p.child(mux, a) }
-            if a == NO || p.kind(a) != K.Symbol || p.x[a.to_u64()].text != "lines" { p.error(start, p.pos, "line adapters require :lines") }
+            if a == NO || p.slice(p.start_of(a), p.pos) != "\"lines\"" { p.error(start, p.pos, "line adapters require \"lines\"") }
             p.command_space(true)
         }
         .Predicate => {
@@ -685,8 +690,8 @@ fn Px.stream_operator(mut p: Px) -> u32 {
             }
         }
         .Target => {
-            if p.has(p.pos, ":append") && p.boundary(p.pos + 7) {
-                p.pos += 7
+            if p.has(p.pos, "append=true") && p.boundary(p.pos + 11) {
+                p.pos += 11
                 p.x[m].flag = true
                 p.command_space(true)
             }
@@ -707,6 +712,13 @@ fn Px.stream_operator(mut p: Px) -> u32 {
     mux
 }
 
+fn Px.call_ahead(p: Px, at: u64) -> bool {
+    if !name_start(p.at(at)) { return false }
+    let member = p.plain_name(at, p.n)
+    while p.at(member) == '.' && name_start(p.at(member + 1)) { member = p.plain_name(member + 1, p.n) }
+    p.at(member) == '['
+}
+
 fn Px.stream_policy(mut p: Px, mux: u32) {
     let m = mux.to_u64()
     let name = p.x[m].text.clone()
@@ -714,35 +726,34 @@ fn Px.stream_policy(mut p: Px, mux: u32) {
     let seen: Set<str> = Set.new()
     while p.pos < p.n && p.s[p.pos] != ')' && p.diags.is_empty() {
         let start = p.pos
-        let k = p.operand()
-        if k != NO { p.child(mux, k) }
-        p.command_space(true)
-        let key = if k != NO && p.kind(k) == K.Symbol { p.x[k.to_u64()].text.clone() } else { "" }
+        let key = p.name()
+        if p.at(p.pos) != '=' { p.error(start, p.pos, "expected a named stream option"); break }
+        p.pos += 1
         let known = match key { "buffer" | "strategy" | "overflow" | "items" | "order" | "failure" => true, _ => false }
         if !known || p.eof() || p.at(p.pos) == ')' {
             p.error(start, p.pos, "expected a literal stream policy option and value")
             break
         }
         let v = p.operand()
-        if v != NO { p.child(mux, v) }
+        if v != NO { p.x[v.to_u64()].argument = key.clone(); p.child(mux, v) }
         let word = if v != NO && p.kind(v) == K.Name { p.x[v.to_u64()].text.clone() } else { "" }
         let n = if v != NO && p.kind(v) == K.Int { p.x[v.to_u64()].int } else { 0 }
         let again = !seen.insert(key.clone())
         match key {
             "buffer" => {
-                if again || n < 1 || n > 65536 { p.error(start, p.pos, ":buffer requires one literal byte budget in 1..65536") } else { p.x[m].int = n }
+                if again || n < 1 || n > 65536 { p.error(start, p.pos, "buffer requires one literal byte budget in 1..65536") } else { p.x[m].int = n }
             }
-            "strategy" => { if again || name != "balance" || word != "round-robin" { p.error(start, p.pos, "only balance :strategy round-robin is supported") } }
+            "strategy" => { if again || name != "balance" || word != "round-robin" { p.error(start, p.pos, "only balance strategy=round-robin is supported") } }
             "order" => {
-                if again || name != "merge" || (word != "ready" && word != "round-robin") { p.error(start, p.pos, "merge :order requires ready or round-robin") } else if word == "round-robin" { p.x[m].order = 1 }
+                if again || name != "merge" || (word != "ready" && word != "round-robin") { p.error(start, p.pos, "merge order requires ready or round-robin") } else if word == "round-robin" { p.x[m].order = 1 }
             }
             "failure" => {
-                if again || (word != "fail-fast" && word != "collect") { p.error(start, p.pos, ":failure requires fail-fast or collect") } else {
+                if again || (word != "fail-fast" && word != "collect") { p.error(start, p.pos, "failure requires fail-fast or collect") } else {
                     p.x[m].failure = if word == "collect" { 2 } else { 1 }
                 }
             }
             "items" => {
-                if again || n < 1 || n > 1024 { p.error(start, p.pos, ":items requires one literal pending-record limit in 1..1024") } else { p.x[m].buffer_items = n }
+                if again || n < 1 || n > 1024 { p.error(start, p.pos, "items requires one literal pending-record limit in 1..1024") } else { p.x[m].buffer_items = n }
             }
             _ => {
                 let policy: i64 = match word { "block" => 0, "drop-new" => 1, "drop-old" => 2, "latest" => 3, _ => -1 }
@@ -754,7 +765,7 @@ fn Px.stream_policy(mut p: Px, mux: u32) {
         p.command_space(true)
     }
     let items = p.x[m].buffer_items
-    if p.x[m].overflow == 0 && items != 0 { p.error(head, p.pos, ":items requires an explicit lossy broadcast overflow policy") }
+    if p.x[m].overflow == 0 && items != 0 { p.error(head, p.pos, "items requires an explicit lossy broadcast overflow policy") }
     if p.x[m].overflow != 0 && items == 0 { p.x[m].buffer_items = if p.x[m].overflow == 3 { 1 } else { 64 } }
     if p.x[m].overflow == 3 && p.x[m].buffer_items != 1 { p.error(head, p.pos, "latest retains exactly one pending record per destination") }
 }
@@ -813,7 +824,6 @@ pub fn Px.word(mut p: Px, spreads: bool) -> u32 {
     let quoted = false
     let single = false
     let had_quote = false
-    let spread = false
     let braces: u64 = 0
     let continued: Vec<Sp> = []
     if p.at(start) == '~' { p.x[i].home = p.at(start + 1) == '/' || p.boundary(start + 1) }
@@ -895,24 +905,20 @@ pub fn Px.word(mut p: Px, spreads: bool) -> u32 {
             } else if c == '{' {
                 form = "$${"
                 inner = p.interpolation(form)
+            } else if c == '.' && !p.has(from, "$...") {
+                form = ""
+                inner = p.atom()
             } else {
                 p.pos += 1
                 if p.has(p.pos, "...") {
-                    form = "$..."
-                    spread = true
-                    p.pos += 3
-                }
-                let braced = p.at(p.pos) == '{'
-                if braced {
-                    form = "$...{"
-                    p.pos += 1
+                    p.error(from, p.pos + 3, "list arguments expand automatically")
+                    break
                 }
                 if !name_start(p.at(p.pos)) { p.error(from, p.pos, "expected Kame reference after $") } else {
                     let at = p.pos
                     let name = p.name()
-                    inner = p.reference_after(name, at, braced)
+                    inner = p.postfix(p.reference_after(name, at, false))
                 }
-                if braced { if p.at(p.pos) != '}' { p.error(from, p.pos, "unclosed braced Kame reference") } else { p.pos += 1 } }
             }
             if inner != NO { p.x[i].parts.push(Part { node: inner, form, span: Sp { start: from, end: p.pos } }) }
             w.from = p.pos
@@ -948,7 +954,6 @@ pub fn Px.word(mut p: Px, spreads: bool) -> u32 {
     if quoted || single { p.error(start, p.pos, "unclosed Kash quoted word") }
     // A lone unquoted substitution keeps its typed value.
     p.x[i].flag = !had_quote && p.x[i].parts.len() == 1 && p.x[i].parts[0].node != NO
-    if spread && (!spreads || !p.x[i].flag) { p.error(start, p.pos, "list spread requires a standalone unquoted command argv word") }
     p.close(e, p.pos)
     if p.diags.is_empty() { p.keep_spelling(e, continued) }
     e

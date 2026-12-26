@@ -13,7 +13,7 @@ for backend in native wasm; do
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_wrapper"); fi
 	test-step "$backend default cleanup deadline remains bounded"
 	status=0
-	timeout -k 2 15 "${runner[@]}" "do" run -C "$work" --allow-run --allow-read --allow-write -l kash -c 'defer sleep 30' >"$work/out" 2>"$work/err" || status=$?
+	timeout -k 2 15 "${runner[@]}" "do" run -C "$work" --allow-run --allow-read --allow-write -l kash -c 'defer $ sleep 30' >"$work/out" 2>"$work/err" || status=$?
 	if [ "$status" = 1 ] && [ ! -s "$work/out" ] && grep -q RECIPE_TIMEOUT "$work/err"; then test-ok "$backend deferred deadline"; else
 		test-fail "$backend deferred deadline status=$status"
 		cat "$work/err"
@@ -32,12 +32,12 @@ SH
 	chmod +x "$work/worker" "$work/cleanup"
 	for scenario in signal timeout background combined; do
 		rm -f "$work/worker.pid" "$work/reaped" "$work/expression-cleaned" "$work/finally-cleaned"
-		text='defer (write! ./expression-cleaned "yes"); defer ./cleanup; ./worker'
+		text='defer write![./expression-cleaned "yes"]; defer $ ./cleanup; $ ./worker'
 		options=()
 		if [ "$scenario" = timeout ]; then options=(--timeout 1000); fi
-		if [ "$scenario" = background ]; then text='defer (write! ./expression-cleaned "yes"); defer ./cleanup; ./worker &; sh -c "while test ! -s worker.pid; do sleep .01; done"; (fail! "stop")'; fi
+		if [ "$scenario" = background ]; then text='defer write![./expression-cleaned "yes"]; defer $ ./cleanup; $ ./worker &; $ sh -c "while test ! -s worker.pid; do sleep .01; done"; fail!["stop"]'; fi
 		if [ "$scenario" = combined ]; then
-			text='defer (write! ./expression-cleaned "yes"); defer ./cleanup; (finally! (() => run! "./worker") (() => write! ./finally-cleaned "yes"))'
+			text='defer write![./expression-cleaned "yes"]; defer $ ./cleanup; finally![([] => run!["./worker"]) ([] => write![./finally-cleaned "yes"])]'
 		fi
 		if [ "$scenario" = signal ] || [ "$scenario" = combined ]; then
 			"${runner[@]}" "do" run -C "$work" --allow-run --allow-write -l kash -c "$text" >"$work/out" 2>"$work/err" &

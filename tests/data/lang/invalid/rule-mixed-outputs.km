@@ -1,1 +1,1 @@
-rule ./out.o name : ./in.c
+./out.o name : ./in.c

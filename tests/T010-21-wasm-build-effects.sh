@@ -7,35 +7,32 @@ test-step "build artifacts"
 cli_require_tools
 cli_build
 cd "$CLI_ROOT"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
-	make dist-wasm >/dev/null
-	wasm_runner="$CLI_ROOT/dist/kame.js"
-fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make dist-wasm >/dev/null; fi
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 project="$TMPDIR/project"
 mkdir -p "$project"
 printf 'bytes\000\377\ntail' >"$project/input.bin"
 cat >"$project/Kamefile" <<'KAME'
 ROOT = "."
-rule ./staged/input.copy : ./input.bin = read inputs.0
-rule ./nested/out.bin : ${ROOT}/staged/input.copy
-	out! "before\n"
-	(write! ./side.txt "side")
-	out! "after\n"
-	return read inputs.0
-task default : ./nested/out.bin
-	cat (first inputs)
-rule ./empty = ""
-rule ./blocked = "failure"
-rule ./shell/nested.out
-	/bin/sh -c 'printf shell > "$1"' sh (first outputs)
-rule ./missing
-	true
-rule ./no-shell
-rule ./written
-	(write! ./written "written")
-rule ./bad-parent/output
-	/bin/sh -c 'printf blocked > "$1"' sh (first outputs)
+./staged/input.copy : ./input.bin = read[inputs[0]]
+./nested/out.bin : ${ROOT}/staged/input.copy
+	out!["before\n"]
+	write![./side.txt "side"]
+	out!["after\n"]
+	return read[inputs[0]]
+default : ./nested/out.bin
+	$ cat $inputs[0]
+./empty = ""
+./blocked = "failure"
+./shell/nested.out :
+	$ /bin/sh -c 'printf shell > "$1"' sh $outputs[0]
+./missing :
+	$ true
+./no-shell :
+./written :
+	write![./written "written"]
+./bad-parent/output :
+	$ /bin/sh -c 'printf blocked > "$1"' sh $outputs[0]
 KAME
 cp "$project/input.bin" "$project/expected.bin"
 for backend in native wasm; do

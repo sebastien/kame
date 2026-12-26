@@ -85,16 +85,16 @@ lesson="$TEST_PATH/idioms"
 mkdir -p "$lesson/docs"
 printf 'one\n' >"$lesson/docs/a.md"
 printf 'two\n' >"$lesson/docs/b.md"
-cli_run --dir "$lesson" -- do run --lang expr -c 'join "-" ["a", "b"]'
+cli_run --dir "$lesson" -- do run --lang expr -c 'join["-" ["a", "b"]]'
 cli_expect_status 0
 cli_expect_stdout '"a-b"'
-cli_run --dir "$lesson" -- do run --lang expr -c 'count [1, 2, 3]'
+cli_run --dir "$lesson" -- do run --lang expr -c 'count[[1, 2, 3]]'
 cli_expect_status 0
 cli_expect_stdout '3'
-cli_run --dir "$lesson" -- do run --lang expr --allow-read=. -c 'files ./docs/*.md'
+cli_run --dir "$lesson" -- do run --lang expr --allow-read=. -c 'files[./docs/*.md]'
 cli_expect_status 0
 cli_expect_stdout '[./docs/a.md, ./docs/b.md]'
-cli_run --dir "$lesson" -- do run --lang expr -c 'subst ./src/{name:*}.c "1" "./src/demo.c"'
+cli_run --dir "$lesson" -- do run --lang expr -c 'subst[./src/{name:*}.c "1" "./src/demo.c"]'
 cli_expect_status 0
 cli_expect_stdout '"1"'
 
@@ -102,15 +102,15 @@ test-step "pattern build example executes and reuses unchanged file outputs"
 build_project="$TEST_PATH/pattern-build"
 mkdir -p "$build_project/src/demo" "$build_project/lib/h" "$build_project/bin"
 cat >"$build_project/Makefile.km" <<'KM'
-sources = files ./src/**/*.c
-headers = concat (files ./src/**/*.h) (files ./lib/h/**/*.h)
-objects = subst ./src/{path:**}.c ./build/{path}.o sources
+sources = files[./src/**/*.c]
+headers = concat[files[./src/**/*.h] files[./lib/h/**/*.h]]
+objects = subst[./src/{path:**}.c ./build/{path}.o sources]
 
-task default : ${objects}
+default : ${objects}
 
-rule ./build/{path:**}.o : ./src/{path}.c ${headers}
-	mkdir -p (dirname outputs.0)
-	x/cc -I ./lib/h -c $inputs.0 -o $outputs.0
+./build/{path:**}.o : ./src/{path}.c ${headers}
+	$ mkdir -p $dirname[outputs[0]]
+	$ cc -I ./lib/h -c $inputs[0] -o $outputs[0]
 KM
 printf 'main\n' >"$build_project/src/main.c"
 printf 'util\n' >"$build_project/src/demo/util.c"

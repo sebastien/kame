@@ -1,0 +1,88 @@
+namespace kame
+
+fn Vm.requires_arguments(vm: Vm, r: u64) -> bool {
+    if vm.rules[r].constructor is .Func(f) {
+        let p = vm.h.funcs[f.to_u64()].proto.to_u64()
+        return vm.code.protos[p].defaults.contains(NONE)
+    }
+    for d in vm.rules[r].defaults { if d is .Unset { return true } }
+    false
+}
+
+// Freeze lexical fields so later invalidation cannot change a bound instance.
+fn Vm.target_data(mut vm: Vm, v: Val, pos: u32, depth: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if depth > DEPTH { fail vm.err("TGT_ARGUMENT", "cyclic or deeply nested target data", pos) }
+    match v {
+        .Nil | .Bool(_) | .Int(_) | .Str(_) | .Bytes(_) | .Pat(_) => v,
+        .Float(x) if x.is_finite() => v,
+        .Path(id) => {
+            let path = vm.h.strs[id.to_u64()].clone()
+            if is_uri(path) {
+                let .Ok(uri) = canonical_uri(path) else { fail vm.err("TGT_ARGUMENT", "invalid resource URI", pos) }
+                return Val.Path(vm.h.text(move uri))
+            }
+            Val.Path(vm.h.text(normalize(absolute(vm.dir, vm.homed(path)))))
+        }
+        .List(id) => {
+            let xs: Vec<Val> = []
+            for k in 0..vm.h.lists[id.to_u64()].len() {
+                xs.push(vm.target_data(vm.h.lists[id.to_u64()][k], pos, depth + 1)?)
+            }
+            vm.h.list(move xs)
+        }
+        .Rec(id) if vm.h.recs[id.to_u64()].module == NONE => {
+            let r = Rec.new()
+            for k in 0..vm.h.recs[id.to_u64()].keys.len() {
+                let key = vm.h.recs[id.to_u64()].keys[k]
+                let x = vm.record_member(id, key, pos)? ?? Val.Nil
+                r.put(key, vm.target_data(x, pos, depth + 1)?)
+            }
+            vm.h.rec(move r)
+        }
+        _ => { fail vm.err("TGT_ARGUMENT", "target argument requires stable data; got ${vm.h.kind(v)}", pos) }
+    }
+}
+
+fn Vm.target_ref(mut vm: Vm, rule: u32, move values: Vec<Val>, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let r = rule.to_u64()
+    let source = vm.code.sources[vm.source_of(vm.rules[r].pos)].name.clone()
+    let key = "target ${json_text(normalize(absolute(vm.dir, source)))} ${json_text(vm.rules[r].outputs[0])}"
+    for k in 0..values.len() {
+        values[k] = vm.target_data(values[k], pos, 0)?
+        let arg = vm.h.names[vm.rules[r].args[k].to_u64()].clone()
+        key.push("\t${json_text(arg)}=${vm.typed(values[k])}")
+    }
+    if vm.h.target_ids.lookup_str(key) is .Some(id) { return Val.Target(id) }
+    let id = vm.h.free[K_TARGET].try_pop() ?? vm.h.targets.len().to_u32()
+    vm.h.debt += 64 + key.len() * 2 + values.len() * 16
+    vm.h.target_ids.insert(key.clone(), id)
+    let target = Target { rule, values, key }
+    if id.to_u64() == vm.h.targets.len() { vm.h.targets.push(move target) }
+    else { vm.h.targets[id.to_u64()] = move target }
+    Val.Target(id)
+}
+
+fn Build.bound_target(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, id: u32, by: u32) -> u32 {
+    vm.h.targets[id.to_u64()].scheduled = true
+    let t = vm.h.targets[id.to_u64()]
+    if b.index.contains(t.key) { return e.node(t.key) }
+    let r = t.rule.to_u64()
+    let name = vm.rules[r].outputs[0].clone()
+    let label = name.clone()
+    let scope: Vec<(str, str)> = []
+    for k in 0..t.values.len() {
+        let arg = vm.h.names[vm.rules[r].args[k].to_u64()].clone()
+        let text = std.bytes.Bytes.new()
+        if !vm.h.push_scalar(mut text, t.values[k]) { text.push_str(vm.typed(t.values[k])) }
+        let value = text.into_str_lossy()
+        label.push(" $arg=$value")
+        scope.push((arg, value))
+    }
+    let node = b.add(mut e, t.key, label, t.rule, move scope, by)
+    let i = b.insts.len() - 1
+    b.insts[i].target = id
+    b.insts[i].outputs = [name]
+    let flags = vm.rules[r].flags
+    if flags & 3 == RULE_TASK && flags & RULE_CACHED == 0 { b.restless.insert(node) }
+    node
+}

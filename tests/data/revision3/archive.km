@@ -1,0 +1,11 @@
+# Archive selection adapted from sdk.km's archive/config.km and archive/lib.km.
+archive = {
+	project ?= "app"
+	revision ?= ""
+	formats ?= ["gz", "bz2", "xz"]
+	name = str[project if blank?[revision] then "" else str["-" revision]]
+	output[format] = str[name ".tar." format]
+	outputs = map[output formats]
+	compressor[format level] = if format == "gz" then ["gzip", "-n", str["-" level]] elif format == "bz2" then ["bzip2", str["-" level]] elif format == "xz" then ["xz", "--threads=1", str["-" level]] else fail!["Unsupported archive format"]
+}
+export archive

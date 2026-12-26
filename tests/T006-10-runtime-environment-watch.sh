@@ -5,7 +5,8 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T006-10 warm watch execution observations"
 cli_build
-if [ -n "${KAME_WASM:-}" ]; then wasm_cli="$CLI_ROOT/dist/kame.js"; else make -C "$CLI_ROOT" dist-wasm >/dev/null; wasm_cli="$CLI_ROOT/dist/kame.js"; fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi
+wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 for backend in native wasm; do
 	if [ "$backend" = native ]; then runner=(env _=kame-environment-test SHLVL=1 "$CLI_BIN"); else runner=(env _=kame-environment-test SHLVL=1 node "$wasm_cli"); fi
 	for scenario in equal discovered task definition; do
@@ -13,19 +14,19 @@ for backend in native wasm; do
 		project="$TMPDIR/$backend-$scenario"
 		mkdir -p "$project"
 		cat >"$project/Makefile.km" <<'KMK'
-CONTENT = (text (read ./definition-input))
-rule ./constant : ./input ; {shell: "/bin/sh"}
-	printf fixed > @{outputs.0}; printf x >> child-runs
-rule ./downstream : ./constant ; {shell: "/bin/sh"}
-	cp @{inputs.0} @{outputs.0}; printf x >> parent-runs
-rule ./discovered : ./input
-	return (text (read ./extra))
-task cached read-task : ./input
-	printf %s (text (read ./extra)) > task-output
-	printf x >> task-runs
-task cached definition-task : ./input
-	printf %s $CONTENT > definition-output
-	printf x >> definition-runs
+CONTENT = text[read[./definition-input]]
+./constant : ./input ; {shell = "/bin/sh"}
+	printf fixed > @{outputs[0]}; printf x >> child-runs
+./downstream : ./constant ; {shell = "/bin/sh"}
+	cp @{inputs[0]} @{outputs[0]}; printf x >> parent-runs
+./discovered : ./input
+	return text[read[./extra]]
+cached read-task : ./input
+	$ printf %s $text[read[./extra]] > task-output
+	$ printf x >> task-runs
+cached definition-task : ./input
+	$ printf %s $CONTENT > definition-output
+	$ printf x >> definition-runs
 KMK
 		printf A >"$project/input"
 		printf A >"$project/extra"

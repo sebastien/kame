@@ -9,6 +9,6 @@
 
 include ./release.kash
 
-let options = (operand-record args)
+options := operand-record[args]
 
-(package-manifests (required-operand "directory" options) (required-operand "output" options) (required-operand "version" options))
+render-package-manifests[required-operand["directory" options] required-operand["output" options] required-operand["version" options]]

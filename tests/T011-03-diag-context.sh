@@ -11,23 +11,23 @@ cli_require_tools
 cli_build
 
 test-step "operation contracts identify operands instead of generic arguments"
-cli_run -- do run --lang expr -c '(first 1)'
+cli_run -- do run --lang expr -c 'first[1]'
 cli_expect_status 1
-cli_expect_stderr_contains '<command:1>:1:8' 'error[EXPR_INVALID]: `first` argument 1 expects list or string; got int' '#0  operation first'
+cli_expect_stderr_contains '<command:1>:1:7' 'error[EXPR_INVALID]: `first` argument 1 expects list or string; got int' '#0  operation first'
 if grep -q 'result = (nop' "$CLI_ERR"; then
 	test-fail "expression diagnostic exposes the driver's synthetic wrapper"
 else
 	test-ok "expression diagnostic uses only authored input"
 fi
-cli_run -- do run --lang expr -c '(nth false [1])'
+cli_run -- do run --lang expr -c 'nth[false [1]]'
 cli_expect_status 1
 cli_expect_stderr_contains '`nth` argument 1 expects int; got bool'
-cli_run -- do run --lang expr -c 'first ()'
+cli_run -- do run --lang expr -c 'first[]'
 cli_expect_status 1
 cli_expect_stderr_contains '`first` expects 1 argument; got 0'
 
 test-step "lambda arity failures underline the parameter list"
-for case in '((a b => a) 1 2 3)|a b' '(reduce (a => a) [1, 2])|a'; do
+for case in '([a b] => a)[1 2 3]|[a b]' 'reduce[([a] => a) [1, 2]]|[a]'; do
 	expr="${case%|*}" params="${case#*|}"
 	cli_run -- --json do run --lang expr -c "$expr"
 	cli_expect_status 1
@@ -41,7 +41,7 @@ for case in '((a b => a) 1 2 3)|a b' '(reduce (a => a) [1, 2])|a'; do
 done
 
 test-step "recipe failures retain the operand span and full dependency path"
-build=$'task root : leaf\ntask leaf\n\t(first 1)\n'
+build=$'root : leaf\nleaf :\n\tfirst[1]\n'
 cli_run -- --json -l km -c "$build" root
 cli_expect_status 1
 diagnostic="$(jq -c 'select(.type == "target-failed" and .target == "leaf") | .diagnostic' "$CLI_OUT")"
@@ -59,7 +59,7 @@ else
 fi
 
 test-step "unused tools do not block planning or execution"
-tools=$'task good\n\ttrue\ntask bad\n\tx/kame-definitely-missing-tool\ntask root : bad\n'
+tools=$'good :\n\t$ true\nbad :\n\t$ $.kame-definitely-missing-tool\nroot : bad\n'
 cli_run -- do plan -c "$tools" good
 cli_expect_status 0
 cli_run -- -l km -c "$tools" good
@@ -80,26 +80,26 @@ else
 fi
 cli_run -- -l km -c "$tools" bad
 cli_expect_status 1
-cli_expect_stderr_contains 'TOOL_MISSING' 'x/kame-definitely-missing-tool' 'rule bad'
+cli_expect_stderr_contains 'TOOL_MISSING' '$.kame-definitely-missing-tool' 'rule bad'
 cli_run -- do tools check -c "$tools"
 cli_expect_status 2
 cli_expect_stderr_contains 'tools check requires at least one target'
 
 test-step "checks follow computed dependencies and reject cycles"
-cli_run -- do tools check -c $'task root : ${nop "bad"}\ntask bad\n\tx/kame-definitely-missing-tool\n' root
+cli_run -- do tools check -c $'root : ${nop["bad"]}\nbad :\n\t$ $.kame-definitely-missing-tool\n' root
 cli_expect_status 1
 cli_expect_stderr_contains 'TOOL_MISSING' 'required by root -> bad'
-cli_run -- do tools check -c $'task a : b\ntask b : a\n' a
+cli_run -- do tools check -c $'a : b\nb : a\n' a
 cli_expect_status 1
 cli_expect_stderr_contains 'DEP_CYCLE' 'required by a -> b -> a'
 
 test-step "read-only input expansion does not execute a recipe"
 mkdir -p tool-project
 cat >tool-project/Makefile.km <<'EOF'
-task root : ./*.txt
-	touch should-not-run
-rule ./source.txt :
-	x/kame-definitely-missing-tool
+root : ./*.txt
+	$ touch should-not-run
+./source.txt :
+	$ $.kame-definitely-missing-tool
 EOF
 touch tool-project/source.txt
 cli_run -- do tools check -C tool-project root
@@ -118,9 +118,9 @@ cat >tool-project/bin/kame-test-tool <<'EOF'
 printf tool-ok
 EOF
 chmod +x tool-project/bin/kame-test-tool
-PATH="bin:$PATH" cli_run -- do tools check -C tool-project -c $'task using\n\tx/kame-test-tool\n' using
+PATH="bin:$PATH" cli_run -- do tools check -C tool-project -c $'using :\n\t$ $.kame-test-tool\n' using
 cli_expect_status 0
-PATH="bin:$PATH" cli_run -- -C tool-project --env PATH=/does-not-exist -l km -c $'task using\n\tx/kame-test-tool\n' using
+PATH="bin:$PATH" cli_run -- -C tool-project --env PATH=/does-not-exist -l km -c $'using :\n\t$ $.kame-test-tool\n' using
 cli_expect_status 0
 cli_expect_stdout 'tool-ok'
 
@@ -128,24 +128,24 @@ test-step "included recipes and post-include rules retain authored locations"
 mkdir -p include-project
 cat >include-project/Makefile.km <<'EOF'
 include ./rules.km
-task root : leaf
-task local
-	(first 1)
+root : leaf
+local :
+	first[1]
 EOF
 cat >include-project/rules.km <<'EOF'
-task leaf
-	(first 1)
+leaf :
+	first[1]
 EOF
 cli_run -- -C include-project root
 cli_expect_status 1
-cli_expect_stderr_contains 'rules.km:2:16' 'error[EXPR_INVALID]:' 'required by root -> leaf'
+cli_expect_stderr_contains 'rules.km:2:15' 'error[EXPR_INVALID]:' 'required by root -> leaf'
 cli_run -- -C include-project local
 cli_expect_status 1
-cli_expect_stderr_contains 'Makefile.km:4:16' 'error[EXPR_INVALID]:' '(first 1)'
+cli_expect_stderr_contains 'Makefile.km:4:15' 'error[EXPR_INVALID]:' 'first[1]'
 
 test-step "diagnostic causes omit captured output but retain outcome and capture metadata"
 cat >include-project/Makefile.km <<'EOF'
-task fails ; {shell: "sh"}
+fails : ; {shell="sh"}
 	printf diagnostic-secret-output
 	printf diagnostic-secret-error >&2
 	exit 7

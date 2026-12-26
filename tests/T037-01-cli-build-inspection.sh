@@ -32,32 +32,32 @@ printf 'two' >"$project/src/two.c"
 printf 'version' >"$project/seed"
 cat >"$project/Makefile.km" <<'KM'
 include ./rules/build.km
-task default : build
-task build : ./bin/one ./bin/two cache-entry daemon
-task cached cache-entry :
-	touch forbidden-cache
+default : build
+build : ./bin/one ./bin/two cache-entry daemon
+cached cache-entry :
+	$ touch forbidden-cache
 service daemon :
-	touch forbidden-service
-task unrelated :
-	touch forbidden-unrelated
+	$ touch forbidden-service
+unrelated :
+	$ touch forbidden-unrelated
 KM
 cat >"$project/rules/build.km" <<'KM'
-SOURCES = (wildcard ./src/*.c)
-rule ./bin/one ./bin/one.map : ${SOURCES} ./version | prepare
-	touch forbidden-recipe
-rule ./bin/two : ./version
-	touch forbidden-recipe
-rule ./version : ./seed
-	touch forbidden-recipe
-task prepare :
-	touch forbidden-recipe
+SOURCES = wildcard[./src/*.c]
+./bin/one ./bin/one.map : ${SOURCES} ./version | prepare
+	$ touch forbidden-recipe
+./bin/two : ./version
+	$ touch forbidden-recipe
+./version : ./seed
+	$ touch forbidden-recipe
+prepare :
+	$ touch forbidden-recipe
 KM
 for backend in native wasm; do
   if [ "$backend" = native ]; then CLI_BIN="$native_bin"; else CLI_BIN="$wasm_bin"; fi
   runner=(inspection_run)
   test-step "$backend keeps producer details concise unless verbose"
-  "${runner[@]}" do plan --output text -c 'rule ./out : ./in' ./out >"$project/concise" 2>"$project/error"
-  "${runner[@]}" do plan --output text --verbose -c 'rule ./out : ./in' ./out >"$project/verbose" 2>"$project/error"
+  "${runner[@]}" do plan --output text -c './out : ./in' ./out >"$project/concise" 2>"$project/error"
+  "${runner[@]}" do plan --output text --verbose -c './out : ./in' ./out >"$project/verbose" 2>"$project/error"
   if ! grep -Eq 'freshness: unknown|captures|tools' "$project/concise" && grep -q 'source: <command>' "$project/concise" && grep -q 'freshness: unknown' "$project/verbose" && grep -q captures "$project/verbose" && ! grep -q tools "$project/verbose"; then test-ok "$backend producer verbosity"; else test-fail "$backend producer verbosity"; fi
   test-step "$backend inventories concrete inputs, products and persistent intermediates"
   for kind in plan inputs outputs; do
@@ -79,7 +79,7 @@ for backend in native wasm; do
   "${runner[@]}" do plan --output text -C "$project" >"$project/$backend.text" 2>"$project/error"
   if [ "$(grep -c '^    ./version · runtime-discovery · opaque-process-io$' "$project/$backend.text")" = 1 ]; then test-ok "$backend boundaries group attributes by path"; else test-fail "$backend verbose discovery boundaries"; fi
    if grep -q '^    ./src/one.c \[1\]$' "$project/$backend.text" && grep -q '^    ./version \[3\] · missing$' "$project/$backend.text" && grep -q 'parallel eligible' "$project/$backend.text" && ! grep -Eq '^      (producer|consumer):' "$project/$backend.text"; then test-ok "$backend compact human resource/stage report"; else test-fail "$backend human facts missing"; fi
-   if grep -F -x -q '    SOURCES = (wildcard ./src/*.c)' "$project/$backend.text" && ! grep -F -q 'SOURCES · definition' "$project/$backend.text"; then test-ok "$backend definition symbols are one compact line"; else test-fail "$backend definition symbol layout"; fi
+   if grep -F -x -q '    SOURCES = wildcard[./src/*.c]' "$project/$backend.text" && ! grep -F -q 'SOURCES · definition' "$project/$backend.text"; then test-ok "$backend definition symbols are one compact line"; else test-fail "$backend definition symbol layout"; fi
   "${runner[@]}" do outputs --output text -C "$project" >"$project/$backend.outputs.text" 2>"$project/error"
   if jq -e '.direction == "downstream" and (.items | length == 0)' "$project/$backend.outputs.json" >/dev/null; then test-ok "$backend default has no downstream artifacts"; else test-fail "$backend outputs walked upstream"; fi
   for kind in inputs; do
@@ -96,10 +96,10 @@ for backend in native wasm; do
     "${runner[@]}" do inputs --json --depth "$depth" -C "$project" >"$project/depth" 2>"$project/error"
     if jq -e --argjson depth "$depth" '.depth == $depth and .truncated and (if $depth == 0 then (.items | length == 0) and (.dependencies | length == 0) else true end)' "$project/depth" >/dev/null; then test-ok "$backend depth $depth"; else test-fail "$backend depth $depth"; fi
   done
-  "${runner[@]}" do plan --json -c $'task default : first, second\ntask first :\ntask second :\n' >"$project/sequence" 2>"$project/error"
-  if jq -e '[.dependencies[].group] == [1,2] and [.stages[].producers] == [[2],[3],[1]]' "$project/sequence" >/dev/null; then test-ok "$backend sequence stages"; else test-fail "$backend sequence order"; fi
+  "${runner[@]}" do plan --json -c $'default : first, second\nfirst :\nsecond :\n' >"$project/sequence" 2>"$project/error"
+  if jq -e '[.dependencies[].group] == [1] and [.stages[].producers] == [[2],[1]] and any(.deferred[]; .reason == "dependency-barrier")' "$project/sequence" >/dev/null; then test-ok "$backend sequence stages"; else test-fail "$backend sequence order"; fi
   test-step "$backend reports selected tools once at their earliest stage"
-  tool_plan=$'task default : middle\n\t(capture! {stdout: true} "git" "--version")\ntask middle : early\n\tprintf middle\n\tcat /dev/null\ntask early :\n\tprintf early\ntask unrelated :\n\tsleep 5\n'
+  tool_plan=$'default : middle\n\tcapture!["git" "--version" stdout=true]\nmiddle : early\n\t$ printf middle\n\t$ cat /dev/null\nearly :\n\t$ printf early\nunrelated :\n\t$ sleep 5\n'
   "${runner[@]}" do plan --json -C "$project" -c "$tool_plan" >"$project/$backend.tool-plan.json"
   if jq -e '[.tools[] | [.name, .stage]] == [["printf", 1], ["cat", 2], ["git", 3]] and all(.tools[]; .path | startswith("/")) and all(.producers[]; has("tools") | not)' "$project/$backend.tool-plan.json" >/dev/null; then
     test-ok "$backend tools follow stage order and selected producers"
@@ -115,7 +115,7 @@ for backend in native wasm; do
   test-step "$backend diagnoses cycles and unknown descendants without partial documents"
   for kind in plan inputs; do
     status=0
-    "${runner[@]}" do "$kind" --json -C "$project" -c $'rule ./collision/{left:*}x.o = "left"\nrule ./collision/x{right:*}.o = "right"\n' ./collision/xx.o >"$project/ambiguous" 2>"$project/error" || status=$?
+    "${runner[@]}" do "$kind" --json -C "$project" -c $'./collision/{left:*}x.o = "left"\n./collision/x{right:*}.o = "right"\n' ./collision/xx.o >"$project/ambiguous" 2>"$project/error" || status=$?
     if [ "$status" = 1 ] && jq -es 'length == 1 and .[0].type == "diagnostic" and .[0].diagnostic.code == "TGT_AMBIG"' "$project/ambiguous" >/dev/null && [ ! -e "$project/collision" ]; then
       test-ok "$backend $kind diagnoses overlapping producers without effects"
     else
@@ -123,7 +123,7 @@ for backend in native wasm; do
       cat "$project/ambiguous" "$project/error"
     fi
   done
-  for source in $'task default : child\ntask child : default\n' $'task default : unknown\n'; do
+  for source in $'default : child\nchild : default\n' $'default : "unknown"\n'; do
     status=0
     "${runner[@]}" do plan --json -c "$source" >"$project/failure" 2>"$project/error" || status=$?
     if [ "$status" = 1 ] && jq -e '.type == "diagnostic" and (.diagnostic.code == "DEP_CYCLE" or .diagnostic.code == "TGT_NO_RULE") and (.diagnostic.targetStack | length >= 2)' "$project/failure" >/dev/null; then test-ok "$backend descendant failure"; else test-fail "$backend lost descendant diagnostic"; fi
@@ -131,10 +131,10 @@ for backend in native wasm; do
   test-step "$backend reports unavailable generated discovery without executing its producer"
   printf './manifest' >"$project/selection"
   cat >"$project/deferred.km" <<'KM'
-FILES = (text (read (text (read ./selection))))
-task default : ${FILES}
-rule ./manifest : ./seed
-	touch forbidden-manifest
+FILES = text[read[text[read[./selection]]]]
+default : ${FILES}
+./manifest : ./seed
+	$ touch forbidden-manifest
 KM
   "${runner[@]}" do inputs --json -C "$project" -f deferred.km >"$project/$backend.deferred" 2>"$project/error"
   if jq -e 'any(.deferred[]; .reason == "generated-input-unavailable") and any(.producers[]; .target | endswith("/manifest")) and any(.resources[]; .display == "./seed")' "$project/$backend.deferred" >/dev/null && [ ! -e "$project/manifest" ] && [ ! -e "$project/forbidden-manifest" ]; then test-ok "$backend generated read boundary"; else test-fail "$backend generated read boundary missing"; fi
@@ -142,16 +142,16 @@ KM
   if grep -q '^    ./manifest · generated-input-unavailable' "$project/deferred-text"; then test-ok "$backend generated boundary names the affected file"; else test-fail "$backend missing generated boundary path"; fi
   if ! grep -q 'no inputs' "$project/deferred-text"; then test-ok "$backend partial is not empty"; else test-fail "$backend misleading empty inventory"; fi
   test-step "$backend read denials and invalid phases remain errors"
-  for expression in '(text (read ../blocked))' '(out! "forbidden-effect")'; do
+  for expression in 'text[read[../blocked]]' 'out!["forbidden-effect"]'; do
     status=0
-    "${runner[@]}" do plan --json -C "$project" -c "task default : \${nop $expression}" >"$project/failure" 2>"$project/error" || status=$?
+    "${runner[@]}" do plan --json -C "$project" -c "default : \${nop[$expression]}" >"$project/failure" 2>"$project/error" || status=$?
     if [ "$status" = 1 ] && jq -e '.type == "diagnostic" and (.diagnostic.code == "CAP_DENIED" or .diagnostic.code == "PHASE_INVALID")' "$project/failure" >/dev/null; then test-ok "$backend read-only authority"; else test-fail "$backend authority failure hidden"; fi
   done
   cat >"$project/failed-read.km" <<'KM'
-FILES = (list (exists? ./manifest) (text (read ./missing-external)))
-task default : ${FILES}
-rule ./manifest : ./seed
-	touch forbidden-manifest
+FILES = [exists?[./manifest], text[read[./missing-external]]]
+default : ${FILES}
+./manifest : ./seed
+	$ touch forbidden-manifest
 KM
   status=0
   "${runner[@]}" do inputs --json -C "$project" -f failed-read.km >"$project/failure" 2>"$project/error" || status=$?
@@ -160,7 +160,7 @@ KM
   status_project="$TMPDIR/status-$backend"
   mkdir -p "$status_project"
   printf one >"$status_project/seed"
-  printf 'rule ./result : ./seed = read ./seed\n' >"$status_project/Makefile.km"
+  printf './result : ./seed = read[./seed]\n' >"$status_project/Makefile.km"
   "${runner[@]}" do plan --json -C "$status_project" ./result >"$project/status" 2>"$project/error"
   if jq -e 'any(.resources[]; .display == "./result" and .status == "missing")' "$project/status" >/dev/null; then test-ok "$backend absent artifact is missing"; else test-fail "$backend missing status"; fi
   "${runner[@]}" -C "$status_project" ./result >"$project/value" 2>"$project/error"
@@ -169,7 +169,7 @@ KM
   metadata_project="$TMPDIR/status-metadata-$backend"
   mkdir -p "$metadata_project"
   printf one >"$metadata_project/seed"
-  printf 'rule ./result : ./seed = str (get "size" (stat ./seed))\n' >"$metadata_project/Makefile.km"
+  printf './result : ./seed = str[stat[./seed].size]\n' >"$metadata_project/Makefile.km"
   "${runner[@]}" -C "$metadata_project" ./result >"$project/metadata-value" 2>"$project/error"
   "${runner[@]}" do plan --json -C "$metadata_project" ./result >"$project/metadata-status" 2>"$project/error"
   if jq -e 'any(.resources[]; .display == "./result" and .status == "built")' "$project/metadata-status" >/dev/null; then test-ok "$backend metadata identity survives inspection"; else test-fail "$backend metadata status: $(cat "$project/metadata-status")"; fi
@@ -184,7 +184,7 @@ KM
   if jq -e 'any(.resources[]; .display == "./result" and .status == "outdated")' "$project/status" >/dev/null && [ "$(cat "$status_project/result")" = bad ]; then test-ok "$backend tampered artifact is outdated without repair"; else test-fail "$backend output signature status"; fi
   "${runner[@]}" do plan --json --allow-read="$project" -C "$status_project" ./result >"$project/status" 2>"$project/error"
   if jq -e 'any(.resources[]; .display == "./result" and .status == "unknown")' "$project/status" >/dev/null; then test-ok "$backend denied status observation stays unknown"; else test-fail "$backend denied artifact observation"; fi
-  printf 'rule ./result : ./seed\n\tx/sh -c "cat ./seed > ./result"\n' >"$status_project/Makefile.km"
+  printf './result : ./seed\n\t$ sh -c "cat ./seed > ./result"\n' >"$status_project/Makefile.km"
   "${runner[@]}" -C "$status_project" ./result >"$project/value" 2>"$project/error"
   "${runner[@]}" do plan --json -C "$status_project" ./result >"$project/status" 2>"$project/error"
   if jq -e 'any(.resources[]; .display == "./result" and .status == "built")' "$project/status" >/dev/null; then test-ok "$backend verifies tool metadata without treating it as file content"; else test-fail "$backend tool artifact status"; fi
@@ -196,25 +196,25 @@ KM
   mkdir -p "$impact/src"
   printf seed >"$impact/src/one.txt"
   cat >"$impact/Makefile.km" <<'KM'
-SOURCES = (wildcard ./src/*.txt)
-PAGES = (wildcard ./build/**/*.json)
-task default : site
-task site : ./site/one.html ./catalogue ./assets
-rule ./build/{name}.json ./build/{name}.map : ./src/{name}.txt
-	touch forbidden
-rule ./site/{name}.html : ./build/{name}.json ./catalogue
-	touch forbidden
-rule ./catalogue : ${PAGES}
-	touch forbidden
-rule ./assets : ./catalogue
-	touch forbidden
-rule ./other : ./unrelated
-	touch forbidden
-rule ./ordered : | ./src/one.txt
-	touch forbidden
-rule ./all-sources : ${SOURCES}
-	touch forbidden
-task unrelated :
+SOURCES = wildcard[./src/*.txt]
+PAGES = wildcard[./build/**/*.json]
+default : site
+site : ./site/one.html ./catalogue ./assets
+./build/{name}.json ./build/{name}.map : ./src/{name}.txt
+	$ touch forbidden
+./site/{name}.html : ./build/{name}.json ./catalogue
+	$ touch forbidden
+./catalogue : ${PAGES}
+	$ touch forbidden
+./assets : ./catalogue
+	$ touch forbidden
+./other : ./unrelated
+	$ touch forbidden
+./ordered : | ./src/one.txt
+	$ touch forbidden
+./all-sources : ${SOURCES}
+	$ touch forbidden
+unrelated :
 KM
   # Explicit paths select files; exact declared logical names still win.
   "${runner[@]}" do outputs --json -C "$impact" unrelated >"$project/logical" 2>"$project/error"
@@ -247,29 +247,29 @@ KM
   if [ ! -e "$impact/build" ] && [ ! -e "$impact/.kame" ] && [ ! -e "$impact/forbidden" ]; then test-ok "$backend impact queries have no effects"; else test-fail "$backend impact executed work"; fi
   test-step "$backend consumer discovery limits and relevant cycles"
   status=0
-  "${runner[@]}" do outputs --json -c $'rule ./out : ./seed\n' unknown-target >"$project/unknown-impact-root" 2>"$project/error" || status=$?
+  "${runner[@]}" do outputs --json -c $'./out : ./seed\n' unknown-target >"$project/unknown-impact-root" 2>"$project/error" || status=$?
   if [ "$status" = 1 ] && jq -e '.type == "diagnostic" and .diagnostic.code == "TGT_NO_RULE"' "$project/unknown-impact-root" >/dev/null; then test-ok "$backend unknown logical change root remains an error"; else test-fail "$backend unknown logical root accepted"; fi
-  "${runner[@]}" do outputs --json -c $'rule ./out/{name} : ./src/{_0}\n' ./src/one >"$project/positional-impact" 2>"$project/error"
+  "${runner[@]}" do outputs --json -c $'./out/{name} : ./src/{_0}\n' ./src/one >"$project/positional-impact" 2>"$project/error"
   if jq -e 'any(.producers[]; .target == "./out/one") and any(.resources[]; .display == "./out/one" and (.roles | index("artifact")))' "$project/positional-impact" >/dev/null; then test-ok "$backend positional input capture inversion"; else test-fail "$backend positional consumer lost"; fi
-  "${runner[@]}" do plan --affected --json -c $'task build-{name} : seed-{name}\ntask seed-one :\nrule ./out : build-one\n' seed-one >"$project/logical-pattern-impact" 2>"$project/error"
+  "${runner[@]}" do plan --affected --json -c $'build-{name} : seed-{name}\nseed-one :\n./out : "build-one"\n' seed-one >"$project/logical-pattern-impact" 2>"$project/error"
   if jq -e 'any(.producers[]; .target == "build-one") and any(.producers[]; .target == "./out")' "$project/logical-pattern-impact" >/dev/null; then test-ok "$backend logical pattern consumers"; else test-fail "$backend logical pattern consumer lost"; fi
   for depth in -1 0; do
-    "${runner[@]}" do outputs --json --depth "$depth" -c $'rule ./out : ./seed\ntask unrelated : unknown\nrule ./seed : ${text (read ./missing-review-input)}\n' ./seed >"$project/unrelated-failure" 2>"$project/error"
+    "${runner[@]}" do outputs --json --depth "$depth" -c $'./out : ./seed\nunrelated : unknown\n./seed : ${text[read[./missing-review-input]]}\n' ./seed >"$project/unrelated-failure" 2>"$project/error"
     if jq -e '.type == "outputs" and .direction == "downstream"' "$project/unrelated-failure" >/dev/null; then test-ok "$backend depth $depth ignores unrelated and excluded seed failures"; else test-fail "$backend unrelated resolution aborted impact query"; fi
   done
   status=0
-  "${runner[@]}" do outputs --json -c $'rule ./out : ./seed unknown\n' ./seed >"$project/relevant-failure" 2>"$project/error" || status=$?
+  "${runner[@]}" do outputs --json -c $'./out : ./seed "unknown"\n' ./seed >"$project/relevant-failure" 2>"$project/error" || status=$?
   if [ "$status" = 1 ] && jq -e '.type == "diagnostic" and .diagnostic.code == "TGT_NO_RULE"' "$project/relevant-failure" >/dev/null; then test-ok "$backend relevant consumer failure retained"; else test-fail "$backend affected diagnostic suppressed"; fi
-  "${runner[@]}" do outputs --output text -c $'rule ./out : middle\ntask middle : ./seed\n' ./seed >"$project/$backend.logical-impact-text" 2>"$project/error"
+  "${runner[@]}" do outputs --output text -c $'./out : middle\nmiddle : ./seed\n' ./seed >"$project/$backend.logical-impact-text" 2>"$project/error"
   if grep -q './seed → middle' "$project/$backend.logical-impact-text" && grep -q 'middle → ./out' "$project/$backend.logical-impact-text"; then test-ok "$backend logical consumer impact chain"; else test-fail "$backend logical impact relationship omitted"; fi
-  "${runner[@]}" do outputs --json -c $'rule ./out/{name} : ./seed\ntask deploy {mode} : ./seed\n' ./seed >"$project/boundary" 2>"$project/error"
+  "${runner[@]}" do outputs --json -c $'./out/{name} : ./seed\ndeploy[mode] : ./seed\n' ./seed >"$project/boundary" 2>"$project/error"
   if jq -e '(.items | length == 0) and any(.deferred[]; .reason == "pattern-captures-unbound") and any(.deferred[]; .reason == "target-arguments-required")' "$project/boundary" >/dev/null; then test-ok "$backend unbound discovery is partial, not empty"; else test-fail "$backend missing unbound discovery boundaries"; fi
-  "${runner[@]}" do outputs --output text --depth 0 -c $'rule ./out/{name} : ./seed\n' ./seed >"$project/boundary-text" 2>"$project/error"
+  "${runner[@]}" do outputs --output text --depth 0 -c $'./out/{name} : ./seed\n' ./seed >"$project/boundary-text" 2>"$project/error"
   if grep -q 'consumer discovery · pattern-captures-unbound' "$project/boundary-text" && ! grep -q 'no declared artifacts' "$project/boundary-text"; then test-ok "$backend global boundaries have safe human labels"; else test-fail "$backend global boundary presentation"; fi
-  "${runner[@]}" do outputs --json -c $'rule ./out : ./seed\nrule ./a : ./b\nrule ./b : ./a\n' ./seed >"$project/unrelated-cycle" 2>"$project/error"
+  "${runner[@]}" do outputs --json -c $'./out : ./seed\n./a : ./b\n./b : ./a\n' ./seed >"$project/unrelated-cycle" 2>"$project/error"
   if jq -e '(.producers | length == 1) and .producers[0].target == "./out"' "$project/unrelated-cycle" >/dev/null; then test-ok "$backend unrelated cycles are outside affected work"; else test-fail "$backend unrelated cycle leaked"; fi
   status=0
-  "${runner[@]}" do plan --affected --json -c $'rule ./a : ./b\nrule ./b : ./a\n' ./a >"$project/affected-cycle" 2>"$project/error" || status=$?
+  "${runner[@]}" do plan --affected --json -c $'./a : ./b\n./b : ./a\n' ./a >"$project/affected-cycle" 2>"$project/error" || status=$?
   if [ "$status" = 1 ] && jq -e '.type == "diagnostic" and .diagnostic.code == "DEP_CYCLE"' "$project/affected-cycle" >/dev/null; then test-ok "$backend affected cycle diagnosed"; else test-fail "$backend affected cycle was hidden"; fi
   "${runner[@]}" do outputs --json -C "$project" -f deferred.km ./seed >"$project/downstream-deferred" 2>"$project/error"
   if jq -e 'any(.deferred[]; .reason == "generated-input-unavailable") and any(.resources[]; .display == "./manifest" and (.roles | index("artifact")))' "$project/downstream-deferred" >/dev/null && [ ! -e "$project/manifest" ]; then test-ok "$backend downstream generated read stays deferred"; else test-fail "$backend generated read impact boundary"; fi
@@ -279,8 +279,8 @@ KM
   printf trigger >"$freshness/trigger"
   printf one >"$freshness/source"
   cat >"$freshness/Makefile.km" <<'KM'
-rule ./generated : ./source = read ./source
-rule ./out : ./trigger ./generated = read ./generated
+./generated : ./source = read[./source]
+./out : ./trigger ./generated = read[./generated]
 KM
   "${runner[@]}" -C "$freshness" ./out >"$project/value" 2>"$project/error"
   printf two >"$freshness/source"

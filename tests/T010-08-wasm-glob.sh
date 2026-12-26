@@ -11,8 +11,8 @@ test-start "T010-08 wasm glob service"
 cd "$CLI_ROOT"
 
 test-step "build artifacts"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
@@ -28,7 +28,7 @@ printf x >"$project/src/a/one.km"
 printf x >"$project/src/two.km"
 
 test-step "wildcard output matches native byte-for-byte"
-for expression in '(wildcard ./*.md)' '(wildcard ./src/**/*.km)' '(wildcard ./src/*.km)' '(count (wildcard ./*))'; do
+for expression in 'wildcard[./*.md]' 'wildcard[./src/**/*.km]' 'wildcard[./src/*.km]' 'count[wildcard[./*]]'; do
 	(cd "$project" && node "$wasm_runner" do run --lang expr --allow-read -c "$expression") >"$project/wasm.out"
 	(cd "$project" && "$CLI_BIN" do run --lang expr --allow-read -c "$expression") >"$project/native.out"
 	if cmp -s "$project/wasm.out" "$project/native.out"; then
@@ -41,7 +41,7 @@ done
 test-step "absolute discovery uses root-relative paths and UTF-8 order"
 mkdir -p "$project/unicode"
 touch "$project/unicode/"$'\U00010000' "$project/unicode/"$'\ue000'
-absolute_expression="wildcard $project/unicode/*"
+absolute_expression="wildcard[$project/unicode/*]"
 (cd "$project" && "$CLI_BIN" do run --lang expr --allow-read -c "$absolute_expression") >"$project/native.out"
 (cd "$project" && node "$wasm_runner" do run --lang expr --allow-read -c "$absolute_expression") >"$project/wasm.out"
 expected=$'[./unicode/\ue000, ./unicode/\U00010000]'
@@ -60,9 +60,9 @@ ln -s ../absent "$project/links/dangling"
 for backend in native wasm; do
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_runner"); fi
 	for sample in \
-		'(wildcard ./links/alias/**/*.js)|[./links/alias/deep/file.js]' \
-		'(wildcard ./links/alias/*/*.js)|[./links/alias/deep/file.js]' \
-		'(wildcard ./links/**/*.js)|[]'; do
+		'wildcard[./links/alias/**/*.js]|[./links/alias/deep/file.js]' \
+		'wildcard[./links/alias/*/*.js]|[./links/alias/deep/file.js]' \
+		'wildcard[./links/**/*.js]|[]'; do
 		(cd "$project" && "${runner[@]}" do run --lang expr --allow-read -c "${sample%|*}") >"$project/value"
 		if [ "$(cat "$project/value")" = "${sample##*|}" ]; then test-ok "$backend ${sample%|*}"; else test-fail "$backend symlink glob result: $(cat "$project/value")"; fi
 	done
@@ -72,7 +72,7 @@ test-step "command globs prune hidden traversal and match explicit dot component
 mkdir -p "$project/glob/visible/poison" "$project/glob/visible/.blocked" "$project/glob/.explicit/.nested"
 touch "$project/glob/visible/poison/hit.txt" "$project/glob/.explicit/shown.txt" "$project/glob/.explicit/.nested/shown.txt"
 chmod 000 "$project/glob/visible/.blocked"
-command='printf "<%s>\n" glob/**/poison/*.txt glob/**/.exp*/**/shown*.txt glob/visible/**'
+command='$ printf "<%s>\n" glob/**/poison/*.txt glob/**/.exp*/**/shown*.txt glob/visible/**'
 expected=$'<./glob/visible/poison/hit.txt>\n<./glob/.explicit/shown.txt>\n<./glob/visible/poison>\n<./glob/visible/poison/hit.txt>'
 for backend in native wasm; do
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_runner"); fi
@@ -90,7 +90,7 @@ touch "$project/hit-two" "$TMPDIR/a-outside/hit-one"
 expected=$(printf '<%s>\n' "$TMPDIR/a-outside/hit-one" "$project/hit-two")
 for backend in native wasm; do
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_runner"); fi
-	if value=$(cd "$project" && "${runner[@]}" do run --lang kash --allow-read --allow-run -c 'cwd: ./sub printf "<%s>\n" ../../*/hit-*') && [ "$value" = "$expected" ]; then
+	if value=$(cd "$project" && "${runner[@]}" do run --lang kash --allow-read --allow-run -c '$ cwd=./sub printf "<%s>\n" ../../*/hit-*') && [ "$value" = "$expected" ]; then
 		test-ok "$backend sorts the final argument spellings"
 	else
 		test-fail "$backend command glob ordering: $value"
@@ -99,7 +99,7 @@ done
 
 test-step "wildcard needs a read grant"
 set +e
-(cd "$project" && node "$wasm_runner" do run --lang expr -c '(wildcard ./*.md)') >"$project/out.txt" 2>"$project/err.txt"
+(cd "$project" && node "$wasm_runner" do run --lang expr -c 'wildcard[./*.md]') >"$project/out.txt" 2>"$project/err.txt"
 status=$?
 set -e
 if [ "$status" = 1 ] && grep -q 'CAP_DENIED' "$project/err.txt" && grep -q -- '--allow-read=ROOT' "$project/err.txt"; then

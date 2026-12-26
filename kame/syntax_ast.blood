@@ -114,13 +114,14 @@ fn Js.node(mut j: Js, kind: str, s: Sp) {
     j.text("kind", kind)
     j.span("span", s)
 }
-fn Js.params(mut j: Js, params: Vec<Prm>) {
+fn Px.ast_params(p: Px, mut j: Js, params: Vec<Prm>) {
     j.list("parameters")
     for x in params {
         j.begin(true)
         j.text("name", x.name)
         j.span("span", x.span)
         j.flag("rest", x.rest)
+        if x.fallback != NO { p.ast_key(mut j, "default", x.fallback) }
         j.end()
     }
     j.end()
@@ -158,6 +159,7 @@ pub fn Px.ast(p: Px, mut j: Js, e: u32) {
     if p.x[i].pattern is .Some(pat) { return p.ast_pattern(mut j, e, pat) }
     let kind = p.x[i].kind
     j.node(if kind == K.Path && p.x[i].glob { "path-pattern" } else { kind_name(kind) }, p.x[i].span)
+    if !p.x[i].argument.is_empty() { j.text("argument", p.x[i].argument) }
     if p.x[i].rule != NO {
         j.key("declaration")
         p.ast_rule(mut j, p.x[i].rule, .None)
@@ -283,6 +285,7 @@ pub fn Px.ast(p: Px, mut j: Js, e: u32) {
             for f in p.x[i].fields {
                 j.begin(true)
                 j.text("key", f.key)
+                if !f.shorthand && !f.spread { j.text("binding", f.binding.trim()) }
                 j.mark("shorthand", f.shorthand)
                 j.mark("spread", f.spread)
                 j.mark("quoted", f.quoted)
@@ -309,7 +312,7 @@ pub fn Px.ast(p: Px, mut j: Js, e: u32) {
                 j.text("name", p.x[i].text)
                 j.mark("generator", p.x[i].flag)
             }
-            j.params(p.x[i].params)
+            p.ast_params(mut j, p.x[i].params)
             p.ast_list(mut j, "body", p.x[i].body)
         }
         .Section => {
@@ -556,7 +559,7 @@ fn Px.ast_item(p: Px, mut j: Js, x: Item) {
         j.mark("default", d.default)
         j.mark("contribution", d.contribution)
         j.span("nameSpan", d.name_span)
-        j.params(d.params)
+        p.ast_params(mut j, d.params)
         if d.value != NO { p.ast_key(mut j, "expression", d.value) }
         j.end()
     }

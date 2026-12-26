@@ -1,1 +1,1 @@
-(subst ./src/{name:*}.c ./build/{name}.o files)
+subst[./src/{name:*}.c ./build/{name}.o files]

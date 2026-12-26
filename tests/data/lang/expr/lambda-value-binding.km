@@ -1,1 +1,1 @@
-(greeting => greeting) "hello"
+([greeting] => greeting)["hello"]

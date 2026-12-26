@@ -17,112 +17,112 @@ for backend in native wasm; do
   # terminal on stdin so they do not supply an opaque build input.
   cache_runner=(cli_with_terminal_stdin "${runner[@]}")
   test-step "$backend Kame environment references share named read authority"
-  NO_COLOR='two words' "${runner[@]}" do run --lang expr --allow-env=NO_COLOR -c '[env/NO_COLOR, env "NO_COLOR", "${env/NO_COLOR}", (read-env => read-env "NO_COLOR") env]' > "$project/out" 2> "$project/err"
+  NO_COLOR='two words' "${runner[@]}" do run --lang expr --allow-env=NO_COLOR -c '[env.NO_COLOR, env["NO_COLOR"], "${env.NO_COLOR}", ([key] => env[key])["NO_COLOR"]]' > "$project/out" 2> "$project/err"
   if [ "$(cat "$project/out")" = '["two words", "two words", "two words", "two words"]' ]; then test-ok "$backend expression, interpolation and existing env operation agree"; else test-fail "$backend environment reference values"; fi
-  NO_COLOR='two words' "${runner[@]}" do run --lang expr --allow-env=NO_COLOR -c '(env => [env/NO_COLOR, env.NO_COLOR]) {NO_COLOR: "local"}' > "$project/out" 2> "$project/err"
+  NO_COLOR='two words' "${runner[@]}" do run --lang expr --allow-env=NO_COLOR -c '([r] => [env.NO_COLOR, r.NO_COLOR])[{NO_COLOR="local"}]' > "$project/out" 2> "$project/err"
   if [ "$(cat "$project/out")" = '["two words", "local"]' ]; then test-ok "$backend environment namespace is distinct from lexical record access"; else test-fail "$backend lexical binding changed environment authority"; fi
-  env -u NO_COLOR "${runner[@]}" do run --lang expr --allow-env=NO_COLOR -c env/NO_COLOR > "$project/out" 2> "$project/err"
+  env -u NO_COLOR "${runner[@]}" do run --lang expr --allow-env=NO_COLOR -c env.NO_COLOR > "$project/out" 2> "$project/err"
   if [ "$(cat "$project/out")" = nil ]; then test-ok "$backend missing environment reference yields nil"; else test-fail "$backend missing environment reference"; fi
-  NO_COLOR= "${runner[@]}" do run --lang expr --allow-env=NO_COLOR -c env/NO_COLOR > "$project/out" 2> "$project/err"
+  NO_COLOR= "${runner[@]}" do run --lang expr --allow-env=NO_COLOR -c env.NO_COLOR > "$project/out" 2> "$project/err"
   if [ "$(cat "$project/out")" = '""' ]; then test-ok "$backend empty environment reference stays distinct from nil"; else test-fail "$backend empty environment reference"; fi
-  for source in 'env/NO_COLOR' 'env/NO_COLOR ?? "fallback"' '"${env/NO_COLOR}"' 'env/OTHER_COLOR'; do
+  for source in 'env.NO_COLOR' 'env.NO_COLOR ?? "fallback"' '"${env.NO_COLOR}"' 'env.OTHER_COLOR'; do
     status=0
     NO_COLOR=reference-secret OTHER_COLOR=reference-secret "${runner[@]}" do run --lang expr --allow-env=UNRELATED_REFERENCE -c "$source" > "$project/out" 2> "$project/err" || status=$?
     if [ "$status" = 1 ] && grep -q CAP_DENIED "$project/err" && [ ! -s "$project/out" ] && ! grep -q reference-secret "$project/err"; then test-ok "$backend denied reference remains protected"; else test-fail "$backend environment reference bypassed authority"; fi
   done
-  "${runner[@]}" do run --lang expr -c 'if false then env/NO_COLOR else "lazy"' > "$project/out" 2> "$project/err"
+  "${runner[@]}" do run --lang expr -c 'if false then env.NO_COLOR else "lazy"' > "$project/out" 2> "$project/err"
   if [ "$(cat "$project/out")" = '"lazy"' ]; then test-ok "$backend unselected environment reference performs no read"; else test-fail "$backend eager environment reference"; fi
   for source_kind in fragment task; do
-    source=$'COLOR = env/NO_COLOR\n(out! COLOR)'
+    source=$'COLOR = env.NO_COLOR\nout![COLOR]'
     entries=()
-    if [ "$source_kind" = task ]; then source=$'COLOR = env/NO_COLOR\ntask show\n\t(out! COLOR)'; entries=(show); fi
+    if [ "$source_kind" = task ]; then source=$'COLOR = env.NO_COLOR\nshow :\n\tout![COLOR]'; entries=(show); fi
     NO_COLOR='two words' timeout 30 "${runner[@]}" do run --lang km --allow-env=NO_COLOR -C "$project" -c "$source" "${entries[@]}" > "$project/out" 2> "$project/err"
     if [ "$(cat "$project/out")" = 'two words' ]; then test-ok "$backend $source_kind definitions read named environment"; else test-fail "$backend $source_kind environment reference"; fi
   done
-  NO_COLOR='two words' "${runner[@]}" do render --allow-env=NO_COLOR --comment plain -c '@{env/NO_COLOR}' > "$project/out" 2> "$project/err"
+  NO_COLOR='two words' "${runner[@]}" do render --allow-env=NO_COLOR --comment plain -c '@{env.NO_COLOR}' > "$project/out" 2> "$project/err"
   if [ "$(cat "$project/out")" = 'two words' ]; then test-ok "$backend document interpolation reads named environment"; else test-fail "$backend template environment reference"; fi
   status=0
-  NO_COLOR=reference-secret "${runner[@]}" do plan --json --allow-env=UNRELATED_REFERENCE -c 'rule ${env/NO_COLOR}' > "$project/out" 2> "$project/err" || status=$?
+  NO_COLOR=reference-secret "${runner[@]}" do plan --json --allow-env=UNRELATED_REFERENCE -c '${env.NO_COLOR} :' > "$project/out" 2> "$project/err" || status=$?
   if [ "$status" = 1 ] && grep -q CAP_DENIED "$project/out" && ! grep -q reference-secret "$project/out" "$project/err"; then test-ok "$backend output registration enforces named environment read grants"; else test-fail "$backend registration widened environment authority"; fi
   cat > "$project/Makefile.km" <<'KM'
 SHELL = "sh"
-task root : child local ; {env: {MODE: "debug", MESSAGE: "spaces; equal=ok"}}
-task child :
+root : child local ; {env = {MODE = "debug", MESSAGE = "spaces; equal=ok"}}
+child :
 	printf '%s|%s' "$MODE" "$MESSAGE" > child-log
-task local : ; {env: {MODE: "release"}}
+local : ; {env = {MODE = "release"}}
 	printf '%s|%s' "$MODE" "$MESSAGE" > local-log
-task plain :
+plain :
 	printf '%s' "$MODE" > plain-log
-task cache-root : cache-entry ; {env: {MODE: "debug"}}
-task cached cache-entry :
+cache-root : cache-entry ; {env = {MODE = "debug"}}
+cached cache-entry :
 	printf %s "$MODE" > cache-log; printf x >> cache-runs
-task other-cache-root : cache-entry ; {env: {MODE: "release"}}
-task equivalent-root : equivalent-a equivalent-b
-task equivalent-a : equivalent-shared ; {env: {A: "one", B: "two"}}
-task equivalent-b : equivalent-shared ; {env: {B: "two", A: "one"}}
-task equivalent-shared :
+other-cache-root : cache-entry ; {env = {MODE = "release"}}
+equivalent-root : equivalent-a equivalent-b
+equivalent-a : equivalent-shared ; {env = {A = "one", B = "two"}}
+equivalent-b : equivalent-shared ; {env = {B = "two", A = "one"}}
+equivalent-shared :
 	printf '%s|%s' "$A" "$B" > equivalent-log; printf x >> equivalent-runs
-task conflict-root : conflict-a conflict-b
-task conflict-a : shared ; {env: {MODE: "debug"}}
-task conflict-b : shared ; {env: {MODE: "release"}}
-task shared :
+conflict-root : conflict-a conflict-b
+conflict-a : shared ; {env = {MODE = "debug"}}
+conflict-b : shared ; {env = {MODE = "release"}}
+shared :
 	sleep 0.1; printf %s "$MODE" > shared-log
-task dynamic-root : ; {env: {MODE: "dynamic"}}
-	printf '%s' @{text (read ./dynamic-input)} > dynamic-log
-rule ./dynamic-input : ./input
-	printf '%s' "$MODE" > @{outputs.0}
-task retry : ; {env: {MODE: "retry"}}
+dynamic-root : ; {env = {MODE = "dynamic"}}
+	printf '%s' @{text[read[./dynamic-input]]} > dynamic-log
+./dynamic-input : ./input
+	printf '%s' "$MODE" > @{outputs[0]}
+retry : ; {env = {MODE = "retry"}}
 	printf %s "$MODE" >> retry-log; if [ ! -e retry-marker ]; then touch retry-marker; exit 1; fi
-rule ./output : ./input ; {env: {MODE: "debug"}}
-	printf %s "$MODE" > @{outputs.0}; printf x >> file-runs
+./output : ./input ; {env = {MODE = "debug"}}
+	printf %s "$MODE" > @{outputs[0]}; printf x >> file-runs
 SETTING = "authored"
-NEXT = (env "NEXT")
-MODE = env/MODE
-def mode () = str MODE
-VALUE = (mode ())
-task definition-root : definition-cached ; {env: {MODE: "debug", KAME_SETTING: "debug"}}
-task release-definition-root : definition-cached ; {env: {MODE: "release", KAME_SETTING: "release"}}
-task cached definition-cached :
+NEXT = (env.NEXT)
+MODE = env.MODE
+mode[] = str[MODE]
+VALUE = mode[]
+definition-root : definition-cached ; {env = {MODE = "debug", KAME_SETTING = "debug"}}
+release-definition-root : definition-cached ; {env = {MODE = "release", KAME_SETTING = "release"}}
+cached definition-cached :
 	printf '%s|%s' '@{VALUE}' '@{SETTING}' > definition-log; printf x >> definition-runs
-task definition-select : ${NEXT} ; {env: {NEXT: "definition-selected", MODE: "chosen"}}
-task definition-selected :
+definition-select : ${NEXT} ; {env = {NEXT = "definition-selected", MODE = "chosen"}}
+definition-selected :
 	printf %s @{VALUE} > definition-selected-log
-task definition-denied : ; {env: {MODE: "secret"}}
+definition-denied : ; {env = {MODE = "secret"}}
 	printf %s @{VALUE}; touch forbidden-definition
-GENERATED = (text (read ./definition-input))
-task definition-generated-root : ; {env: {MODE: "generated"}}
+GENERATED = text[read[./definition-input]]
+definition-generated-root : ; {env = {MODE = "generated"}}
 	printf %s @{GENERATED} > definition-generated-log
-rule ./definition-input :
-	printf %s "$MODE" > @{outputs.0}
-COLLECTED = (sh! "printf %s \"$MODE\"; printf captured-error >&2")
-COLLECTED_VALUE = (text (get "stdout" COLLECTED))
-task collected-root : collected-cached ; {env: {MODE: "debug"}}
-task collected-release-root : collected-cached ; {env: {MODE: "release"}}
-task cached collected-cached : ; {shell: kash}
-	printf %s $COLLECTED_VALUE > collected-log
-	printf x >> collected-runs
-task kash-collected : ; {shell: kash, env: {MODE: "kash"}}
-	let value = (sh! "printf %s \"$MODE\"")
-	printf %s (text (get "stdout" value))
-task collected-denied : ; {shell: kash, env: {MODE: "secret"}}
-	let value = (sh! "touch forbidden-collected")
-	(out! (get "status" value))
-BAD = (sh! "touch forbidden-phase")
-task definition-phase : ${BAD} ; {env: {MODE: "debug"}}
-CYCLE = (str CYCLE)
-task definition-cycle :
+./definition-input :
+	printf %s "$MODE" > @{outputs[0]}
+collect[] = sh!["printf %s \"$MODE\"; printf captured-error >&2"]
+collected-value[] = text[collect[].stdout]
+collected-root : collected-cached ; {env = {MODE = "debug"}}
+collected-release-root : collected-cached ; {env = {MODE = "release"}}
+cached collected-cached : ; {shell = kash}
+	$ printf %s $collected-value[] > collected-log
+	$ printf x >> collected-runs
+kash-collected : ; {shell = kash, env = {MODE = "kash"}}
+	value := sh!["printf %s \"$MODE\""]
+	$ printf %s $text[value.stdout]
+collected-denied : ; {shell = kash, env = {MODE = "secret"}}
+	value := sh!["touch forbidden-collected"]
+	out![value.status]
+BAD = sh!["touch forbidden-phase"]
+definition-phase : ${BAD} ; {env = {MODE = "debug"}}
+CYCLE = str[CYCLE]
+definition-cycle :
 	printf %s @{CYCLE}; touch forbidden-cycle
-task read-root : read-cached ; {env: {MODE: "debug"}}
-task release-read-root : read-cached ; {env: {MODE: "release"}}
-task cached read-cached :
-	printf %s @{env "MODE"} > read-log; printf x >> read-runs
-task select-root : ${env "NEXT"} ; {env: {NEXT: "selected", MODE: "chosen"}}
-task selected :
-	printf %s @{env "MODE"} > select-log
-task ambient-selected :
+read-root : read-cached ; {env = {MODE = "debug"}}
+release-read-root : read-cached ; {env = {MODE = "release"}}
+cached read-cached :
+	printf %s @{env.MODE} > read-log; printf x >> read-runs
+select-root : ${env.NEXT} ; {env = {NEXT = "selected", MODE = "chosen"}}
+selected :
+	printf %s @{env.MODE} > select-log
+ambient-selected :
 	touch forbidden-selection
-task read-denied : ; {env: {MODE: "secret"}}
-	printf %s @{env "MODE"}; touch forbidden-read
+read-denied : ; {env = {MODE = "secret"}}
+	printf %s @{env.MODE}; touch forbidden-read
 KM
  test-step "$backend inherits values and applies local overrides"
  MODE=ambient "${runner[@]}" -C "$project" root plain > "$project/out" 2> "$project/err"
@@ -181,11 +181,11 @@ KM
  MODE=ambient "${runner[@]}" -C "$project" ./output > "$project/out" 2> "$project/err"
  if [ "$(cat "$project/file-runs")" = x ]; then test-ok "$backend unchanged scoped file is fresh"; else test-fail "$backend unchanged scoped file rebuilt"; fi
  test-step "$backend rebuilds when its scoped environment changes"
- sed -i '/^rule \.\/output /s/{MODE: "debug"}/{MODE: "release"}/' "$project/Makefile.km"
+ sed -i '/^\.\/output /s/{MODE = "debug"}/{MODE = "release"}/' "$project/Makefile.km"
  MODE=ambient "${runner[@]}" -C "$project" ./output > "$project/out" 2> "$project/err"
  if [ "$(cat "$project/file-runs")" = xx ] && [ "$(cat "$project/output")" = release ]; then test-ok "$backend changed file environment rebuilds"; else test-fail "$backend changed file environment stayed fresh"; fi
  test-step "$backend rebuilds after removing the scoped environment"
- sed -i 's/\(\.\/output : \.\/input\) ; {env: {MODE: "release"}}/\1/' "$project/Makefile.km"
+ sed -i 's/\(\.\/output : \.\/input\) ; {env = {MODE = "release"}}/\1/' "$project/Makefile.km"
  MODE=ambient "${runner[@]}" -C "$project" ./output > "$project/out" 2> "$project/err"
  MODE=ambient "${runner[@]}" -C "$project" ./output > "$project/out" 2> "$project/err"
  if [ "$(cat "$project/file-runs")" = xxx ] && [ "$(cat "$project/output")" = ambient ]; then test-ok "$backend scope removal rebuilds once"; else test-fail "$backend scope removal freshness"; fi
@@ -204,32 +204,32 @@ KM
   cat > "$signatures/Makefile.km" <<'KM'
 SHELL = "/bin/sh"
 VALUE ?= "baseline"
-CONTENT = (text (read "./definition-input"))
-rule ./output : ./input
-	cp @{inputs.0} @{outputs.0}; printf x >> runs
-rule ./override : ./input
-	printf %s @{VALUE} > @{outputs.0}
-rule ./discovered : ./input ; {shell: kash}
-	return (text (read "./extra"))
-rule ./constant : ./input
-	printf fixed > @{outputs.0}; printf x >> child-runs
-rule ./downstream : ./constant
-	cp @{inputs.0} @{outputs.0}; printf x >> parent-runs
-task cached read-task : ./input ; {shell: kash}
-	printf %s (text (read "./extra")) > task-output
-	printf x >> task-runs
-task cached branch-task : ; {shell: kash}
-	printf %s (text (read (text (read "./selection")))) > branch-output
-	printf x >> branch-runs
-rule ./branch-file : ; {shell: kash}
-	printf %s (text (read (text (read "./selection")))) > branch-file
-	printf x >> branch-file-runs
-task cached definition-task : ; {shell: kash}
-	printf %s $CONTENT > definition-output
-	printf x >> definition-runs
-rule ./definition-file : ; {shell: kash}
-	printf %s $CONTENT > definition-file
-	printf x >> definition-file-runs
+CONTENT = text[read["./definition-input"]]
+./output : ./input
+	cp @{inputs[0]} @{outputs[0]}; printf x >> runs
+./override : ./input
+	printf %s @{VALUE} > @{outputs[0]}
+./discovered : ./input ; {shell = kash}
+	return text[read["./extra"]]
+./constant : ./input
+	printf fixed > @{outputs[0]}; printf x >> child-runs
+./downstream : ./constant
+	cp @{inputs[0]} @{outputs[0]}; printf x >> parent-runs
+cached read-task : ./input ; {shell = kash}
+	$ printf %s $text[read["./extra"]] > task-output
+	$ printf x >> task-runs
+cached branch-task : ; {shell = kash}
+	$ printf %s $text[read[text[read["./selection"]]]] > branch-output
+	$ printf x >> branch-runs
+./branch-file : ; {shell = kash}
+	$ printf %s $text[read[text[read["./selection"]]]] > branch-file
+	$ printf x >> branch-file-runs
+cached definition-task : ; {shell = kash}
+	$ printf %s $CONTENT > definition-output
+	$ printf x >> definition-runs
+./definition-file : ; {shell = kash}
+	$ printf %s $CONTENT > definition-file
+	$ printf x >> definition-file-runs
 KM
   printf A > "$signatures/input"
   printf A > "$signatures/extra"
@@ -313,24 +313,24 @@ KM
   cat > "$child_env/Makefile.km" <<'KM'
 SHELL = "sh"
 ENV_INPUTS = ["ENV_SIGNATURE_BINARY"]
-rule ./shell-file : ./input
-	printf %s "$ENV_SIGNATURE_BINARY" > @{outputs.0}; printf x >> shell-file-runs
-task cached shell-task : ./input
+./shell-file : ./input
+	printf %s "$ENV_SIGNATURE_BINARY" > @{outputs[0]}; printf x >> shell-file-runs
+cached shell-task : ./input
 	printf %s "$ENV_SIGNATURE_BINARY" > shell-task; printf x >> shell-task-runs
-rule ./kash-file : ./input ; {shell: kash}
-	sh ./binary-read kash-file kash-file-runs
-task cached kash-task : ./input ; {shell: kash}
-	sh ./binary-read kash-task kash-task-runs
-task cached pure-task : ./input ; {shell: kash}
-	(out! "pure")
-rule ./pure-file : ./input = "pure"
-rule ./overridden : ./input ; {env: {ENV_SIGNATURE_BINARY: "fixed"}}
-	printf %s "$ENV_SIGNATURE_BINARY" > @{outputs.0}; printf x >> overridden-runs
-READ_ENV = env/ENV_SIGNATURE_BINARY
-def indirect-env () = str READ_ENV
-task cached pure-read-task : ./input ; {shell: kash}
-	(out! (indirect-env ()))
-rule ./pure-read-file : ./input = indirect-env ()
+./kash-file : ./input ; {shell = kash}
+	$ sh ./binary-read kash-file kash-file-runs
+cached kash-task : ./input ; {shell = kash}
+	$ sh ./binary-read kash-task kash-task-runs
+cached pure-task : ./input ; {shell = kash}
+	out!["pure"]
+./pure-file : ./input = "pure"
+./overridden : ./input ; {env = {ENV_SIGNATURE_BINARY = "fixed"}}
+	printf %s "$ENV_SIGNATURE_BINARY" > @{outputs[0]}; printf x >> overridden-runs
+READ_ENV = env.ENV_SIGNATURE_BINARY
+indirect-env[] = str[READ_ENV]
+cached pure-read-task : ./input ; {shell = kash}
+	out![indirect-env[]]
+./pure-read-file : ./input = indirect-env[]
 KM
   cat > "$child_env/binary-read" <<'SH'
 printf %s "$ENV_SIGNATURE_BINARY" > "$1"
@@ -388,11 +388,11 @@ SH
  "${runner[@]}" do plan --json -C "$project" root > "$project/plan" 2> "$project/err"
   "${runner[@]}" do parse --json --lang km "$project/Makefile.km" > "$project/ast" 2> "$project/err"
  "${runner[@]}" do fmt --lang km "$project/Makefile.km" > "$project/fmt" 2> "$project/err"
-  if jq -e '.producers[] | select(.target == "root") | .metadata == "{env: {MODE: \"debug\", MESSAGE: \"spaces; equal=ok\"}}"' "$project/plan" >/dev/null &&
+  if jq -e '.producers[] | select(.target == "root") | .metadata == "{env = {MODE = \"debug\", MESSAGE = \"spaces; equal=ok\"}}"' "$project/plan" >/dev/null &&
     jq -e '.ast.items[] | select(.rule.outputs[0].text == "root") | .rule.metadata.fields[] | select(.key == "env") | [.value.fields[] | [.key, .value.parts[0].text]] == [["MODE", "debug"], ["MESSAGE", "spaces; equal=ok"]]' "$project/ast" >/dev/null &&
-    grep -Fq '; {env: {MODE: "release"}}' "$project/fmt"; then test-ok "$backend plan, AST and format environment metadata"; else test-fail "$backend environment inspection"; fi
+    grep -Fq '; {env = {MODE = "release"}}' "$project/fmt"; then test-ok "$backend plan, AST and format environment metadata"; else test-fail "$backend environment inspection"; fi
  test-step "$backend validates assignments before effects"
- printf 'task bad ; {env: {"1MODE": "debug"}}\n\ttouch forbidden\n' > "$project/bad.km"
+ printf 'bad : ; {env = {"1MODE" = "debug"}}\n\t$ touch forbidden\n' > "$project/bad.km"
  if "${runner[@]}" -C "$project" -f bad.km bad > "$project/out" 2> "$project/err"; then test-fail "$backend accepted invalid environment"; elif rg -q EXPR_INVALID "$project/err" && [ ! -e "$project/forbidden" ]; then test-ok "$backend invalid assignment has no effects"; else test-fail "$backend assignment validation"; fi
 done
 test-end

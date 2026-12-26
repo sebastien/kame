@@ -11,6 +11,7 @@ pub struct Parser {
     end: u64
     /// Newlines are plain whitespace (inside parentheses).
     free: bool
+    interactive: bool = false
     /// Indentation of the current statement line.
     indent: u64
     /// Inside `$( )` or a process group.
@@ -203,7 +204,7 @@ pub fn Parser.expr(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Er
     p.ws()
     let at = p.i
     if p.word_is("if") { return p.if_expr(mut h, mut errs)? }
-    if p.lambda_ahead() { return p.lambda(mut h, mut errs)? }
+    if p.at(0) == '[' && p.after_params() == "=>" { return p.lambda(mut h, mut errs)? }
     let left = p.fallback(mut h, mut errs)?
     while true {
         p.operator_ws()
@@ -213,14 +214,14 @@ pub fn Parser.expr(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Er
         let holes = p.holes
         p.holes = 0
         let stage_at = p.i
-        let stage = p.application(mut h, mut errs)?
+        let stage = p.postfix(mut h, mut errs)?
         if p.holes > 1 { fail p.fail(mut errs, stage_at, "a pipe stage accepts only `_`") }
         if p.holes == 1 {
             let f = p.section(mut h, stage, 1, stage_at)
             left = p.add(Op.Call, 0, f, p.list([left]), 0, at)
         } else {
             let n = p.code.nodes[stage.to_u64()]
-            // `x |> f a` appends; a parenthesized stage is a callable value.
+            // `x |> f[a]` appends; a parenthesized stage is a callable value.
             if n.op == Op.Call && n.flag == 1 {
                 let args: Vec<u32> = [p.code.item(n.b, k) for k in 0..p.code.count(n.b)]
                 args.push(left)
@@ -264,48 +265,21 @@ fn Parser.if_expr(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err
     p.add(Op.If, 0, cond, yes, no, at)
 }
 
-fn Parser.lambda_ahead(mut p: Parser) -> bool {
-    let from = p.i
-    let ok = false
-    if p.looking("()") {
-        p.i += 2
-        p.ws()
-        ok = p.looking("=>")
-    } else {
-        while true {
-            if p.scan_name().is_empty() { break }
-            if p.looking("...") { p.i += 3 }
-            p.ws()
-            if p.looking("=>") {
-                ok = true
-                break
-            }
-        }
-    }
-    p.i = from
-    ok
-}
-
 fn Parser.lambda(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
     let at = p.i
-    let params: Vec<u32> = []
-    let rest = false
-    if p.looking("()") { p.i += 2 }
+    let signature = p.parameters(mut h, mut errs)?
+    let past = p.base + p.i.to_u32()
     p.ws()
-    while !p.looking("=>") {
-        params.push(h.name(p.need_name(mut errs)?))
-        if p.looking("...") {
-            p.i += 3
-            rest = true
-        }
-        p.ws()
-    }
     p.i += 2
     p.all_ws()
-    let holes = p.holes
+    let holes = std.mem.replace(mut p.holes, 0)
     let body = p.expr(mut h, mut errs)?
     p.holes = holes
-    p.proto(h.name("function"), move params, rest, false, body, at)
+    let node = p.function_node(h.name("function"), signature, false, body, at)
+    let proto = p.code.nodes[node.to_u64()].a
+    p.code.protos[proto.to_u64()].params_start = p.base + at.to_u32()
+    p.code.protos[proto.to_u64()].params_end = past
+    node
 }
 
 fn Parser.fallback(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
@@ -385,82 +359,17 @@ fn Parser.sum(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
 
 fn Parser.product(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
     let at = p.i
-    let left = p.application(mut h, mut errs)?
+    let left = p.postfix(mut h, mut errs)?
     while true {
         p.operator_ws()
         let c = p.at(0)
         if (c != '*' && c != '/' && c != '%') || !is_white(p.at(1)) { break }
         p.i += 1
         p.all_ws()
-        let right = p.application(mut h, mut errs)?
+        let right = p.postfix(mut h, mut errs)?
         left = p.add(Op.Bin, if c == '*' { MUL } else if c == '/' { DIV } else { MOD }, left, right, p.i.to_u32() + p.base, at)
     }
     left
-}
-
-/// Whether the cursor starts an application operand.
-fn Parser.operand(mut p: Parser) -> bool {
-    let c = p.at(0)
-    if name_start(c) {
-        let from = p.i
-        let s = p.scan_name()
-        p.i = from
-        return !reserved(s)
-    }
-    if std.text.is_ascii_digit(c) { return true }
-    match c {
-        '"' | '\'' | '(' | '[' | '{' | '~' => true,
-        '$' => p.at(1) == '(' || p.at(1) == '?' || p.at(1) == '&' || p.at(1) == '{',
-        '-' => std.text.is_ascii_digit(p.at(1)),
-        '/' => !is_white(p.at(1)),
-        '.' => p.looking("./") || p.looking("../") || p.looking("..."),
-        ':' => !is_white(p.at(1)),
-        _ => false,
-    }
-}
-
-// `Call.flag == 1` marks an unparenthesized application (a pipe stage).
-fn Parser.application(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
-    let at = p.i
-    let head = p.postfix(mut h, mut errs)?
-    p.ws()
-    if p.looking("()") {
-        p.i += 2
-        return p.add(Op.Call, 1, head, p.list([]), p.base + p.i.to_u32(), at)
-    }
-    // A rule body consumed its lines: the next one is another statement.
-    if p.i > at && p.src[p.i - 1] == '\n' && p.code.nodes[head.to_u64()].op == Op.RuleE { return head }
-    let args: Vec<u32> = []
-    let head_node = p.code.nodes[head.to_u64()]
-    let called = if head_node.op == Op.Name && head_node.flag == 0 { head_node.a } else if head_node.op == Op.Qual && h.names[head_node.a.to_u64()] == "std" { head_node.b } else { NONE }
-    let subst = called != NONE && h.names[called.to_u64()] == "subst"
-    while p.operand() {
-        if !args.is_empty() && !is_white(p.src[p.i - 1]) { break }
-        if subst && args.len() == 1 && !p.plain_text(args[0]) {
-            // The expansion runs after a match, with its captures bound.
-            let sat = p.i
-            let names: Vec<u32> = []
-            p.names_of(mut h, args[0], mut names)
-            let body = p.postfix(mut h, mut errs)?
-            args.push(p.proto(h.name("$$expansion"), move names, false, false, body, sat))
-            p.ws()
-            continue
-        }
-        if p.looking("...") && !p.looking(".../") {
-            let sat = p.i
-            p.i += 3
-            let x = p.postfix(mut h, mut errs)?
-            args.push(p.add(Op.Spread, 0, x, 0, 0, sat))
-        } else { args.push(p.postfix(mut h, mut errs)?) }
-        p.ws()
-    }
-    if args.is_empty() {
-        // A grouped call is a value, never an extendable stage.
-        return head
-    }
-    let end = p.i
-    while end > at && is_white(p.src[end - 1]) { end -= 1 }
-    p.add(Op.Call, 1, head, p.list(args), p.base + end.to_u32(), at)
 }
 
 fn Parser.plain_text(p: Parser, node: u32) -> bool {
@@ -475,7 +384,11 @@ fn Parser.postfix(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err
 
 fn Parser.fields(mut p: Parser, mut h: Heap, mut errs: Errs, base: u32) -> u32 fails { Err } {
     let left = base
-    while p.at(0) == '.' {
+    while p.at(0) == '.' || p.at(0) == '[' {
+        if p.at(0) == '[' {
+            left = p.call_args(mut h, mut errs, left)?
+            continue
+        }
         let c = p.at(1)
         let at = p.i
         if std.text.is_ascii_digit(c) || (c == '-' && std.text.is_ascii_digit(p.at(2))) {
@@ -498,6 +411,94 @@ fn Parser.fields(mut p: Parser, mut h: Heap, mut errs: Errs, base: u32) -> u32 f
     left
 }
 
+// A bracketed signature is distinguished by the token after its closing ']'.
+fn Parser.after_params(mut p: Parser) -> str {
+    let from = p.i
+    p.i = kame.syntax.bracket_end(p.src, from, p.end)
+    p.ws()
+    let result = ""
+    if p.looking("=>") { result = "=>" }
+    else if p.at(0) == '=' && p.at(1) != '=' { result = "=" }
+    else if p.at(0) == ':' { result = ":" }
+    p.i = from
+    result
+}
+
+struct Signature { names: Vec<u32>, defaults: Vec<u32>, rest: bool }
+
+fn Parser.parameters(mut p: Parser, mut h: Heap, mut errs: Errs) -> Signature fails { Err } {
+    let sig = Signature { names: [], defaults: [], rest: false }
+    p.i += 1
+    p.all_ws()
+    while p.at(0) != ']' {
+        if sig.rest { fail p.fail(mut errs, p.i, "a rest parameter must be last") }
+        let at = p.i
+        let name = h.name(p.need_name(mut errs)?)
+        if sig.names.contains(name) { fail p.fail(mut errs, at, "duplicate parameter") }
+        sig.names.push(name)
+        let value = NONE
+        if p.looking("...") { p.i += 3; sig.rest = true }
+        p.ws()
+        if !sig.rest && p.looking("?=") {
+            p.i += 2
+            p.all_ws()
+            value = p.expr(mut h, mut errs)?
+        }
+        sig.defaults.push(value)
+        p.all_ws()
+        if p.at(0) != ']' && !is_white(p.src[p.i - 1]) { fail p.fail(mut errs, p.i, "expected parameter separator or ']'") }
+    }
+    p.i += 1
+    sig
+}
+
+fn Parser.function_node(mut p: Parser, name: u32, sig: Signature, block: bool, body: u32, at: u64) -> u32 {
+    let node = p.proto(name, sig.names.clone(), sig.rest, block, body, at)
+    let id = p.code.nodes[node.to_u64()].a.to_u64()
+    p.code.protos[id].defaults = sig.defaults.clone()
+    node
+}
+
+fn Parser.call_args(mut p: Parser, mut h: Heap, mut errs: Errs, head: u32) -> u32 fails { Err } {
+    let at = p.code.nodes[head.to_u64()].pos - p.base
+    let callee = p.code.nodes[head.to_u64()]
+    let subst = callee.op == Op.Name && h.names[callee.a.to_u64()] == "subst"
+    let free = std.mem.replace(mut p.free, true)
+    let args: Vec<u32> = []
+    p.i += 1
+    p.ws()
+    while p.at(0) != ']' {
+        let start = p.i
+        if p.eof() { fail p.fail(mut errs, start, "unclosed application; expected ']'") }
+        if p.looking("...") {
+            p.i += 3
+            let x = p.expr(mut h, mut errs)?
+            args.push(p.add(Op.Spread, 0, x, 0, 0, start))
+        } else {
+            let name = p.scan_name()
+            p.ws()
+            if !name.is_empty() && p.at(0) == '=' && p.at(1) != '=' && p.at(1) != '>' {
+                p.i += 1
+                let x = p.expr(mut h, mut errs)?
+                args.push(p.add(Op.Spread, 1, x, h.name(name), 0, start))
+            } else {
+                p.i = start
+                let arg = p.expr(mut h, mut errs)?
+                if subst && args.len() == 1 && !p.plain_text(args[0]) {
+                    let names: Vec<u32> = []
+                    p.names_of(mut h, args[0], mut names)
+                    args.push(p.proto(h.name("$$expansion"), move names, false, false, arg, start))
+                } else { args.push(arg) }
+            }
+        }
+        p.ws()
+        if p.at(0) != ']' && !is_white(p.src[p.i - 1]) { fail p.fail(mut errs, p.i, "expected argument separator or ']'") }
+    }
+    p.i += 1
+    p.free = free
+    p.add(Op.Call, 1, head, p.list(args), p.base + p.i.to_u32(), at.to_u64())
+}
+
 fn Parser.raw_quoted(mut p: Parser, mut errs: Errs) -> str fails { Err } {
     let from = p.i + 1
     p.i += 1
@@ -517,15 +518,15 @@ fn Parser.atom(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } 
     let c = p.at(0)
     if name_start(c) {
         if p.word_is("match") { return p.match_expr(mut h, mut errs)? }
-        if p.word_is("rule") || p.word_is("task") || p.word_is("service") {
-            let from = p.i
-            let word = p.scan_name()
-            p.ws()
-            let decl = p.at(0) == '(' || p.at(0) == '.' || p.at(0) == '/' || p.at(0) == '$' || name_start(p.at(0)) || p.at(0) == '"'
-            p.i = from
-            if decl { return p.rule(mut h, mut errs)? }
-        }
         let s = p.scan_name()
+        if s == "import" && p.at(0) == '[' {
+            p.i += 1
+            p.all_ws()
+            let path = p.module_path(mut h, mut errs)?
+            p.all_ws()
+            p.expect(mut errs, ']', "`]`")?
+            return p.add(Op.Import, 1, path, 0, NONE, at)
+        }
         if s == "true" { return p.konst(Val.Bool(true), at) }
         if s == "false" { return p.konst(Val.Bool(false), at) }
         if s == "nil" { return p.konst(Val.Nil, at) }
@@ -540,12 +541,6 @@ fn Parser.atom(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } 
             if k > 4095 { fail p.fail(mut errs, at, "invalid placeholder `$s`") }
             p.holes = std.num.max(p.holes, k.to_u32() + 1)
             return p.add(Op.Name, 1, h.name(s), 0, 0, at)
-        }
-        if p.at(0) == '/' && (name_start(p.at(1)) || p.at(1) == '"') {
-            p.i += 1
-            let member = if p.at(0) == '"' { p.raw_quoted(mut errs)? } else { p.scan_name() }
-            if p.at(0) == '/' { fail p.fail(mut errs, at, "namespaces have one level") }
-            return p.add(Op.Qual, 0, h.name(s), h.name(member), 0, at)
         }
         return p.add(Op.Name, 0, h.name(s), 0, 0, at)
     }
@@ -577,14 +572,12 @@ fn Parser.atom(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } 
         }
         '[' => { return p.list_expr(mut h, mut errs)? }
         '{' => { return p.record_expr(mut h, mut errs)? }
-        ':' => {
-            p.i += 1
-            let from = p.i
-            if p.at(0) == '+' || p.at(0) == '-' { p.i += 1 }
-            if p.scan_name().is_empty() { fail p.fail(mut errs, at, "expected symbol name") }
-            return p.konst(Val.Sym(h.name(p.slice(from, p.i))), at)
-        }
         '$' => {
+            if p.at(1) == '.' {
+                p.i += 2
+                let member = if p.at(0) == '"' { p.raw_quoted(mut errs)? } else { p.need_name(mut errs)? }
+                return p.add(Op.Qual, 0, h.name("x"), h.name(member), 0, at)
+            }
             if p.at(1) == '(' {
                 p.i += 1
                 let body = p.nested_commands(mut h, mut errs)?
@@ -773,7 +766,7 @@ fn Parser.substitution(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails 
         p.holes = holes
         return p.add(Op.Group, 1, e, 0, 0, at)
     }
-    if c == '(' || ((c == '?' || c == '&') && p.at(2) == '(') { return p.atom(mut h, mut errs)? }
+    if c == '.' || c == '(' || ((c == '?' || c == '&') && p.at(2) == '(') { return p.atom(mut h, mut errs)? }
     p.i += 1
     if !name_start(c) { fail p.fail(mut errs, p.i, "expected Kame reference after $$") }
     let s = p.scan_name()
@@ -827,6 +820,8 @@ fn Parser.record_expr(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails {
     p.all_ws()
     // Pairs of (key name | NONE for spreads, value node).
     let items: Vec<u32> = []
+    let explicit: Vec<u32> = []
+    let scoped = false
     while p.at(0) != '}' {
         if p.eof() { fail p.fail(mut errs, at, "unterminated record") }
         let from = p.i
@@ -840,13 +835,30 @@ fn Parser.record_expr(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails {
             if key.is_empty() && !quoted { fail p.fail(mut errs, from, "expected a record field") }
             let id = h.name(key)
             items.push(id)
+            let method = !quoted && p.at(0) == '['
             p.ws()
-            if p.at(0) == ':' {
-                p.i += 1
-                p.all_ws()
-                items.push(p.expr(mut h, mut errs)?)
+            if method || p.at(0) == '=' || p.looking("?=") || p.looking(":=") || p.looking("+=") {
+                scoped = true
+                let mode: u8 = if method || p.at(0) == '=' { 1 } else if p.at(0) == '?' { 2 } else if p.at(0) == ':' { 3 } else { 4 }
+                if mode != 4 {
+                    if explicit.contains(id) { fail p.fail(mut errs, from, "duplicate record field") }
+                    explicit.push(id)
+                }
+                let indent = p.indent
+                p.indent = from - p.line_start(from)
+                let body = if method { p.function_rhs(mut h, mut errs, id, from)? } else {
+                    p.i += if mode == 1 { 1 } else { 2 }
+                    p.all_ws()
+                    p.expr(mut h, mut errs)?
+                }
+                p.indent = indent
+                // A field closure receives its instance when first demanded.
+                let value = p.proto(id, [h.name("$$fields")], false, false, body, from)
+                p.code.nodes[value.to_u64()].flag = mode
+                items.push(value)
+                if p.i == p.line_start(p.i) && p.i > from { p.all_ws(); continue }
             } else {
-                if quoted { fail p.fail(mut errs, p.i, "expected `:`") }
+                if quoted { fail p.fail(mut errs, p.i, "expected `=`") }
                 items.push(p.add(Op.Name, 0, id, 0, 0, from))
             }
         }
@@ -857,7 +869,7 @@ fn Parser.record_expr(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails {
     p.i += 1
     p.free = free
     p.holes = holes
-    p.add(Op.RecE, 0, p.list(items), 0, 0, at)
+    p.add(Op.RecE, if scoped { 1 } else { 0 }, p.list(items), 0, 0, at)
 }
 
 /// Path atom: `Path` when literal, `PathPattern`/`PathTemplate` when it holds

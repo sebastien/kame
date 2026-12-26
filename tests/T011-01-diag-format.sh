@@ -62,7 +62,7 @@ fi
 
 test-step "suggestions are separate note lines"
 (
-	cli_run -- do plan -c 'task first'
+	cli_run -- do plan -c 'first :'
 	cli_expect_status 1
 	cli_expect_stderr_contains 'TGT_NO_DEFAULT' 'note: available targets: first'
 

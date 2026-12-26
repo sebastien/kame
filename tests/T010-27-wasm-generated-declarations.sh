@@ -10,12 +10,8 @@ test-start "T010-27 wasm generated declarations"
 cd "$CLI_ROOT"
 
 test-step "build native and WASM CLIs"
-if [ -n "${KAME_WASM:-}" ]; then
-	wasm_cli="$CLI_ROOT/dist/kame.js"
-else
-	make dist-wasm >/dev/null
-	wasm_cli="$CLI_ROOT/dist/kame.js"
-fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make dist-wasm >/dev/null; fi
+wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 cli_build
 
 work="$TMPDIR/generated"
@@ -23,17 +19,17 @@ mkdir -p "$work"
 cli="$wasm_cli"
 cat >"$work/Makefile.km" <<'EOF'
 MODULES = ["core", "cli"]
-def module-check module =
-	task check-${module}
-		touch ./generated-$module
-def module-checks () = map module-check MODULES
-generate module-checks ()
+module-check[module] =
+	${"check-${module}"} :
+		$ touch ./generated-$module
+module-checks[] = map[module-check MODULES]
+generate module-checks[]
 
-def output-path name = ./${name}
-def file-rule name =
-	rule (output-path name) = "generated"
-generate (file-rule "generated-artifact")
-rule (output-path "authored-artifact") : ./generated-artifact = "authored"
+output-path[name] = ./${name}
+file-rule[name] =
+	${output-path[name]} : = "generated"
+generate file-rule["generated-artifact"]
+${output-path["authored-artifact"]} : ./generated-artifact = "authored"
 EOF
 
 test-step "plan output matches across hosts"
@@ -63,7 +59,7 @@ else
 	test-fail "native generated task failed"
 fi
 
-test-step "parenthesized file outputs format and build on both hosts"
+test-step "computed file outputs format and build on both hosts"
 for backend in native wasm; do
 	command=("$CLI_BIN")
 	if [ "$backend" = wasm ]; then command=(node "$cli"); fi
@@ -73,12 +69,12 @@ for backend in native wasm; do
 		"${command[@]}" do parse --lang km --check "$backend.formatted"
 		"${command[@]}" ./authored-artifact
 	)
-	if grep -Fq 'rule (output-path name)' "$work/$backend.formatted" &&
+	if grep -Fq '${output-path[name]}' "$work/$backend.formatted" &&
 		[ "$(cat "$work/generated-artifact")" = generated ] &&
 		[ "$(cat "$work/authored-artifact")" = authored ]; then
-		test-ok "$backend preserves and evaluates both parenthesized outputs"
+		test-ok "$backend preserves and evaluates both computed outputs"
 	else
-		test-fail "$backend parenthesized file output"
+		test-fail "$backend computed file output"
 	fi
 	rm -f "$work/generated-artifact" "$work/authored-artifact"
 done

@@ -1,5 +1,5 @@
 # Include shared values, then make one file.
 include ./messages.km
 
-task default : ./build/greeting.txt
-rule ./build/greeting.txt = str GREETING "\n"
+default : ./build/greeting.txt
+./build/greeting.txt : = str[GREETING "\n"]

@@ -1,0 +1,5 @@
+sdk = import[./archive]
+release = sdk.archive[project="kame" revision="3"]
+package[format level?="9"] :
+	$ printf "%s\n" ${release.output[format]} ${release.compressor[format level]}
+all : map[package release.formats]

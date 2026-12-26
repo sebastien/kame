@@ -1,0 +1,72 @@
+namespace kame
+
+@derive(Copy, Eq)
+enum Binding { Global(u32), Cell(u32), Local(u32), Field(u32, u32), Environment(u32) }
+
+fn Vm.observe_binding(mut vm: Vm, source: Binding) {
+    if vm.computing.is_empty() { return }
+    let owner = vm.computing[vm.computing.len() - 1]
+    if !vm.reads.any({ edge => edge.0 == source && edge.1 == owner }) {
+        vm.reads.push((source, owner))
+    }
+}
+
+// Remove incoming edges too: a new demand may take a different branch.
+fn Vm.invalidate_binding(mut vm: Vm, source: Binding) {
+    if vm.reads.is_empty() { return }
+    let dirty: Vec<Binding> = [source]
+    let i: u64 = 0
+    while i < dirty.len() {
+        for edge in vm.reads {
+            if edge.0 != dirty[i] || dirty.contains(edge.1) || vm.computing.contains(edge.1) { continue }
+            dirty.push(edge.1)
+            match edge.1 {
+                .Global(k) => { vm.g.vals[k.to_u64()] = Val.Unset }
+                .Local(k) => { vm.h.lists[k.to_u64()][0] = Val.Unset }
+                .Field(id, key) => { vm.h.recs[id.to_u64()].put(key, Val.Unset) }
+                .Cell(_) | .Environment(_) => {}
+            }
+        }
+        i += 1
+    }
+    vm.prune_reads(dirty)
+}
+
+// Edges are weak: discard dead frame and instance IDs before heap reuse.
+fn Heap.live_binding(h: Heap, b: Binding) -> bool {
+    match b {
+        .Global(_) | .Environment(_) => true,
+        .Cell(k) => h.marks[K_CELL][k.to_u64()] == 1,
+        .Local(k) => h.marks[K_LIST][k.to_u64()] == 1,
+        .Field(k, _) => h.marks[K_REC][k.to_u64()] == 1,
+    }
+}
+
+fn Vm.keep_binding(vm: Vm, b: Binding, dirty: Vec<Binding>) -> bool {
+    if dirty.is_empty() { vm.h.live_binding(b) } else { !dirty.contains(b) }
+}
+
+// A result can outlive a temporary that supplied it. Keep the temporary's
+// upstream reads when its cell changes mid-call or its frame is collected.
+fn Vm.prune_reads(mut vm: Vm, dirty: Vec<Binding>) {
+    let old = std.mem.take(mut vm.reads)
+    for edge in old {
+        if !vm.keep_binding(edge.1, dirty) { continue }
+        if vm.keep_binding(edge.0, dirty) {
+            vm.reads.push(edge)
+            continue
+        }
+        let through: Vec<Binding> = [edge.0]
+        let i: u64 = 0
+        while i < through.len() {
+            for prior in old {
+                if prior.1 != through[i] { continue }
+                if vm.keep_binding(prior.0, dirty) {
+                    let link = (prior.0, edge.1)
+                    if !vm.reads.contains(link) { vm.reads.push(link) }
+                } else if !through.contains(prior.0) { through.push(prior.0) }
+            }
+            i += 1
+        }
+    }
+}

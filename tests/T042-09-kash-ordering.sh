@@ -30,59 +30,59 @@ for backend in native wasm; do
 	if [ "$backend" = native ]; then command=("$CLI_BIN"); else command=(node "$KAME_TEST_WASM_WRAPPER"); fi
 	output="$work/$backend-result"
 	test-step "$backend: complete-record turns, slow inputs, EOF and unequal producers"
-	run_case "(sh -c \"sleep 0.1; printf 'a1\\na2\\n'\" |(frame :lines), printf \"b1\\nb2\\n\" |(frame :lines)) |(merge :order round-robin) cat > $output"
+	run_case "$ (sh -c \"sleep 0.1; printf 'a1\\na2\\n'\" |(frame \"lines\"), printf \"b1\\nb2\\n\" |(frame \"lines\")) |(merge order=round-robin) cat > $output"
 	printf 'a1\nb1\na2\nb2\n' >"$work/expected"
 	expect "slow first input keeps its turn" cmp -s "$output" "$work/expected"
-	run_case "(printf \"a1\\na2\" |(frame :lines), printf \"b1\\nb2\\nb3\\nb4\" |(frame :lines), printf \"\" |(frame :lines)) |(merge :order round-robin :buffer 4) cat > $output"
+	run_case "$ (printf \"a1\\na2\" |(frame \"lines\"), printf \"b1\\nb2\\nb3\\nb4\" |(frame \"lines\"), printf \"\" |(frame \"lines\")) |(merge order=round-robin buffer=4) cat > $output"
 	printf 'a1\nb1\na2b2\nb3\nb4' >"$work/expected"
 	expect "closed inputs are skipped and partial EOF payload stays exact" cmp -s "$output" "$work/expected"
-	run_case "(printf \"\" |(frame :lines), printf \"\" |(frame :lines)) |(merge :order round-robin) cat > $output"
+	run_case "$ (printf \"\" |(frame \"lines\"), printf \"\" |(frame \"lines\")) |(merge order=round-robin) cat > $output"
 	expect "all empty inputs close output" test ! -s "$output"
-	run_case "(printf \"a1\\na2\\n\" |(frame :lines), printf \"b1\\nb2\\nb3\\n\" |(frame :lines), printf \"c1\\n\" |(frame :lines)) |(merge :order round-robin) cat > $output"
+	run_case "$ (printf \"a1\\na2\\n\" |(frame \"lines\"), printf \"b1\\nb2\\nb3\\n\" |(frame \"lines\"), printf \"c1\\n\" |(frame \"lines\")) |(merge order=round-robin) cat > $output"
 	printf 'a1\nb1\nc1\na2\nb2\nb3\n' >"$work/expected"
 	expect "three-way turns wrap and skip only closed producers" cmp -s "$output" "$work/expected"
-	run_case "(cat < $work/a |(frame :lines), cat < $work/b |(frame :lines)) |(merge :order round-robin :buffer 16) cat > $output"
+	run_case "$ (cat < $work/a |(frame \"lines\"), cat < $work/b |(frame \"lines\")) |(merge order=round-robin buffer=16) cat > $output"
 	expect "streaming far beyond capture limits remains deterministic" cmp -s "$output" "$work/interleaved"
-	run_case "(cat < $work/large-a |(frame :lines), cat < $work/large-b |(frame :lines)) |(merge :order round-robin :buffer 65536) cat > $output"
+	run_case "$ (cat < $work/large-a |(frame \"lines\"), cat < $work/large-b |(frame \"lines\")) |(merge order=round-robin buffer=65536) cat > $output"
 	expect "fragmented frame envelopes never advance a turn early" cmp -s "$output" "$work/large-expected"
 	test-step "$backend: composed graphs, anonymous operands, async ownership and ready default"
-	run_case '$(cat <(printf "1\n2\n3\n4\n" |(frame :lines) |(balance) (cat |(frame :lines), cat |(frame :lines)) |(merge :order round-robin)))' 0 '' expr
+	run_case '$(cat <(printf "1\n2\n3\n4\n" |(frame "lines") |(balance) (cat |(frame "lines"), cat |(frame "lines")) |(merge order=round-robin)))' 0 '' expr
 	expect "one-to-one workers can rejoin in assignment order" grep -Fq '"1\n2\n3\n4\n"' "$work/$backend.out"
-	run_case "(printf \"a\\n\" |(frame :lines), printf \"b\\n\" |(frame :lines)) |(merge :order round-robin) cat > $output &"
+	run_case "$ (printf \"a\\n\" |(frame \"lines\"), printf \"b\\n\" |(frame \"lines\")) |(merge order=round-robin) cat > $output &"
 	printf 'a\nb\n' >"$work/expected"
 	expect "async graph joins every ordered input" cmp -s "$output" "$work/expected"
 	run_case "stream first
 stream second
-(printf \"a\\n\" |(frame :lines) >&first, printf \"b\\n\" |(frame :lines) >&second, (&first, &second) |(merge :order round-robin) cat > $output)"
+$ (printf \"a\\n\" |(frame \"lines\") >&first, printf \"b\\n\" |(frame \"lines\") >&second, (&first, &second) |(merge order=round-robin) cat > $output)"
 	expect "named channels retain authored port turns" cmp -s "$output" "$work/expected"
-	run_case "(printf \"a\\n\" |(frame :lines), printf \"b\\n\" |(frame :lines)) |(merge :order round-robin) |(broadcast :overflow drop-new :items 2) (cat > $output, cat > $work/$backend-copy)"
+	run_case "$ (printf \"a\\n\" |(frame \"lines\"), printf \"b\\n\" |(frame \"lines\")) |(merge order=round-robin) |(broadcast overflow=drop-new items=2) (cat > $output, cat > $work/$backend-copy)"
 	expect "ordered and lossy descriptor policies compose" cmp -s "$output" "$work/expected"
 	expect "combined policy retains both small-record copies" cmp -s "$output" "$work/$backend-copy"
 	gate="$work/$backend-gate"
-	run_case "(sh -c \"while [ ! -e $gate ]; do sleep 0.01; done; printf 'a\\n'\" |(frame :lines), printf \"b\\n\" |(frame :lines)) |(merge :order ready) sh -c \"dd bs=1 count=2 2>/dev/null; touch $gate; cat\" > $output"
+	run_case "$ (sh -c \"while [ ! -e $gate ]; do sleep 0.01; done; printf 'a\\n'\" |(frame \"lines\"), printf \"b\\n\" |(frame \"lines\")) |(merge order=ready) sh -c \"dd bs=1 count=2 2>/dev/null; touch $gate; cat\" > $output"
 	printf 'b\na\n' >"$work/expected"
 	expect "ready order does not wait for an idle producer" cmp -s "$output" "$work/expected"
 	test-step "$backend: invalid policies fail before launch or truncation"
 	marker="$work/$backend-marker"
 	printf preserve >"$output"
-	run_case "(sh -c \"touch $marker\", printf a) |(merge :order round-robin) cat > $output" 1 KASH_FRAME_REQUIRED
-	run_case "cat <((sh -c \"touch $marker\", printf a) |(merge :order round-robin)) > $output" 1 KASH_FRAME_REQUIRED
+	run_case "$ (sh -c \"touch $marker\", printf a) |(merge order=round-robin) cat > $output" 1 KASH_FRAME_REQUIRED
+	run_case "$ cat <((sh -c \"touch $marker\", printf a) |(merge order=round-robin)) > $output" 1 KASH_FRAME_REQUIRED
 	expect "unframed ordering launches nothing" test ! -e "$marker"
 	expect "unframed ordering does not truncate output" test "$(cat "$output")" = preserve
-	for policy in ':order random' ':order ready :order round-robin' ':order (read! ./policy)' ':order'; do
-		run_case "(sh -c \"touch $marker\", printf a) |(merge $policy) cat > $output" 1 PARSE_ERR
+	for policy in 'order=random' 'order=ready order=round-robin' 'order=(read! ./policy)' ':order'; do
+		run_case "$ (sh -c \"touch $marker\", printf a) |(merge $policy) cat > $output" 1 PARSE_ERR
 	done
-	run_case "printf a |(broadcast :order ready) (cat > $output, cat)" 1 PARSE_ERR
+	run_case "$ printf a |(broadcast order=ready) (cat > $output, cat)" 1 PARSE_ERR
 	expect "invalid policy values never run" test ! -e "$marker"
 	expect "invalid policy values preserve output" test "$(cat "$output")" = preserve
-	run_case "(printf \"abcd\\n\" |(frame :lines), printf x |(frame :lines)) |(merge :order round-robin :buffer 4) cat > $output" 1 KASH_BUFFER_LIMIT
-	run_case "(printf \"abcd\\n\" |(frame :lines), printf x |(frame :lines)) |(merge :order round-robin :buffer 4) cat > $output ? printf recovered"
+	run_case "$ (printf \"abcd\\n\" |(frame \"lines\"), printf x |(frame \"lines\")) |(merge order=round-robin buffer=4) cat > $output" 1 KASH_BUFFER_LIMIT
+	run_case "$ (printf \"abcd\\n\" |(frame \"lines\"), printf x |(frame \"lines\")) |(merge order=round-robin buffer=4) cat > $output ? printf recovered"
 	expect "ordered failure still uses graph recovery" grep -qx recovered "$work/$backend.out"
 	test-step "$backend: timeout owns an ordered merger waiting on its current input"
 	pid="$work/$backend-pid"
 	pid_token='\$\$'
 	status=0
-	timeout 10 "${command[@]}" do run --lang kash --allow-run --allow-write --timeout=200 -c "(sh -c \"echo $pid_token > $pid; exec sleep 30\" |(frame :lines), printf b |(frame :lines)) |(merge :order round-robin) cat" >"$work/$backend.out" 2>"$work/$backend.err" || status=$?
+	timeout 10 "${command[@]}" do run --lang kash --allow-run --allow-write --timeout=200 -c "$ (sh -c \"echo $pid_token > $pid; exec sleep 30\" |(frame \"lines\"), printf b |(frame \"lines\")) |(merge order=round-robin) cat" >"$work/$backend.out" 2>"$work/$backend.err" || status=$?
 	if [ "$status" -eq 1 ] && grep -q RECIPE_TIMEOUT "$work/$backend.err" && { [ ! -e "$pid" ] || ! kill -0 "$(cat "$pid")" 2>/dev/null; }; then test-ok "$backend ordered wait timeout reaps producer"; else test-fail "$backend ordered wait timeout cleanup"; fi
 done
 

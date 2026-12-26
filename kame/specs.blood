@@ -577,7 +577,7 @@ fn Vm.called(vm: Vm, words: Vec<Typed>, last: Typed) -> Option<Called> {
         args.push(words[k].text.clone())
         if !words[k].plain { plain = false }
     }
-    if typed.starts_with("x/") { typed = typed[2..].clone() }
+    if typed.starts_with("$$.") { typed = typed[2..].clone() }
     let name = basename(typed)
     if session_words(typed) || !spec_name(name) { return .None }
     .Some(Called { typed, name, args, plain })
@@ -757,7 +757,7 @@ fn Vm.refresh_specs(mut vm: Vm, text: str) needs { std.os.Libc, std.sys.ProcSys,
         let .Some(name) = literal_word(text[w.0..w.1]) else { continue }
         let a = vm.desk.alias(name)
         if a < vm.desk.aliases.len() && !vm.desk.aliases[a].1.is_empty() { name = vm.desk.aliases[a].1[0].clone() }
-        if name.starts_with("x/") { name = name[2..].clone() }
+        if name.starts_with("$$.") { name = name[2..].clone() }
         if !spec_name(name) || session_words(name) { continue }
         let path = vm.program_of(name)
         if !path.is_empty() && !vm.is_self(path) { let _ = vm.want_spec(name) }

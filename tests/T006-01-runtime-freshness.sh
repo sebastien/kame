@@ -111,7 +111,7 @@ test-step "dynamic body dependencies re-render before freshness"
 (
 	mkdir -p dynamic/src
 	cd dynamic
-	printf 'task default : ./list.out\nrule ./list.out\n\tlet paths = wildcard ./src/*\n\tprintf "%%s\\n" $...paths > $outputs.0\n' >Makefile.km
+	printf 'default : ./list.out\n./list.out :\n\tpaths := wildcard[./src/*]\n\t$ printf "%%s\\n" $paths > $outputs[0]\n' >Makefile.km
 	cli_run -- ./list.out
 	cli_expect_status 0
 	cli_expect_file ./list.out

@@ -28,10 +28,11 @@ pub struct Dg { pub code: str, pub warning: bool, pub message: str, pub span: Sp
 pub struct Part { pub text: str = "", pub span: Sp, pub node: u32 = NO, pub form: str = "", pub spelling: str = "" }
 pub struct RefPart { pub index: bool = false, pub text: str, pub spelling: str = "", pub span: Sp, pub quoted: bool = false }
 pub struct Fld {
+    binding: str = ":"
     pub key: str = "", pub spelling: str = "", pub span: Sp, pub value: u32 = NO
     pub quoted: bool = false, pub shorthand: bool = false, pub spread: bool = false
 }
-pub struct Prm { pub name: str, pub span: Sp, pub rest: bool = false }
+pub struct Prm { pub name: str, pub span: Sp, pub rest: bool = false, fallback: u32 = NO }
 pub struct ListOp { pub text: str, pub span: Sp, pub after_newline: bool }
 
 @derive(Copy, Eq)
@@ -43,6 +44,8 @@ pub struct Pat { pub parts: Vec<PPart> = [], pub matchers: u64 = 0, pub referenc
 pub struct Trivia { pub text: str, pub indent: str, pub spans: Vec<Sp> }
 
 pub struct X {
+    brackets: bool = false
+    argument: str = ""
     pub kind: K
     pub span: Sp
     pub text: str = ""
@@ -76,7 +79,6 @@ pub struct X {
     pub async_: bool = false
     pub captured: bool = false
     pub condition: bool = false
-    pub juxta: bool = false
     pub arrow: bool = false
     pub raw: bool = false
     pub verbatim: bool = false
@@ -437,7 +439,7 @@ pub fn Px.name(mut p: Px) -> str {
     if !name_start(p.at(p.pos)) { return "" }
     p.pos += 1
     while p.pos < p.n && name_next(p.s[p.pos]) { p.pos += 1 }
-    if (p.at(p.pos) == '?' || p.at(p.pos) == '!') && !p.has(p.pos, "??") && !p.has(p.pos, "!=") { p.pos += 1 }
+    if (p.at(p.pos) == '?' || p.at(p.pos) == '!') && !p.has(p.pos, "??") && p.at(p.pos + 1) != '=' { p.pos += 1 }
     p.slice(start, p.pos)
 }
 
@@ -534,55 +536,6 @@ fn Px.at_sep(p: Px) -> bool {
     p.stop_sep && p.layout == LINE && p.has(p.pos, "sep") && (p.pos + 3 == p.n || blank(p.at(p.pos + 3)))
 }
 
-fn Px.at_frame(p: Px) -> bool {
-    for w in [":lines", ":nul"] {
-        if !p.has(p.pos, w) { continue }
-        let k = p.pos + w.len()
-        while k < p.n && (blank(p.s[k]) || p.s[k] == '\r') { k += 1 }
-        if k == p.n || one_of("\n#;", p.at(k)) { return true }
-    }
-    false
-}
-
-pub fn Px.application(mut p: Px) -> u32 {
-    let head = p.operand()
-    if head == NO || !p.diags.is_empty() { return head }
-    let call = NO
-    while true {
-        let end = p.pos
-        p.value_space()
-        if p.pos == end || p.eof() || !p.binary_operator().0.is_empty() || p.at_sep() || p.branch_word() || one_of("\r\n,)]}#;=|", p.at(p.pos)) {
-            p.pos = end
-            break
-        }
-        if p.stop_frame && p.layout == LINE && p.at_frame() { break }
-        if p.has(p.pos, "()") {
-            let start = p.pos
-            p.pos += 2
-            if call != NO {
-                p.error(start, p.pos, "() must be the sole argument")
-                break
-            }
-            call = p.call(head)
-            break
-        }
-        let arg = if p.has(p.pos, "...") { p.spread(false, "argument") } else { p.operand() }
-        if arg == NO { break }
-        if call == NO { call = p.call(head) }
-        p.child(call, arg)
-        p.close(call, p.pos)
-        if !p.diags.is_empty() { break }
-    }
-    if call != NO { call } else { head }
-}
-
-fn Px.call(mut p: Px, head: u32) -> u32 {
-    let call = p.add(K.App, p.start_of(head))
-    p.x[call.to_u64()].juxta = true
-    p.child(call, head)
-    call
-}
-
 /// Spelling and operation name of the binary operator here, or empty.
 fn Px.binary_operator(p: Px) -> (str, str) {
     let at = p.pos
@@ -618,7 +571,7 @@ pub fn precedence(op: str) -> u64 {
 
 fn Px.infix(mut p: Px, least: u64) -> u32 {
     let start = p.pos
-    let left = p.application()
+    let left = p.operand()
     p.infix_tail(left, least, start)
 }
 
@@ -644,7 +597,7 @@ fn Px.infix_tail(mut p: Px, first: u32, least: u64, start: u64) -> u32 {
         let head = p.add(K.Name, from)
         p.x[head.to_u64()].text = op.1.clone()
         p.skip()
-        let operand = p.application()
+        let operand = p.operand()
         let right = p.infix_tail(operand, if op.0 == "??" { level } else { level + 1 }, start)
         if right == NO { break }
         let call = p.add(K.App, p.start_of(left))
@@ -666,13 +619,13 @@ fn Px.value_pipe(mut p: Px, left: u32) -> u32 {
         }
         p.pos += 2
         p.skip()
-        let stage = p.application()
+        let stage = p.operand()
         if stage == NO { break }
         let at = p.x[stage.to_u64()].span
         match p.kind(stage) {
             .Name | .Ref | .EnvRef => { p.pipe_hole(stage) }
             .App => {
-                if !p.x[stage.to_u64()].juxta { p.error(at.start, at.end, "expected a pipe stage name or application") }
+                if !p.x[stage.to_u64()].brackets { p.error(at.start, at.end, "expected a pipe stage name or application") }
                 for k in p.x[stage.to_u64()].items.clone() { p.pipe_hole(k) }
             }
             _ => { p.error(at.start, at.end, "expected a pipe stage name or application") }
@@ -701,11 +654,48 @@ fn Px.pipe_hole(mut p: Px, e: u32) {
 
 /// One atom with its field path.
 pub fn Px.operand(mut p: Px) -> u32 {
-    let base = p.atom()
-    if base == NO || p.at(p.pos) != '.' { return base }
-    let e = p.add(K.Ref, p.start_of(base))
+    p.postfix(p.atom())
+}
+
+fn Px.postfix(mut p: Px, atom: u32) -> u32 {
+    let base = atom
+    while base != NO && p.diags.is_empty() {
+        if p.at(p.pos) == '.' {
+            let e = p.add(K.Ref, p.start_of(base))
+            p.child(e, base)
+            p.reference_fields(e)
+            base = e
+        } else if p.at(p.pos) == '[' { base = p.bracket_call(base) }
+        else { break }
+    }
+    base
+}
+
+fn Px.bracket_call(mut p: Px, base: u32) -> u32 {
+    let e = p.add(K.App, p.start_of(base))
+    p.x[e.to_u64()].brackets = true
     p.child(e, base)
-    p.reference_fields(e)
+    let layout = std.mem.replace(mut p.layout, DELIMITED)
+    p.pos += 1
+    p.skip()
+    while !p.eof() && p.at(p.pos) != ']' && p.diags.is_empty() {
+        let start = p.pos
+        let name = p.name()
+        p.inline_space()
+        if !name.is_empty() && p.at(p.pos) == '=' && !p.has(p.pos, "==") && !p.has(p.pos, "=>") {
+            p.pos += 1
+            p.skip()
+        } else { name = ""; p.pos = start }
+        let arg = if p.has(p.pos, "...") { p.spread(false, "argument") } else { p.value() }
+        if arg == NO || p.pos <= start { break }
+        p.x[arg.to_u64()].argument = name
+        p.child(e, arg)
+        p.skip()
+        if p.at(p.pos) != ']' && !white(p.s[p.pos - 1]) { p.error(p.pos, p.pos, "expected argument separator or ']'") }
+    }
+    if p.at(p.pos) == ']' { p.pos += 1 } else { p.error(p.pos, p.pos, "expected ']'") }
+    p.layout = layout
+    p.close(e, p.pos)
     e
 }
 
@@ -733,8 +723,13 @@ fn Px.atom(mut p: Px) -> u32 {
             return if n >= 3 { p.verbatim(n) } else { p.quoted(false) }
         }
         '\'' => { return p.raw_string() }
-        ':' => { return p.symbol() }
         '$' => {
+            if p.at(start + 1) == '.' {
+                p.pos += 2
+                let name = if p.at(p.pos) == '"' { p.quoted_key().0 } else { p.name() }
+                if name.is_empty() { p.error(start, p.pos, "expected executable name") }
+                return p.named(p.slice(start, p.pos), start)
+            }
             if p.at(start + 1) == '{' { return p.path() }
             if !action_prefix(p, start).is_empty() { return p.command_capture() }
         }
@@ -749,20 +744,10 @@ fn Px.atom(mut p: Px) -> u32 {
                 return e
             }
             "match" => { return p.match_value(start) }
-            "rule" | "task" | "service" => {
-                if p.rule_values {
-                    let e = p.add(K.RuleVal, start)
-                    let r = p.rule_value(start, p.layout != LINE)
-                    p.x[e.to_u64()].rule = r
-                    p.close(e, p.pos)
-                    p.x[e.to_u64()].text = p.slice(start, p.pos)
-                    return e
-                }
-            }
             "nil" => { return p.add(K.Nil, start) }
             _ => {}
         }
-        if reserved(name) {
+        if reserved(name) && !(name == "import" && p.at(p.pos) == '[') {
             p.error(start, p.pos, "expected a value expression")
             return NO
         }
@@ -1056,45 +1041,12 @@ fn valid_number(text: str) -> bool {
 
 /// Continues a reference whose first name was read.
 pub fn Px.reference_after(mut p: Px, first: str, start: u64, qualified: bool) -> u32 {
-    let text = first.clone()
-    let quoted = false
-    let spelling = ""
-    let env = NO
+    if qualified && p.at(p.pos) == '/' { p.error(start, p.pos + 1, "use a dotted member or bracket lookup") }
     let end = start + first.len()
-    if qualified && p.at(p.pos) == '/' {
-        quoted = p.at(p.pos + 1) == '"'
-        p.pos += 1
-        let from = p.pos
-        let segment = ""
-        if quoted {
-            let key = p.quoted_key()
-            segment = key.0
-            spelling = key.1
-            text = "$first/$segment"
-            end = p.pos
-        } else {
-            segment = p.name()
-            if segment.is_empty() { p.error(start, p.pos, "expected reference name after /") } else {
-                text = p.slice(start, p.pos)
-                end = p.pos
-            }
-        }
-        if first == "env" && quoted && segment.is_empty() { p.error(from, p.pos, "environment namespace requires a variable name") }
-        if first == "env" && !segment.is_empty() {
-            env = p.add(K.String, from)
-            let at = p.x[env.to_u64()].span
-            p.x[env.to_u64()].kash = false
-            p.x[env.to_u64()].parts = [Part { text: segment.clone(), span: at }]
-        }
-    }
-    if env == NO && !quoted && p.at(p.pos) != '.' { return p.named(text, start) }
+    if p.at(p.pos) != '.' { return p.named(first, start) }
     let e = p.add(K.Ref, start)
-    p.x[e.to_u64()].refs.push(RefPart { text, spelling, span: Sp { start, end }, quoted })
+    p.x[e.to_u64()].refs.push(RefPart { text: first.clone(), spelling: "", span: Sp { start, end }, quoted: false })
     p.reference_fields(e)
-    if env != NO {
-        p.x[e.to_u64()].kind = K.EnvRef
-        p.child(e, env)
-    }
     e
 }
 
@@ -1200,10 +1152,15 @@ fn Px.record_body(mut p: Px) -> u32 {
                 }
             }
             f.span.end = p.pos
-            if !keys.insert(f.key.clone()) { p.error(at, f.span.end, "duplicate record field") }
+            let method = p.at(p.pos) == '['
+            if method { let _ = p.signature() }
             p.inline_space()
-            if p.at(p.pos) == ':' {
-                p.pos += 1
+            if !p.has(p.pos, "+=") && !keys.insert(f.key.clone()) { p.error(at, f.span.end, "duplicate record field") }
+            if p.has(p.pos, "?=") || p.has(p.pos, ":=") || p.has(p.pos, "+=") || p.at(p.pos) == '=' {
+                let op = p.pos
+                p.pos += if p.at(op) == '=' { 1 } else { 2 }
+                let params = if method { p.slice(f.span.end, op).trim().clone() } else { "" }
+                f.binding = "$params ${p.slice(op, p.pos)}"
                 p.skip()
                 f.value = p.value()
             } else if f.quoted { p.error(at, f.span.end, "quoted record key needs a value") } else if reserved(f.key) {
@@ -1307,7 +1264,7 @@ fn Px.below(p: Px, e: u32, holes: bool) -> Vec<u32> {
 fn Px.section_level(p: Px, e: u32) -> bool {
     match p.kind(e) {
         .Section | .Group | .Lambda | .List | .Record | .Capture | .CmdList | .VPipe => false,
-        .App => p.x[e.to_u64()].juxta || !p.x[e.to_u64()].infix.is_empty(),
+        .App => true,
         _ => true,
     }
 }
@@ -1387,36 +1344,40 @@ fn Px.paren_body(mut p: Px) -> u32 {
     p.classify_section(g)
 }
 
+fn Px.signature(mut p: Px) -> Vec<Prm> {
+    let params: Vec<Prm> = []
+    p.pos += 1
+    p.skip()
+    while !p.eof() && p.at(p.pos) != ']' {
+        let start = p.pos
+        let name = p.name()
+        if name.is_empty() { p.error(start, start, "expected parameter"); break }
+        let span = Sp { start, end: p.pos }
+        let rest = p.has(p.pos, "...")
+        if rest { p.pos += 3 }
+        p.inline_space()
+        let fallback = NO
+        if p.has(p.pos, "?=") {
+            p.pos += 2
+            p.skip()
+            fallback = p.value()
+        }
+        params.push(Prm { name, span, rest, fallback })
+        p.skip()
+        if rest && p.at(p.pos) != ']' { p.error(start, p.pos, "rest parameter must be last"); break }
+    }
+    if p.at(p.pos) == ']' { p.pos += 1 } else { p.error(p.pos, p.pos, "expected ']'") }
+    params
+}
+
 fn Px.lambda(mut p: Px) -> u32 {
     let start = p.pos
-    let params: Vec<Prm> = []
-    if p.has(start, "()") {
-        p.pos += 2
-        p.inline_space()
-    } else {
-        while true {
-            let from = p.pos
-            let name = p.name()
-            if name.is_empty() { break }
-            let span = Sp { start: from, end: p.pos }
-            let rest = p.has(p.pos, "...")
-            if rest { p.pos += 3 }
-            params.push(Prm { name, span, rest })
-            let end = p.pos
-            p.inline_space()
-            if p.pos == end { break }
-        }
-        if params.is_empty() {
-            p.pos = start
-            return NO
-        }
-    }
-    if !p.has(p.pos, "=>") {
-        p.pos = start
-        return NO
-    }
+    if p.at(start) != '[' || !p.has(p.after_signature(start), "=>") { return NO }
+    let params = p.signature()
+    p.inline_space()
     p.pos += 2
     let e = p.add(K.Lambda, start)
+    p.x[e.to_u64()].brackets = true
     let seen: Set<str> = Set.new()
     for k in 0..params.len() {
         let s = params[k].span
@@ -1733,7 +1694,6 @@ fn Px.bare_lambda(p: Px, e: u32) -> bool {
     match p.x[i].kind {
         .Lambda => { return true }
         .Group | .Section | .Match => { return false }
-        .App => { if !p.x[i].juxta && p.x[i].infix.is_empty() { return false } }
         _ => {}
     }
     for k in p.x[i].items { if p.bare_lambda(k) { return true } }

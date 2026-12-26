@@ -73,17 +73,16 @@ fn Lexer.redirection(l: Lexer, at: u64) -> u64 {
 
 fn command_word(s: str) -> bool {
     match s {
-        "alias" | "unalias" | "def" | "defer" | "elif" | "else" | "exit" | "for" | "if" | "let" | "match" | "return" | "while" | "with" => true,
+        "alias" | "unalias" | "defer" | "elif" | "else" | "exit" | "for" | "if" | "match" | "return" | "while" | "with" | "yield" => true,
         _ => false,
     }
 }
 
-/// The end of `key:` at the start of a command, or `at`.
+/// The end of `key=` at the start of a command, or `at`.
 fn Lexer.setup_end(l: Lexer, at: u64) -> u64 {
     let k = at
     while k < l.s.len() && kame.syntax.setup_byte(l.s[k], k == at) { k += 1 }
-    if k == at || k >= l.s.len() || l.s[k] != ':' { return at }
-    if k + 1 < l.s.len() && !is_white(l.s[k + 1]) && l.s[k + 1] != ')' && l.s[k + 1] != ',' { return at }
+    if k == at || k >= l.s.len() || l.s[k] != '=' { return at }
     k + 1
 }
 
@@ -116,6 +115,10 @@ fn Lexer.run(mut l: Lexer, from: u64, closing: u8) -> u64 {
             k = l.items(k + 1, ')', true)
             command = false
         } else if command {
+            if c == '$' && k + 1 < n && thin(l.s[k + 1]) {
+                k = l.mark(T_OPERATOR, k, k + 1)
+                continue
+            }
             let end = l.setup_end(k)
             if end != k {
                 k = l.mark(T_CONSTANT, k, end)
@@ -124,7 +127,14 @@ fn Lexer.run(mut l: Lexer, from: u64, closing: u8) -> u64 {
             }
             end = l.word_end(k)
             let word = std.text.from_utf8_lossy(l.s[k..end])
-            if command_word(word) {
+            if l.defines(end) {
+                let _ = l.mark(T_DEFINED, k, end)
+                k = l.value(end)
+                command = false
+            } else if word.contains("[") && letter(c) {
+                k = l.items(k, 0, false)
+                command = false
+            } else if command_word(word) {
                 let _ = l.mark(T_KEYWORD, k, end)
                 k = l.after_keyword(word, end)
                 command = word == "if" || word == "elif" || word == "while" || word == "else" || word == "defer"
@@ -141,12 +151,12 @@ fn Lexer.run(mut l: Lexer, from: u64, closing: u8) -> u64 {
 
 fn Lexer.defines(l: Lexer, at: u64) -> bool {
     let k = l.skip(at)
-    l.has(k, "?=") || l.has(k, "=") && !l.has(k, "==")
+    l.has(k, "?=") || l.has(k, ":=") || l.has(k, "+=") || l.has(k, "<-") || l.has(k, "=") && !l.has(k, "==")
 }
 
 fn Lexer.value(mut l: Lexer, at: u64) -> u64 {
     let k = l.skip(at)
-    let end = l.mark(T_OPERATOR, k, k + if l.s[k] == '?' { 2 } else { 1 })
+    let end = l.mark(T_OPERATOR, k, k + if l.s[k] == '=' { 1 } else { 2 })
     l.items(end, 0, false)
 }
 
@@ -160,31 +170,12 @@ fn Lexer.after_keyword(mut l: Lexer, word: str, at: u64) -> u64 {
             let _ = l.mark(T_DEFINED, k, end)
             if l.defines(end) { l.value(end) } else { end }
         }
-        "let" => {
-            let end = l.mark(T_DEFINED, k, l.word_end(k))
-            if l.defines(end) { l.value(end) } else { end }
-        }
-        "def" => {
-            k = l.mark(T_DEFINED, k, l.word_end(k))
-            while true {
-                if l.defines(k) { return l.value(k) }
-                k = l.skip(k)
-                if l.has(k, "()") {
-                    k += 2
-                    continue
-                }
-                let end = l.word_end(k)
-                if end == k { return k }
-                k = l.mark(T_DEFINED, k, end)
-            }
-            k
-        }
         "for" => {
             k = l.skip(l.mark(T_DEFINED, k, l.word_end(k)))
             if l.has(k, "in") && (k + 2 == n || ends_word(l.s[k + 2])) { k = l.mark(T_KEYWORD, k, k + 2) }
             l.items(k, 0, false)
         }
-        "match" | "return" | "exit" | "with" => l.items(k, 0, false),
+        "match" | "return" | "exit" | "with" | "yield" => l.items(k, 0, false),
         _ => at,
     }
 }
@@ -220,8 +211,8 @@ fn letter(c: u8) -> bool { c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 
 fn Lexer.substitution(mut l: Lexer, at: u64) -> u64 {
     let n = l.s.len()
     let k = at + 1
-    if l.has(k, "...") { k += 3 }
-    if k < n && l.s[k] == '(' && k == at + 1 {
+    if l.has(k, "?(") || l.has(k, "&(") { k += 1 }
+    if k < n && l.s[k] == '(' {
         let from = l.mark(T_OPERATOR, at, k + 1)
         return l.run(from, ')')
     }
@@ -268,7 +259,7 @@ fn Lexer.items(mut l: Lexer, from: u64, closing: u8, first: bool) -> u64 {
                 while end < n && !thin(l.s[end]) && !kame.syntax.one_of("\n()[]{}\";,", l.s[end]) { end += 1 }
                 if end == k { end += 1 }
                 let digit_at = if c == '-' { k + 1 } else { k }
-                let kind = if head { T_FUNCTION } else if c == ':' { T_CONSTANT } else if digit_at < end && l.s[digit_at] >= '0' && l.s[digit_at] <= '9' { T_NUMBER } else if c == '|' || end == k + 1 && c == '=' || end == k + 2 && l.has(k, "??") { T_OPERATOR } else { 0 }
+                let kind = if head || l.has(end, "[") { T_FUNCTION } else if digit_at < end && l.s[digit_at] >= '0' && l.s[digit_at] <= '9' { T_NUMBER } else if c == '|' || end == k + 1 && c == '=' || end == k + 2 && l.has(k, "??") { T_OPERATOR } else { 0 }
                 k = l.mark(kind, k, end)
             }
         }
@@ -292,8 +283,8 @@ fn Vm.entry_styles(mut vm: Vm, text: str) -> Vec<u8> needs { std.os.Libc } {
 
 fn Vm.command_known(mut vm: Vm, name: str) -> bool needs { std.os.Libc } {
     for k in vm.desk.edit.known { if k.0 == name { return k.1 } }
-    let found = session_words(name) || vm.desk.alias(name) < vm.desk.aliases.len() || vm.defined(name).is_some()
-    if !found { found = if name.starts_with("x/") { vm.desk_tool(name[2..]).is_some() } else if name.contains("/") { exists(absolute(vm.dir, name)) } else { vm.desk_tool(name).is_some() } }
+    let found = session_words(name) || vm.desk.alias(name) < vm.desk.aliases.len()
+    if !found { found = if name.contains("/") { exists(absolute(vm.dir, name)) } else { vm.desk_tool(name).is_some() } }
     vm.desk.edit.known.push((name.clone(), found))
     found
 }
@@ -444,7 +435,7 @@ fn Vm.session_names(vm: Vm, callable: bool, word: str) -> Vec<(str, str)> {
             let s = "function"
             for j in 0..p.params.len() { s = "$s ${vm.h.names[p.params[j].to_u64()]}${if p.rest && j + 1 == p.params.len() { "..." } else { "" }}" }
             s
-        } else if vm.g.eager[k] { "let" } else { "lazy" }
+        } else if vm.g.eager[k] { "snapshot" } else { "lazy" }
         if about.starts_with("function") == callable { out.push((name.clone(), about)) }
     }
     if callable {
@@ -462,7 +453,7 @@ fn Vm.candidates(mut vm: Vm, word: str, before: str) -> Vec<Cand> needs { std.os
     let trimmed = std.text.trim_end(line).clone()
     if word.starts_with("$$") { return [Cand { text: "$$${n.0}", about: n.1.clone(), tag: "bindings" } for n in vm.session_names(false, word[1..])] }
     if line.ends_with("(") && !line.ends_with("$$(") { return [Cand { text: n.0.clone(), about: n.1.clone(), tag: "functions" } for n in vm.session_names(true, word)] }
-    if starts_command(trimmed) && !word.contains("/") {
+    if (starts_command(trimmed) || trimmed == "$$") && !word.contains("/") {
         let out: Vec<Cand> = []
         for a in vm.desk.aliases { if a.0.starts_with(word) { out.push(Cand { text: a.0.clone(), about: std.text.join(a.1, " "), tag: "commands" }) } }
         if trimmed.is_empty() {
@@ -471,7 +462,10 @@ fn Vm.candidates(mut vm: Vm, word: str, before: str) -> Vec<Cand> needs { std.os
                 if text.starts_with(word) { out.push(Cand { text, about, tag: "session commands" }) }
             }
         }
-        for k in ["def", "defer", "elif", "else", "exit", "for", "if", "let", "match", "return", "while", "with"] { if k.starts_with(word) { out.push(Cand { text: k.clone(), tag: "keywords" }) } }
+        if trimmed.is_empty() {
+            for k in ["defer", "elif", "else", "exit", "for", "if", "match", "return", "while", "with", "yield"] { if k.starts_with(word) { out.push(Cand { text: k.clone(), tag: "keywords" }) } }
+            for f in vm.session_names(true, word) { out.push(Cand { text: "${f.0}[", about: f.1.clone(), tag: "functions" }) }
+        }
         vm.programs(word, mut out)
         return out
     }

@@ -8,13 +8,14 @@ test-step "build artifacts"
 cli_require_tools
 cli_build
 cd "$CLI_ROOT"
-if [ -n "${KAME_WASM:-}" ]; then wasm_cli="$CLI_ROOT/dist/kame.js"; else make dist-wasm >/dev/null; wasm_cli="$CLI_ROOT/dist/kame.js"; fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make dist-wasm >/dev/null; fi
+wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 project="$TMPDIR/project"
 mkdir -p "$project"
 cat >"$project/Makefile.km" <<'KMK'
-task default
-	cat ./input.bin; cat ./input.bin >&err
-task failed ; {shell: "sh"}
+default :
+	$ cat ./input.bin; $ cat ./input.bin >&err
+failed : ; {shell = "sh"}
 	cat ./input.bin; cat ./input.bin >&2; exit 3
 KMK
 for vector in nul binary; do
@@ -95,7 +96,7 @@ folder, native, wasm = sys.argv[1:]
 for backend, runner in [('native', [native]), ('wasm', ['node', wasm])]:
     work = Path(folder) / backend
     work.mkdir()
-    (work / 'Makefile.km').write_text('task cached cached-output\n\techo run >> ./runs; head -c 8388608 /dev/zero\n')
+    (work / 'Makefile.km').write_text('cached cached-output :\n\t$ echo run >> ./runs; $ head -c 8388608 /dev/zero\n')
     for invocation in range(2):
         output = work / f'{invocation}.json'
         with output.open('wb') as out:
@@ -120,7 +121,7 @@ if python3 - "$project" "$CLI_BIN" "$wasm_cli" <<'PYLIMIT'
 import json, os, signal, subprocess, sys, time
 from pathlib import Path
 folder, native, wasm = sys.argv[1:]
-source = 'task failed ; {shell: "sh"}\n\thead -c 8192 /dev/zero; head -c 8192 /dev/zero >&2; exit 3\n'
+source = 'failed : ; {shell = "sh"}\n\thead -c 8192 /dev/zero; head -c 8192 /dev/zero >&2; exit 3\n'
 for backend, runner in [('native', [native]), ('wasm', ['node', wasm])]:
     work = Path(folder) / f'{backend}-limits'
     work.mkdir()

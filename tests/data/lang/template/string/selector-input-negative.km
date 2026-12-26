@@ -1,1 +1,1 @@
-file @{inputs.-1}
+file @{inputs[-1]}

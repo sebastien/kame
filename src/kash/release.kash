@@ -5,74 +5,74 @@
 # tests. Writes use redirections, which take effect immediately; `write!` would
 # be deferred to the end of a recipe, after later steps read the files back.
 
-def RELEASE_ASSETS = ["VERSION", "kame-linux-x86_64", "kame-linux-arm64", "kame-windows-x64.zip", "kame.js", "kame.wasm"]
+RELEASE_ASSETS = ["VERSION", "kame-linux-x86_64", "kame-linux-arm64", "kame-windows-x64.zip", "kame.js", "kame.wasm"]
 
-def RELEASE_METADATA = ["PROVENANCE.json", "SHA256SUMS", "SHA256SUMS.sig"]
+RELEASE_METADATA = ["PROVENANCE.json", "SHA256SUMS", "SHA256SUMS.sig"]
 
 # Stage (from SOURCE_DIRECTORY, unless blank), validate, describe and sign
 # exactly the flat release assets in DIRECTORY. Keys are only read by openssl.
-def release-manifest directory version revision public_key signing_key source_directory
-	if (not (blank? source_directory))
+release-manifest[directory version revision public_key signing_key source_directory] =
+	if not[blank?[source_directory]]
 		for name in RELEASE_ASSETS
-			if (not (regular-file? (joinpath source_directory name)))
-				(fail! "missing release asset: ${name}")
-		mkdir -p $directory
+			if not[regular-file?[joinpath[source_directory name]]]
+				fail!["missing release asset: ${name}"]
+		$ mkdir -p $directory
 		for name in RELEASE_ASSETS
-			cp -p (joinpath source_directory name) (joinpath directory name)
-	for name in (release-entries directory)
-		if (not ((in? name (concat RELEASE_ASSETS RELEASE_METADATA)) and (regular-file? (joinpath directory name))))
-			(fail! "unexpected release asset: ${name}")
+			$ cp -p ${joinpath[source_directory name]} ${joinpath[directory name]}
+	for name in release-entries[directory]
+		if not[(in?[name concat[RELEASE_ASSETS RELEASE_METADATA]] and regular-file?[joinpath[directory name]])]
+			fail!["unexpected release asset: ${name}"]
 	for name in RELEASE_ASSETS
-		if (not (regular-file? (joinpath directory name)))
-			(fail! "missing release asset: ${name}")
-	if (ne? (strip (text (read (joinpath directory "VERSION")))) version)
-		(fail! "release VERSION does not match ${version}")
-	let public_der = (capture! {stdout: true} "openssl" "pkey" "-pubin" "-in" public_key "-outform" "DER")
-	let signing_der = (capture! {stdout: true} "openssl" "pkey" "-in" signing_key "-pubout" "-outform" "DER")
-	if (ne? public_der.stdout signing_der.stdout)
-		(fail! "release public key does not match the signing key")
-	let created = (line $(date -u +%Y-%m-%dT%H:%M:%S+00:00))
-	let provenance = {
-		schema: 1,
-		version: version,
-		sourceRevision: revision,
-		created: created,
-		subjects: map (name => release-subject directory name) RELEASE_ASSETS,
+		if not[regular-file?[joinpath[directory name]]]
+			fail!["missing release asset: ${name}"]
+	if ne?[strip[text[read[joinpath[directory "VERSION"]]]] version]
+		fail!["release VERSION does not match ${version}"]
+	public_der := capture!["openssl" "pkey" "-pubin" "-in" public_key "-outform" "DER" stdout=true]
+	signing_der := capture!["openssl" "pkey" "-in" signing_key "-pubout" "-outform" "DER" stdout=true]
+	if ne?[public_der.stdout signing_der.stdout]
+		fail!["release public key does not match the signing key"]
+	created := line[$(date -u +%Y-%m-%dT%H:%M:%S+00:00)]
+	provenance := {
+		schema = 1,
+		version = outer.version,
+		sourceRevision = revision,
+		created = outer.created,
+		subjects = map[([name] => release-subject[directory name]) RELEASE_ASSETS],
 	}
-	printf "%s\n" (json provenance) > (joinpath directory "PROVENANCE.json")
-	let sums = (map (name => "${file-sha256 (joinpath directory name)}  ${name}\n") (sorted (concat RELEASE_ASSETS ["PROVENANCE.json"])))
-	printf %s (join "" sums) > (joinpath directory "SHA256SUMS")
-	openssl pkeyutl -sign -inkey $signing_key -rawin -in (joinpath directory "SHA256SUMS") -out (joinpath directory "SHA256SUMS.sig")
+	$ printf "%s\n" ${json[provenance]} > ${joinpath[directory "PROVENANCE.json"]}
+	sums := map[([name] => "${file-sha256[joinpath[directory name]]}  ${name}\n") sorted[concat[RELEASE_ASSETS ["PROVENANCE.json"]]]]
+	$ printf %s ${join["" sums]} > ${joinpath[directory "SHA256SUMS"]}
+	$ openssl pkeyutl -sign -inkey $signing_key -rawin -in ${joinpath[directory "SHA256SUMS"]} -out ${joinpath[directory "SHA256SUMS.sig"]}
 # Render the version-pinned Homebrew formula and Scoop manifest into OUTPUT
 # from the release binaries in DIRECTORY.
-def package-manifests directory output version
-	let payload = {
-		version: version,
-		base: "https://github.com/sebastien/kame/releases/download/v${version}",
-		linux_arm64: file-sha256 (joinpath directory "kame-linux-arm64"),
-		linux_x86_64: file-sha256 (joinpath directory "kame-linux-x86_64"),
-		windows_x64: file-sha256 (joinpath directory "kame-windows-x64.zip"),
+render-package-manifests[directory output version] =
+	payload := {
+		version = outer.version,
+		base = "https://github.com/sebastien/kame/releases/download/v${version}",
+		linux_arm64 = file-sha256[joinpath[directory "kame-linux-arm64"]],
+		linux_x86_64 = file-sha256[joinpath[directory "kame-linux-x86_64"]],
+		windows_x64 = file-sha256[joinpath[directory "kame-windows-x64.zip"]],
 	}
-	mkdir -p $output
-	printf %s (render payload (text (read (joinpath module/dir "templates/kame.rb")))) > (joinpath output "kame.rb")
-	printf %s (render payload (text (read (joinpath module/dir "templates/kame.json")))) > (joinpath output "kame.json")
+	$ mkdir -p $output
+	$ printf %s ${render[payload text[read[joinpath[module.dir "templates/kame.rb"]]]]} > ${joinpath[output "kame.rb"]}
+	$ printf %s ${render[payload text[read[joinpath[module.dir "templates/kame.json"]]]]} > ${joinpath[output "kame.json"]}
 # Entry names of DIRECTORY. `wildcard` may relativize paths against the session
 # directory, which differs from a `with cwd:` scope, so keep only names.
-def release-entries directory = (map basename (wildcard ${abspath directory}/*))
+release-entries[directory] = map[basename wildcard[${abspath[directory]}/*]]
 
-def release-subject directory name = {name: name, sha256: file-sha256 (joinpath directory name)}
+release-subject[directory name] = {name = outer.name, sha256 = file-sha256[joinpath[directory name]]}
 
-def file-sha256 path = (digest "sha256" (read path))
+file-sha256[path] = digest["sha256" read[path]]
 
-def regular-file? path = ((exists? path) and (get "regular" (lstat path)))
+regular-file?[path] = (exists?[path] and get["regular" lstat[path]])
 
 # Entry-script operands: NAME=VALUE strings to a record. Required names fail
 # with a usage hint; optional ones default.
-def operand-record operands = (reduce (record operand => (operand-field record (split "=" operand))) (parse-json "{}") operands)
+operand-record[operands] = reduce[([record operand] => operand-field[record split["=" operand]]) parse-json["{}"] operands]
 
-def operand-field record parts = put (first parts) (join "=" (slice 1 (count parts) parts)) record
+operand-field[record parts] = put[first[parts] join["=" slice[1 count[parts] parts]] record]
 
-def required-operand name record = ((get name record) or (fail! "missing operand: ${name}=VALUE"))
+required-operand[name record] = (get[name record] or fail!["missing operand: ${name}=VALUE"])
 
 # --- Publication -------------------------------------------------------------
 #
@@ -92,146 +92,146 @@ def required-operand name record = ((get name record) or (fail! "missing operand
 # 3 npm accepted the upload but has not finished processing it.
 #
 # Progress goes directly to stdout and stderr.
-def release-publish root repo notes_file public_key signing_key
-	with cwd: $root
-		let version = (strip (text (read (joinpath root "VERSION"))))
-		let tag = "v${version}"
-		let package = (parse-json (text (read (joinpath root "package.json"))))
-		let name = (get "name" "" package)
-		let package_version = (get "version" "" package)
-		if (not (release-tool? "gh"))
-			(release-fail 1 "the GitHub CLI (gh) is required to publish")
-		if (not (release-tool? "npm"))
-			(release-fail 1 "npm is required to publish the runtime package")
-		if (ne? package_version version)
-			(release-fail 1 "package.json version (${package_version}) does not match VERSION (${version})")
+release-publish[root repo notes_file public_key signing_key] =
+	with cwd=$root
+		version := strip[text[read[joinpath[root "VERSION"]]]]
+		tag := "v${version}"
+		package := parse-json[text[read[joinpath[root "package.json"]]]]
+		name := get["name" "" package]
+		package_version := get["version" "" package]
+		if not[release-tool?["gh"]]
+			release-fail[1 "the GitHub CLI (gh) is required to publish"]
+		if not[release-tool?["npm"]]
+			release-fail[1 "npm is required to publish the runtime package"]
+		if ne?[package_version version]
+			release-fail[1 "package.json version (${package_version}) does not match VERSION (${version})"]
 		# Resolve once so the repo operand, GH_REPO and the checkout agree.
-		let slug = (release-slug repo)
-		let existing = (strip (release-text (capture! {stdout: true} "gh" "api" "--paginate" "repos/${slug}/releases" "--jq" ".[] | select(.tag_name == \"${tag}\") | if .draft then \"draft\" else \"published\" end")))
-		if (eq? existing "published")
-			(release-say "GitHub release ${tag} is already published; checking npm only")
-			(release-npm tag version name slug)
+		slug := release-slug[repo]
+		existing := strip[release-text[capture!["gh" "api" "--paginate" "repos/${slug}/releases" "--jq" ".[] | select(.tag_name == \"${tag}\") | if .draft then \"draft\" else \"published\" end" stdout=true]]]
+		if eq?[existing "published"]
+			release-say["GitHub release ${tag} is already published; checking npm only"]
+			release-npm[tag version name slug]
 			exit 0
-		if (not (blank? existing))
-			(release-fail 1 "release ${tag} already exists as a draft; refusing to overwrite")
-		if (not (release-tool? "openssl"))
-			(release-fail 1 "openssl is required to sign the manifest")
-		if (success? (capture! {stdout: true} :accept-exit [1] "git" "-C" root "rev-parse" "-q" "--verify" "refs/tags/${tag}"))
-			(release-fail 1 "tag ${tag} already exists; bump VERSION instead of re-releasing")
+		if not[blank?[existing]]
+			release-fail[1 "release ${tag} already exists as a draft; refusing to overwrite"]
+		if not[release-tool?["openssl"]]
+			release-fail[1 "openssl is required to sign the manifest"]
+		if success?[capture!["git" "-C" root "rev-parse" "-q" "--verify" "refs/tags/${tag}" stdout=true accept-exit=[1]]]
+			release-fail[1 "tag ${tag} already exists; bump VERSION instead of re-releasing"]
 		# Signed artifacts must correspond to the committed, tagged tree.
-		if (not (release-clean? root))
-			(release-fail 1 "working tree has uncommitted tracked changes; commit or stash first")
-		let revision = (line $(git -C $root rev-parse HEAD))
-		if (not (release-remote-commit? slug revision))
-			(release-publish-branch root slug tag revision)
-		let remote = (strip (release-text (capture! {stdout: true} "gh" "api" "repos/${slug}/commits/${revision}" "--jq" ".sha")))
-		if (ne? remote revision)
-			(release-fail 1 "GitHub returned a different release revision")
-		let remote_tag = (strip (release-text (capture! {stdout: true} "gh" "api" "repos/${slug}/git/matching-refs/tags/${tag}" "--jq" ".[] | select(.ref == \"refs/tags/${tag}\") | .ref")))
-		if (not (blank? remote_tag))
-			(release-fail 1 "remote tag ${tag} already exists; refusing to overwrite")
-		let keys = (line $(mktemp -d -t kame-release-keys.XXXXXX))
-		defer rm -rf $keys
-		let verification = (release-key-path public_key keys "verification.pem")
-		let signing = (release-key-path signing_key keys "signing.pem")
-		(release-fetch-key public_key verification "package.verification.pem")
-		(release-fetch-key signing_key signing "package.signing.pem")
-		if (not (release-file? verification))
-			(release-fail 1 "verification key file is missing")
-		if (not (release-file? signing))
-			(release-fail 1 "signing key file is missing")
-		(release-say "staging ${tag} (revision ${revision})")
-		let release_dir = (joinpath root "dist/release")
-		rm -rf $release_dir
-		cp (joinpath root "VERSION") (joinpath root "dist/VERSION")
-		(release-manifest release_dir version revision verification signing (joinpath root "dist"))
-		if (not ((release-file? (joinpath release_dir "SHA256SUMS")) and (release-file? (joinpath release_dir "SHA256SUMS.sig"))))
-			(release-fail 1 "staging did not produce a signed manifest")
-		let changes = (if (blank? notes_file) then (release-generate-notes root slug version revision) else notes_file)
-		(release-say "creating draft release ${tag}")
-		let notes = (join "" [(if blank? changes then "" else str (text (read changes)) "\n\n"), (release-usage name version slug tag)])
-		let generated = (if (blank? changes) then ["--generate-notes"] else [])
-		gh release create $tag --draft --target $revision --title "Kame ${version}" --notes $notes $...generated --repo $slug
-		let expected = (sorted (concat RELEASE_ASSETS RELEASE_METADATA))
-		let assets = (map (asset => (joinpath release_dir asset)) expected)
-		gh release upload $tag $...assets --repo $slug
+		if not[release-clean?[root]]
+			release-fail[1 "working tree has uncommitted tracked changes; commit or stash first"]
+		revision := line[$(git -C $root rev-parse HEAD)]
+		if not[release-remote-commit?[slug revision]]
+			release-publish-branch[root slug tag revision]
+		remote := strip[release-text[capture!["gh" "api" "repos/${slug}/commits/${revision}" "--jq" ".sha" stdout=true]]]
+		if ne?[remote revision]
+			release-fail[1 "GitHub returned a different release revision"]
+		remote_tag := strip[release-text[capture!["gh" "api" "repos/${slug}/git/matching-refs/tags/${tag}" "--jq" ".[] | select(.ref == \"refs/tags/${tag}\") | .ref" stdout=true]]]
+		if not[blank?[remote_tag]]
+			release-fail[1 "remote tag ${tag} already exists; refusing to overwrite"]
+		keys := line[$(mktemp -d -t kame-release-keys.XXXXXX)]
+		defer $ rm -rf $keys
+		verification := release-key-path[public_key keys "verification.pem"]
+		signing := release-key-path[signing_key keys "signing.pem"]
+		release-fetch-key[public_key verification "package.verification.pem"]
+		release-fetch-key[signing_key signing "package.signing.pem"]
+		if not[release-file?[verification]]
+			release-fail[1 "verification key file is missing"]
+		if not[release-file?[signing]]
+			release-fail[1 "signing key file is missing"]
+		release-say["staging ${tag} (revision ${revision})"]
+		release_dir := joinpath[root "dist/release"]
+		$ rm -rf $release_dir
+		$ cp ${joinpath[root "VERSION"]} ${joinpath[root "dist/VERSION"]}
+		release-manifest[release_dir version revision verification signing joinpath[root "dist"]]
+		if not[(release-file?[joinpath[release_dir "SHA256SUMS"]] and release-file?[joinpath[release_dir "SHA256SUMS.sig"]])]
+			release-fail[1 "staging did not produce a signed manifest"]
+		changes := (if blank?[notes_file] then release-generate-notes[root slug version revision] else notes_file)
+		release-say["creating draft release ${tag}"]
+		notes := join["" [(if blank?[changes] then "" else str[text[read[changes]] "\n\n"]), release-usage[name version slug tag]]]
+		generated := (if blank?[changes] then ["--generate-notes"] else [])
+		$ gh release create $tag --draft --target $revision --title "Kame ${version}" --notes $notes $generated --repo $slug
+		expected := sorted[concat[RELEASE_ASSETS RELEASE_METADATA]]
+		assets := map[([asset] => joinpath[release_dir asset]) expected]
+		$ gh release upload $tag $assets --repo $slug
 		# Require the payloads and the metadata needed to verify them.
-		let attached = (split "\n" (strip (release-text (capture! {stdout: true} "gh" "release" "view" tag "--json" "assets" "--jq" ".assets[].name" "--repo" slug))))
-		let missing = (filter (asset => (not (in? asset attached))) expected)
+		attached := split["\n" strip[release-text[capture!["gh" "release" "view" tag "--json" "assets" "--jq" ".assets[].name" "--repo" slug stdout=true]]]]
+		missing := filter[([asset] => not[in?[asset attached]]) expected]
 		for asset in missing
-			(release-warn "manifest asset missing from release: ${asset}")
-		if (not (empty? missing))
-			(release-fail 1 "refusing to publish ${tag} with missing assets")
-		(release-say "publishing ${tag}")
-		gh release edit $tag --draft=false --latest --repo $slug
-		(release-attach-notes root slug revision changes)
-		(release-say "published ${tag}; checking npm publication")
-		(release-npm tag version name slug)
+			release-warn["manifest asset missing from release: ${asset}"]
+		if not[empty?[missing]]
+			release-fail[1 "refusing to publish ${tag} with missing assets"]
+		release-say["publishing ${tag}"]
+		$ gh release edit $tag --draft=false --latest --repo $slug
+		release-attach-notes[root slug revision changes]
+		release-say["published ${tag}; checking npm publication"]
+		release-npm[tag version name slug]
 # Publish the npm runtime package from the immutable GitHub release, unless the
 # registry already has VERSION. Only a definite E404 permits publication.
-def release-npm tag version name slug
-	let registry = "https://registry.npmjs.org/"
-	let whoami = (capture! {stdout: true, stderr: true} :accept-exit [1] "npm" "whoami" "--registry" registry)
-	if (not (success? whoami))
-		printf %s (release-text-of whoami.stderr) >&err
-		(release-fail 1 "npm authentication is missing or expired; run npm login --registry ${registry} and rerun kame release")
-	let view = (release-npm-view name version registry)
-	if (success? view)
-		if (ne? (parse-json (release-text-of view.stdout)) version)
-			(release-fail 1 "npm returned an unexpected version")
-		(release-say "${name}@${version} is already published on npm")
+release-npm[tag version name slug] =
+	registry := "https://registry.npmjs.org/"
+	whoami := capture!["npm" "whoami" "--registry" registry stdout=true stderr=true accept-exit=[1]]
+	if not[success?[whoami]]
+		$ printf %s ${release-text-of[whoami.stderr]} >&err
+		release-fail[1 "npm authentication is missing or expired; run npm login --registry ${registry} and rerun kame release"]
+	view := release-npm-view[name version registry]
+	if success?[view]
+		if ne?[parse-json[release-text-of[view.stdout]] version]
+			release-fail[1 "npm returned an unexpected version"]
+		release-say["${name}@${version} is already published on npm"]
 		return
-	if (not (release-npm-missing? view))
-		printf %s (release-text-of view.stderr) >&err
-		(release-fail 1 "cannot check npm publication; refusing to publish")
-	(release-say "publishing missing npm package ${name}@${version} from ${tag}")
+	if not[release-npm-missing?[view]]
+		$ printf %s ${release-text-of[view.stderr]} >&err
+		release-fail[1 "cannot check npm publication; refusing to publish"]
+	release-say["publishing missing npm package ${name}@${version} from ${tag}"]
 	# Use the immutable release, never possibly newer local dist/package files.
-	let npm_dir = (line $(mktemp -d -t kame-npm-release.XXXXXX))
-	defer rm -rf $npm_dir
-	gh release download $tag --pattern kame.js --pattern kame.wasm --dir (joinpath npm_dir "dist") --repo $slug
+	npm_dir := line[$(mktemp -d -t kame-npm-release.XXXXXX)]
+	defer $ rm -rf $npm_dir
+	$ gh release download $tag --pattern kame.js --pattern kame.wasm --dir ${joinpath[npm_dir "dist"]} --repo $slug
 	for file in ["package.json", "VERSION", "README.md", "LICENSE.md"]
-		sh -c "gh api -H 'Accept: application/vnd.github.raw+json' \"repos/\$1/contents/\$2?ref=\$3\" > \"\$4\"" release-npm $slug $file $tag (joinpath npm_dir file)
-	let tagged = (parse-json $(cat (joinpath npm_dir "package.json")))
-	if ((ne? (get "name" "" tagged) name) or (ne? (get "version" "" tagged) version))
-		(release-fail 1 "tagged npm package metadata does not match ${name}@${version}")
+		$ sh -c "gh api -H 'Accept: application/vnd.github.raw+json' \"repos/\$1/contents/\$2?ref=\$3\" > \"\$4\"" release-npm $slug $file $tag ${joinpath[npm_dir file]}
+	tagged := parse-json[$(cat ${joinpath[npm_dir "package.json"]})]
+	if (ne?[get["name" "" tagged] name] or ne?[get["version" "" tagged] version])
+		release-fail[1 "tagged npm package metadata does not match ${name}@${version}"]
 	# Without a display, npm prints its authentication URL instead of opening it.
-	let browser = (if (release-display? ()) then [] else ["--browser=false"])
-	cwd: $npm_dir npm publish --access public --registry $registry $...browser || (release-fail 1 "GitHub release ${tag} is unchanged; fix npm authentication and rerun kame release to retry npm only")
+	browser := (if release-display?[] then [] else ["--browser=false"])
+	$ cwd=$npm_dir npm publish --access public --registry $registry $browser || release-fail[1 "GitHub release ${tag} is unchanged; fix npm authentication and rerun kame release to retry npm only"]
 	# npm can accept the upload before its processing makes the version readable.
-	for attempt in (split " " "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30")
-		let check = (release-npm-view name version registry)
-		if (success? check)
-			if (ne? (parse-json (release-text-of check.stdout)) version)
-				(release-fail 1 "npm returned an unexpected version after accepting the upload")
-			(release-say "verified ${name}@${version} on npm")
+	for attempt in split[" " "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30"]
+		check := release-npm-view[name version registry]
+		if success?[check]
+			if ne?[parse-json[release-text-of[check.stdout]] version]
+				release-fail[1 "npm returned an unexpected version after accepting the upload"]
+			release-say["verified ${name}@${version} on npm"]
 			return
-		if (not (release-npm-missing? check))
-			printf %s (release-text-of check.stderr) >&err
-			(release-fail 1 "npm accepted the upload, but registry verification failed; do not republish")
-		if (eq? attempt "1")
-			(release-say "npm accepted the upload; waiting up to five minutes for processing")
-		if (ne? attempt "30")
-			sleep 10
-	(release-warn "npm accepted ${name}@${version} but it is still processing; do not republish")
-	(release-fail 3 "check later with npm view ${name}@${version} version --registry ${registry}")
+		if not[release-npm-missing?[check]]
+			$ printf %s ${release-text-of[check.stderr]} >&err
+			release-fail[1 "npm accepted the upload, but registry verification failed; do not republish"]
+		if eq?[attempt "1"]
+			release-say["npm accepted the upload; waiting up to five minutes for processing"]
+		if ne?[attempt "30"]
+			$ sleep 10
+	release-warn["npm accepted ${name}@${version} but it is still processing; do not republish"]
+	release-fail[3 "check later with npm view ${name}@${version} version --registry ${registry}"]
 # Publish a release commit unknown to GitHub, e.g. a detached jj/git HEAD, on
 # release-TAG instead of requiring the operator to move a branch first.
-def release-publish-branch root slug tag revision
-	let branch = "release-${tag}"
-	let url = (release-remote-url slug)
-	(release-warn "commit ${revision} is not on ${slug}; publishing ${branch}")
-	git -C $root -c credential.helper= -c "credential.helper=!gh auth git-credential" push $url ${revision}:refs/heads/${branch} || (release-fail 1 "cannot publish ${branch} to ${slug}; push it manually and retry")
+release-publish-branch[root slug tag revision] =
+	branch := "release-${tag}"
+	url := release-remote-url[slug]
+	release-warn["commit ${revision} is not on ${slug}; publishing ${branch}"]
+	$ git -C $root -c credential.helper= -c "credential.helper=!gh auth git-credential" push $url ${revision}:refs/heads/${branch} || release-fail[1 "cannot publish ${branch} to ${slug}; push it manually and retry"]
 	for attempt in ["1", "2", "3", "4", "5"]
-		if (release-remote-commit? slug revision)
-			(release-warn "published ${branch} at ${revision}")
+		if release-remote-commit?[slug revision]
+			release-warn["published ${branch} at ${revision}"]
 			return
-		sleep 1
-	(release-fail 1 "published ${branch} but GitHub still cannot resolve ${revision}; retry later")
+		$ sleep 1
+	release-fail[1 "published ${branch} but GitHub still cannot resolve ${revision}; retry later"]
 # The repository's clone URL in the protocol gh is configured for.
-def release-remote-url slug
-	let protocol = (capture! {stdout: true, stderr: true} :accept-exit [1] "gh" "config" "get" "git_protocol")
-	let field = (if ((success? protocol) and (eq? (strip (release-text-of protocol.stdout)) "ssh")) then "sshUrl" else "url")
-	return (strip (release-text (capture! {stdout: true} "gh" "repo" "view" slug "--json" field "--jq" ".${field}")))
+release-remote-url[slug] =
+	protocol := capture!["gh" "config" "get" "git_protocol" stdout=true stderr=true accept-exit=[1]]
+	field := (if (success?[protocol] and eq?[strip[release-text-of[protocol.stdout]] "ssh"]) then "sshUrl" else "url")
+	return strip[release-text[capture!["gh" "repo" "view" slug "--json" field "--jq" ".${field}" stdout=true]]]
 # --- Release notes -----------------------------------------------------------
 #
 # Summarise the changes since the previous published GitHub release with the
@@ -240,108 +240,108 @@ def release-remote-url slug
 # failure only warns and returns blank: publication then falls back to GitHub's
 # generated notes. The task rejects incomplete replies, so a second attempt
 # recovers from a truncated one. Auto's own log goes to dist/, not the terminal.
-def release-generate-notes root slug version revision
-	if (not (release-tool? "auto"))
-		(release-warn "auto is not installed; using GitHub's generated release notes")
+release-generate-notes[root slug version revision] =
+	if not[release-tool?["auto"]]
+		release-warn["auto is not installed; using GitHub's generated release notes"]
 		return ""
-	let previous = (strip (release-text (capture! {stdout: true} "gh" "release" "list" "--repo" slug "--exclude-drafts" "--exclude-pre-releases" "--limit" "1" "--json" "tagName" "--jq" ".[].tagName")))
-	if (blank? previous)
-		(release-warn "no previous published release; using GitHub's generated release notes")
+	previous := strip[release-text[capture!["gh" "release" "list" "--repo" slug "--exclude-drafts" "--exclude-pre-releases" "--limit" "1" "--json" "tagName" "--jq" ".[].tagName" stdout=true]]]
+	if blank?[previous]
+		release-warn["no previous published release; using GitHub's generated release notes"]
 		return ""
-	let base = (strip (release-text (capture! {stdout: true} "gh" "api" "repos/${slug}/commits/${previous}" "--jq" ".sha")))
+	base := strip[release-text[capture!["gh" "api" "repos/${slug}/commits/${previous}" "--jq" ".sha" stdout=true]]]
 	# Release tags are not fetched locally; the commit itself is what Git needs.
-	if (not (release-git-object? root base))
-		let fetched = (capture! {stdout: true, stderr: true} :accept-exit [1, 128] "git" "-C" root "-c" "credential.helper=" "-c" "credential.helper=!gh auth git-credential" "fetch" "--quiet" "--no-tags" (release-remote-url slug) base)
-		if (not (release-git-object? root base))
-			printf %s (release-text-of fetched.stderr) >&err
-			(release-warn "cannot fetch ${previous} (${base}); using GitHub's generated release notes")
+	if not[release-git-object?[root base]]
+		fetched := capture!["git" "-C" root "-c" "credential.helper=" "-c" "credential.helper=!gh auth git-credential" "fetch" "--quiet" "--no-tags" release-remote-url[slug] base stdout=true stderr=true accept-exit=[1, 128]]
+		if not[release-git-object?[root base]]
+			$ printf %s ${release-text-of[fetched.stderr]} >&err
+			release-warn["cannot fetch ${previous} (${base}); using GitHub's generated release notes"]
 			return ""
-	let tag = "v${version}"
-	let body = (joinpath root "dist/release-notes-${tag}.body.md")
-	let notes = (joinpath root "dist/release-notes-${tag}.md")
-	let log = (joinpath root "dist/release-notes-${tag}.log")
-	mkdir -p (joinpath root "dist")
-	rm -f $log
+	tag := "v${version}"
+	body := joinpath[root "dist/release-notes-${tag}.body.md"]
+	notes := joinpath[root "dist/release-notes-${tag}.md"]
+	log := joinpath[root "dist/release-notes-${tag}.log"]
+	$ mkdir -p ${joinpath[root "dist"]}
+	$ rm -f $log
 	for attempt in ["1", "2"]
-		rm -f $body
-		(release-say "summarising changes since ${previous} with auto (attempt ${attempt})")
+		$ rm -f $body
+		release-say["summarising changes since ${previous} with auto (attempt ${attempt})"]
 		# Inputs are YAML values: quote them so versions and digests stay text.
 		# Auto reads an input starting with / as a file; \ makes it literal.
-		let run = (capture! {stdout: true} :accept-exit [1] "sh" "-c" "log=\$1; shift; auto run release-notes --no-input \"\$@\" >> \"\$log\" 2>&1 || exit 1" "release-notes" log "--input" "version='${version}'" "--input" "previous='${previous}'" "--input" "base='${base}'" "--input" "revision='${revision}'" "--input" "into='\\${body}'")
-		if ((success? run) and (release-file? body))
-			printf "## Changes since %s\n\n%s" $previous (text (read body)) > $notes
+		run := capture!["sh" "-c" "log=\$1; shift; auto run release-notes --no-input \"\$@\" >> \"\$log\" 2>&1 || exit 1" "release-notes" log "--input" "version='${version}'" "--input" "previous='${previous}'" "--input" "base='${base}'" "--input" "revision='${revision}'" "--input" "into='\\${body}'" stdout=true accept-exit=[1]]
+		if (success?[run] and release-file?[body])
+			$ printf "## Changes since %s\n\n%s" $previous ${text[read[body]]} > $notes
 			return notes
-	(release-warn "auto could not write release notes (see ${log}); using GitHub's generated release notes")
+	release-warn["auto could not write release notes (see ${log}); using GitHub's generated release notes"]
 	return ""
 # Attach the published change notes to the release commit as a git note in
 # refs/notes/release and push it. The remote notes are fetched first (replacing
 # local ones) so the push fast-forwards. The GitHub release is already
 # published, so failures only warn.
-def release-attach-notes root slug revision notes_file
-	if (blank? notes_file)
-		(release-warn "no change notes to attach to ${revision}")
+release-attach-notes[root slug revision notes_file] =
+	if blank?[notes_file]
+		release-warn["no change notes to attach to ${revision}"]
 		return
-	let url = (release-remote-url slug)
-	let fetched = (capture! {stdout: true, stderr: true} :accept-exit [1, 128] "git" "-C" root "-c" "credential.helper=" "-c" "credential.helper=!gh auth git-credential" "fetch" "--quiet" url "+refs/notes/release:refs/notes/release")
-	let added = (capture! {stdout: true, stderr: true} :accept-exit [1, 128] "git" "-C" root "notes" "--ref=release" "add" "-f" "-F" notes_file revision)
-	if (not (success? added))
-		printf %s (release-text-of added.stderr) >&err
-		(release-warn "cannot attach release notes to ${revision}")
+	url := release-remote-url[slug]
+	fetched := capture!["git" "-C" root "-c" "credential.helper=" "-c" "credential.helper=!gh auth git-credential" "fetch" "--quiet" url "+refs/notes/release:refs/notes/release" stdout=true stderr=true accept-exit=[1, 128]]
+	added := capture!["git" "-C" root "notes" "--ref=release" "add" "-f" "-F" notes_file revision stdout=true stderr=true accept-exit=[1, 128]]
+	if not[success?[added]]
+		$ printf %s ${release-text-of[added.stderr]} >&err
+		release-warn["cannot attach release notes to ${revision}"]
 		return
-	let pushed = (capture! {stdout: true, stderr: true} :accept-exit [1, 128] "git" "-C" root "-c" "credential.helper=" "-c" "credential.helper=!gh auth git-credential" "push" "--quiet" url "refs/notes/release:refs/notes/release")
-	if (not (success? pushed))
-		printf %s (release-text-of pushed.stderr) >&err
-		(release-warn "attached release notes to ${revision} locally; push refs/notes/release to ${slug} manually")
+	pushed := capture!["git" "-C" root "-c" "credential.helper=" "-c" "credential.helper=!gh auth git-credential" "push" "--quiet" url "refs/notes/release:refs/notes/release" stdout=true stderr=true accept-exit=[1, 128]]
+	if not[success?[pushed]]
+		$ printf %s ${release-text-of[pushed.stderr]} >&err
+		release-warn["attached release notes to ${revision} locally; push refs/notes/release to ${slug} manually"]
 		return
-	(release-say "attached release notes to ${revision} as refs/notes/release")
+	release-say["attached release notes to ${revision} as refs/notes/release"]
 # Fetch a key that the operator did not supply from littlesecrets.
-def release-fetch-key supplied path secret
-	if (blank? supplied)
-		if (not (release-tool? "littlesecrets"))
-			(release-fail 1 "set both key paths or install littlesecrets to retrieve package signing keys")
-		sh -c "littlesecrets -q get \"\$1\" > \"\$2\"" release-key $secret $path
-def release-say message
-	printf "release: %s\n" $message
-def release-warn message
-	printf "release: %s\n" $message >&err
-def release-fail status message
-	(release-warn message)
+release-fetch-key[supplied path secret] =
+	if blank?[supplied]
+		if not[release-tool?["littlesecrets"]]
+			release-fail[1 "set both key paths or install littlesecrets to retrieve package signing keys"]
+		$ sh -c "littlesecrets -q get \"\$1\" > \"\$2\"" release-key $secret $path
+release-say[message] =
+	$ printf "release: %s\n" $message
+release-warn[message] =
+	$ printf "release: %s\n" $message >&err
+release-fail[status message] =
+	release-warn[message]
 	exit $status
 # An operator path made absolute against the current directory; blank stays blank.
-def release-path value = (if (blank? value) then "" else (abspath value))
+release-path[value] = (if blank?[value] then "" else abspath[value])
 
-def release-key-path supplied keys file = (if (blank? supplied) then (joinpath keys file) else supplied)
+release-key-path[supplied keys file] = (if blank?[supplied] then joinpath[keys file] else supplied)
 
-def release-slug repo = (strip (release-text (if (blank? repo) then (capture! {stdout: true} "gh" "repo" "view" "--json" "nameWithOwner" "--jq" ".nameWithOwner") else (capture! {stdout: true} "gh" "repo" "view" repo "--json" "nameWithOwner" "--jq" ".nameWithOwner"))))
+release-slug[repo] = strip[release-text[(if blank?[repo] then capture!["gh" "repo" "view" "--json" "nameWithOwner" "--jq" ".nameWithOwner" stdout=true] else capture!["gh" "repo" "view" repo "--json" "nameWithOwner" "--jq" ".nameWithOwner" stdout=true])]]
 
-def release-remote-commit? slug revision = (success? (capture! {stdout: true, stderr: true} :accept-exit [1] "gh" "api" "repos/${slug}/commits/${revision}" "--jq" ".sha"))
+release-remote-commit?[slug revision] = success?[capture!["gh" "api" "repos/${slug}/commits/${revision}" "--jq" ".sha" stdout=true stderr=true accept-exit=[1]]]
 
-def release-clean? root = ((success? (capture! {stdout: true} :accept-exit [1] "git" "-C" root "diff" "--quiet")) and (success? (capture! {stdout: true} :accept-exit [1] "git" "-C" root "diff" "--cached" "--quiet")))
+release-clean?[root] = (success?[capture!["git" "-C" root "diff" "--quiet" stdout=true accept-exit=[1]]] and success?[capture!["git" "-C" root "diff" "--cached" "--quiet" stdout=true accept-exit=[1]]])
 
-def release-npm-view name version registry = (capture! {stdout: true, stderr: true} :accept-exit [1] "npm" "view" "${name}@${version}" "version" "--json" "--registry" registry)
+release-npm-view[name version registry] = capture!["npm" "view" "${name}@${version}" "version" "--json" "--registry" registry stdout=true stderr=true accept-exit=[1]]
 
 # npm reports an absent version as a JSON E404 error; anything else, including
 # unparseable output, is an outage or authentication problem.
-def release-npm-missing? view = (eq? "E404" (get "code" "" (get "error" (parse-json "{}") (release-json-record (release-text-of view.stdout)))))
+release-npm-missing?[view] = eq?["E404" get["code" "" get["error" parse-json["{}"] release-json-record[release-text-of[view.stdout]]]]]
 
-def release-json-record text = (if (starts? "{" (strip text)) then (parse-json text) else (parse-json "{}"))
+release-json-record[text] = (if starts?["{" strip[text]] then parse-json[text] else parse-json["{}"])
 
-def release-text result = (release-text-of result.stdout)
+release-text[result] = release-text-of[result.stdout]
 
-def release-text-of bytes = (if (nil? bytes) then "" else (text bytes))
+release-text-of[bytes] = (if nil?[bytes] then "" else text[bytes])
 
-def release-git-object? root object = (success? (capture! {stdout: true, stderr: true} :accept-exit [1, 128] "git" "-C" root "cat-file" "-e" object))
+release-git-object?[root object] = success?[capture!["git" "-C" root "cat-file" "-e" object stdout=true stderr=true accept-exit=[1, 128]]]
 
-def release-file? path = (success? (capture! {stdout: true} :accept-exit [1] "test" "-f" path))
+release-file?[path] = success?[capture!["test" "-f" path stdout=true accept-exit=[1]]]
 
-def release-tool? name = (success? (capture! {stdout: true, stderr: true} :accept-exit [1, 127] "sh" "-c" "command -v \"$1\"" "sh" name))
+release-tool?[name] = success?[capture!["sh" "-c" "command -v \"$1\"" "sh" name stdout=true stderr=true accept-exit=[1, 127]]]
 
-def release-display? () = (success? (capture! {stdout: true, stderr: true} :accept-exit [1] "sh" "-c" "[ -n \"\${DISPLAY:-}\${WAYLAND_DISPLAY:-}\" ]"))
+release-display?[] = success?[capture!["sh" "-c" "[ -n \"\${DISPLAY:-}\${WAYLAND_DISPLAY:-}\" ]" stdout=true stderr=true accept-exit=[1]]]
 
-def last items = (reduce (previous item => item) "" items)
+last[items] = reduce[([previous item] => item) "" items]
 
 # Release notes: platform downloads, verification and npm usage.
-def release-usage name version slug tag = join "\n" [
+release-usage[name version slug tag] = join["\n" [
 	"## Downloads and usage",
 	"",
 	"- **kame-linux-{x86_64,arm64}** — standalone CLI.",
@@ -374,4 +374,4 @@ def release-usage name version slug tag = join "\n" [
 	"Homebrew and Scoop definitions live in [etc/](https://github.com/${slug}/tree/${tag}/etc),",
 	"not in release attachments.",
 	"",
-]
+]]

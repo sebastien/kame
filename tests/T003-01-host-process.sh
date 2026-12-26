@@ -18,7 +18,7 @@ fixture_copy project host-process
 test-step "large stdout streams without truncation"
 (
 	cd host-process
-	printf 'task big\n\tseq 1 2000\n' >Big.km
+	printf 'big :\n\t$ seq 1 2000\n' >Big.km
 	cli_run -- -f Big.km big
 	cli_expect_status 0
 	lines="$(wc -l <"$CLI_OUT" | tr -d ' ')"
@@ -32,7 +32,7 @@ test-step "large stdout streams without truncation"
 test-step "stdout and stderr stay on their streams"
 (
 	cd host-process
-	printf 'task streams ; {shell: "/bin/sh"}\n\tprintf "%%s\\n" "$STREAM_OUT"\n\techo to-stderr >&2\n' >Streams.km
+	printf 'streams : ; {shell = "/bin/sh"}\n\tprintf "%%s\\n" "$STREAM_OUT"\n\techo to-stderr >&2\n' >Streams.km
 	cli_run --env STREAM_OUT=to-stdout -- -f Streams.km streams
 	cli_expect_status 0
 	cli_expect_stdout "to-stdout
@@ -48,7 +48,7 @@ test-step "stdout and stderr stay on their streams"
 test-step "recipe exit codes surface as RECIPE_FAIL"
 (
 	cd host-process
-	printf 'task fail ; {shell: "/bin/sh"}\n\texit 7\n' >Exit.km
+	printf 'fail : ; {shell = "/bin/sh"}\n\texit 7\n' >Exit.km
 	cli_run -- -f Exit.km fail
 	cli_expect_status 7
 	cli_expect_stderr_contains 'RECIPE_FAIL'
@@ -64,10 +64,10 @@ test-step "--retry re-runs failed commands"
 "
 )
 
-test-step "--shell selects the recipe executable"
+test-step "--shell accepts repeated options with explicit Kash commands"
 (
 	cd host-process
-	printf 'task shell\n\techo shell-ran\n' >Shell.km
+	printf 'shell :\n\t$ echo shell-ran\n' >Shell.km
 	cli_run -- -f Shell.km --shell /bin/sh --shell -c shell
 	cli_expect_status 0
 	cli_expect_stdout "shell-ran
@@ -77,7 +77,7 @@ test-step "--shell selects the recipe executable"
 test-step "--env entries reach recipes"
 (
 	cd host-process
-	printf 'task env ; {shell: "/bin/sh"}\n\techo "value=$HOST_TEST_VALUE"\n' >Env.km
+	printf 'env : ; {shell = "/bin/sh"}\n\techo "value=$HOST_TEST_VALUE"\n' >Env.km
 	cli_run -- -f Env.km --env HOST_TEST_VALUE=from-cli env
 	cli_expect_status 0
 	cli_expect_stdout "value=from-cli
@@ -88,7 +88,7 @@ test-step "commands run in the build directory"
 (
 	cd host-process
 	expected="$PWD"
-	printf 'task cwd\n\tpwd\n' >Cwd.km
+	printf 'cwd :\n\t$ pwd\n' >Cwd.km
 	cli_run -- -f Cwd.km cwd
 	cli_expect_status 0
 	if [ "$(cat "$CLI_OUT")" = "$expected" ]; then

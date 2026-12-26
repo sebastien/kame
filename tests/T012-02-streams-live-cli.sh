@@ -12,7 +12,7 @@ wasm_wrapper=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 project="$TMPDIR/project"
 mkdir -p "$project"
 cat >"$project/Makefile.km" <<'KAME'
-task default : ; {shell: "sh"}
+default : ; {shell = "sh"}
 	printf ready-marker; printf error-marker >&2; while [ ! -f ./release ]; do sleep .01; done
 KAME
 for backend in native wasm; do
@@ -71,7 +71,7 @@ from pathlib import Path
 import selectors, signal, subprocess, sys
 folder = Path(sys.argv[1]) / 'watch'
 folder.mkdir()
-(folder / 'Makefile.km').write_text('task default :\n\t(out! "watch-marker")\n')
+(folder / 'Makefile.km').write_text('default :\n\tout!["watch-marker"]\n')
 process = subprocess.Popen([sys.argv[2], '-C', str(folder), '--watch', 'default'], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 selector = selectors.DefaultSelector()
 selector.register(process.stdout, selectors.EVENT_READ)

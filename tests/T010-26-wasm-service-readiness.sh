@@ -10,22 +10,18 @@ test-start "T010-26 wasm service readiness forwarding"
 cd "$CLI_ROOT"
 
 test-step "build WASM CLI"
-if [ -n "${KAME_WASM:-}" ]; then
-	wasm_cli="$CLI_ROOT/dist/kame.js"
-else
-	make dist-wasm >/dev/null
-	wasm_cli="$CLI_ROOT/dist/kame.js"
-fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make dist-wasm >/dev/null; fi
+wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 
 work="$TMPDIR/service-readiness"
 mkdir -p "$work"
 cli="$wasm_cli"
 
 cat >"$work/Makefile.km" <<'EOF'
-service daemon ; {shell: "sh", ready: {argv: ["test", "-f", "ready-marker"], interval-ms: 10, timeout-ms: 3000}}
+service daemon : ; {shell = "sh", ready = {argv = ["test", "-f", "ready-marker"], interval-ms = 10, timeout-ms = 3000}}
 	touch ready-marker; while :; do sleep 1; done
-task consumer : daemon
-	test -f ready-marker
+consumer : daemon
+	$ test -f ready-marker
 EOF
 if (cd "$work" && timeout --kill-after=2 10 node "$cli" consumer >out 2>err) && [ -f "$work/ready-marker" ]; then
 	test-ok "forwarded probe gates the dependent until ready"
@@ -34,10 +30,10 @@ else
 fi
 
 cat >"$work/Makefile.km" <<'EOF'
-service daemon ; {shell: "sh", ready: {argv: ["false"], interval-ms: 10, timeout-ms: 100}}
+service daemon : ; {shell = "sh", ready = {argv = ["false"], interval-ms = 10, timeout-ms = 100}}
 	printf '%s\n' "$$" > timeout-service.pid; while :; do sleep 1; done
-task consumer : daemon
-	true
+consumer : daemon
+	$ true
 EOF
 # Scope cleanup traps to this probe; preserve the parent harness traps.
 (
@@ -69,10 +65,10 @@ EOF
 
 rm -f "$work/first-start" "$work/ready-marker" "$work/healthy-marker" "$work/starts"
 cat >"$work/Makefile.km" <<'EOF'
-service daemon ; {shell: "sh", ready: {argv: ["test", "-f", "ready-marker"], interval-ms: 10, timeout-ms: 3000}, restart: {attempts: 1, backoff-ms: 10}}
+service daemon : ; {shell = "sh", ready = {argv = ["test", "-f", "ready-marker"], interval-ms = 10, timeout-ms = 3000}, restart = {attempts = 1, backoff-ms = 10}}
 	printf 'start\n' >> starts; if [ ! -f first-start ]; then touch first-start; exit 1; fi; touch ready-marker; while :; do sleep 1; done
-task consumer : daemon
-	test -f ready-marker
+consumer : daemon
+	$ test -f ready-marker
 EOF
 if (cd "$work" && timeout --kill-after=2 10 node "$cli" consumer >out 2>err) && [ -f "$work/first-start" ] && [ -f "$work/ready-marker" ] && [ "$(wc -l <"$work/starts")" = 2 ]; then
 	test-ok "forwarded startup failure restarts the service and releases its dependent"
@@ -82,14 +78,14 @@ fi
 
 rm -f "$work/first-start" "$work/ready-marker" "$work/healthy-marker" "$work/starts"
 cat >"$work/Makefile.km" <<'EOF'
-service daemon ; {
-	shell: "sh",
-	ready: {argv: ["test", "-f", "ready-marker"], interval-ms: 10, timeout-ms: 3000},
-	health: {argv: ["test", "-f", "healthy-marker"], interval-ms: 10, failures: 1},
-	restart: {attempts: 1, backoff-ms: 10},
+service daemon : ; {
+	shell = "sh",
+	ready = {argv = ["test", "-f", "ready-marker"], interval-ms = 10, timeout-ms = 3000},
+	health = {argv = ["test", "-f", "healthy-marker"], interval-ms = 10, failures = 1},
+	restart = {attempts = 1, backoff-ms = 10},
 }
 	printf 'start\n' >> starts; if [ ! -f first-start ]; then touch first-start; else touch healthy-marker; fi; touch ready-marker; while :; do sleep 1; done
-task consumer : daemon ; {shell: "sh"}
+consumer : daemon ; {shell = "sh"}
 	for attempt in 1 2 3 4 5 6 7 8 9 10; do if test -f healthy-marker; then exit 0; fi; sleep 0.1; done; exit 1
 EOF
 if (cd "$work" && timeout --kill-after=2 10 node "$cli" consumer >out 2>err) && [ -f "$work/first-start" ] && [ -f "$work/healthy-marker" ] && [ "$(wc -l <"$work/starts")" = 2 ]; then
@@ -99,10 +95,10 @@ else
 fi
 
 cat >"$work/Makefile.km" <<'EOF'
-service daemon ; {shell: "sh", ready: {argv: ["test", "-f", "stop-ready"], interval-ms: 10, timeout-ms: 3000}, stop: {grace-ms: 0}}
+service daemon : ; {shell = "sh", ready = {argv = ["test", "-f", "stop-ready"], interval-ms = 10, timeout-ms = 3000}, stop = {grace-ms = 0}}
 	trap '' TERM; touch stop-ready; while :; do sleep 1; done
-task consumer : daemon
-	python3 -c 'import time; print(time.monotonic_ns())' > consumer-finished
+consumer : daemon
+	$ python3 -c 'import time; print(time.monotonic_ns())' > consumer-finished
 EOF
 if (cd "$work" && timeout --kill-after=2 12 node "$cli" consumer >out 2>err) &&
 	python3 - "$work/consumer-finished" <<'PY'

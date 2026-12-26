@@ -36,7 +36,7 @@ test-step "implicit default target"
 )
 
 test-step "without a default, the invocation fails and reports available targets"
-TWO_TASKS=$'task first\ntask second'
+TWO_TASKS=$'first :\nsecond :'
 cli_run -- -l km -c "$TWO_TASKS"
 cli_expect_status 1
 cli_expect_stdout_empty
@@ -112,7 +112,7 @@ test-step "an unknown target stops the invocation before any recipe"
 (
 	mkdir unknown-mixed
 	cd unknown-mixed
-	printf 'rule ./good.out\n\techo good > $outputs.0\ntask default : ./good.out\n' >Makefile.km
+	printf './good.out :\n\t$ echo good > $outputs[0]\ndefault : ./good.out\n' >Makefile.km
 	for order in "plan default" "default plan" "./good.out missing"; do
 		# shellcheck disable=SC2086
 		cli_run -- $order
@@ -135,7 +135,7 @@ fixture_copy errors errors
 )
 
 test-step "a target named do is requested after --"
-DO_SOURCE=$'task do\n\t(out! "do-target\\n")'
+DO_SOURCE=$'do :\n\tout!["do-target\\n"]'
 cli_run -- -l km -c "$DO_SOURCE" do
 cli_expect_status 0
 cli_expect_stdout "do-target

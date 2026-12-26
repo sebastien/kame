@@ -20,20 +20,20 @@ printf '#!/bin/sh\nprintf tool-startup\n' > "$project/startup tools/kame-test-co
 printf '#!/bin/sh\nprintf tool-scoped\n' > "$project/scoped tools/kame-test-compiler"
 chmod +x "$project/startup tools/kame-test-compiler" "$project/scoped tools/kame-test-compiler"
 cat >"$project/Makefile.km" <<'KM'
-compiler = (tool "kame-test-compiler")
+compiler = tool["kame-test-compiler"]
 computed = "kame-test-compiler"
-task default
-	$compiler
-	let resolved = tool computed
-	$resolved
-task planned
-	let found = (tool "kame-test-compiler")
-	$found
-task scoped ; {env: {PATH: "./scoped tools"}}
-	$compiler
-	let resolved = tool computed
-	$resolved
-	x/kame-test-compiler
+default :
+	$ $compiler
+	resolved := tool[computed]
+	$ $resolved
+planned :
+	found := tool["kame-test-compiler"]
+	$ $found
+scoped : ; {env={PATH="./scoped tools"}}
+	$ $compiler
+	resolved := tool[computed]
+	$ $resolved
+	$ $.kame-test-compiler
 KM
 for backend in native wasm; do
  test-step "$backend tool resolution and overrides"
@@ -52,7 +52,7 @@ PY
  status=0
  "${runner[@]}" -C "$project" default >"$project/value" 2>"$project/error" || status=$?
  if [ "$status" = 1 ] && grep -q TOOL_MISSING "$project/error" && [ ! -s "$project/value" ]; then test-ok "$backend missing tool fails before process"; else test-fail "$backend missing tool"; fi
- "${runner[@]}" do run --print-result --allow-run -l km -c 'selected = "kame-test-compiler"' -c '(str (tool selected))' --tool "kame-test-compiler=$project/tool-a" >"$project/value" 2>"$project/error"
+ "${runner[@]}" do run --print-result --allow-run -l km -c 'selected = "kame-test-compiler"' -c 'str[tool[selected]]' --tool "kame-test-compiler=$project/tool-a" >"$project/value" 2>"$project/error"
  if python3 - "$project/value" "$project/tool-a" <<'PY'
 import json,sys
 assert json.load(open(sys.argv[1])) == sys.argv[2]

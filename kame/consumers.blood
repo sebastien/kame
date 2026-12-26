@@ -41,7 +41,7 @@ fn Look.forms(g: Look, vm: Vm, rule: u32) -> Vec<LForm> {
     let at = g.authored(vm, rule)
     if at.1 == NONE { return [] }
     let .Some(t) = g.trees[at.0] else { return [] }
-    [LForm { text: vm.home_pattern(x.text), order: x.order_only, pattern: x.goal.is_some(), computed: computes(x.kind), last: x.sequence_end } for x in t.px.rules[at.1.to_u64()].inputs]
+    [LForm { text: vm.home_pattern(x.text), order: x.order_only, pattern: x.goal.is_some(), computed: computes(vm, x.kind, x.text), last: x.sequence_end } for x in t.px.rules[at.1.to_u64()].inputs]
 }
 
 fn templated(s: str) -> bool { has_glob(s) }
@@ -57,7 +57,7 @@ fn Look.raise<T>(mut g: Look, x: LFail) -> T fails { Err } {
 }
 
 /// Records the authored edges of a producer without evaluating anything.
-fn Look.declare_rule(mut g: Look, mut vm: Vm, id: u64, inst: u32) needs { std.os.Libc } fails { Err } {
+fn Look.declare_rule(mut g: Look, mut vm: Vm, id: u64, inst: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let i = inst.to_u64()
     let p = g.res[id - 1].producer
     if p == 0 {
@@ -76,7 +76,7 @@ fn Look.declare_rule(mut g: Look, mut vm: Vm, id: u64, inst: u32) needs { std.os
     }
 }
 
-fn Look.declare(mut g: Look, mut vm: Vm, id: u64) needs { std.os.Libc } {
+fn Look.declare(mut g: Look, mut vm: Vm, id: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     let request = g.res[id - 1].request.clone()
     if (try g.select(mut vm, request)) is .Ok(inst) && inst != NONE { let _ = try g.declare_rule(mut vm, id, inst) }
 }
@@ -95,7 +95,7 @@ fn Look.forced(mut g: Look, mut vm: Vm, rule: u32, caps: Vec<(str, str)>, name: 
     i.to_u32()
 }
 
-fn Look.seed(mut g: Look, mut vm: Vm) needs { std.os.Libc } fails { Err } {
+fn Look.seed(mut g: Look, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     for k in 0..g.res.len() {
         let request = g.res[k].request.clone()
         let picked = try g.select(mut vm, request)
@@ -104,8 +104,7 @@ fn Look.seed(mut g: Look, mut vm: Vm) needs { std.os.Libc } fails { Err } {
     }
     for rule in vm.declared.clone() {
         let r = rule.to_u64()
-        let required = false
-        for d in vm.rules[r].defaults { if d is .Unset { required = true } }
+        let required = vm.requires_arguments(r)
         let forms = g.forms(vm, rule)
         let outputs = vm.rules[r].outputs.clone()
         for s in outputs {
@@ -132,7 +131,7 @@ fn Look.seed(mut g: Look, mut vm: Vm) needs { std.os.Libc } fails { Err } {
 }
 
 /// Instances of pattern rules that consume resource `id`.
-fn Look.instantiate(mut g: Look, mut vm: Vm, id: u64) needs { std.os.Libc } fails { Err } {
+fn Look.instantiate(mut g: Look, mut vm: Vm, id: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     while g.sorted < vm.declared.len() {
         let rule = vm.declared[g.sorted]
         g.sorted += 1

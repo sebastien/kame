@@ -11,21 +11,18 @@ test-start "T010-15 wasm process timeout and retry"
 cd "$CLI_ROOT"
 
 test-step "build artifacts"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
-	make dist-wasm >/dev/null
-	wasm_runner="$CLI_ROOT/dist/kame.js"
-fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make dist-wasm >/dev/null; fi
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 cli_build
 
 project="$TMPDIR/wasm-process"
 mkdir -p "$project"
 cat >"$project/Makefile.km" <<'EOF'
-rule ./slow.txt ; {shell: "/bin/sh"}
+./slow.txt : ; {shell = "/bin/sh"}
 	sleep 5
 	printf slow > slow.txt
 
-rule ./flaky.txt ; {shell: "/bin/sh"}
+./flaky.txt : ; {shell = "/bin/sh"}
 	if [ -f marker ]; then printf ok > flaky.txt; else touch marker; false; fi
 EOF
 

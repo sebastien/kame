@@ -1,2 +1,2 @@
-task where
-	(out! "Makefile.km\n")
+where :
+	out!["Makefile.km\n"]

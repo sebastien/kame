@@ -27,22 +27,22 @@ test-step "conditional discovery uses each authoring directory"
 mkdir -p "$work/selection/modules"
 cat >"$work/selection/Kamefile" <<'EOF'
 include ./modules/config.km
-def one paths
-	let total = count paths
+one[paths] =
+	total := count[paths]
 	return total == 1
-if (one PARTS) and (one (files ${module/dir}/modules/p*.km))
+if one[PARTS] and one[files[${module.dir}/modules/p*.km]]
 	include ./modules/part.km
 EOF
-echo 'PARTS = files ${module/dir}/p*.km' >"$work/selection/modules/config.km"
-echo 'task selected' >"$work/selection/modules/part.km"
+echo 'PARTS = files[${module.dir}/p*.km]' >"$work/selection/modules/config.km"
+echo 'selected :' >"$work/selection/modules/part.km"
 run do plan -C "$work/selection" selected
 if [ "$status" = 0 ]; then test-ok "file-backed predicate and definition"; else test-fail "conditional discovery"; cat "$work/err"; fi
 
 test-step "-C resolves relative explicit files in both option orders"
 mkdir -p "$work/project"
 cat > "$work/project/Makefile.km" <<'EOF'
-task default
-	(out! "directory-ok\n")
+default :
+	out!["directory-ok\n"]
 EOF
 for args in first last absolute discover plan; do
 	case "$args" in
@@ -69,10 +69,10 @@ done
 test-step "misplaced typed inspection options cannot run build targets"
 cat >"$work/project/Makefile.km" <<'EOF'
 NAME = 0
-task do
-	touch ./misexecuted
-task plan
-	touch ./misexecuted
+do :
+	$ touch ./misexecuted
+plan :
+	$ touch ./misexecuted
 EOF
 for option in '--define NAME=1 do plan' '-f Makefile.km do plan' '--set NAME=1 do plan' '--set=NAME=1 do plan' '--set NAME=1 --set=NAME=2 do plan' '--set NAME=1 do -j 2 plan' 'do plan --set NAME=1' 'do plan --set NAME=1 --'; do
 	read -r -a set_args <<<"$option"
@@ -154,7 +154,7 @@ else
 fi
 
 test-step "do run --lang expr matches native output byte-for-byte"
-for expression in '(count [1, 2, 3])' '(join ":" ["a", "b"])' '(uppercase "kame")' '((a => out! "hello" a) 10)' '(out! "generated")'; do
+for expression in 'count[[1, 2, 3]]' 'join[":" ["a", "b"]]' 'uppercase["kame"]' '([a] => out!["hello" a])[10]' 'out!["generated"]'; do
 	node "$CLI_ROOT/dist/kame.js" do run --lang expr -c "$expression" >"$work/wasm.out"
 	"$CLI_BIN" do run --lang expr -c "$expression" >"$work/native.out"
 	if cmp -s "$work/wasm.out" "$work/native.out"; then
@@ -163,17 +163,17 @@ for expression in '(count [1, 2, 3])' '(join ":" ["a", "b"])' '(uppercase "kame"
 		test-fail "parity: $expression (wasm=$(cat "$work/wasm.out") native=$(cat "$work/native.out"))"
 	fi
 done
-run do run --lang expr -c '(err! "notice")'
+run do run --lang expr -c 'err!["notice"]'
 wasm_status=$status
 cp "$work/out" "$work/wasm.err-effect.out"
 cp "$work/err" "$work/wasm.err-effect.err"
-"$CLI_BIN" do run --lang expr -c '(err! "notice")' >"$work/native.err-effect.out" 2>"$work/native.err-effect.err"
+"$CLI_BIN" do run --lang expr -c 'err!["notice"]' >"$work/native.err-effect.out" 2>"$work/native.err-effect.err"
 if [ "$wasm_status" = 0 ] && cmp -s "$work/wasm.err-effect.out" "$work/native.err-effect.out" && cmp -s "$work/wasm.err-effect.err" "$work/native.err-effect.err"; then
 	test-ok "parity: err preserves stdout and stderr"
 else
 	test-fail "err parity: wasm-out=$(cat "$work/wasm.err-effect.out") wasm-err=$(cat "$work/wasm.err-effect.err") native-out=$(cat "$work/native.err-effect.out") native-err=$(cat "$work/native.err-effect.err")"
 fi
-printf '(join "-" ["wasm", "source"])\n' >"$work/expression.km"
+printf 'join["-" ["wasm", "source"]]\n' >"$work/expression.km"
 node "$CLI_ROOT/dist/kame.js" do run --lang expr "$work/expression.km" >"$work/wasm.expr"
 "$CLI_BIN" do run --lang expr "$work/expression.km" >"$work/native.expr"
 if cmp -s "$work/wasm.expr" "$work/native.expr" && [ "$(cat "$work/wasm.expr")" = '"wasm-source"' ]; then
@@ -184,7 +184,7 @@ fi
 
 test-step "rule metadata selects the recipe shell on the wasm host"
 cat >"$work/Shell.km" <<'EOF'
-task shell-choice ; {shell: "./missing-shell"}
+shell-choice : ; {shell = "./missing-shell"}
 	echo should-not-run
 EOF
 run -C "$work" -f "$work/Shell.km" shell-choice
@@ -195,20 +195,20 @@ else
 fi
 
 test-step "capability grants are denied by default"
-run do run --lang expr -c '(read "VERSION")'
+run do run --lang expr -c 'read["VERSION"]'
 if [ "$status" = 1 ] && [ ! -s "$work/out" ] && grep -q 'CAP_DENIED' "$work/err"; then
 	test-ok "read without --allow-read is denied"
 else
 	test-fail "read was not denied: status=$status out=$(cat "$work/out") err=$(cat "$work/err")"
 fi
-run do run --lang expr --allow-read -c '(read "VERSION")'
+run do run --lang expr --allow-read -c 'read["VERSION"]'
 if [ "$status" = 0 ] && [ "$(cat "$work/out")" = "$(cat "$CLI_ROOT/VERSION")" ]; then
 	test-ok "read with --allow-read succeeds"
 else
 	test-fail "read with grant failed: status=$status out=$(cat "$work/out")"
 fi
-run do run --lang expr --allow-run -c '(sh! "printf run-ok")'
-if [ "$status" = 0 ] && [ "$(cat "$work/out")" = '{status: 0, stdout: run-ok, stderr: , signal: 0, effectiveStatus: 0, effectiveSignal: 0}' ]; then
+run do run --lang expr --allow-run -c 'sh!["printf run-ok"]'
+if [ "$status" = 0 ] && [ "$(cat "$work/out")" = '{status = 0, stdout = run-ok, stderr = , signal = 0, effectiveStatus = 0, effectiveSignal = 0}' ]; then
 	test-ok "shell with --allow-run succeeds"
 else
 	test-fail "shell with grant failed: status=$status out=$(cat "$work/out")"

@@ -33,25 +33,25 @@ for backend in native wasm; do
 	left="$work/$backend-left"
 	right="$work/$backend-right"
 	test-step "$backend: whole-record round-robin and slow-destination backpressure"
-	run_case "cat < $work/source |(frame :lines) |(balance :buffer 64 :strategy round-robin) (sh -c \"sleep 0.1; cat\" > $left, cat > $right)" 0
+	run_case "$ cat < $work/source |(frame \"lines\") |(balance buffer=64 strategy=round-robin) (sh -c \"sleep 0.1; cat\" > $left, cat > $right)" 0
 	expect "odd records remain ordered and complete" cmp -s "$left" "$work/odd"
 	expect "even records remain ordered and complete" cmp -s "$right" "$work/even"
-	run_case "printf \"\\nalpha\\r\\nz\" |(frame :lines) |(balance) (cat > $left, cat > $right)" 0
+	run_case "$ printf \"\\nalpha\\r\\nz\" |(frame \"lines\") |(balance) (cat > $left, cat > $right)" 0
 	printf '\nz' >"$work/expected"
 	expect "empty and partial final records are each assigned once" cmp -s "$left" "$work/expected"
 	printf 'alpha\r\n' >"$work/expected"
 	expect "record delimiters survive injection into an external child" cmp -s "$right" "$work/expected"
-	run_case "printf empty |(frame :lines) |(filter false | cat > $work/unused) |(balance) (cat > $left, cat > $right)" 0
+	run_case "$ printf empty |(frame \"lines\") |(filter false | cat > $work/unused) |(balance) (cat > $left, cat > $right)" 0
 	expect "one record is not broadcast" test "$(cat "$left")" = empty
 	expect "unassigned child receives EOF" test ! -s "$right"
-	run_case "printf \"\" |(frame :lines) |(balance) (cat > $left, cat > $right)" 0
+	run_case "$ printf \"\" |(frame \"lines\") |(balance) (cat > $left, cat > $right)" 0
 	expect "empty input closes every child" test ! -s "$left"
 	expect "empty input closes the second child" test ! -s "$right"
-	run_case "printf \"1\\n2\\n3\\n\" |(frame :lines) |(balance :buffer 2) (cat > $left, cat > $right) &" 0
+	run_case "$ printf \"1\\n2\\n3\\n\" |(frame \"lines\") |(balance buffer=2) (cat > $left, cat > $right) &" 0
 	printf '1\n3\n' >"$work/expected"
 	expect "async ownership joins balanced workers" cmp -s "$left" "$work/expected"
 	third="$work/$backend-third"
-	run_case "printf \"1\\n2\\n3\\n4\\n5\\n6\\n7\" |(frame :lines) |(balance) (cat > $left, cat > $right, cat > $third)" 0
+	run_case "$ printf \"1\\n2\\n3\\n4\\n5\\n6\\n7\" |(frame \"lines\") |(balance) (cat > $left, cat > $right, cat > $third)" 0
 	printf '1\n4\n7' >"$work/expected"
 	expect "three-way assignment wraps in group order" cmp -s "$left" "$work/expected"
 	printf '2\n5\n' >"$work/expected"
@@ -62,40 +62,40 @@ for backend in native wasm; do
 	test-step "$backend: named ports, nested fan-out, and anonymous operands"
 	run_case "stream left
 stream right
-(printf \"1\\n2\\n3\\n4\\n\" |(frame :lines) |(balance) (>&left, >&right), &left | cat > $left, &right | cat > $right)" 0
+$ (printf \"1\\n2\\n3\\n4\\n\" |(frame \"lines\") |(balance) (>&left, >&right), &left | cat > $left, &right | cat > $right)" 0
 	printf '1\n3\n' >"$work/expected"
 	expect "named balance output retains framed transport" cmp -s "$left" "$work/expected"
 	printf '2\n4\n' >"$work/expected"
 	expect "second named output is an independent channel" cmp -s "$right" "$work/expected"
 	# External worker stdout is bytes; reframe it before assuming line-safe merge.
-	run_case '$(cat <(printf "1\n2\n3\n4\n" |(frame :lines) |(balance :buffer 2) (cat |(frame :lines), cat |(frame :lines)) |(merge :buffer 3) cat) | sort)' 0 '' expr
+	run_case '$(cat <(printf "1\n2\n3\n4\n" |(frame "lines") |(balance buffer=2) (cat |(frame "lines"), cat |(frame "lines")) |(merge buffer=3) cat) | sort)' 0 '' expr
 	expect "injected balanced producers own one explicit merge" grep -Fq '"1\n2\n3\n4\n"' "$work/$backend.out"
 
 	test-step "$backend: byte and record budgets are lossless, explicit, and bounded"
-	run_case "head -c 32768 /dev/zero |(broadcast :buffer 7) (cat > $left, cat > $right)" 0
+	run_case "$ head -c 32768 /dev/zero |(broadcast buffer=7) (cat > $left, cat > $right)" 0
 	expect "small byte transfer budget preserves every byte" test "$(wc -c <"$left")" -eq 32768
 	expect "byte broadcast still delivers both copies" cmp -s "$left" "$right"
-	run_case '$(printf "abc\n" |(frame :lines) |(balance :buffer 4) (cat, cat) |(merge) cat)' 0 '' expr
+	run_case '$(printf "abc\n" |(frame "lines") |(balance buffer=4) (cat, cat) |(merge) cat)' 0 '' expr
 	expect "budget includes the delimiter, but not the private header" grep -Fq '"abc\n"' "$work/$backend.out"
-	run_case "head -c 65536 /dev/zero |(frame :lines) |(balance :buffer 65536) (wc -c > $left, wc -c > $right)" 0
+	run_case "$ head -c 65536 /dev/zero |(frame \"lines\") |(balance buffer=65536) (wc -c > $left, wc -c > $right)" 0
 	expect "maximum budget accepts one complete 64 KiB payload" test "$(cat "$left")" -eq 65536
 	expect "maximum-size record is not split between destinations" test "$(cat "$right")" -eq 0
-	run_case "printf \"abcd\\n\" |(frame :lines) |(balance :buffer 4) (cat > $left, cat > $right)" 1 KASH_BUFFER_LIMIT
-	run_case "printf \"abcd\\n\" |(frame :lines) |(broadcast :buffer 4) (cat > $left, cat > $right)" 1 KASH_BUFFER_LIMIT
-	run_case '(printf "abcd\n" |(frame :lines), printf "x\n" |(frame :lines)) |(merge :buffer 4) |(encode :lines)' 1 KASH_BUFFER_LIMIT
-	run_case "printf \"abcd\\n\" |(frame :lines) |(balance :buffer 4) (cat > $left, cat > $right) ? printf recovered" 0
+	run_case "$ printf \"abcd\\n\" |(frame \"lines\") |(balance buffer=4) (cat > $left, cat > $right)" 1 KASH_BUFFER_LIMIT
+	run_case "$ printf \"abcd\\n\" |(frame \"lines\") |(broadcast buffer=4) (cat > $left, cat > $right)" 1 KASH_BUFFER_LIMIT
+	run_case '$ (printf "abcd\n" |(frame "lines"), printf "x\n" |(frame "lines")) |(merge buffer=4) |(encode "lines")' 1 KASH_BUFFER_LIMIT
+	run_case "$ printf \"abcd\\n\" |(frame \"lines\") |(balance buffer=4) (cat > $left, cat > $right) ? printf recovered" 0
 	expect "budget failure participates in whole-graph recovery" grep -qx recovered "$work/$backend.out"
-	run_case "yes |(frame :lines) |(balance) (head -n 1 > $left, cat > /dev/null)" 141 RECIPE_FAIL
+	run_case "$ yes |(frame \"lines\") |(balance) (head -n 1 > $left, cat > /dev/null)" 141 RECIPE_FAIL
 
 	test-step "$backend: invalid scheduling fails before effects"
 	marker="$work/$backend-marker"
 	printf preserve >"$left"
-	run_case "sh -c \"touch $marker\" |(balance) (cat > $left, cat > $right)" 1 KASH_FRAME_REQUIRED
+	run_case "$ sh -c \"touch $marker\" |(balance) (cat > $left, cat > $right)" 1 KASH_FRAME_REQUIRED
 	expect "unframed balance starts nothing" test ! -e "$marker"
 	expect "unframed balance preserves output" test "$(cat "$left")" = preserve
-	run_case "printf a |(frame :lines) |(balance) cat > $left" 1 KASH_MUX_ARITY
-	run_case "sh -c \"touch $marker\" |(broadcast :buffer 65537) (cat > $left, cat > $right)" 1 PARSE_ERR
-	run_case "sh -c \"touch $marker\" |(frame :lines) |(balance :strategy random) (cat > $left, cat > $right)" 1 PARSE_ERR
+	run_case "$ printf a |(frame \"lines\") |(balance) cat > $left" 1 KASH_MUX_ARITY
+	run_case "$ sh -c \"touch $marker\" |(broadcast buffer=65537) (cat > $left, cat > $right)" 1 PARSE_ERR
+	run_case "$ sh -c \"touch $marker\" |(frame \"lines\") |(balance strategy=random) (cat > $left, cat > $right)" 1 PARSE_ERR
 	expect "invalid options never execute a source" test ! -e "$marker"
 	expect "invalid options preserve outputs" test "$(cat "$left")" = preserve
 done

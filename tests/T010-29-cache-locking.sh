@@ -14,15 +14,15 @@ cli_build
 project="$TMPDIR/cache-lock"
 mkdir -p "$project"
 cat >"$project/Makefile.km" <<'SRC'
-task cached memoized
-	echo cached >> runs.log
-	sleep 0.6
-	(out! "cached-result")
+cached memoized :
+	$ echo cached >> runs.log
+	$ sleep 0.6
+	out!["cached-result"]
 
-task cached slow
-	echo slow >> slow.log
-	sleep 1
-	(out! "slow-result")
+cached slow :
+	$ echo slow >> slow.log
+	$ sleep 1
+	out!["slow-result"]
 SRC
 
 # Two independent processes see the same cold identity. The second must wait

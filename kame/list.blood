@@ -130,8 +130,7 @@ fn Vm.standings(mut vm: Vm, q: Request, query: str) -> Vec<Listed> needs { std.s
         if templated(items[k].name) || (items[k].group != "artifacts" && items[k].group != "tasks") { continue }
         items[k].status = "unknown"
         let r = items[k].rule.to_u64()
-        let open = false
-        for d in vm.rules[r].defaults { if d is .Unset { open = true } }
+        let open = vm.requires_arguments(r)
         for s in vm.rules[r].outputs { if templated(s) { open = true } }
         if open { continue }
         let name = unescape(vm.rules[r].outputs[0])

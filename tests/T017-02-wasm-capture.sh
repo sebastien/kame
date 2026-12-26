@@ -29,15 +29,15 @@ parity() {
 }
 
 test-step "captured values and distinct function/callback execution"
-parity '(str $(printf a) $(printf b))' 0 --allow-run
-parity '(str (eval "$(printf a)") (eval "$(printf b)"))' 0 --allow-run
+parity 'str[$(printf a) $(printf b)]' 0 --allow-run
+parity 'str[eval["$(printf a)"] eval["$(printf b)"]]' 0 --allow-run
 parity '$(printf "one\ntwo\n")' 0 --allow-run
-parity '((files => $(printf "[%s]" $...files)) ["a b", "c"])' 0 --allow-run
-parity '(map (x => $(printf "%s" $x)) ["a", "b"])' 0 --allow-run
-parity '((f => str (f "a") (f "b")) (x => $(printf "%s" $x)))' 0 --allow-run
+parity '([files] => $(printf "[%s]" $files))[["a b", "c"]]' 0 --allow-run
+parity 'map[([x] => $(printf "%s" $x)) ["a", "b"]]' 0 --allow-run
+parity '([f] => str[f["a"] f["b"]])[([x] => $(printf "%s" $x))]' 0 --allow-run
 parity '$(printf "%s" $(printf nested))' 0 --allow-run
-parity '((files => $(printf "[%s]" $...files)) (concat ["a b"] ["c"]))' 0 --allow-run
-parity '$(printf "%s" ("a" |> uppercase))' 0 --allow-run
+parity '([files] => $(printf "[%s]" $files))[concat[["a b"] ["c"]]]' 0 --allow-run
+parity '$(printf "%s" ${"a" |> uppercase})' 0 --allow-run
 parity '"$(printf literal)"' 0
 
 test-step "capabilities, exit failures, invalid encoding, capture overflow"
@@ -45,7 +45,7 @@ parity '$(printf abc)' 0 --allow-run --capture-limit 3
 parity '$(printf abcd)' 1 --allow-run --capture-limit=3
 grep -q CAPTURE_LIMIT "$work/native.err"
 grep -q CAPTURE_LIMIT "$work/wasm.err"
-parity '(str $(printf abc) $(printf def))' 0 --allow-run --capture-limit=3
+parity 'str[$(printf abc) $(printf def)]' 0 --allow-run --capture-limit=3
 parity '$(printf "%s" $(printf abcd))' 1 --allow-run --capture-limit=3
 parity '$(printf "é")' 0 --allow-run --capture-limit=2
 parity '$(printf "é")' 1 --allow-run --capture-limit=1
@@ -54,13 +54,13 @@ for invalid in 0 -1 nope 999999999999999999999999 ''; do
 	parity '$(printf unused)' 2 "--capture-limit=$invalid"
 done
 
-test-step "lazy definitions inherit the invocation capture limit"
-printf '%s\n' 'value = $(printf abcd)' >"$work/definition.km"
+test-step "eager bindings inherit the invocation capture limit"
+printf '%s\n' 'value := $(printf abcd)' 'out![value]' >"$work/definition.kash"
 for limit in 3 4; do
 	set +e
-	"$CLI_BIN" --allow-run --capture-limit="$limit" -f "$work/definition.km" value >"$work/native.out" 2>"$work/native.err"
+	"$CLI_BIN" --allow-run --capture-limit="$limit" -f "$work/definition.kash" >"$work/native.out" 2>"$work/native.err"
 	native_status=$?
-	node "$wasm_wrapper" --allow-run --capture-limit="$limit" -f "$work/definition.km" value >"$work/wasm.out" 2>"$work/wasm.err"
+	node "$wasm_wrapper" --allow-run --capture-limit="$limit" -f "$work/definition.kash" >"$work/wasm.out" 2>"$work/wasm.err"
 	wasm_status=$?
 	set -e
 	if [ "$limit" = 3 ]; then expected=1; else expected=0; fi
@@ -94,7 +94,7 @@ chmod +x "$work/no-shebang"
 parity "\$($work/no-shebang)" 1 --allow-run
 
 test-step "AST and formatter parity with nested substitutions"
-printf '%s\n' '(str $(printf "%s" ${project.name}) [$(printf (str "a" "b"))])' >"$work/expression.km"
+printf '%s\n' 'str[$(printf "%s" ${project.name}) [$(printf $str["a" "b"])]]' >"$work/expression.km"
 for command in parse fmt; do
 	"$CLI_BIN" do "$command" --lang expr "$work/expression.km" >"$work/native.out"
 	node "$wasm_wrapper" do "$command" --lang expr "$work/expression.km" >"$work/wasm.out"

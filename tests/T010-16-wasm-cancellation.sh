@@ -11,17 +11,14 @@ test-start "T010-16 wasm signal cancellation"
 cd "$CLI_ROOT"
 
 test-step "build artifacts"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
-	make dist-wasm >/dev/null
-	wasm_runner="$CLI_ROOT/dist/kame.js"
-fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make dist-wasm >/dev/null; fi
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 cli_build
 
 project="$TMPDIR/wasm-cancel"
 mkdir -p "$project"
 cat >"$project/Makefile.km" <<'EOF'
-rule ./slow.txt ; {shell: "/bin/sh"}
+./slow.txt : ; {shell = "/bin/sh"}
 	printf '%s\n' "$$" > recipe.pid; sleep 30 & printf '%s\n' "$!" > child.pid; printf started > started.txt; wait; printf done > done.txt
 EOF
 

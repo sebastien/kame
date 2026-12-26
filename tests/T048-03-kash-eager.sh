@@ -4,8 +4,8 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T048-03 Kash eager immutable bindings"
 cli_build
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
@@ -22,28 +22,28 @@ for backend in native wasm; do
 		else test-fail "$backend expected $code ($status)"; cat "$work/out" "$work/err"; fi
 	}
 	cat >"$work/eager.kash" <<'KASH'
-def unused = $(printf forbidden)
-let acquired = $(printf A)
-let ignored = (out! "B")
-printf "%s%s" $acquired $acquired
-def probe item
-	let value = $(printf %s $item)
-	defer printf "%s" $value
-	printf "%s" $value
-(probe "C")
-(probe "D")
+unused = $(printf forbidden)
+acquired := $(printf A)
+ignored := out!["B"]
+$ printf "%s%s" $acquired $acquired
+probe[item] =
+	value := $(printf %s $item)
+	defer $ printf "%s" $value
+	$ printf "%s" $value
+probe["C"]
+probe["D"]
 for item in [1, 2]
 	if item == item
-		let value = $(printf %s $item)
-		printf "%s%s" $value $value
-def runner ()
-	let value = $(printf E)
-	printf %s $value
-runner
-let callback = (() => "F")
-printf "%s" (callback ())
-let mixed = [(() => 42), (out! "G"), $(printf H)]
-printf "%s" (count mixed)
+		value := $(printf %s $item)
+		$ printf "%s%s" $value $value
+runner[] =
+	value := $(printf E)
+	$ printf %s $value
+runner[]
+callback := ([] => "F")
+$ printf "%s" $callback[]
+mixed := [([] => 42), out!["G"], $(printf H)]
+$ printf "%s" $count[mixed]
 KASH
 	invoke ./eager.kash >"$work/out" 2>"$work/err"
 	if [ "$(cat "$work/out")" = BAACCDD1122EFG3 ] && [ ! -s "$work/err" ]; then test-ok "$backend eager ordering, cleanup, fresh scopes and callables";
@@ -51,19 +51,19 @@ KASH
 	"${runner[@]}" do fmt -l kash "$work/eager.kash" >"$work/formatted.kash"
 	invoke ./formatted.kash >"$work/formatted.out" 2>"$work/err"
 	if cmp -s "$work/out" "$work/formatted.out"; then test-ok "$backend eager formatting roundtrip"; else test-fail "$backend eager formatting"; fi
-	"${runner[@]}" do parse --json -l kash -c 'let value = 42' >"$work/ast"
+	"${runner[@]}" do parse --json -l kash -c 'value := 42' >"$work/ast"
 	if grep -q '"eager":true' "$work/ast" && grep -q '"kind":"kash-let"' "$work/ast"; then test-ok "$backend AST preserves eager declaration and statement"; else test-fail "$backend eager AST"; cat "$work/ast"; fi
-	reject BINDING_UNINITIALIZED -l kash -c $'def value = 42\ndef probe ()\n\tdef proxy = value\n\tlet use = proxy ?? "fallback"\n\tlet value = 1\n(probe ())'
-	reject BINDING_UNINITIALIZED -l kash -c $'printf %s $value\nlet value = 1'
-	reject PARSE_ERR -l kash -c $'let value = 1\ndef value = 2'
-	reject DEF_INVALID --define value=override -l kash -c 'let value = 1'
-	reject DEF_INVALID --set value=2 -l kash -c 'let value = 1'
-	printf 'let eager = $(touch ./executed)\n' >"$work/library.kash"
+	reject BINDING_UNINITIALIZED -l kash -c $'value = 42\nprobe[] =\n\tproxy = value\n\tuse := proxy ?? "fallback"\n\tvalue := 1\nprobe[]'
+	reject BINDING_UNINITIALIZED -l kash -c $'$ printf %s $value\nvalue := 1'
+	reject PARSE_ERR -l kash -c $'value := 1\nvalue = 2'
+	reject DEF_INVALID --define value=override -l kash -c 'value := 1'
+	reject DEF_INVALID --set value=2 -l kash -c 'value := 1'
+	printf 'eager := $(touch ./executed)\n' >"$work/library.kash"
 	printf 'include ./library.kash\n' >"$work/include.kash"
 	reject DEF_INVALID ./include.kash
-	invoke -n -l kash -c $'printf %s $value\nlet value = $(touch ./executed)\nprintf %s $value' >"$work/out" 2>"$work/err"
+	invoke -n -l kash -c $'$ printf %s $value\nvalue := $(touch ./executed)\n$ printf %s $value' >"$work/out" 2>"$work/err"
 	if [ ! -s "$work/out" ] && [ ! -e "$work/executed" ]; then test-ok "$backend dry-run skips eager effects and defers reads"; else test-fail "$backend eager dry-run effects"; fi
-	KAME_value=override invoke -l kash -c 'let value = 1; printf %s $value' >"$work/out" 2>"$work/err"
+	KAME_value=override invoke -l kash -c 'value := 1; $ printf %s $value' >"$work/out" 2>"$work/err"
 	if [ "$(cat "$work/out")" = 1 ]; then test-ok "$backend environment does not override eager values"; else test-fail "$backend eager environment override"; fi
 done
 test-end

@@ -88,8 +88,8 @@ for option in --repo --notes-file; do
 done
 
 test-step "kame release publishes through the Kash library with the terminal"
-if grep -Eq '^task release \{repo=\} \{notes=\} : release-assets .*; \{tty: true, foreground: true\}$' Kamefile &&
-	grep -Fq '(release-publish ' Kamefile && [ ! -e src/sh/release.sh ]; then
+if grep -Eq '^release\[repo\?="" notes\?=""\] : release-assets .*; \{tty = true, foreground = true\}$' Kamefile &&
+	grep -Fq 'release-publish[' Kamefile && [ ! -e src/sh/release.sh ]; then
 	test-ok "release target prebuilds assets and lends npm the terminal"
 else
 	test-fail "release target is missing or not wired to release-publish"
@@ -106,8 +106,8 @@ cp VERSION package.json "$fixture/"
 cat >"$fixture/Kamefile" <<'KAMEFILE'
 include ./src/kash/release.kash
 
-task publish {repo=} ; {tty: true, foreground: true}
-	(release-publish (abspath ".") repo "" "" "")
+publish[repo?=""] : ; {tty = true, foreground = true}
+	release-publish[abspath["."] repo "" "" ""]
 KAMEFILE
 printf 'dist/\n.kame/\n' >"$fixture/.gitignore"
 git -C "$fixture" init -q

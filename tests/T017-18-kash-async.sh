@@ -9,7 +9,7 @@ wasm_wrapper=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 cli_build
 work="$TMPDIR/async"
 mkdir -p "$work"
-printf 'SHELL = kash\ntask noop :\n\ttrue\ntask open-gate :\n\ttouch gate\n' >"$work/policy.km"
+printf 'SHELL = kash\nnoop :\n\t$ true\nopen-gate :\n\t$ touch gate\n' >"$work/policy.km"
 for backend in native wasm; do
 	if [ "$backend" = native ]; then command=("$CLI_BIN"); else command=(node "$wasm_wrapper"); fi
 	check() {
@@ -25,54 +25,54 @@ for backend in native wasm; do
 		if [ "$status" = 1 ] && grep -q "$code" "$work/err"; then test-ok "$backend preserves $code"; else test-fail "$backend async failure (status $status)"; cat "$work/err"; fi
 	}
 	test-step "$backend starts whole graphs without blocking the next statement and joins them"
-	check nextasync 'sh -c "while test ! -f gate; do sleep .01; done; printf async" &; printf next; touch gate'
+	check nextasync '$ sh -c "while test ! -f gate; do sleep .01; done; printf async" &; $ printf next; $ touch gate'
 	rm "$work/gate"
-	check nextASYNC 'sh -c "while test ! -f gate; do sleep .01; done; printf async" | tr a-z A-Z &; printf next; touch gate'
+	check nextASYNC '$ sh -c "while test ! -f gate; do sleep .01; done; printf async" | tr a-z A-Z &; $ printf next; $ touch gate'
 	rm "$work/gate"
-	check nextfallback 'false ? sh -c "while test ! -f gate; do sleep .01; done; printf fallback" &; printf next; touch gate'
+	check nextfallback '$ false ? sh -c "while test ! -f gate; do sleep .01; done; printf fallback" &; $ printf next; $ touch gate'
 	rm "$work/gate"
-	check next 'false ? &; printf next'
-	check '' 'def unused = $&(touch forbidden)'
+	check next '$ false ? &; $ printf next'
+	check '' 'unused = $&(touch forbidden)'
 	if [ ! -e "$work/forbidden" ]; then test-ok "$backend unused handle definitions stay lazy"; else test-fail "$backend eager async definition"; fi
-	test-step "$backend demands handles lazily, supports repeat-safe await and accounts for observed failures"
-	check true0 'def job = $&(true); printf "%s" (bool job); let completion = $?(wait $job); printf "%s" $completion.status'
-	check 00 'let job = $&(sh -c "printf x >> attempts"); let first = $?(wait $job); let second = $?(wait $job); printf "%s%s" $first.status $second.status'
+	test-step "$backend binds handles eagerly, supports repeat-safe await and accounts for observed failures"
+	check true0 'job := $&(true); $ printf "%s" $bool[job]; completion := $?(wait $job); $ printf "%s" $completion.status'
+	check 00 'job := $&(sh -c "printf x >> attempts"); first := $?(wait $job); second := $?(wait $job); $ printf "%s%s" $first.status $second.status'
 	if [ "$(cat "$work/attempts")" = x ]; then test-ok "$backend repeated awaits never relaunch"; else test-fail "$backend await replay"; fi
 	rm "$work/attempts"
-	check 11 'let job = $&(false); let first = $?(wait $job); let second = $?(wait $job); printf "%s%s" $first.status $second.status'
-	check TOOL_MISSING 'let job = $&(kame-missing-async-executable); let result = $?(wait $job); printf "%s" $result.error.code'
-	reject RECIPE_FAIL 'false &; printf foreground'
-	reject RECIPE_FAIL 'let job = $&(false); printf "%s" (bool job)'
-	reject RECIPE_FAIL 'let job = $&(false); wait $job'
-	reject TOOL_MISSING 'kame-missing-async-executable &'
-	reject RECIPE_TIMEOUT 'timeout: .05 sleep 30 &' --timeout 2000
-	reject RECIPE_TIMEOUT 'sleep 30 &' --timeout 100
-	reject EXPR_INVALID 'wait 1'
-	reject EXPR_INVALID 'let job = $&(true); printf "%s" (str job)'
+	check 11 'job := $&(false); first := $?(wait $job); second := $?(wait $job); $ printf "%s%s" $first.status $second.status'
+	check TOOL_MISSING 'job := $&(kame-missing-async-executable); result := $?(wait $job); $ printf "%s" $result.error.code'
+	reject RECIPE_FAIL '$ false &; $ printf foreground'
+	reject RECIPE_FAIL 'job := $&(false); $ printf "%s" $bool[job]'
+	reject RECIPE_FAIL 'job := $&(false); $ wait $job'
+	reject TOOL_MISSING '$ kame-missing-async-executable &'
+	reject RECIPE_TIMEOUT '$ timeout=.05 sleep 30 &' --timeout 2000
+	reject RECIPE_TIMEOUT '$ sleep 30 &' --timeout 100
+	reject EXPR_INVALID '$ wait 1'
+	reject EXPR_INVALID 'job := $&(true); $ printf "%s" $str[job]'
 	test-step "$backend cancellation reaps background groups on source failure"
-	reject REF_MISSING 'sh -c "sleep 30; touch forbidden" &; printf "%s" $missing'
+	reject REF_MISSING '$ sh -c "sleep 30; touch forbidden" &; $ printf "%s" $missing'
 	if [ ! -e "$work/forbidden" ]; then test-ok "$backend failed source cancelled background effects"; else test-fail "$backend background escaped invocation"; fi
 	test-step "$backend scoped authority and dry-run never broaden or launch work"
 	status=0
-	"${command[@]}" do run --allow-run=/bin/printf -l kash -c 'true &' >"$work/out" 2>"$work/err" || status=$?
+	"${command[@]}" do run --allow-run=/bin/printf -l kash -c '$ true &' >"$work/out" 2>"$work/err" || status=$?
 	if [ "$status" = 1 ] && grep -q CAP_DENIED "$work/err"; then test-ok "$backend async preserves scoped run grants"; else test-fail "$backend async authority"; fi
-	check '' 'let job = $&(touch forbidden); let completion = $?(wait $job); printf "%s" (str completion)' -n "$work/policy.km" noop
+	check '' 'job := $&(touch forbidden); completion := $?(wait $job); $ printf "%s" $str[completion]' -n "$work/policy.km" noop
 	if [ ! -e "$work/forbidden" ]; then test-ok "$backend dry-run validates handles without launch"; else test-fail "$backend dry-run async"; fi
 	test-step "$backend rejects async outside complete command statements"
-	for text in 'printf $(true &)' 'let job = true &' $'if true &\n\tprintf forbidden' 'true & false'; do reject PARSE_ERR "$text"; done
+	for text in '$ printf $(true &)' 'job := true &' $'if true &\n\t$ printf forbidden' '$ true & false'; do reject PARSE_ERR "$text"; done
 	test-step "$backend owned async work survives ordered fragment boundaries"
-	timeout 10 "${command[@]}" do run --allow-run -C "$work" -l kash -c 'let job = $&(sh -c "while test ! -f gate; do sleep .01; done; printf async"); printf "%s" (bool job)' -l km -c 'joined = nop (run! "printf" "next") (run! "touch" "gate") (await job)' joined >"$work/out" 2>"$work/err"
+	timeout 10 "${command[@]}" do run --allow-run -C "$work" -l kash -c 'job := $&(sh -c "while test ! -f gate; do sleep .01; done; printf async"); $ printf "%s" $bool[job]' -l km -c 'nop[run!["printf" "next"] run!["touch" "gate"] out![fmt[await[job]]]]' >"$work/out" 2>"$work/err"
 	if [ "$(cat "$work/out")" = 'truenext"async"' ]; then test-ok "$backend shared handle ownership"; else test-fail "$backend fragment-local handle"; cat "$work/err"; fi
 	rm "$work/gate"
-	timeout 10 "${command[@]}" do run -C "$work" -l kash -c 'sh -c "while test ! -f gate; do sleep .01; done; printf async" &' -l km -f "$work/policy.km" open-gate >"$work/out" 2>"$work/err"
+	timeout 10 "${command[@]}" do run -C "$work" -l kash -c '$ sh -c "while test ! -f gate; do sleep .01; done; printf async" &' -l km -f "$work/policy.km" open-gate >"$work/out" 2>"$work/err"
 	if [ "$(cat "$work/out")" = async ]; then test-ok "$backend task recipe and background graph share invocation ownership"; else test-fail "$backend recipe blocked background dispatch"; fi
 	rm "$work/gate"
 	test-step "$backend JSON reports unobserved async failure without leaking streams"
 	status=0
-	"${command[@]}" do run --json -l kash -c 'false &' >"$work/json" 2>"$work/err" || status=$?
+	"${command[@]}" do run --json -l kash -c '$ false &' >"$work/json" 2>"$work/err" || status=$?
 	if [ "$status" = 1 ] && [ ! -s "$work/err" ] && jq -e -s 'any(.diagnostic.code == "RECIPE_FAIL")' "$work/json" >/dev/null; then test-ok "$backend failed join is a structured diagnostic"; else test-fail "$backend async JSON failure"; fi
 	test-step "$backend interruption cancels and reaps an already-started background graph"
-	"${command[@]}" do run -C "$work" -l kash -c 'sh -c "printf \$\$ > background.pid; sleep 30" &; sleep 30' >"$work/out" 2>"$work/err" &
+	"${command[@]}" do run -C "$work" -l kash -c '$ sh -c "printf \$\$ > background.pid; sleep 30" &; $ sleep 30' >"$work/out" 2>"$work/err" &
 	runner=$!
 	for attempt in {1..500}; do [ -s "$work/background.pid" ] && break; sleep .01; done
 	if [ -s "$work/background.pid" ]; then
@@ -88,15 +88,15 @@ for backend in native wasm; do
 		test-fail "$backend background startup handshake"
 	fi
 	test-step "$backend direct Kash aliases and expression compatibility share async ownership"
-	printf '%s\n' 'sh -c "while test ! -f gate; do sleep .01; done; printf async" &; printf next; touch gate' >"$work/direct.ksh"
+	printf '%s\n' '$ sh -c "while test ! -f gate; do sleep .01; done; printf async" &; $ printf next; $ touch gate' >"$work/direct.ksh"
 	timeout 10 "${command[@]}" -C "$work" "$work/direct.ksh" >"$work/out" 2>"$work/err"
 	if [ "$(cat "$work/out")" = nextasync ]; then test-ok "$backend direct .ksh joins graphs"; else test-fail "$backend direct async dispatch"; fi
 	rm "$work/gate"
-	timeout 10 "${command[@]}" do run --lang expr --allow-run -c '(await (run! :async true "true"))' >"$work/out" 2>"$work/err"
-	if grep -q 'status: 0' "$work/out"; then test-ok "$backend deprecated expression spelling uses shared await"; else test-fail "$backend separate expression executor"; fi
+	timeout 10 "${command[@]}" do run --lang expr --allow-run -c 'await[run!["true" async=true]]' >"$work/out" 2>"$work/err"
+	if grep -q 'status = 0' "$work/out"; then test-ok "$backend expression spelling uses shared await"; else test-fail "$backend separate expression executor"; fi
 done
 test-step "async parser and canonical formatter parity"
-printf '%s\n' 'printf first | cat &' 'false ? printf fallback &' 'false ? &' >"$work/source.kash"
+printf '%s\n' '$ printf first | cat &' '$ false ? printf fallback &' '$ false ? &' >"$work/source.kash"
 for operation in parse fmt; do
 	"$CLI_BIN" do "$operation" -l kash "$work/source.kash" >"$work/native"
 	node "$wasm_wrapper" do "$operation" -l kash "$work/source.kash" >"$work/wasm"

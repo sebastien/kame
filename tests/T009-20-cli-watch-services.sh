@@ -4,9 +4,9 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T009-20 watch-retained services"
 cli_build
-if [ -n "${KAME_WASM:-}" ]; then wasm_cli="$CLI_ROOT/dist/kame.js"; else
+wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
-	wasm_cli="$CLI_ROOT/dist/kame.js"
 fi
 
 wait_for() {
@@ -43,13 +43,13 @@ for backend in native wasm; do
 	test-step "$backend retained service across edits, repair, replacement and shutdown"
 	printf 'one\n' >"$work/input.txt"
 	cat >"$work/Kamefile" <<'KM'
-service extra ; {shell: "sh", stop: {grace-ms: 50}}
+service extra : ; {shell="sh", stop={grace-ms=50}}
 	printf 'x\n' >> service.starts
 	printf '%s\n' "$$" > service.pid
 	while :; do sleep 2; done
-task asset : ./input.txt ; {shell: "sh"}
+asset : ./input.txt ; {shell="sh"}
 	cp ./input.txt ./output.txt
-task run-web : extra asset ; {shell: "sh"}
+run-web : extra asset ; {shell="sh"}
 	printf x >> runs
 KM
 	timeout 30 "${runner[@]}" -C "$work" --json --watch=50 run-web >"$work/watch.log" 2>"$work/watch.err" &
@@ -73,7 +73,7 @@ KM
 		test-fail "$backend asset invalidation restarted the service"
 	fi
 
-	printf '\ntask unrelated ; {shell: "sh"}\n\ttrue\n' >>"$work/Kamefile"
+	printf '\nunrelated : ; {shell="sh"}\n\ttrue\n' >>"$work/Kamefile"
 	wait_for "source reload" log_count '"type":"watch-idle"' "$work/watch.log" 3
 	if [ "$(wc -l <"$work/service.starts")" -eq "$starts" ] && [ "$(cat "$work/service.pid")" = "$pid" ]; then
 		test-ok "$backend source reload adopted the unchanged service"
@@ -91,14 +91,14 @@ KM
 	fi
 
 	cat >"$work/Kamefile" <<'KM'
-service extra ; {shell: "sh", stop: {grace-ms: 50}}
+service extra : ; {shell="sh", stop={grace-ms=50}}
 	printf 'x\n' >> service.starts
 	printf '%s\n' "$$" > service.pid
 	printf changed > service.changed
 	while :; do sleep 2; done
-task asset : ./input.txt ; {shell: "sh"}
+asset : ./input.txt ; {shell="sh"}
 	cp ./input.txt ./output.txt
-task run-web : extra asset ; {shell: "sh"}
+run-web : extra asset ; {shell="sh"}
 	printf x >> runs
 KM
 	wait_for "service replacement" test -s "$work/service.changed"
@@ -119,15 +119,15 @@ KM
 	printf 'one\n' >"$work/input.txt"
 	rm -f "$work/Kamefile"
 	cat >"$work/Makefile.km" <<'KM'
-service extra ; {shell: "sh", stop: {grace-ms: 50}}
+service extra : ; {shell="sh", stop={grace-ms=50}}
 	printf 'x\n' >> service.starts
 	printf '%s\n' "$$" > service.pid
 	while :; do sleep 2; done
-task slow : ./input.txt ; {shell: "sh"}
+slow : ./input.txt ; {shell="sh"}
 	printf x >> slow.starts
 	sleep 5
 	printf x >> slow.ends
-task run-web : extra slow ; {shell: "sh"}
+run-web : extra slow ; {shell="sh"}
 	true
 KM
 	timeout 30 "${runner[@]}" -C "$work" --json --watch=50 --cancel run-web >"$work/cancel.log" 2>"$work/cancel.err" &

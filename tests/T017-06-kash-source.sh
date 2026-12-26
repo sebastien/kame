@@ -13,66 +13,66 @@ work="$TMPDIR/kash-source"
 mkdir -p "$work"
 cat >"$work/source.kash" <<'KASH'
 # source comment
-def name = "World"; def count = 42; def flag = true
-def banner who = str "Hello, " who
-def alias = name
-def values = [name, count]
-def literal = "$(printf not-executed)"
-def capture = $(printf "%s" (banner name) | cat)
-cwd: . timeout: (nop 1) MODE: test printf "%s" $...values | cat > "output file"
-echo revision=$name # inline comment
-printf "%s" "semicolon;in word"; echo escaped\;separator
-printf "%s" (cat
+name = "World"; count = 42; flag = true
+banner[who] = str["Hello, " who]
+alias = name
+values = [name, count]
+literal = "$(printf not-executed)"
+capture = $(printf "%s" $banner[name] | cat)
+$ cwd=. timeout=$nop[1] MODE=test printf "%s" $values | cat > "output file"
+$ echo revision=$name # inline comment
+$ printf "%s" "semicolon;in word"; $ echo escaped\;separator
+$ printf "%s" $cat[
     "multiline;"
-    "expression")
-echo joined \
+    "expression"]
+$ echo joined \
     words
-// literal-command
+$ // literal-command
 KASH
 
 cat >"$work/words.kash" <<'KASH'
-"echo" "hello" "--flag=value" "./file.txt" "*.c"
-echo $...files "$name" prefix=$name ${name}.c
-echo "$name"suffix "$name".c "$name"! "$name"".c file"
-echo "" "two words" "literal?" "a|b" "\$name" "\@literal" "#comment"
-"if" hello
-"cwd:" hello
-echo "=" value
-cwd: ./build timeout: (nop 1) MODE: production cat < ./input | cat >> ./output ?
-def capture = $("printf" "%s" "hello" | "cat")
-echo (str "a" "b") $(printf hello) ? echo fallback
-echo hello &
+$ "echo" "hello" "--flag=value" "./file.txt" "*.c"
+$ echo $files "$name" prefix=$name ${name}.c
+$ echo "$name"suffix "$name".c "$name"! "$name"".c file"
+$ echo "" "two words" "literal?" "a|b" "\$name" "\@literal" "#comment"
+$ "if" hello
+$ "cwd:" hello
+$ echo "=" value
+$ cwd=./build timeout=$nop[1] MODE=production cat < ./input | cat >> ./output ?
+capture = $("printf" "%s" "hello" | "cat")
+$ echo $str["a" "b"] $(printf hello) ? echo fallback
+$ echo hello &
 if $?(test -f ./input).ok
-	echo yes
+	$ echo yes
 else
-	echo no
+	$ echo no
 match name
 	"a" =>
-		echo a
+		$ echo a
 	else =>
-		echo other
+		$ echo other
 KASH
 cat >"$work/words.expected" <<'KASH'
-"echo" "hello" "--flag=value" "./file.txt" "*.c"
-echo $...files "$name" prefix=$name ${name}.c
-echo "$name"suffix "$name".c "$name"! "$name"".c file"
-echo "" "two words" "literal?" "a|b" "\$name" "\@literal" "#comment"
-"if" hello
-"cwd:" hello
-echo "=" value
-cwd: ./build timeout: (nop 1) MODE: production cat < ./input | cat >> ./output ?
-def capture = $("printf" "%s" "hello" | "cat")
-echo (str "a" "b") $(printf hello) ? echo fallback
-echo hello &
+$ "echo" "hello" "--flag=value" "./file.txt" "*.c"
+$ echo $files "$name" prefix=$name ${name}.c
+$ echo "$name"suffix "$name".c "$name"! "$name"".c file"
+$ echo "" "two words" "literal?" "a|b" "\$name" "\@literal" "#comment"
+$ "if" hello
+$ "cwd:" hello
+$ echo "=" value
+$ cwd=./build timeout=$nop[1] MODE=production cat < ./input | cat >> ./output ?
+capture = $("printf" "%s" "hello" | "cat")
+$ echo $str["a" "b"] $(printf hello) ? echo fallback
+$ echo hello &
 if $?(test -f ./input).ok
-	echo yes
+	$ echo yes
 else
-	echo no
+	$ echo no
 match name
 	"a" =>
-		echo a
+		$ echo a
 	else =>
-		echo other
+		$ echo other
 KASH
 
 test-step "schema, parser ownership and byte-for-byte backend parity"
@@ -118,13 +118,13 @@ for backend in native wasm; do
 	if cmp -s "$work/native.fmt" "$work/formatted.ksh"; then test-ok "$backend in-place formatting"; else test-fail "$backend changed canonical source"; fi
 
 	test-step "$backend: parse and format never execute source effects"
-	printf 'touch "%s"\ndef unused = $(touch "%s")\n' "$work/executed" "$work/captured" >"$work/effects.kash"
+	printf '$ touch "%s"\nunused = $(touch "%s")\n' "$work/executed" "$work/captured" >"$work/effects.kash"
 	"${command[@]}" do parse --lang kash "$work/effects.kash" >/dev/null
 	"${command[@]}" do fmt --lang kash "$work/effects.kash" >/dev/null
 	if [ ! -e "$work/executed" ] && [ ! -e "$work/captured" ]; then test-ok "$backend performs no process effects"; else test-fail "$backend executed while inspecting"; fi
 
 	test-step "$backend: malformed sources retain diagnostics and are never rewritten"
-	for text in 'value = one two' 'value = 1; value = 2' 'printf one |' 'printf one > file | cat' 'printf $(echo one; echo two)' 'cwd: . cwd: . printf one' 'if cat { echo yes }' 'printf one &&'; do
+	for text in 'value = one two' 'value = 1; value = 2' '$ printf one |' '$ printf one > file | cat' '$ printf $(echo one; echo two)' '$ cwd=. cwd=. printf one' 'if cat { echo yes }' '$ printf one &&'; do
 		printf '%s\n' "$text" >"$work/invalid.kash"
 		cp "$work/invalid.kash" "$work/original"
 		parse_status=0

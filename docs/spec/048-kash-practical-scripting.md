@@ -414,20 +414,20 @@ finalization, subject to the cleanup-failure rules above.
 ## 8. Incremental record iteration
 
 ```kash
-for line from :stdin :lines
-	let event = parse-json line
+for line from stdin "lines"
+	event := parse-json[line]
 	if event.kind == "release"
-		deploy $event.name
+		$ deploy $event.name
 
-for path from ./paths.list :nul
-	inspect $path
+for path from ./paths.list "nul"
+	$ inspect $path
 ```
 
 `for NAME from SOURCE FRAME` is distinct from materialized `for NAME in LIST`.
-`SOURCE` is literal `:stdin`, or one expression producing a nonempty local
+`SOURCE` is literal `stdin`, or one expression producing a nonempty local
 `Path`, path string, or `file:` resource. It does not accept
 `??`, raw command text, live operands, lists, or arbitrary resource protocols.
-`FRAME` is literal `:lines` or `:nul`. Headers, binding names, indentation, lexical
+`FRAME` is literal `"lines"` or `"nul"`. Headers, binding names, indentation, lexical
 visibility, and body/item collision rules follow ordinary list iteration.
 
 Evaluate/open the source once per reached loop, not once per record or resumption.
@@ -440,8 +440,8 @@ record reader may claim that input; nested/concurrent claims report
 
 | Framing | Binding value |
 | --- | --- |
-| `:lines` | UTF-8 text without its LF or paired CRLF delimiter; an unpaired CR remains data. |
-| `:nul` | UTF-8 text without its NUL delimiter; embedded CR/LF remain data. |
+| `"lines"` | UTF-8 text without its LF or paired CRLF delimiter; an unpaired CR remains data. |
+| `"nul"` | UTF-8 text without its NUL delimiter; embedded CR/LF remain data. |
 
 Empty input yields no items. Consecutive delimiters yield empty records; a final
 delimiter does not invent another EOF record. A nonempty unterminated final

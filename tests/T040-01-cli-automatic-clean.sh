@@ -6,8 +6,11 @@ test-start "T040-01 automatic clean"
 test-step "build native and WASM runners"
 cli_require_tools
 cli_build
-make -C "$CLI_ROOT" dist-wasm >/dev/null
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi
 test-step "historical ledger, rule changes, protection and filesystem safety"
-python3 "$CLI_ROOT/tests/automatic-clean.py" "$CLI_BIN" "$CLI_ROOT/dist/kame.js"
-test-ok "automatic cleanup preserves uncertain and important artifacts"
+if python3 "$CLI_ROOT/tests/automatic-clean.py" "$CLI_BIN" "${KAME_TEST_WASM_WRAPPER:-$CLI_ROOT/dist/kame.js}"; then
+	test-ok "automatic cleanup preserves uncertain and important artifacts"
+else
+	test-fail "automatic cleanup safety checks"
+fi
 test-end

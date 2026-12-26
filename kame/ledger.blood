@@ -609,7 +609,7 @@ fn Look.obstacle(g: Look, vm: Vm) -> Option<Obstacle> {
                 reason = match x.kind {
                     .Name | .Path => "",
                     .Template => "capture-prerequisite",
-                    .Expression => "computed-prerequisite",
+                    .Expression => if computes(vm, x.kind, x.text) { "computed-prerequisite" } else { "" },
                     .Wildcard => "wildcard-prerequisite",
                     .String => if x.text.contains("$") { "interpolated-prerequisite" } else { "" },
                 }
@@ -712,11 +712,15 @@ fn Vm.clean(mut vm: Vm, mut b: Build, loaded: bool, invalid: bool, dry: bool, js
 }
 
 /// The `clean` target every build has unless it declares its own.
-fn Vm.offer_clean(mut vm: Vm) {
+fn Vm.offer_clean(mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     if vm.targets.tasks.contains_str("clean") || vm.defined("clean").is_some() || vm.declared.is_empty() { return }
     let id = vm.rules.len().to_u32()
     vm.rules.push(RuleDef { flags: RULE_TASK | RULE_ALWAYS, outputs: ["clean"], inputs: Val.Nil, body: Val.Nil, meta: Val.Nil, kind: CLEANING, args: [], defaults: [], captures: [], pos: vm.code.sources[0].base, body_text: "" })
     vm.targets.tasks.insert("clean", id)
+    let slot = vm.g.declare(0, vm.h.name("clean"))
+    let target = vm.target_ref(id, [], vm.rules[id.to_u64()].pos)?
+    vm.rules[id.to_u64()].constructor = target
+    vm.g.vals[slot.to_u64()] = target
 }
 
 fn Build.clean_now(mut b: Build, mut vm: Vm, i: u64) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {

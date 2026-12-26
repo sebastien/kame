@@ -44,18 +44,18 @@ evaluates '"a\"b"' '"a\"b"'
 evaluates '"back\\slash"' '"back\\slash"'
 
 test-step "string interpolation"
-evaluates '"value=${join "" ["x", "y"]}"' '"value=xy"'
-evaluates '"value=${nth 1 [10, 20]}"' '"value=20"'
-evaluates '"outer ${join "" ["x", "y"]} end"' '"outer xy end"'
+evaluates '"value=${join["" ["x", "y"]]}"' '"value=xy"'
+evaluates '"value=${nth[1 [10, 20]]}"' '"value=20"'
+evaluates '"outer ${join["" ["x", "y"]]} end"' '"outer xy end"'
 
 test-step "lists and records"
-evaluates 'list 1 "a" true' '[1, "a", true]'
-evaluates 'list ()' '[]'
-evaluates 'json {b: 2, a: "x"}' '"{\"a\":\"x\",\"b\":2}"'
-evaluates 'json {a: 1}' '"{\"a\":1}"'
+evaluates 'list[1 "a" true]' '[1, "a", true]'
+evaluates 'list[]' '[]'
+evaluates 'json[{b = 2, a = "x"}]' '"{\"a\":\"x\",\"b\":2}"'
+evaluates 'json[{a = 1}]' '"{\"a\":1}"'
 
 test-step "list display uses commas"
-evaluates 'list "a" "b" "c"' '["a", "b", "c"]'
-evaluates 'list (list 1 2) (list 3)' '[[1, 2], [3]]'
+evaluates 'list["a" "b" "c"]' '["a", "b", "c"]'
+evaluates 'list[list[1 2] list[3]]' '[[1, 2], [3]]'
 
 test-end

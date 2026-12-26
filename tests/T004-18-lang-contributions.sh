@@ -7,8 +7,8 @@ test-step "build native and WASM artifacts"
 cli_require_tools
 cli_build
 cd "$CLI_ROOT"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_WASM:-}${KAME_TEST_WASM_WRAPPER:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
@@ -30,19 +30,19 @@ KM
 printf 'items += [3, 3]\n' >"$work/nested.km"
 printf 'items += [2]\n' >"$work/selected.km"
 printf 'items += missing\n' >"$work/skipped.km"
-printf 'items += [1]\nif count items == 1\n\tinclude ./selected.km\nelse\n\tinclude ./skipped.km\n' >"$work/conditional.km"
+printf 'items += [1]\nif count[items] == 1\n\tinclude ./selected.km\nelse\n\tinclude ./skipped.km\n' >"$work/conditional.km"
 cat >"$work/Makefile.km" <<'KM'
 items ?= []
-items += [env/MODE]
+items += [env.MODE]
 items += ["tail"]
-task scoped ; {env: {MODE: "local"}}
-	(out! items)
-task configured ; {env: {KAME_items: "scoped-override"}}
-	(out! items)
+scoped : ; {env = {MODE = "local"}}
+	out![items]
+configured : ; {env = {KAME_items = "scoped-override"}}
+	out![items]
 file-outputs += [./computed]
 file-inputs += ["prerequisite"]
-rule ${file-outputs} : ${file-inputs} = "computed"
-task prerequisite
+${file-outputs} : file-inputs = "computed"
+prerequisite :
 KM
 for backend in native wasm; do
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_runner"); fi
@@ -73,13 +73,13 @@ for backend in native wasm; do
 	check cli --define items=cli -C "$work" configured
 	check computed do cat -C "$work" ./computed
 	test-step "$backend immutable registration, kind errors and cycle diagnostics"
-	for text in $'items += [1]\nitems = [2]' $'items = []\nitems = []' $'def items () = []\nitems += []'; do reject DEF_INVALID do run -c "$text"; done
-	for text in 'items += 1' 'items += "text"' 'items += {key: 1}' $'items = nil\nitems += []'; do reject EXPR_INVALID do run -c "$text" items; done
+	for text in $'items += [1]\nitems = [2]' $'items = []\nitems = []' $'items[] = []\nitems += []'; do reject DEF_INVALID do run -c "$text"; done
+	for text in 'items += 1' 'items += "text"' 'items += {key=1}' $'items = nil\nitems += []'; do reject EXPR_INVALID do run -c "$text" items; done
 	reject DEP_CYCLE do run -c $'items += items\nitems'
 	reject DEP_CYCLE do run -c $'items += later\nlater = items\nitems'
 	reject REF_MISSING do run -c 'items += missing' items
-	reject PARSE_ERR do run -c 'def items x += [x]'
-	reject PARSE_ERR do run --lang kash -c 'items += [1]'
+	reject PARSE_ERR do run -c 'items[x] += [x]'
+	check '[1]' do run --lang kash -c $'items += [1]\nout![items]'
 	test-step "$backend authored AST and formatter preserve contributions"
 	"${runner[@]}" do parse --json --lang km "$work/main.km" >"$work/$backend.json"
 	if jq -e '[.ast.items[].definition | select(.contribution == true)] | length == 3' "$work/$backend.json" >/dev/null; then test-ok "$backend contribution AST"; else test-fail "$backend contribution AST"; fi

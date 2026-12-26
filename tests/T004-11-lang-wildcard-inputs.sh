@@ -15,8 +15,8 @@ printf a >"$project/src/a.c"
 printf b >"$project/src/nested/b.c"
 printf literal >"$project/literal*.c"
 cat >"$project/Makefile.km" <<'KAME'
-rule ./out : ./src/**/*.c ./absent/*.c "./literal*.c"
-	cat $...inputs > $outputs.0
+./out : ./src/**/*.c ./absent/*.c "./literal*.c"
+	$ cat $inputs > $outputs[0]
 KAME
 for backend in native wasm; do
  test-step "$backend wildcard header inputs track files and membership"
@@ -33,7 +33,7 @@ for backend in native wasm; do
  if [ "$(cat "$project/out")" = abcliteral ]; then test-ok "$backend glob membership invalidates output"; else test-fail "$backend stale membership"; fi
  rm "$project/src/nested/c.c"
  touch "$project/src/z.c"
- "${runner[@]}" do run -C "$project" --allow-read -l expr -c 'map str (files ./src/**/**/*.c)' >"$project/value" 2>"$project/error"
+  "${runner[@]}" do run -C "$project" --allow-read -l expr -c 'map[str files[./src/**/**/*.c]]' >"$project/value" 2>"$project/error"
  if [ "$(cat "$project/value")" = '["./src/a.c", "./src/nested/b.c", "./src/z.c"]' ]; then test-ok "$backend recursive wildcard sorts and deduplicates"; else test-fail "$backend recursive wildcard order or duplicates"; fi
  rm "$project/src/z.c"
 done

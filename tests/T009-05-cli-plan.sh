@@ -112,10 +112,10 @@ test-step "misplaced plan options cannot select build mode"
 	mkdir inspection-guard
 	cat >inspection-guard/Makefile.km <<'EOF'
 NAME = 0
-task do
-	touch ./misexecuted
-task plan
-	touch ./misexecuted
+do :
+	$ touch ./misexecuted
+plan :
+	$ touch ./misexecuted
 EOF
 	for option in '--define NAME=1' '-f Makefile.km' '--set NAME=1' '--set=NAME=1' '--set NAME=1 --set=NAME=2'; do
 		read -r -a set_args <<<"$option"
@@ -147,12 +147,12 @@ EOF
 )
 
 test-step "plan without a default fails with the available targets"
-cli_run -- do plan -c 'task first'
+cli_run -- do plan -c 'first :'
 cli_expect_status 1
 cli_expect_stdout_empty
 cli_expect_stderr_contains "TGT_NO_DEFAULT" "available targets: first"
 
-cli_run -- do plan --json -c 'task first'
+cli_run -- do plan --json -c 'first :'
 cli_expect_status 1
 cli_expect_stderr_empty
 cli_expect_json_query "$CLI_OUT" '.type' 'diagnostic'

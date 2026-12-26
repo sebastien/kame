@@ -18,13 +18,13 @@ import { createInterface } from 'node:readline';
 // Keep even the retained lossy records larger than a pipe's spare capacity.
 // Small records may all drain into kernel buffers before a snapshot is sampled.
 const input = ('x'.repeat(65535) + '\n').repeat(32);
-for (const backend of ['native', 'wasm']) for (const overflow of ['', ' :overflow drop-old :items 2 :buffer 65536']) {
+for (const backend of ['native', 'wasm']) for (const overflow of ['', ' overflow=drop-old items=2 buffer=65536']) {
   const directory = join(process.argv[3], backend + (overflow ? '-lossy' : '-block'));
   mkdirSync(directory);
   writeFileSync(join(directory, 'input'), input);
-  writeFileSync(join(directory, 'Makefile.km'), `task probe
-\tlet result = $?(sh -c "while [ ! -e source ]; do sleep 0.01; done; cat input" |(frame :lines) |(broadcast${overflow}) (sh -c "while [ ! -e sink ]; do sleep 0.01; done; cat" > ./left, sh -c "while [ ! -e sink ]; do sleep 0.01; done; cat" > ./right))
-\t(out! (json result.graph))
+  writeFileSync(join(directory, 'Makefile.km'), `probe :
+\tresult := $?(sh -c "while [ ! -e source ]; do sleep 0.01; done; cat input" |(frame \"lines\") |(broadcast${overflow}) (sh -c "while [ ! -e sink ]; do sleep 0.01; done; cat" > ./left, sh -c "while [ ! -e sink ]; do sleep 0.01; done; cat" > ./right))
+\tout![json[result.graph]]
 `);
   const command = backend === 'native' ? [process.argv[2]] : [process.execPath, process.env.KAME_TEST_WASM_WRAPPER];
   const child = spawn(command[0], [...command.slice(1), '--json', '-C', directory, 'probe'], { stdio: ['ignore', 'pipe', 'pipe'] });

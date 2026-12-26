@@ -31,33 +31,33 @@ is `EXPR_INVALID` at the `generate` statement.
 
 `generate` is a declaration statement. It is valid at the top level of a Kame
 program, inside top-level `for`/`if` declaration blocks, and in included files.
-It is not valid inside a `def` body, a lazy definition block, an expression, or
+It is not valid inside a function body, a lazy definition block, an expression, or
 any action context.
 
-In expression position, `rule`, `task` and `service` construct a `Rule` value
+On a definition's right side, a declaration header constructs a `Rule` value
 without registering it. The header and body follow the declaration grammar of
 `055` §10.1, and the body closes over the lexical scope where the value is
 constructed:
 
 ```kame
-sources = files ./src/**/*.c
+sources = files[./src/**/*.c]
 
-def object-path source = match source
+object-path[source] = match source
 	./src/{path:**}.c => ./build/${path}.o
-	else              => fail! "not a source: ${source}"
+	else              => fail!["not a source: ${source}"]
 
-def object-rule source =
-	rule (object-path source) : source
-		cc -c $inputs.0 -o $outputs.0
+object-rule[source] =
+	${object-path[source]} : source
+		$ cc -c $inputs[0] -o $outputs[0]
 
-generate (sources |> map object-rule)
+generate map[object-rule sources]
 
-task objects : ${sources |> map object-path}
+objects : map[object-path sources]
 ```
 
 A constructed `Rule` that is never passed to `generate` registers nothing.
-Constructing a rule performs no validation beyond parsing; validation happens
-when the value is registered.
+Construction resolves the subject. Registration checks ownership and binds
+concrete task and service names in the scope of `generate`.
 
 ## Declaration-time control flow
 
@@ -68,12 +68,12 @@ declare rules directly (`055` §10.3):
 variants = ["debug", "release"]
 
 for variant in variants
-	let flags = if variant == "debug" then ["-g"] else ["-O2"]
+	flags := if variant == "debug" then ["-g"] else ["-O2"]
 
-	rule ./build/${variant}/{name}.o : ./src/{name}.c
-		cc $...flags -c $inputs.0 -o $outputs.0
+	./build/${variant}/{name}.o : ./src/{name}.c
+		$ cc $flags -c $inputs[0] -o $outputs[0]
 
-if env/CI != nil
+if env.CI != nil
 	include ./ci.km
 ```
 
@@ -81,7 +81,7 @@ if env/CI != nil
   capture. Each declared rule closes over its own iteration scope.
 - Inactive branches register nothing, and their includes are not read, tracked
   or cycle-checked.
-- Declaration blocks can contain `let`, nested control, declarations, `include`
+- Declaration blocks can contain bindings, nested control, declarations, `include`
   and `generate`. Commands are not valid in declaration blocks.
 
 A rule declared directly in a declaration block and a rule registered through
@@ -96,7 +96,7 @@ statement or a declaration block condition or iterable, may use:
   modules;
 - tracked read-only discovery: `files`, `dirs` and `wildcard` membership
   (`055` §9.4);
-- tracked environment reads (`env/NAME` and uppercase environment fallback).
+- tracked environment reads (`env.NAME` and uppercase environment fallback).
 
 It may not run processes, capture process output, write files or outputs,
 perform untracked host reads, read file contents, query a partially registered
@@ -120,17 +120,17 @@ Prefer a pattern rule for a target family, and discover membership in
 prerequisites:
 
 ```kame
-rule ./build/{name}.o : ./src/{name}.c
-	cc -c $inputs.0 -o $outputs.0
+./build/{name}.o : ./src/{name}.c
+	$ cc -c $inputs[0] -o $outputs[0]
 
-task sources : ./src/*.c
+sources : ./src/*.c
 ```
 
 For a compiler with known sibling outputs, declare them together:
 
 ```kame
-rule ./build/{name}.js ./build/{name}.map : ./src/{name}.ts
-	compiler $inputs.0 --output $outputs.0
+./build/{name}.js ./build/{name}.map : ./src/{name}.ts
+	$ compiler $inputs[0] --output $outputs[0]
 ```
 
 One invocation owns both artifacts. Do not declare overlapping `.c` and `.cpp`
@@ -140,11 +140,11 @@ distinct output names, or generate concrete rules from discovered sources so
 that each output has exactly one producer:
 
 ```kame
-def object-for source =
-	rule ./build/${(splitext (basename source)).0}.o : source
-		cc -c $inputs.0 -o $outputs.0
+object-for[source] =
+	./build/${splitext[basename[source]][0]}.o : source
+		$ cc -c $inputs[0] -o $outputs[0]
 
-generate (files ./src/*.c ./src/*.cpp |> map object-for)
+generate map[object-for files[./src/*.c ./src/*.cpp]]
 ```
 
 A source present as both `x.c` and `x.cpp` still yields two producers of
@@ -188,10 +188,10 @@ iteration:
 | One output, target, input or metadata string | 64 KiB |
 | Combined input and order-only items | 4096 |
 
-Rule bodies are authored source shared by every rule constructed from them; they
-are not counted as generated data. Limits are checked before any generated rule
-becomes visible, and exceeding one rejects the load with its established
-resource-limit diagnostic at the `generate` statement.
+Count resolved output names and the source bytes of deferred input and metadata
+operands. Do not force those operands to measure their size. Recipe bodies
+share authored source and do not count. Exceeding a limit rejects the load
+with `EVAL_LIMIT` at `generate` before registering the batch.
 
 ## Provenance
 

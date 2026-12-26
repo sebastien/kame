@@ -1,14 +1,14 @@
-rule ./bundle : ./a.o ./b.o
-	echo $...inputs
+./bundle : ./a.o ./b.o
+	$ echo $inputs
 
-rule ./strings : "literal input"
-	echo $...inputs
+./strings : "literal input"
+	$ echo $inputs
 
-rule ./generated : ${wildcard ./src/*.c}
-	echo $...inputs
+./generated : ${wildcard[./src/*.c]}
+	$ echo $inputs
 
-rule ./named : build clean
-	echo $...inputs
+./named : build clean
+	$ echo $inputs
 
-rule ./templated : ./src/{name:*}.c
-	echo $...inputs
+./templated : ./src/{name:*}.c
+	$ echo $inputs

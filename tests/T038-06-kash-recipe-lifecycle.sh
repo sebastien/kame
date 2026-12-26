@@ -5,17 +5,18 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T038-06 direct Kash recipe lifecycle"
 cli_build
-if [ -n "${KAME_WASM:-}" ]; then wasm_cli="$CLI_ROOT/dist/kame.js"; else make -C "$CLI_ROOT" dist-wasm >/dev/null; wasm_cli="$CLI_ROOT/dist/kame.js"; fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi
+wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 for backend in native wasm; do
 	work="$TMPDIR/$backend"
 	mkdir -p "$work"
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_cli"); fi
 	test-step "$backend managed service keeps direct Kash ownership"
 	cat >"$work/Makefile.km" <<'KMK'
-service daemon ; {ready: {argv: ["test", "-f", "service-ready"], interval-ms: 10, timeout-ms: 3000}}
-	sh -c (nop """touch service-ready; printf %s "$$" > service-pid; exec sleep 30""")
-task consumer : daemon
-	printf service
+service daemon : ; {ready = {argv = ["test", "-f", "service-ready"], interval-ms = 10, timeout-ms = 3000}}
+	$ sh -c 'touch service-ready; printf %s "$$" > service-pid; exec sleep 30'
+consumer : daemon
+	$ printf service
 KMK
 	if timeout 15 "${runner[@]}" -C "$work" consumer >"$work/out" 2>"$work/err" && [ "$(cat "$work/out")" = service ]; then test-ok "$backend service consumer"; else
 		test-fail "$backend service consumer"
@@ -35,8 +36,8 @@ KMK
 	test-step "$backend retained watch observes executable edits"
 	printf input >"$work/input"
 	cat >"$work/Makefile.km" <<'KMK'
-rule ./cached : ./input
-	./cached-tool $outputs.0
+./cached : ./input
+	$ ./cached-tool $outputs[0]
 KMK
 	# shellcheck disable=SC2016
 	printf '#!/bin/sh\nprintf first > "$1"\nprintf x >> tool-runs\n' >"$work/cached-tool"

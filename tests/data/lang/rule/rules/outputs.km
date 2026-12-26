@@ -1,13 +1,13 @@
-task default : build
+default : build
 
-rule ./out.o : ./in.c
-	cc -c $inputs.0 -o $outputs.0
+./out.o : ./in.c
+	$ cc -c $inputs[0] -o $outputs[0]
 
-rule "./build dir/out.o" : ./in.c
-	cc -c $inputs.0 -o $outputs.0
+${"./build dir/out.o"} : ./in.c
+	$ cc -c $inputs[0] -o $outputs[0]
 
-task live-{name} : ./{name}.c
-	echo live $name
+live[name] : ./${name}.c
+	$ echo live $name
 
-rule ./{path:**}/{name:*}.c : ./src/{name:*}.c
-	echo $name
+./{path:**}/{name:*}.c : ./src/{name:*}.c
+	$ echo $name

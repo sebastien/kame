@@ -40,7 +40,7 @@ for pair in "expr expr" "template template" "km rule" "kash action"; do
 done
 
 test-step "foreign recipes expose the document AST and authored raw text"
-recipe=$'SHELL = "/bin/sh"\ntask report\n\t@raw\n\tprintf "%s" \'@{missing}\'\n\t@end raw'
+recipe=$'SHELL = "/bin/sh"\nreport :\n\t@raw\n\tprintf "%s" \'@{missing}\'\n\t@end raw'
 node "$wasm_wrapper" do parse --json --lang km -c "$recipe" >"$work/wasm.json"
 "$CLI_BIN" do parse --json --lang km -c "$recipe" >"$work/native.json"
 if cmp -s "$work/wasm.json" "$work/native.json" &&
@@ -76,7 +76,8 @@ for backend in native wasm; do
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_wrapper"); fi
 	for pair in "expr application" "kash command"; do
 		read -r lang kind <<<"$pair"
-		args=(--lang "$lang" -c 'report value')
+		if [ "$lang" = expr ]; then text='report[value]'; else text='$ report value'; fi
+		args=(--lang "$lang" -c "$text")
 		"${runner[@]}" do parse --json "${args[@]}" >"$work/$backend-$lang.json"
 		PATH="$work/bin:$PATH" "${runner[@]}" do parse --json "${args[@]}" >"$work/with-tool.json"
 		"${runner[@]}" do fmt "${args[@]}" >"$work/fmt"
@@ -99,14 +100,14 @@ for backend in native wasm; do
 	for variant in baseline lexical import; do
 		binding=filler
 		if [ "$variant" != baseline ]; then binding=report; fi
-		printf 'def member arg = arg\nexport member\n' >"$module"
-		if [ "$variant" = import ]; then printf 'def [\n' >"$module"; fi
+		printf 'member[arg] = arg\nexport member\n' >"$module"
+		if [ "$variant" = import ]; then printf 'member[\n' >"$module"; fi
 		cat >"$source" <<KASH
-import ./dependency.kash as vendor
-def $binding arg = arg
-let chosen = report value
-vendor/member value
-report value
+vendor = import[./dependency.kash]
+${binding}[arg] = arg
+chosen := report[value]
+\$ vendor.member[value]
+\$ report value
 KASH
 		"${runner[@]}" do parse --json --lang kash "$source" >"$work/context-$variant.json"
 		"${runner[@]}" do fmt --lang kash "$source" >"$work/context-$variant.kash"

@@ -28,39 +28,39 @@ diag() {
 
 test-step "reference failures"
 diag 'unknown-name' 'REF_MISSING'
-diag '(r => r.zzz) {a: 1}' 'REF_MISSING'
-diag '(l => l.5) [1]' 'SEL_INDEX_INVALID'
+diag '([r] => r.zzz)[{a = 1}]' 'REF_MISSING'
+diag '([l] => l[5])[[1]]' 'SEL_INDEX_INVALID'
 diag 'captures' 'SEL_NO_CONTEXT'
 
 test-step "operation failures"
-diag '(no-such-operation 1)' 'OP_UNKNOWN'
-diag 'count ()' 'EXPR_INVALID'
-diag '(first 1)' 'EXPR_INVALID'
-diag '(join "-" [1])' 'EXPR_INVALID'
-diag '(nth "x" (list 1))' 'EXPR_INVALID'
+diag 'no-such-operation[1]' 'OP_UNKNOWN'
+diag 'count[]' 'EXPR_INVALID'
+diag 'first[1]' 'EXPR_INVALID'
+diag 'join["-" [1]]' 'EXPR_INVALID'
+diag 'nth["x" [1]]' 'EXPR_INVALID'
 
 test-step "special-form failures"
-diag 'eval "let x = 1"' 'PARSE_ERR'
-diag 'eval "def x = 1"' 'PARSE_ERR'
-diag '(eval 42)' 'EXPR_INVALID'
+diag 'eval["let x = 1"]' 'PARSE_ERR'
+diag 'eval["def x = 1"]' 'PARSE_ERR'
+diag 'eval[42]' 'EXPR_INVALID'
 
 test-step "capability failures"
-diag '(read "x")' 'CAP_DENIED'
-diag '(env "HOME")' 'CAP_DENIED'
-diag '(sh! "true")' 'CAP_DENIED'
-diag '(write! "x" "y")' 'CAP_DENIED'
+diag 'read["x"]' 'CAP_DENIED'
+diag 'env.HOME' 'CAP_DENIED'
+diag 'sh!["true"]' 'CAP_DENIED'
+diag 'write!["x" "y"]' 'CAP_DENIED'
 
 test-step "deep mutual recursion reports a diagnostic instead of crashing"
 cli_run -- do run \
-	-c 'def walk value = if value == 0 then 0 else step (value - 1)' \
-	-c 'def step value = walk (value - 1)' \
-	-c '(walk 8192)'
+	-c 'walk[value] = if value == 0 then 0 else step[value - 1]' \
+	-c 'step[value] = walk[value - 1]' \
+	-c 'walk[8192]'
 cli_expect_status 1
 cli_expect_stderr_contains EVAL_DEPTH
 cli_expect_stdout_empty
 
 test-step "ordinary recursion fits the depth limit"
-cli_run -- do run -c 'def sum value = if value == 0 then 0 else 1 + (sum (value - 1))' -c '(out! (str (sum 60)))'
+cli_run -- do run -c 'sum[value] = if value == 0 then 0 else 1 + sum[value - 1]' -c 'out![str[sum[60]]]'
 cli_expect_status 0
 cli_expect_stdout_contains 60
 

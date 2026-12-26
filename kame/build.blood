@@ -41,6 +41,7 @@ struct Why { code: str, message: str, kind: str = "", name: str = "", aspect: st
 struct Item { kind: u8, name: str, id: str }
 
 struct Inst {
+    target: u32 = NONE
     key: str
     /// `NONE` for a source file, whose `name` is its absolute path.
     rule: u32
@@ -812,7 +813,18 @@ fn Vm.definition_id(mut vm: Vm, k: u32) -> str needs { std.sys.Env, std.os.Libc,
         while end + 1 < text.len && (is_blank(text[end + 1]) || text[end + 1] == '\n') { end = std.bytes.find_byte(text, end + 1, text.len, '\n') }
         buf.push_bytes(text[from..end])
         for j in 0..vm.h.funcs[id.to_u64()].caps.len() { let _ = vm.h.push_source(mut buf, vm.h.funcs[id.to_u64()].caps[j]) }
-    } else if !vm.h.push_source(mut buf, v) {
+    } else if v is .Rec(id) && vm.h.recs[id.to_u64()].module != NONE {
+        // Export reads are separate observations; unopened helpers do not affect the interface.
+        let module = vm.h.recs[id.to_u64()].module
+        for source in vm.code.sources {
+            if source.module == module { buf.push_str(source.name); break }
+        }
+        for key in vm.h.recs[id.to_u64()].keys {
+            buf.push_byte(0)
+            buf.push_str(vm.h.names[key.to_u64()])
+        }
+    } else if (v is .Rec(id) && !vm.h.recs[id.to_u64()].fields.is_empty()) || !vm.h.push_source(mut buf, v) {
+        // A lexical record's memoized fields depend on which consumers ran first.
         for s in vm.code.sources { buf.push_bytes(s.text.view_of()) }
     }
     std.text.to_hex(std.crypto.sha256(buf.view_of()).to_vec())
@@ -891,6 +903,10 @@ fn Build.push_scope(b: Build, mut vm: Vm, i: u64) {
         }
         vm.stack.push(v)
     }
+    if b.insts[i].target != NONE {
+        for v in vm.h.targets[b.insts[i].target.to_u64()].values { vm.stack.push(v) }
+        return
+    }
     for k in 0..vm.rules[r].args.len() {
         let name = vm.h.names[vm.rules[r].args[k].to_u64()].clone()
         let v = vm.rules[r].defaults[k]
@@ -908,7 +924,7 @@ fn Vm.home_argument(mut vm: Vm, text: str, name: str, pos: u32) -> str fails { E
 }
 
 /// Finds or creates the node producing `name`; `NONE` when nothing does.
-fn Build.resolve(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, name: str, by: u32, args: Vec<(str, str)>, pos: u32) -> u32 needs { std.os.Libc } fails { Err } {
+fn Build.resolve(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, name: str, by: u32, args: Vec<(str, str)>, pos: u32) -> u32 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let found: Option<Choice> = .None
     let full = ""
     if !pathlike(name) { found = vm.choose(name, false)? }
@@ -940,6 +956,19 @@ fn Build.resolve(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, nam
         for x in args { full_name.push(" ${x.0}=${x.1}") }
         if by == NONE { fail vm.no_rule(full_name) }
         fail vm.err("TGT_ARGUMENT", "unknown target argument: ${a.0}", pos)
+    }
+    if vm.rules[r].constructor is .Target(id) { return b.bound_target(mut vm, mut e, id, by) }
+    if vm.rules[r].constructor is .Func(f) {
+        let mark = vm.stack.len()
+        vm.stack.push(Val.Func(f))
+        for id in vm.rules[r].args.clone() {
+            let arg = vm.h.names[id.to_u64()].clone()
+            let value = Val.Unset
+            for a in args { if a.0 == arg { value = vm.h.str(vm.home_argument(a.1, arg, pos)?) } }
+            vm.stack.push(value)
+        }
+        let .Target(id) = vm.apply(mark + 1, pos)? else { fail vm.err("TGT_ARGUMENT", "expected a target reference", pos) }
+        return b.bound_target(mut vm, mut e, id, by)
     }
     let scope = c.caps.clone()
     let key = "rule ${c.rule}"
@@ -1188,6 +1217,12 @@ fn Vm.bound_captures(mut vm: Vm, pat: str, scope: Vec<(str, str)>, count: u64, p
 
 fn Build.flatten(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, inst: u32, x: Val, group: i64, order: bool, pos: u32, mut out: Vec<Want>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     match x {
+        .Target(id) => {
+            let node = b.bound_target(mut vm, mut e, id, inst)
+            b.claim(mut vm, e, node, inst.to_u64())?
+            let name = vm.rules[vm.h.targets[id.to_u64()].rule.to_u64()].outputs[0].clone()
+            out.push(Want { group, order, name, path: "", node, symbol: true })
+        }
         .Nil => {}
         .List(id) => {
             for k in 0..vm.h.lists[id.to_u64()].len() {
@@ -1314,6 +1349,11 @@ fn Build.settings(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.
         b.push_scope(mut vm, i)
         vm.deciding = true
         let x = try vm.apply(at, vm.rules[r].pos)
+        if x is .Ok(meta) {
+            let forced = try vm.force_data(meta, vm.rules[r].pos, 0)
+            vm.deciding = vm.scouting
+            forced?
+        }
         vm.deciding = vm.scouting
         let v = x?
         vm.stack.push(v)
@@ -1426,8 +1466,8 @@ fn Build.settings(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.
 
 fn Build.record_key(b: Build, vm: Vm, i: u64) -> str {
     if vm.rules[b.insts[i].rule.to_u64()].flags & 3 == RULE_FILE { return relative_to(vm.dir, normalize(absolute(vm.dir, b.insts[i].outputs[0]))) }
-    let s = "task ${b.insts[i].name}"
-    s
+    if b.insts[i].target != NONE { return "task ${text_digest(b.insts[i].key)}" }
+    "task ${b.insts[i].name}"
 }
 
 /// Record items holding what a cached task printed: `x` stdout, `y` stderr.
@@ -2022,6 +2062,7 @@ fn Build.fields_of(b: Build, vm: Vm, i: u64) -> str {
 
 /// The name of a target with every argument spelled out.
 fn Build.full_name(b: Build, vm: Vm, i: u64) -> str {
+    if b.insts[i].target != NONE { return b.insts[i].key.clone() }
     let r = b.insts[i].rule.to_u64()
     let name = b.insts[i].name.clone()
     if vm.rules[r].args.is_empty() || b.insts[i].outputs.is_empty() { return name }
@@ -2280,6 +2321,11 @@ fn Build.settle(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t: T
 fn Build.message(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, k: u64, f: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     let i = b.running[k].inst.to_u64()
     match f[0] {
+        "S" => {
+            for s in vm.watch.seen { if s.kind == 'r' && s.path == f[1] { return } }
+            vm.watch.seen.push(SeenSource { kind: 'r', path: f[1].clone(), shown: f[1].clone(), stamp: change_stamp(f[1]), id: f[2].clone() })
+            vm.place_seen()
+        }
         "T" => {
             let kind = (parse_int(f[1]) ?? 0).to_u8()
             if kind == 'W' {

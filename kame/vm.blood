@@ -27,6 +27,10 @@ struct Consumer { node: u32, slot: u32, boxed: bool, base: u64, func: u32, list:
 struct Deferred { node: u32, locals: Vec<Val>, func: u32 }
 
 pub struct Vm {
+    module_eager: Vec<(u32, u32)> = []
+    initializing: Vec<u32> = []
+    computing: Vec<Binding> = []
+    reads: Vec<(Binding, Binding)> = []
     /// Interruption and watch state of the invocation.
     pub watch: Watch
     /// The interactive session.
@@ -141,6 +145,7 @@ pub struct Vm {
     pub declared: Vec<u32>
     /// The rule that declares each output.
     pub claimed: Map<str, u32>
+    generation: Map<u32, Generation> = Map.new()
     pub overrides: Map<str, Val>
     pub modules: Map<str, u32>
     partials: (u32, u32)
@@ -353,6 +358,8 @@ pub fn Trace.reset(mut t: Trace, move own: Vec<str>) {
 pub const CLEANING: u32 = 4
 
 pub struct RuleDef {
+    header: u32 = NONE
+    constructor: Val = Val.Nil
     pub flags: u32
     pub outputs: Vec<str>
     pub inputs: Val
@@ -424,6 +431,7 @@ pub fn Vm.collect(mut vm: Vm) {
     vm.overrides.for_each { k, v => vm.h.mark(v) }
     for k in 0..vm.rules.len() {
         vm.h.mark(vm.rules[k].inputs)
+        vm.h.mark(vm.rules[k].constructor)
         vm.h.mark(vm.rules[k].body)
         vm.h.mark(vm.rules[k].meta)
         for j in 0..vm.rules[k].defaults.len() { vm.h.mark(vm.rules[k].defaults[j]) }
@@ -439,6 +447,7 @@ pub fn Vm.collect(mut vm: Vm) {
     for c in vm.context { vm.h.mark(c.1) }
     vm.h.mark(vm.shown)
     if vm.stop_flow is .Return(v) { vm.h.mark(v) }
+    vm.prune_reads([])
     vm.h.sweep()
 }
 
@@ -462,6 +471,7 @@ pub fn Vm.eval(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std
         }
         .Captured => {
             let .Cell(c) = vm.h.funcs[vm.func.to_u64()].caps[n.a.to_u64()] else { fail vm.uninitialized(id) }
+            vm.observe_binding(Binding.Cell(c))
             let v = vm.h.cells[c.to_u64()]
             if v is .Unset { fail vm.uninitialized(id) }
             v
@@ -496,25 +506,23 @@ pub fn Vm.eval(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std
         }
         .Force => {
             let .List(id) = vm.eval(n.a)? else { return Val.Nil }
+            vm.observe_binding(Binding.Local(id))
             let k = id.to_u64()
             if vm.h.lists[k][0] is .Unset {
-                if vm.h.lists[k].len() > 2 { fail vm.err("DEP_CYCLE", "cyclic branch definition", n.pos) }
-                // A third element marks a definition being evaluated.
-                vm.h.lists[k].push(Val.Nil)
-                vm.stack.push(vm.h.lists[k][1])
+                if vm.computing.contains(Binding.Local(id)) { fail vm.err("DEP_CYCLE", "cyclic branch definition", n.pos) }
                 let preparing = std.mem.replace(mut vm.preparing, false)
-                let r = try vm.apply(vm.stack.len(), n.pos)
+                vm.computing.push(Binding.Local(id))
+                let r = try vm.local_definition(k, n.pos)
+                let _ = vm.computing.try_pop()
                 vm.preparing = preparing
-                vm.h.lists[k].truncate(2)
                 let v = r?
-                if vm.holds_callable(v, vm.code.sources[vm.source_of(n.pos)].module) { fail vm.stored_callable(vm.branch_pos(vm.h.lists[k][1], n.pos)) }
                 vm.h.lists[k][0] = v
             }
             vm.h.lists[k][0]
         }
         .WithName => {
             let r = vm.eval(n.a)?
-            let found: Option<Val> = if r is .Rec(id) { vm.h.recs[id.to_u64()].find(n.c) } else { .None }
+            let found: Option<Val> = if r is .Rec(id) { vm.record_member(id, n.c, n.pos)? } else { .None }
             if found is .Some(v) { v } else { vm.eval(n.b)? }
         }
         .Fallback => {
@@ -540,23 +548,27 @@ pub fn Vm.eval(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std
             let k: u64 = 0
             while k < vm.code.count(n.a) {
                 let key = vm.code.item(n.a, k)
-                let v = vm.eval(vm.code.item(n.a, k + 1))?
+                let item = vm.code.item(n.a, k + 1)
+                let node = vm.code.nodes[item.to_u64()]
+                let v = vm.eval(item)?
                 vm.stack.push(v)
                 if key == NONE {
                     match v {
-                        .Rec(id) => {
-                            for j in 0..vm.h.recs[id.to_u64()].keys.len() {
-                                r.put(vm.h.recs[id.to_u64()].keys[j], vm.h.recs[id.to_u64()].vals[j])
-                            }
-                        }
+                        .Rec(id) => r.spread(vm.h, id),
                         .Nil => {}
                         _ => { fail vm.err("EXPR_INVALID", "record spread requires a record", n.pos + 1) }
                     }
-                } else { r.put(key, v) }
+                } else if n.flag == 1 && node.op == Op.Lambda && node.flag != 0 {
+                    if node.flag != 2 || !r.keys.contains(key) {
+                        if node.flag != 4 { r.replace_field(key) }
+                        if !r.keys.contains(key) || node.flag != 4 { r.put(key, Val.Unset) }
+                        r.fields.push(FieldBinding { key, mode: node.flag, init: v })
+                    }
+                } else { r.replace_field(key); r.put(key, v) }
                 k += 2
             }
             vm.stack.truncate(mark)
-            vm.h.rec(move r)
+            vm.instance(move r, n.pos)?
         }
         .Lambda => vm.closure(n.a),
         .PipeE => vm.pipe_values(n)?,
@@ -586,6 +598,14 @@ pub fn Vm.eval(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std
             let home = vm.env_get("HOME") ?? ""
             if !home.starts_with("/") { fail vm.err("ENV_VAR_MISSING", "`~` needs an absolute HOME", n.pos) }
             vm.h.str(move home)
+        }
+        .Import => {
+            let path = vm.eval(n.a)?
+            let m = vm.module(path, n.pos)?
+            let r = Rec.new()
+            r.module = m
+            for export in vm.exports { if export.0 == m { r.put(export.1, Val.Unset) } }
+            vm.h.rec(move r)
         }
         .RuleE => vm.make_rule(id)?,
         .Seq => {
@@ -671,6 +691,7 @@ fn Vm.closure(mut vm: Vm, proto: u32) -> Val {
 
 pub fn Vm.global(mut vm: Vm, k: u32, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let i = k.to_u64()
+    vm.observe_binding(Binding.Global(k))
     if vm.trace.on { vm.note_global(i) }
     let v = vm.g.vals[i]
     if !(v is .Unset) { return v }
@@ -681,8 +702,15 @@ pub fn Vm.global(mut vm: Vm, k: u32, pos: u32) -> Val needs { std.sys.Env, std.o
         fail vm.unknown("REF_MISSING", name, pos)
     }
     if vm.g.active[i] {
-        let e = vm.err("DEP_CYCLE", "dependency cycle", 0)
-        vm.frame(e, "", "definition", 0)
+        let e = vm.err("DEP_CYCLE", "dependency cycle", pos)
+        let cycle = false
+        for binding in vm.computing {
+            if binding == Binding.Global(k) { cycle = true }
+            if cycle && binding is .Global(slot) {
+                let j = slot.to_u64()
+                vm.frame(e, "definition", vm.h.names[vm.g.names[j].to_u64()], vm.defined_at(j))
+            }
+        }
         vm.errs.all[e.id.to_u64()].sealed = true
         fail e
     }
@@ -703,9 +731,10 @@ pub fn Vm.global(mut vm: Vm, k: u32, pos: u32) -> Val needs { std.sys.Env, std.o
     let limit = vm.deadline
     let began = now_ns()
     if vm.each > 0 { vm.deadline = began + vm.each }
+    vm.computing.push(Binding.Global(k))
     let made = try vm.definition(i)
+    let _ = vm.computing.try_pop()
     if vm.each > 0 { vm.deadline = if limit > 0 { limit + (now_ns() - began) } else { 0 } }
-    if made is .Ok(v) && vm.holds_callable(v, vm.g.owners[i]) { made = .Err(vm.kept_callable(i)) }
     vm.trace.level -= 1
     vm.g.active[i] = false
     if made is .Err(e) {
@@ -716,39 +745,6 @@ pub fn Vm.global(mut vm: Vm, k: u32, pos: u32) -> Val needs { std.sys.Env, std.o
     let out = made?
     vm.g.vals[i] = out
     out
-}
-
-/// Functions of a program may not be kept by a definition. Those imported
-/// from another module may.
-fn Vm.holds_callable(vm: Vm, v: Val, owner: u32) -> bool {
-    match v {
-        .Func(id) => {
-            let f = vm.h.funcs[id.to_u64()]
-            owner == NONE || !f.caps.is_empty() || vm.code.sources[vm.code.protos[f.proto.to_u64()].source.to_u64()].module == owner
-        }
-        .List(id) => {
-            for x in vm.h.lists[id.to_u64()] { if x is .Func(_) || x is .List(_) || x is .Rec(_) { if vm.holds_callable(x, owner) { return true } } }
-            false
-        }
-        .Rec(id) => vm.h.recs[id.to_u64()].vals.any({ x => vm.holds_callable(x, owner) }),
-        _ => false,
-    }
-}
-
-fn Vm.kept_callable(mut vm: Vm, i: u64) -> Err { vm.stored_callable(vm.defined_at(i)) }
-
-/// Refuses the value that the definition at `pos` gives.
-fn Vm.stored_callable(mut vm: Vm, at: u32) -> Err {
-    let pos = at
-    let s = vm.source_of(pos)
-    let base = vm.code.sources[s].base
-    let text = vm.code.sources[s].text.view_of()
-    let k = std.bytes.find_byte(text, (pos - base).to_u64(), text.len, '=') + 1
-    while k < text.len && is_white(text[k]) { k += 1 }
-    if k < text.len { pos = base + k.to_u32() }
-    let e = vm.err("EXPR_INVALID", "callable is invocation-scoped and cannot be stored as a definition; apply it immediately (for example, with map)", pos)
-    if k < text.len && closing(text, k) is .Some(end) { vm.errs.all[e.id.to_u64()].past = base + end.to_u32() }
-    e
 }
 
 /// The expression inside `${`, or `pos` itself.
@@ -768,20 +764,6 @@ fn Vm.word_after(vm: Vm, pos: u32, word: str) -> u32 {
     if k < text.len { base + k.to_u32() } else { pos }
 }
 
-/// Where the function `proto` was defined.
-fn Vm.def_pos(vm: Vm, proto: u32, pos: u32) -> u32 {
-    for n in vm.code.nodes { if n.op == Op.Def && n.b != NONE && (n.b == proto || n.b.to_u64() < vm.code.nodes.len() && vm.code.nodes[n.b.to_u64()].op == Op.Lambda && vm.code.nodes[n.b.to_u64()].a == proto) { return n.pos } }
-    pos
-}
-
-/// Where the definition that `f` evaluates was written.
-fn Vm.branch_pos(vm: Vm, f: Val, pos: u32) -> u32 {
-    let .Func(id) = f else { return pos }
-    let proto = vm.h.funcs[id.to_u64()].proto
-    for n in vm.code.nodes { if n.op == Op.Lazy && vm.code.nodes[n.b.to_u64()].a == proto { return n.pos } }
-    pos
-}
-
 /// Where a global was defined.
 fn Vm.defined_at(vm: Vm, i: u64) -> u32 {
     let at = if vm.g.lazy[i] != NONE { vm.g.lazy[i] } else { vm.g.more[i][0] }
@@ -795,6 +777,24 @@ fn Vm.note_global(mut vm: Vm, i: u64) needs { Posix, std.os.Libc } {
     let name = vm.h.names[vm.g.names[i].to_u64()].clone()
     let module = vm.g.owners[i]
     vm.note('d', "$module\t$name")
+}
+
+fn Vm.local_definition(mut vm: Vm, k: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let count = vm.h.lists[k].len()
+    let mark = vm.stack.len()
+    let all: Vec<Val> = []
+    for j in 1..count {
+        let thunk = vm.h.lists[k][j]
+        if thunk is .Unset { continue }
+        vm.stack.push(thunk)
+        let v = vm.apply(vm.stack.len(), pos)?
+        if count == 2 { return v }
+        let .List(xs) = v else { fail vm.err("EXPR_INVALID", "+= base and contributions must be lists; got ${vm.h.kind(v)}", pos) }
+        vm.stack.push(v)
+        for x in vm.h.lists[xs.to_u64()] { all.push(x) }
+    }
+    vm.stack.truncate(mark)
+    vm.h.list(move all)
 }
 
 fn Vm.definition(mut vm: Vm, i: u64) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
@@ -954,6 +954,7 @@ fn Vm.frame_args(mut vm: Vm) -> Val {
 }
 
 pub fn Vm.env_get(mut vm: Vm, name: str) -> Option<str> needs { Posix, std.os.Libc } {
+    if !vm.computing.is_empty() { vm.observe_binding(Binding.Environment(vm.h.name(name))) }
     if vm.trace.on && !vm.set_here(name) { vm.note('e', name) }
     vm.env_peek(name)
 }
@@ -965,6 +966,7 @@ fn Vm.env_peek(vm: Vm, name: str) -> Option<str> {
 }
 
 pub fn Vm.env_set(mut vm: Vm, name: str, move value: Option<str>) {
+    if vm.h.name_ids_find(name) is .Some(id) { vm.invalidate_binding(Binding.Environment(id)) }
     if vm.units > 0 || vm.trace.on { vm.env_log.push((name.clone(), vm.env.lookup_str(name))) }
     vm.env_dirty = true
     if name == "PATH" { vm.paths = Map.new() }
@@ -1032,7 +1034,8 @@ fn Vm.eval_optional(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc
             .Err(e) => {
                 if e.id >= STOPPING { fail e }
                 let code = vm.errs.all[e.id.to_u64()].code
-                if code != "TOOL_MISSING" && !(code == "REF_MISSING" && (n.op == Op.Global || n.op == Op.Force)) { fail e }
+                let selection = n.op == Op.Call && vm.errs.all[e.id.to_u64()].pos == n.pos && (code == "REF_MISSING" || code == "SEL_INDEX_INVALID")
+                if !selection && code != "TOOL_MISSING" && !(code == "REF_MISSING" && (n.op == Op.Global || n.op == Op.Force)) { fail e }
                 vm.restore(mark)
                 return Val.Nil
             }
@@ -1043,11 +1046,11 @@ fn Vm.eval_optional(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc
     vm.field(base, n, true)?
 }
 
-fn Vm.field(mut vm: Vm, base: Val, n: Node, soft: bool) -> Val fails { Err } {
+fn Vm.field(mut vm: Vm, base: Val, n: Node, soft: bool) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     if n.flag == 0 {
         if base is .Op(_) || base is .List(_) { fail vm.err("REF_MISSING", "record field not found", n.pos) }
         let .Rec(id) = base else { fail vm.err("EXPR_INVALID", "field access expects a record; got ${vm.h.kind(base)}", n.pos) }
-        if vm.h.recs[id.to_u64()].find(n.b) is .Some(v) { return v }
+        if vm.record_member(id, n.b, n.pos)? is .Some(v) { return v }
         if soft { return Val.Nil }
         // Process results name the streams they did not capture.
         let field = vm.h.names[n.b.to_u64()].clone()
@@ -1064,7 +1067,7 @@ fn Vm.field(mut vm: Vm, base: Val, n: Node, soft: bool) -> Val fails { Err } {
         }
         .Rec(id) => {
             let key = vm.h.name("$k")
-            if vm.h.recs[id.to_u64()].find(key) is .Some(v) { return v }
+            if vm.record_member(id, key, n.pos)? is .Some(v) { return v }
             if soft { return Val.Nil }
             fail vm.err("REF_MISSING", "record field not found", n.pos)
         }
@@ -1114,6 +1117,7 @@ fn Vm.interp_into(mut vm: Vm, n: Node, mut buf: std.bytes.Bytes) needs { std.sys
         }
         let loose = n.flag == 0 || (part.op == Op.Group && part.flag == 1)
         if loose {
+            vm.force_data(v, part.pos, 0)?
             if !vm.h.push_interp(mut buf, v) { fail vm.err("EXPR_INVALID", "cannot convert ${vm.h.kind(v)} to text", part.pos) }
         } else if !vm.h.push_scalar(mut buf, v) {
             fail vm.err("EXPR_INVALID", "argument word requires a scalar fragment; got ${vm.h.kind(v)}; list splicing is only valid in standalone unquoted argv substitutions", part.pos)
@@ -1290,7 +1294,7 @@ fn Vm.group_value(mut vm: Vm, pat: str, text: str, m: Match, j: u64) -> Val {
 fn Vm.expects(mut vm: Vm, op: str, arg: u64, what: str, v: Val, pos: u32) -> Err {
     let e = vm.err("EXPR_INVALID", "`$op` argument $arg expects $what; got ${vm.h.kind(v)}", pos)
     vm.errs.all[e.id.to_u64()].arg = arg
-    if v is .Path(_) && !is_resource(vm.h, v) && (what == "string" || what == "JSON-compatible value") { vm.errs.all[e.id.to_u64()].tips.push("Convert the path to text with (str path).") }
+    if v is .Path(_) && !is_resource(vm.h, v) && (what == "string" || what == "JSON-compatible value") { vm.errs.all[e.id.to_u64()].tips.push("Convert the path to text with str[path].") }
     e
 }
 
@@ -1318,7 +1322,7 @@ fn Vm.infix(mut vm: Vm, e: Err, n: Node) -> Err {
 
 const BIN_NAMES: [str; 11] = ["add", "sub", "mul", "div", "mod", "eq?", "ne?", "lt?", "gt?", "lte?", "gte?"]
 
-pub fn Vm.binary(mut vm: Vm, op: u8, a: Val, b: Val, pos: u32) -> Val fails { Err } {
+pub fn Vm.binary(mut vm: Vm, op: u8, a: Val, b: Val, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let name = BIN_NAMES[op.to_u64()]
     if a is .Int(x) {
         if b is .Int(y) {
@@ -1346,6 +1350,8 @@ pub fn Vm.binary(mut vm: Vm, op: u8, a: Val, b: Val, pos: u32) -> Val fails { Er
         }
     }
     if op == EQ || op == NE {
+        vm.force_data(a, pos, 0)?
+        vm.force_data(b, pos, 0)?
         if !vm.h.comparable(a) || !vm.h.comparable(b) { fail vm.incomparable(name, a, b, pos) }
         let same = vm.h.equal(a, b) ?? false
         if !same { vm.need_alike(name, a, b, pos)? }
@@ -1460,12 +1466,13 @@ fn Vm.eval_call(mut vm: Vm, n: Node) -> Val needs { std.sys.Env, std.os.Libc, st
         let i = e.id.to_u64()
         if i < vm.errs.all.len() && vm.errs.all[i].code == "REF_MISSING" && vm.errs.all[i].pos == n.pos && !vm.errs.all[i].sealed {
             vm.errs.all[i].code = "OP_UNKNOWN"
+            if n.c > n.pos { vm.errs.all[i].past = n.c }
             vm.errs.all[i].message = vm.errs.all[i].message.replace("unknown reference:", "unknown operation:")
         }
         fail e
     }
     let f = head?
-    if !(f is .Op(_) || f is .Func(_)) { fail vm.err("EXPR_INVALID", "application head is ${vm.h.kind(f)}, not callable", n.pos) }
+    if !f.applicable() { fail vm.err("EXPR_INVALID", "application head is ${vm.h.kind(f)}, not callable", n.pos) }
     let list = n.b
     let lent = n.flag & LENT != 0
     if lent {
@@ -1476,7 +1483,8 @@ fn Vm.eval_call(mut vm: Vm, n: Node) -> Val needs { std.sys.Env, std.os.Libc, st
     vm.stack.push(f)
     let mark = vm.stack.len()
     vm.busy += 1
-    let r = try vm.push_items(list)
+    let r = try vm.push_arguments(f, list, mark, n.pos)
+    vm.busy -= 1
     if r is .Err(e) {
         // Operands are evaluated within their operation.
         if f is .Op(op) {
@@ -1485,7 +1493,10 @@ fn Vm.eval_call(mut vm: Vm, n: Node) -> Val needs { std.sys.Env, std.os.Libc, st
         }
         fail e
     }
-    vm.busy -= 1
+    if r? is .Some(instance) {
+        vm.stack.truncate(mark - 1)
+        return instance
+    }
     if !lent {
         let v = try vm.apply(mark, n.pos)
         if v is .Err(e) && f is .Op(op) && e.id.to_u64() < vm.errs.all.len() && vm.errs.all[e.id.to_u64()].arg > 0 && vm.errs.all[e.id.to_u64()].pos == n.pos {
@@ -1500,6 +1511,94 @@ fn Vm.eval_call(mut vm: Vm, n: Node) -> Val needs { std.sys.Env, std.os.Libc, st
     let v = vm.apply(mark, n.pos)?
     vm.stack.truncate(mark - 2)
     v
+}
+
+fn Vm.push_arguments(mut vm: Vm, f: Val, list: u32, mark: u64, pos: u32) -> Option<Val> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let named = Rec.new()
+    for k in 0..vm.code.count(list) {
+        let id = vm.code.item(list, k)
+        let n = vm.code.nodes[id.to_u64()]
+        if n.op != Op.Spread {
+            if !named.keys.is_empty() { fail vm.err("EXPR_INVALID", "positional argument after named argument", n.pos) }
+            let v = vm.eval(id)?
+            vm.stack.push(v)
+            continue
+        }
+        let value = vm.eval(n.a)?
+        if n.flag == 1 {
+            if named.keys.contains(n.b) { fail vm.err("EXPR_INVALID", "duplicate named argument", n.pos) }
+            named.put(n.b, value)
+        } else if value is .Rec(r) {
+            for j in 0..vm.h.recs[r.to_u64()].keys.len() {
+                let key = vm.h.recs[r.to_u64()].keys[j]
+                if named.keys.contains(key) { fail vm.err("EXPR_INVALID", "duplicate named argument", n.pos) }
+                named.put(key, vm.record_member(r, key, n.pos)? ?? Val.Nil)
+            }
+        } else if value is .List(xs) {
+            if !named.keys.is_empty() { fail vm.err("EXPR_INVALID", "positional spread after named argument", n.pos) }
+            for v in vm.h.lists[xs.to_u64()] { vm.stack.push(v) }
+        } else { fail vm.err("EXPR_INVALID", "spread expects a list or record", n.pos) }
+    }
+    if named.keys.is_empty() { return .None }
+    if f is .Op(op) && op == Lib.Finally {
+        if vm.stack.len() != mark + 2 { fail vm.err("EXPR_INVALID", "finally! expects a body and cleanup", pos) }
+        vm.stack.push(vm.stack[mark + 1])
+        vm.stack[mark + 1] = vm.stack[mark]
+        vm.stack[mark] = vm.h.rec(move named)
+        return .None
+    }
+    if f is .Op(op) && op == Lib.Wildcard {
+        for k in 0..named.keys.len() {
+            let key = vm.h.names[named.keys[k].to_u64()].clone()
+            if key != "files" && key != "dir" && key != "symlinks" { fail vm.err("EXPR_INVALID", "unknown wildcard filter: $key", pos) }
+            let .Bool(on) = named.vals[k] else { fail vm.err("EXPR_INVALID", "wildcard filter requires a boolean", pos) }
+            vm.stack.push(vm.h.str(if on { "+$key" } else { "-$key" }))
+        }
+        return .None
+    }
+    if f is .Op(op) && (op == Lib.Run || op == Lib.RunCapture) {
+        let words: Vec<Val> = [vm.stack[k] for k in mark..vm.stack.len()]
+        if words.is_empty() { fail vm.err("EXPR_INVALID", "expected executable", pos) }
+        vm.stack.truncate(mark)
+        let policy = Rec.new()
+        if op == Lib.RunCapture { vm.stack.push(Val.Nil) }
+        for k in 0..named.keys.len() {
+            let key = named.keys[k]
+            let name = vm.h.names[key.to_u64()].clone()
+            if op == Lib.RunCapture && (name == "stdout" || name == "stderr" || name == "stdoutLimit" || name == "stderrLimit") {
+                policy.put(key, named.vals[k])
+            } else {
+                if !valid_setup(name) {
+                    fail vm.err("EXPR_INVALID", "unknown process control: $name", pos)
+                }
+                vm.stack.push(Val.Sym(key))
+                vm.stack.push(named.vals[k])
+            }
+        }
+        if op == Lib.RunCapture { vm.stack[mark] = vm.h.rec(move policy) }
+        vm.stack.append_copy(words)
+        return .None
+    }
+    if f is .Rec(id) {
+        if vm.stack.len() != mark { fail vm.err("EXPR_INVALID", "cannot mix selection and specialization", pos) }
+        return .Some(vm.specialize(id, named, pos)?)
+    }
+    let .Func(id) = f else { fail vm.err("EXPR_INVALID", "unexpected named arguments", pos) }
+    let p = vm.h.funcs[id.to_u64()].proto.to_u64()
+    let count = vm.code.protos[p].params.len() - (if vm.code.protos[p].rest { 1 } else { 0 })
+    let used: u64 = 0
+    for k in 0..count {
+        let key = vm.code.protos[p].params[k]
+        let arg = named.find(key)
+        if mark + k < vm.stack.len() {
+            if arg.is_some() { fail vm.err("EXPR_INVALID", "duplicate argument: ${vm.h.names[key.to_u64()]}", pos) }
+        } else {
+            if arg.is_some() { used += 1 }
+            vm.stack.push(arg ?? Val.Unset)
+        }
+    }
+    if used != named.keys.len() { fail vm.err("EXPR_INVALID", "unknown named argument", pos) }
+    .None
 }
 
 fn Vm.refused(mut vm: Vm, n: Node) -> Err {
@@ -1539,25 +1638,10 @@ pub fn Vm.lent_scope(mut vm: Vm) -> (Vec<u32>, Vec<Val>) {
     vm.scope_of(vm.stack[at - 1])
 }
 
-/// The names and values of a scope record, `@with` fields included.
+/// Keep the `@with` record intact so lazy fields retain their defining scope.
 fn Vm.scope_of(mut vm: Vm, r: Val) -> (Vec<u32>, Vec<Val>) {
     let .Rec(id) = r else { return ([], []) }
-    let names = vm.h.recs[id.to_u64()].keys.clone()
-    let vals = vm.h.recs[id.to_u64()].vals.clone()
-    let fields = vm.h.name("$$fields")
-    if names.find_index({ x => x == fields }) is .Some(k) {
-        if vals[k] is .Rec(r) {
-            for j in 0..vm.h.recs[r.to_u64()].keys.len() {
-                let key = vm.h.recs[r.to_u64()].keys[j]
-                let v = vm.h.recs[r.to_u64()].vals[j]
-                if names.find_index({ x => x == key }) is .Some(i) { vals[i] = v } else {
-                    names.push(key)
-                    vals.push(v)
-                }
-            }
-        }
-    }
-    (names, vals)
+    (vm.h.recs[id.to_u64()].keys.clone(), vm.h.recs[id.to_u64()].vals.clone())
 }
 
 /// Calls `stack[mark - 1]` with the arguments above it; pops both.
@@ -1578,6 +1662,28 @@ pub fn Vm.apply(mut vm: Vm, mark: u64, pos: u32) -> Val needs { std.sys.Env, std
             v
         }
         .Func(id) => vm.invoke(id, mark, pos)?,
+        .List(id) => {
+            if vm.stack.len() != mark + 1 { fail vm.err("EXPR_INVALID", "list application expects one index", pos) }
+            let .Int(k) = vm.stack[mark] else { fail vm.err("EXPR_INVALID", "list index must be an integer", pos) }
+            let length = vm.h.lists[id.to_u64()].len().to_i64()
+            let index = if k < 0 { length + k } else { k }
+            if index < 0 || index >= length { fail vm.err("SEL_INDEX_INVALID", "index out of range", pos) }
+            vm.stack.truncate(mark - 1)
+            vm.h.lists[id.to_u64()][index.to_u64()]
+        }
+        .Rec(id) => {
+            if vm.stack.len() == mark {
+                let result = vm.specialize(id, Rec.new(), pos)?
+                vm.stack.truncate(mark - 1)
+                return result
+            }
+            if vm.stack.len() != mark + 1 { fail vm.err("EXPR_INVALID", "record selection expects one key", pos) }
+            let .Str(s) = vm.stack[mark] else { fail vm.err("EXPR_INVALID", "record key must be a string", pos) }
+            let key = vm.h.name(vm.h.strs[s.to_u64()].clone())
+            let .Some(v) = vm.record_member(id, key, pos)? else { fail vm.err("REF_MISSING", "record field not found", pos) }
+            vm.stack.truncate(mark - 1)
+            v
+        }
         _ => {
             let f = vm.stack[mark - 1]
             fail vm.err("EXPR_INVALID", "application head is ${vm.h.kind(f)}, not callable", pos)
@@ -1620,30 +1726,30 @@ fn Vm.arity(mut vm: Vm, p: u64, got: u64, at: u32) -> Err {
     let name = vm.h.names[vm.code.protos[p].name.to_u64()].clone()
     let noun = if want == 1 { "argument" } else { "arguments" }
     let e = if vm.code.protos[p].rest { vm.err("EXPR_INVALID", "`$name` expects at least ${want - 1} arguments; got $got", at) } else { vm.err("EXPR_INVALID", "`$name` expects $want $noun; got $got", at) }
-    if name != "function" { return e }
-    // An anonymous function is blamed at its own parameter list.
-    let pos = vm.code.nodes[vm.code.protos[p].body.to_u64()].pos
-    let s = vm.source_of(pos)
-    let base = vm.code.sources[s].base
-    let text = vm.code.sources[s].text.view_of()
-    let k = std.num.min((pos - base).to_u64(), text.len)
-    while k > 1 && !(text[k - 1] == '>' && text[k - 2] == '=') && text[k - 1] != '\n' { k -= 1 }
-    if k < 2 || text[k - 1] == '\n' { return e }
-    k -= 2
-    while k > 0 && is_blank(text[k - 1]) { k -= 1 }
-    let from = k
-    while from > 0 && (name_char(text[from - 1]) || is_blank(text[from - 1]) || text[from - 1] == '.') { from -= 1 }
-    while from < k && is_blank(text[from]) { from += 1 }
-    if from >= k { return e }
-    vm.errs.all[e.id.to_u64()].pos = base + from.to_u32()
-    vm.errs.all[e.id.to_u64()].past = base + k.to_u32()
+    if vm.code.protos[p].params_end != 0 {
+        vm.errs.all[e.id.to_u64()].pos = vm.code.protos[p].params_start
+        vm.errs.all[e.id.to_u64()].past = vm.code.protos[p].params_end
+    }
     e
 }
 
 fn Vm.invoke(mut vm: Vm, id: u32, mark: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let p = vm.h.funcs[id.to_u64()].proto.to_u64()
+    let target = vm.h.funcs[id.to_u64()].target
     let argc = vm.stack.len() - mark
     let want = vm.code.protos[p].params.len()
+    if !vm.code.protos[p].defaults.is_empty() {
+        let fixed = want - (if vm.code.protos[p].rest { 1 } else { 0 })
+        for k in 0..fixed {
+            if k >= argc { vm.stack.push(Val.Unset) }
+            if vm.stack[mark + k] is .Unset && vm.code.protos[p].defaults[k] == NONE {
+                let name = vm.h.names[vm.code.protos[p].params[k].to_u64()].clone()
+                if target != NONE { fail vm.err("TGT_ARGUMENT", "missing required target argument: $name", pos) }
+                fail vm.err("EXPR_INVALID", "missing argument: $name", pos)
+            }
+        }
+        argc = vm.stack.len() - mark
+    }
     if vm.code.protos[p].rest {
         // Omitted arguments are nil.
         while argc + 1 < want {
@@ -1666,15 +1772,20 @@ fn Vm.invoke(mut vm: Vm, id: u32, mark: u64, pos: u32) -> Val needs { std.sys.En
         let .List(s) = vm.h.list(move xs) else { return Val.Nil }
         return Val.Stream(s)
     }
-    let flow = vm.enter(id, mark, pos)?
+    let deciding = vm.deciding
+    if target != NONE { vm.deciding = true }
+    let entered = try vm.enter(id, mark, pos)
+    vm.deciding = deciding
+    let flow = entered?
     vm.stack.truncate(mark - 1)
     let made = if flow is .Return(v) { v } else { Val.Nil }
-    if vm.planning && vm.code.protos[p].block && vm.code.protos[p].name != NONE && vm.holds_callable(made, NONE) {
-        let at = vm.def_pos(p.to_u32(), pos)
-        let e = vm.err("EXPR_INVALID", "function called during planning cannot return a temporary callable", at)
-        vm.whole_line(e, at)
-        vm.frame(e, "call", vm.h.names[vm.code.protos[p].name.to_u64()].clone(), pos)
-        fail e
+    if target != NONE && made is .List(xs) {
+        vm.deciding = true
+        vm.busy += 1
+        let result = try vm.target_ref(target, vm.h.lists[xs.to_u64()].clone(), pos)
+        vm.busy -= 1
+        vm.deciding = deciding
+        return result?
     }
     made
 }
@@ -1696,6 +1807,19 @@ fn Vm.enter(mut vm: Vm, id: u32, mark: u64, pos: u32) -> Flow needs { std.sys.En
     vm.func = id
     vm.depth += 1
     let body = vm.code.protos[p].body
+    for k in 0..vm.code.protos[p].defaults.len() {
+        let expr = vm.code.protos[p].defaults[k]
+        if expr == NONE { continue }
+        if vm.stack[mark + k] is .Cell(cell) {
+            if vm.h.cells[cell.to_u64()] is .Unset {
+                let v = vm.eval(expr)?
+                vm.h.cells[cell.to_u64()] = v
+            }
+        } else if vm.stack[mark + k] is .Unset {
+            let v = vm.eval(expr)?
+            vm.stack[mark + k] = v
+        }
+    }
     let flow = Flow.Next
     let preparing = vm.preparing
     if vm.code.protos[p].block { vm.preparing = false }
@@ -1832,9 +1956,10 @@ pub fn Vm.callback(mut vm: Vm, f: Val, a: Val, b: Val, extra: u64, pos: u32) -> 
     vm.stack.push(a)
     if f is .Func(id) {
         let p = vm.h.funcs[id.to_u64()].proto.to_u64()
-        if extra > 0 && (vm.code.protos[p].rest || vm.code.protos[p].params.len() > 1) { vm.stack.push(b) }
+        let index = vm.code.protos[p].defaults.len() < 2 || vm.code.protos[p].defaults[1] == NONE
+        if extra > 0 && index && (vm.code.protos[p].rest || vm.code.protos[p].params.len() > 1) { vm.stack.push(b) }
         // Expression bodies need no finalization and no argument reshaping.
-        if !vm.code.protos[p].rest && !vm.code.protos[p].block && vm.code.protos[p].params.len() == vm.stack.len() - mark {
+        if vm.h.funcs[id.to_u64()].target == NONE && !vm.code.protos[p].rest && !vm.code.protos[p].block && vm.code.protos[p].params.len() == vm.stack.len() - mark {
             let flow = vm.enter(id, mark, pos)?
             vm.stack.truncate(mark - 1)
             return if flow is .Return(v) { v } else { Val.Nil }
@@ -2019,7 +2144,11 @@ pub fn Vm.exec(mut vm: Vm, id: u32) -> Flow needs { std.sys.Env, std.os.Libc, st
                 if !vm.held.is_empty() { vm.print_held() }
                 vm.idle()?
                 if marking && vm.is_statement(step) {
-                    if vm.keep && !vm.dry && vm.code.nodes[step.to_u64()].op == Op.Eval && vm.code.nodes[step.to_u64()].flag == 1 { vm.mark_event("target-value", "${statement_fields(vm.marked)},\"value\":${vm.typed(vm.shown)}") }
+                    if vm.keep && !vm.dry && vm.code.nodes[step.to_u64()].op == Op.Eval && vm.code.nodes[step.to_u64()].flag == 1 {
+                        let shown = vm.shown
+                        vm.force_data(shown, vm.code.nodes[step.to_u64()].pos, 0)?
+                        vm.mark_event("target-value", "${statement_fields(vm.marked)},\"value\":${vm.typed(vm.shown)}")
+                    }
                     vm.mark_statement()
                 }
                 if !(flow is .Next) { return flow }
@@ -2027,6 +2156,10 @@ pub fn Vm.exec(mut vm: Vm, id: u32) -> Flow needs { std.sys.Env, std.os.Libc, st
         }
         .Cmd | .Pipe | .CmdAnd | .CmdOr | .Accept | .Conn => vm.command_statement(id)?,
         .Let => {
+            if vm.importing && n.flag & 1 != 0 {
+                vm.module_eager.push((vm.module_at(n.pos), id))
+                return Flow.Next
+            }
             if vm.dry { fail Err { id: DEFERRED } }
             let r = try vm.operand(n.b)
             // A session forgets what it could not bind again.
@@ -2039,10 +2172,16 @@ pub fn Vm.exec(mut vm: Vm, id: u32) -> Flow needs { std.sys.Env, std.os.Libc, st
                 0 => {
                     let at = vm.base + n.c.to_u64()
                     if n.flag & BOXED != 0 {
-                        if vm.stack[at] is .Cell(c) { vm.h.cells[c.to_u64()] = v }
+                        if vm.stack[at] is .Cell(c) {
+                            vm.invalidate_binding(Binding.Cell(c))
+                            vm.h.cells[c.to_u64()] = v
+                        }
                     } else { vm.stack[at] = v }
                 }
-                1 => { vm.g.vals[n.c.to_u64()] = v }
+                1 => {
+                    vm.invalidate_binding(Binding.Global(n.c))
+                    vm.g.vals[n.c.to_u64()] = v
+                }
                 2 => { if vm.h.funcs[vm.func.to_u64()].caps[n.c.to_u64()] is .Cell(c) { vm.h.cells[c.to_u64()] = v } }
                 _ => {
                     let name = vm.h.names[n.a.to_u64()].clone()
@@ -2059,10 +2198,6 @@ pub fn Vm.exec(mut vm: Vm, id: u32) -> Flow needs { std.sys.Env, std.os.Libc, st
             } else {
                 let v = vm.operand(n.a)?
                 if vm.keep { vm.shown = v }
-                if n.flag == 2 && !vm.desk.on && vm.holds_callable(v, NONE) {
-                    // The whole statement is at fault.
-                    fail vm.err("EXPR_INVALID", "callable is invocation-scoped; apply it immediately instead of publishing it", n.pos)
-                }
             }
         }
         .If => {
@@ -2172,7 +2307,7 @@ pub fn Vm.exec(mut vm: Vm, id: u32) -> Flow needs { std.sys.Env, std.os.Libc, st
             }
         }
         .SetEnv => {
-            if vm.planning || vm.deciding || vm.inert {
+            if !vm.computing.is_empty() || vm.planning || vm.deciding || vm.inert {
                 let e = vm.err("PHASE_INVALID", "environment assignment requires an action phase", n.pos)
                 vm.whole_line(e, n.pos)
                 fail e
@@ -2241,18 +2376,22 @@ pub fn Vm.exec(mut vm: Vm, id: u32) -> Flow needs { std.sys.Env, std.os.Libc, st
             }
         }
         .Declare => {
+            if vm.importing { return Flow.Next }
             let v = vm.operand(n.a)?
             vm.register(v, n.pos)?
+            if v is .Rule(id) { vm.bind_target(id, vm.code.nodes[n.a.to_u64()].c, n.pos)? }
         }
         .Generate => {
+            if vm.importing { return Flow.Next }
             if vm.look { vm.trace.reset([]) }
             let v = vm.operand(n.a)?
             vm.trace.on = false
             let from = vm.declared.len()
-            vm.originate(v, n.pos)
+            vm.check_generation(v, n.pos)?
             let r = try vm.register(v, n.pos)
             if r is .Err(e) && vm.errs.all[e.id.to_u64()].code == "TGT_AMBIG" { vm.frame(e, "generate", "registration", n.pos) }
             r?
+            for k in from..vm.declared.len() { vm.bind_target(vm.declared[k], vm.module_at(n.pos), n.pos)? }
             if vm.look { vm.note_generated(from) }
         }
         .Stream => {}
@@ -2268,12 +2407,23 @@ pub fn Vm.exec(mut vm: Vm, id: u32) -> Flow needs { std.sys.Env, std.os.Libc, st
 fn Vm.define(mut vm: Vm, n: Node) fails { Err } {
     let i = n.c.to_u64()
     if n.flag & 8 == 0 {
-        // A nested definition is a `[value, thunk]` pair in its slot.
+        // Local slots hold [cached value, base thunk, contribution thunks...].
         let at = vm.base + n.c.to_u64()
+        if n.flag & CONTRIBUTION != 0 {
+            let slot = vm.stack[at]
+            let pair = if slot is .Cell(c) { vm.h.cells[c.to_u64()] } else { slot }
+            let .List(id) = pair else { fail vm.err("DEF_INVALID", "missing local contribution base", n.pos) }
+            let f = vm.closure(vm.code.nodes[n.b.to_u64()].a)
+            vm.h.lists[id.to_u64()].push(f)
+            return
+        }
         let pair = vm.h.list([Val.Unset])
         if n.flag & HOISTED != 0 && vm.stack[at] is .Cell(c) { vm.h.cells[c.to_u64()] = pair } else if n.flag & BOXED != 0 { vm.stack[at] = vm.h.cell(pair) } else { vm.stack[at] = pair }
         let f = vm.closure(vm.code.nodes[n.b.to_u64()].a)
-        if pair is .List(id) { vm.h.lists[id.to_u64()].push(f) }
+        if pair is .List(id) {
+            if n.flag & 6 == 2 { vm.h.lists[id.to_u64()].push(Val.Unset) }
+            vm.h.lists[id.to_u64()].push(f)
+        }
         return
     }
     let taken = vm.g.lazy[i] != NONE || !vm.g.more[i].is_empty()
@@ -2299,6 +2449,7 @@ fn Vm.define(mut vm: Vm, n: Node) fails { Err } {
             if !taken && !(vm.g.vals[i] is .Unset) { fail vm.err("DEF_INVALID", "duplicate definition: ${vm.h.names[n.a.to_u64()]}", n.pos) }
             vm.g.more[i].push(n.b)
             // A condition may have read the value before this contribution.
+            vm.invalidate_binding(Binding.Global(n.c))
             vm.g.vals[i] = Val.Unset
         }
         _ => {
@@ -2367,20 +2518,6 @@ fn Vm.iterated(mut vm: Vm, n: Node, from: u64, k: u64, failed: Option<Err>) {
     if e.id >= STOPPING || !vm.code.gathers(n.b) { return }
     match vm.errs.all[e.id.to_u64()].code {
         "CAP_DENIED" | "REF_MISSING" | "ENV_VAR_MISSING" | "OP_UNKNOWN" => vm.errs.all[e.id.to_u64()].tips.push("Each iteration includes files into its own scope. If the files share definitions, include them together with `include ...LIST`."),
-        _ => {}
-    }
-}
-
-/// Marks the rules of `v` as registered by the `generate` at `pos`.
-fn Vm.originate(mut vm: Vm, v: Val, pos: u32) {
-    match v {
-        .Rule(id) => vm.rules[id.to_u64()].origin.push(Frame { kind: "generate", label: "registration", pos }),
-        .List(id) => {
-            for k in 0..vm.h.lists[id.to_u64()].len() {
-                let x = vm.h.lists[id.to_u64()][k]
-                vm.originate(x, pos)
-            }
-        }
         _ => {}
     }
 }

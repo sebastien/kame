@@ -70,7 +70,7 @@ cli_expect_status 0
 cli_expect_stdout 'value'
 
 test-step "cat without a default fails with the available targets"
-cli_run -- do cat -c 'task first'
+cli_run -- do cat -c 'first :'
 cli_expect_status 1
 cli_expect_stderr_contains "TGT_NO_DEFAULT" "available targets: first"
 
@@ -110,7 +110,7 @@ cli_expect_stdout 'null'
 cli_run -- do cat -c 'value = 7' value
 cli_expect_status 0
 cli_expect_stdout '7'
-cli_run -- do cat -c 'value = {name: "value", count: 2}' value
+cli_run -- do cat -c 'value = {name = "value", count = 2}' value
 cli_expect_status 0
 cli_expect_stdout '{"name":"value","count":2}'
 

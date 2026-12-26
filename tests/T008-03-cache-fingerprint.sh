@@ -17,7 +17,7 @@ mkdir -p fingerprint/globs
 test-step "glob membership invalidates the record"
 (
 	cd fingerprint
-	printf 'task cached g :\n\techo run >> runs.log\n\t(out! (str (count (wildcard ./globs/*))))\n' >Makefile.km
+	printf 'cached g :\n\t$ echo run >> runs.log\n\tout![str[count[wildcard[./globs/*]]]]\n' >Makefile.km
 	cli_run -- g
 	cli_expect_status 0
 	cli_expect_stdout "0"
@@ -42,7 +42,7 @@ test-step "glob membership invalidates the record"
 test-step "a bare dependency blocks cache commits"
 (
 	cd fingerprint
-	printf 'task cached outer : bare\n\techo outer >> outer.log\n\t(out! "outer\\n")\ntask bare :\n\ttrue\n' >Makefile.km
+	printf 'cached outer : bare\n\t$ echo outer >> outer.log\n\tout!["outer\\n"]\nbare :\n\t$ true\n' >Makefile.km
 	cli_run -- outer
 	cli_expect_status 0
 	cli_run -- outer
@@ -57,7 +57,7 @@ test-step "a bare dependency blocks cache commits"
 test-step "rule body changes invalidate the record"
 (
 	cd fingerprint
-	printf 'task cached body :\n\techo run >> body.log\n\t(out! "one\\n")\n' >Makefile.km
+	printf 'cached body :\n\t$ echo run >> body.log\n\tout!["one\\n"]\n' >Makefile.km
 	cli_run -- body
 	cli_expect_status 0
 	cli_run -- body
@@ -67,7 +67,7 @@ test-step "rule body changes invalidate the record"
 	else
 		test-fail "unchanged body runs: $(run_count ./body.log)"
 	fi
-	printf 'task cached body :\n\techo run >> body.log\n\t(out! "two")\n' >Makefile.km
+	printf 'cached body :\n\t$ echo run >> body.log\n\tout!["two"]\n' >Makefile.km
 	cli_run -- body
 	cli_expect_status 0
 	cli_expect_stdout "two"
@@ -81,7 +81,7 @@ test-step "rule body changes invalidate the record"
 test-step "template-named tasks are distinct instances"
 (
 	cd fingerprint
-	printf 'task cached run-{name} :\n\techo "run-$name" >> names.log\n\t(out! "ran\\n")\n' >Makefile.km
+	printf 'cached run-{name} :\n\t$ echo "run-$name" >> names.log\n\tout!["ran\\n"]\n' >Makefile.km
 	cli_run -- run-alpha
 	cli_expect_status 0
 	cli_run -- run-alpha
@@ -100,7 +100,7 @@ test-step "template-named tasks are distinct instances"
 test-step "retry policy participates in the fingerprint"
 (
 	cd fingerprint
-	printf 'task cached retried :\n\techo run >> retry.log\n\t(out! "ok\\n")\n' >Makefile.km
+	printf 'cached retried :\n\t$ echo run >> retry.log\n\tout!["ok\\n"]\n' >Makefile.km
 	cli_run -- --retry 0 retried
 	cli_expect_status 0
 	cli_run -- --retry 0 retried

@@ -16,46 +16,46 @@ import time
 WORKLOADS = {
     # name: (Kash source, Bash source, expected stdout or count of zero bytes)
     'startup-empty': ('', ':', b''),
-    'straight-line-4000': ('(nop 1)\n' * 4000, ':\n' * 4000, b''),
+    'straight-line-4000': ('nop[1]\n' * 4000, ':\n' * 4000, b''),
     'builtins-loop-1000': (
-        'for i in (split "\\n" (strip $(seq 1000)))\n\tif (not (empty? i))\n\t\techo line $i\n',
+        'for i in split["\\n" strip[$(seq 1000)]]\n\tif not[empty?[i]]\n\t\t$ echo line $i\n',
         'for i in $(seq 1000); do if test -n "$i"; then echo line $i; fi; done\n',
         b''.join(f'line {i}\n'.encode() for i in range(1, 1001))),
     'spawn-300': (
-        'for i in (split "\\n" (strip $(seq 300)))\n\tcat /dev/null\n',
+        'for i in split["\\n" strip[$(seq 300)]]\n\t$ cat /dev/null\n',
         'for i in $(seq 300); do cat /dev/null; done\n', b''),
     'pipeline-100': (
-        'for i in (split "\\n" (strip $(seq 100)))\n\tprintf "a\\nb\\n" | sort | uniq\n',
+        'for i in split["\\n" strip[$(seq 100)]]\n\t$ printf "a\\nb\\n" | sort | uniq\n',
         'for i in $(seq 100); do printf "a\\nb\\n" | sort | uniq; done\n', b'a\nb\n' * 100),
-    'stdout-256MiB': ('head -c 268435456 /dev/zero\n', 'head -c 268435456 /dev/zero\n', 256 << 20),
+    'stdout-256MiB': ('$ head -c 268435456 /dev/zero\n', 'head -c 268435456 /dev/zero\n', 256 << 20),
     'list-reference-1000': (
-        'let big = (split "\\n" (strip $(seq 20000)))\nfor i in (split "\\n" (strip $(seq 1000)))\n\t(nop (count big))\necho (count big)\n',
+        'big := split["\\n" strip[$(seq 20000)]]\nfor i in split["\\n" strip[$(seq 1000)]]\n\tnop[count[big]]\n$ echo $count[big]\n',
         'mapfile -t big < <(seq 20000); for i in $(seq 1000); do n=${#big[@]}; done; echo "$n"\n',
         b'20000\n'),
     'file-records-1000': (
-        'for item from ./records :lines\n\techo $item\n',
+        'for item from ./records "lines"\n\t$ echo $item\n',
         'while IFS= read -r item; do echo "$item"; done < records\n',
         b''.join(f'{i:07d}\n'.encode() for i in range(1000))),
     'json-100k': (
-        'let xs = (split "\\n" (strip $(seq 100000)))\necho (count (json xs))\n',
+        'xs := split["\\n" strip[$(seq 100000)]]\n$ echo $count[json[xs]]\n',
         'mapfile -t xs < <(seq 100000); printf -v parts \'"%s",\' "${xs[@]}"; echo $((${#parts}+1))\n',
         b'788896\n'),
     'map-filter-100k': (
-        'let xs = (split "\\n" (strip $(seq 100000)))\nlet ys = (map (x => str x "!") xs)\necho (count (filter (x => ends? "0!" x) ys))\n',
+        'xs := split["\\n" strip[$(seq 100000)]]\nys := map[([x] => str[x "!"]) xs]\n$ echo $count[filter[([x] => ends?["0!" x]) ys]]\n',
         'mapfile -t xs < <(seq 100000); for x in "${xs[@]}"; do ys+=("$x!"); done; '
         'for y in "${ys[@]}"; do case "$y" in *0!) zs+=("$y");; esac; done; echo "${#zs[@]}"\n',
         b'10000\n'),
     'map-integers-100k': (
-        'let xs = (split "\\n" (strip $(seq 100000)))\nlet ys = (map count xs)\necho (first ys) (nth -1 ys) (count (filter 5 ys))\n',
+        'xs := split["\\n" strip[$(seq 100000)]]\nys := map[count xs]\n$ echo $first[ys] $ys[-1] $count[filter[5 ys]]\n',
         'mapfile -t xs < <(seq 100000); for x in "${xs[@]}"; do ys+=("${#x}"); done; '
         'for y in "${ys[@]}"; do if [[ $y == 5 ]]; then zs+=("$y"); fi; done; echo "${ys[0]}" "${ys[-1]}" "${#zs[@]}"\n',
         b'1 6 90000\n'),
     'map-mixed-100k': (
-        'let xs = (split "\\n" (strip $(seq 100000)))\nlet ys = (map (x => if (ends? "0" x) then 0 else x) xs)\necho (str ys.0) (count (filter 0 ys))\n',
+        'xs := split["\\n" strip[$(seq 100000)]]\nys := map[([x] => if ends?["0" x] then 0 else x) xs]\n$ echo $str[ys[0]] $count[filter[0 ys]]\n',
         'mapfile -t xs < <(seq 100000); for x in "${xs[@]}"; do case "$x" in *0) ys+=(0);; *) ys+=("$x");; esac; done; '
         'for y in "${ys[@]}"; do if [[ $y == 0 ]]; then zs+=("$y"); fi; done; echo "${ys[0]}" "${#zs[@]}"\n',
         b'1 10000\n'),
-    'large-tool-64MiB': ('./large-tool\n', './large-tool\n', b''),
+    'large-tool-64MiB': ('$ ./large-tool\n', './large-tool\n', b''),
 }
 
 

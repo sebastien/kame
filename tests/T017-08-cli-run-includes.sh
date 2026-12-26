@@ -13,7 +13,7 @@ cat >"$work/main.km" <<'KM'
 parts = ["界"]
 include ./nested/child.km
 parts += ["after"]
-default = nop (out! (join "" parts)) (str name "!")
+default = str[name "!"]
 KM
 cat >"$work/nested/child.km" <<'KM'
 include ./values.km
@@ -22,15 +22,16 @@ KM
 printf 'name = "Ada"\n' >"$work/nested/values.km"
 cat >"$work/rules.km" <<'KM'
 include ./nested/rules.km
-task build : child
-	printf main
+build : child
+	$ printf main
 KM
 cat >"$work/nested/rules.km" <<'KM'
-task child
-	printf child
+child :
+	$ printf child
 KM
 cat >"$work/cycle.km" <<'KM'
-default = out! "must-not-run"
+default :
+	out!["must-not-run"]
 include ./nested/cycle.km
 KM
 printf 'include ../cycle.km\n' >"$work/nested/cycle.km"
@@ -40,8 +41,8 @@ printf 'name = [\n' >"$work/nested/invalid.km"
 printf 'include ./empty.km\ninclude ./empty.km\ndefault = 42\n' >"$work/repeated.km"
 : >"$work/empty.km"
 printf 'include %s\ndefault = name\n' "$work/nested/values.km" >"$work/absolute.km"
-printf 'include ./values.km\ndefault = out! name\n' >"$work/nested/<command-file>.km"
-printf 'include ./values.km\ndefault = out! name\n' >"$work/nested/<stdin>"
+printf 'include ./values.km\ndefault :\n\tout![name]\n' >"$work/nested/<command-file>.km"
+printf 'include ./values.km\ndefault :\n\tout![name]\n' >"$work/nested/<stdin>"
 cat >"$work/conditional.km" <<'KM'
 if false
 	include ./absent.km
@@ -67,9 +68,9 @@ for backend in native wasm; do
 		if [ "$status" = 1 ] && grep -q "$code" "$work/err" && [ ! -s "$work/out" ]; then test-ok "$backend rejects $code before effects"; else test-fail "$backend include rejection (status $status)"; cat "$work/err"; fi
 	}
 	test-step "$backend includes preserve scope, order, byte offsets and entry selection"
-	check '界childafter' do run "$work/main.km"
+	check '界childafter' do run "$work/main.km" -c 'out![join["" parts]]'
 	check '"Ada"' do run "$work/main.km" name
-	check '界childafter"Ada!"' do run --print-result -C "$work/cwd" "$work/main.km"
+	check '界childafter"Ada!"' do run --print-result -C "$work/cwd" "$work/main.km" -c 'out![join["" parts]]' -c 'default'
 	check '42' do run --print-result "$work/repeated.km"
 	check '"Ada"' do run --print-result "$work/absolute.km"
 	check '"Ada"' do run --print-result -C "$work/cwd" "$work/conditional.km"
@@ -82,7 +83,7 @@ for backend in native wasm; do
 	check 'Ada' do run --lang km './<stdin>'
 	command=("${original_command[@]}")
 	reject DEP_CYCLE do run "$work/cycle.km"
-	reject FS_ERR do run -c '(out! "must-not-run")' "$work/missing.km"
-	reject PARSE_ERR do run -c '(out! "must-not-run")' "$work/invalid.km"
+	reject FS_ERR do run -c 'out!["must-not-run"]' "$work/missing.km"
+	reject PARSE_ERR do run -c 'out!["must-not-run"]' "$work/invalid.km"
 done
 test-end

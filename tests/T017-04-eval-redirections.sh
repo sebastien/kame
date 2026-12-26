@@ -41,10 +41,10 @@ for backend in native wasm; do
 	if [ "$(cat "$output")" = firstsecond ]; then test-ok "$backend appends output"; else test-fail "$backend append differs"; fi
 	check "\$(< \"$work/input\" cat | tr a-z A-Z > \"$output\")" 0 '""' '' "${grants[@]}"
 	if [ "$(cat "$output")" = INPUT ]; then test-ok "$backend redirects pipeline endpoints"; else test-fail "$backend pipeline output differs"; fi
-	check "((name => \$(printf typed > \$name)) \"$output\")" 0 '""' '' "${grants[@]}"
-	check "(str \$(printf a >> \"$output\") \$(printf b >> \"$output\"))" 0 '""' '' "${grants[@]}"
+	check "([name] => \$(printf typed > \$name))[\"$output\"]" 0 '""' '' "${grants[@]}"
+	check "str[\$(printf a >> \"$output\") \$(printf b >> \"$output\")]" 0 '""' '' "${grants[@]}"
 	if [ "$(cat "$output")" = typedab ]; then test-ok "$backend redirects exactly once across suspension"; else test-fail "$backend replayed append"; fi
-	check "(count [\$(printf x > \"$output\"), (out! \"after\")])" 0 'after2' '' "${grants[@]}"
+	check "count[[\$(printf x > \"$output\"), out![\"after\"]]]" 0 'after2' '' "${grants[@]}"
 	check '$(printf "%s" "a>b" "c<d")' 0 '"a>bc<d"' '' "${grants[@]}"
 
 	test-step "$backend: redirected binary data is not captured or decoded"
@@ -57,10 +57,10 @@ for backend in native wasm; do
 	printf '%s' sentinel >"$output"
 	check "\$(printf denied > \"$output\")" 1 '' CAP_DENIED "--allow-read=$work"
 	check "\$(cat < \"$work/input\" > \"$output\")" 1 '' CAP_DENIED "--allow-write=$work"
-	check "\$(printf invalid (nop {bad: 1}) > \"$output\")" 1 '' EXPR_INVALID "${grants[@]}"
+	check "\$(printf invalid \$nop[{bad=1}] > \"$output\")" 1 '' EXPR_INVALID "${grants[@]}"
 	check "\$(printf invalid > \"$output\" | cat)" 1 '' PARSE_ERR "${grants[@]}"
 	check "\$(cat < \"$work/missing\" > \"$output\")" 1 '' HOST_FAIL "${grants[@]}"
-	check "\$(printf invalid > (nop [\"$output\"]))" 1 '' EXPR_INVALID "${grants[@]}"
+	check "\$(printf invalid > \$nop[[\"$output\"]])" 1 '' EXPR_INVALID "${grants[@]}"
 	check '$(printf invalid > "")' 1 '' EXPR_INVALID "${grants[@]}"
 	check "\$(printf denied > \"$output\")" 1 '' CAP_DENIED "--allow-write=$work/other"
 	set +e

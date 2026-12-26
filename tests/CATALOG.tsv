@@ -202,5 +202,6 @@ tests/T050-01-kash-rule-includes.sh	050	kash	Native/Node Kash rule includes and 
 tests/T050-02-kash-modules.sh	050	kash	Native/Node Kash module loading and reuse
 tests/T055-01-kash-generators.sh	055	kash	Lazy values, lexical capture and early cleanup across native and WASM hosts
 tests/T055-02-kash-callable-stages.sh	055	kash	Typed callable arguments, byte routing, records, generator cancellation and outcomes in process graphs
+tests/T055-03-lang-unified.sh	055	lang	Revision 3 application, SDK command arguments, typed target identity and generated declarations
 tests/T015-08-dist-make-bootstrap.sh	015	dist	POSIX make bootstrap under GNU and BSD make: single-invocation goal, flag, assignment and stdin forwarding, explicit KAME, version-matched PATH kame, checksum-verified pinned release install and offline reuse
 tests/T009-20-cli-watch-services.sh	009	cli	Native/WASM watched services survive asset invalidation, cancel-on-change, source reload and malformed-source repair; changed services restart after reaping and session shutdown releases retained services

@@ -51,10 +51,10 @@ with tempfile.TemporaryDirectory() as temporary:
     )
     # Exercise standalone Kash as well as task execution.
     structured = case == 'argv'
-    (project / 'Makefile.km').write_text('task emit\n\tpython3 emit.py\n')
+    (project / 'Makefile.km').write_text('emit :\n\t$ python3 emit.py\n')
     command = ['node', wasm_cli]
     if structured:
-        command += ['do', 'run', '-C', str(project), '-l', 'kash', '-c', 'python3 emit.py']
+        command += ['do', 'run', '-C', str(project), '-l', 'kash', '-c', '$ python3 emit.py']
     else:
         command += ['-C', str(project)]
         if case == 'json':
@@ -71,9 +71,9 @@ with tempfile.TemporaryDirectory() as temporary:
         # share one root, and one 64 KiB prefix can fit in the OS pipe buffer.
         rules = []
         for index in range(16):
-            prerequisite = f' : emit{index - 1}' if index else ''
-            rules.append(f'task cached emit{index}{prerequisite}\n\tpython3 emit.py\n')
-        (project / 'Makefile.km').write_text(''.join(rules) + 'task marker : emit15\n\ttouch proceeded\n')
+            prerequisite = f' : emit{index - 1}' if index else ' :'
+            rules.append(f'cached emit{index}{prerequisite}\n\t$ python3 emit.py\n')
+        (project / 'Makefile.km').write_text(''.join(rules) + 'marker : emit15\n\t$ touch proceeded\n')
         command[-1] = 'emit15'
         subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
         (project / 'ready').unlink()

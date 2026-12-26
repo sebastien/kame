@@ -10,9 +10,9 @@ test-start "T010-30 cache locks between runners"
 cd "$CLI_ROOT"
 
 test-step "build both runners"
-if [ -z "${KAME_WASM:-}" ]; then make dist-wasm >/dev/null; fi
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make dist-wasm >/dev/null; fi
 cli_build
-node_runner=(node "$CLI_ROOT/dist/kame.js")
+node_runner=(node "${KAME_TEST_WASM_WRAPPER:-$CLI_ROOT/dist/kame.js}")
 native_runner=("$CLI_BIN")
 
 # new_project NAME BODY...: a cached task that says when it runs.
@@ -20,7 +20,7 @@ new_project() {
 	project="$TMPDIR/$1"
 	mkdir -p "$project"
 	{
-		printf 'SHELL = "sh"\ntask cached memoized\n\ttouch started\n'
+		printf 'SHELL = "sh"\ncached memoized :\n\ttouch started\n'
 		shift
 		printf '\t%s\n' "$@"
 	} >"$project/Makefile.km"

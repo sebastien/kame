@@ -20,7 +20,6 @@ fn new_line(mut b: std.bytes.Bytes, indent: str, level: u64) {
     push_times(mut b, indent, level)
 }
 
-fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
 
 /// Expression text laid out from `column`, inside `indent`.
 pub fn Px.format_at(p: Px, e: u32, column: u64, indent: u64) -> str {
@@ -45,13 +44,18 @@ fn Px.fits(p: Px, e: u32, column: u64, tail: u64) -> bool {
 // One-line forms
 
 fn Px.put_params(p: Px, mut b: std.bytes.Bytes, e: u32) {
-    let params = p.x[e.to_u64()].params
-    if params.is_empty() { b.push_str("()") }
+    p.write_params(mut b, p.x[e.to_u64()].params, p.x[e.to_u64()].brackets)
+}
+
+fn Px.write_params(p: Px, mut b: std.bytes.Bytes, params: Vec<Prm>, brackets: bool) {
+    if brackets { b.push_byte('[') } else if params.is_empty() { b.push_str("()") }
     for k in 0..params.len() {
         if k > 0 { b.push_byte(' ') }
         b.push_str(params[k].name)
         if params[k].rest { b.push_str("...") }
+        if params[k].fallback != NO { b.push_str("?="); p.put(mut b, params[k].fallback) }
     }
+    if brackets { b.push_byte(']') }
 }
 
 fn put_escaped(mut b: std.bytes.Bytes, s: str) {
@@ -157,9 +161,11 @@ fn Px.put_action(p: Px, mut b: std.bytes.Bytes, e: u32) {
 fn Px.put_mux_head(p: Px, mut b: std.bytes.Bytes, e: u32) {
     let i = e.to_u64()
     b.push_str(p.x[i].text)
-    if p.x[i].text == "tee" && p.x[i].flag { b.push_str(" :append") }
+    if p.x[i].text == "tee" && p.x[i].flag { b.push_str(" append=true") }
     for k in p.x[i].items {
         b.push_byte(' ')
+        let key = p.x[k.to_u64()].argument
+        if !key.is_empty() { b.push_str(key); b.push_byte('=') }
         p.put(mut b, k)
     }
 }
@@ -276,6 +282,7 @@ pub fn Px.put(p: Px, mut b: std.bytes.Bytes, e: u32) {
     if e == NO { return }
     let i = e.to_u64()
     let has = !p.x[i].items.is_empty()
+    if p.x[i].explicit && (p.x[i].kind == K.Graph || p.x[i].kind == K.CmdList) { b.push_str("$$ ") }
     match p.x[i].kind {
         .RuleVal | .Int | .Float | .Name | .Hole => { b.push_str(p.x[i].text) }
         .Match => {
@@ -313,15 +320,15 @@ pub fn Px.put(p: Px, mut b: std.bytes.Bytes, e: u32) {
             p.put(mut b, p.x[i].items[0])
         }
         .Set => {
-            b.push_str("set ")
+            if p.x[i].infix.is_empty() { b.push_str("set ") }
             p.put_set_target(mut b, e)
-            b.push_str(" = ")
+            b.push_str(if p.x[i].infix.is_empty() { " = " } else { " <- " })
             p.put(mut b, p.x[i].items[0])
         }
         .Let => {
-            b.push_str("let ")
+            if p.x[i].infix.is_empty() { b.push_str("let ") }
             b.push_str(p.x[i].text)
-            b.push_str(" = ")
+            b.push_str(if p.x[i].infix.is_empty() { " = " } else { " := " })
             p.put(mut b, p.x[i].items[0])
         }
         .VPipe => { p.put_joined(mut b, p.x[i].items, " |> ") }
@@ -385,7 +392,7 @@ pub fn Px.put(p: Px, mut b: std.bytes.Bytes, e: u32) {
         }
         .Setup => {
             b.push_str(p.x[i].text)
-            b.push_str(": ")
+            b.push_str(if p.x[i].explicit { "=" } else { ": " })
             p.put_word(mut b, p.x[i].items[0])
         }
         .Word => { p.put_word(mut b, e) }
@@ -425,15 +432,23 @@ pub fn Px.put(p: Px, mut b: std.bytes.Bytes, e: u32) {
             }
         }
         .App => {
-            if !p.x[i].infix.is_empty() {
+            if p.x[i].brackets {
+                p.put(mut b, p.x[i].items[0])
+                b.push_byte('[')
+                for k in 1..p.x[i].items.len() {
+                    if k > 1 { b.push_byte(' ') }
+                    let arg = p.x[i].items[k]
+                    let name = p.x[arg.to_u64()].argument
+                    if !name.is_empty() { b.push_str(name); b.push_byte('=') }
+                    p.put(mut b, arg)
+                }
+                b.push_byte(']')
+            } else if !p.x[i].infix.is_empty() {
                 p.put(mut b, p.x[i].items[1])
                 b.push_byte(' ')
                 b.push_str(p.x[i].infix)
                 b.push_byte(' ')
                 p.put(mut b, p.x[i].items[2])
-            } else if p.x[i].juxta {
-                p.put_joined(mut b, p.x[i].items, " ")
-                if p.x[i].items.len() == 1 { b.push_str(" ()") }
             } else {
                 b.push_byte('(')
                 p.put_joined(mut b, p.x[i].items, " ")
@@ -448,7 +463,8 @@ pub fn Px.put(p: Px, mut b: std.bytes.Bytes, e: u32) {
                 if f.spread { b.push_str("...") } else {
                     p.put_field_key(mut b, f)
                     if f.shorthand { continue }
-                    b.push_str(": ")
+                    b.push_str(f.binding)
+                    b.push_byte(' ')
                 }
                 p.put(mut b, f.value)
             }
@@ -465,89 +481,6 @@ pub fn Px.put(p: Px, mut b: std.bytes.Bytes, e: u32) {
 
 // ---------------------------------------------------------------------------
 // Layout over several lines
-
-fn Px.lay_delimited(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, tail: u64, collection: bool) {
-    let flat = e == NO || p.kind(e) != K.App || !p.x[e.to_u64()].juxta || p.x[e.to_u64()].items.len() <= 1
-    if flat || p.fits(e, column, tail) { return p.lay(mut b, e, column, indent, tail) }
-    let items = p.x[e.to_u64()].items
-    p.lay(mut b, items[0], column, indent, 0)
-    let next = indent / 8 + 1
-    for k in 1..items.len() {
-        if collection { b.push_str(" \\") }
-        new_line(mut b, "\t", next)
-        p.lay(mut b, items[k], next * 8, next * 8, if k + 1 == items.len() { tail } else { 0 })
-    }
-}
-
-fn lines_fit(parts: Vec<str>, from: u64, tail: u64) -> bool {
-    let column = from
-    for k in 0..parts.len() {
-        if k > 0 { column += 1 }
-        let first = true
-        for line in parts[k].split("\n") {
-            if !first { column = 0 }
-            first = false
-            column = text_columns(line, column)
-            if column > WIDTH { return false }
-        }
-    }
-    column + tail <= WIDTH
-}
-
-// One line for each grouped argument when they all fit; otherwise authored
-// delimiters expand from right to left.
-fn Px.lay_call(p: Px, mut b: std.bytes.Bytes, e: u32, from: u64, indent: u64, tail: u64) {
-    let items = p.x[e.to_u64()].items
-    let n = items.len()
-    if n == 1 {
-        p.lay(mut b, items[0], from, indent, tail + 3)
-        b.push_str(" ()")
-        return
-    }
-    let next = (indent / 8 + 1) * 8
-    if n > 2 && p.fits(items[0], from, 2) {
-        let whole = true
-        for k in 1..n {
-            if p.kind(items[k]) != K.Group || !p.fits(items[k], next, if k + 1 == n { tail } else { 2 }) {
-                whole = false
-                break
-            }
-        }
-        if whole { return p.lay_delimited(mut b, e, from, indent, tail, true) }
-    }
-    let flat: Vec<str> = []
-    let at: Vec<u64> = []
-    let start = from
-    for k in items {
-        at.push(start)
-        let s = p.compact(k)
-        start = text_columns(s, start) + 1
-        flat.push(s)
-    }
-    let parts = flat.clone()
-    let grown: Vec<bool> = [false for _ in 0..n]
-    for back in 0..n {
-        let k = n - 1 - back
-        let shape = p.kind(items[k])
-        if shape == K.Spread { shape = p.kind(p.x[items[k].to_u64()].items[0]) }
-        match shape { .Group | .Section | .List | .Record | .Capture => {}, _ => { continue } }
-        if !flat[k].contains("\n") && lines_fit(parts, from, tail) { continue }
-        let part = std.bytes.Bytes.new()
-        p.lay(mut part, items[k], at[k], indent, less(WIDTH + 1, text_columns(flat[k], at[k])))
-        parts[k] = part.into_str_lossy()
-        grown[k] = true
-    }
-    let column = from
-    for k in 0..n {
-        if k > 0 {
-            b.push_byte(' ')
-            column += 1
-        }
-        let mark = b.len()
-        if grown[k] && column != at[k] { p.lay(mut b, items[k], column, indent, less(WIDTH + 1, text_columns(flat[k], column))) } else { b.push_str(parts[k]) }
-        column = columns(b.view_of()[mark..], column)
-    }
-}
 
 fn Px.nested_graph(p: Px, e: u32) -> bool {
     for k in p.x[e.to_u64()].items { if p.kind(k) == K.CmdGroup || (p.kind(k) == K.Mux && p.x[k.to_u64()].text == "filter") { return true } }
@@ -626,7 +559,7 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
                 child = p.x[child.to_u64()].body[0]
             }
             new_line(mut b, "\t", next)
-            p.lay_delimited(mut b, child, next * 8, next * 8, 0, false)
+            p.lay(mut b, child, next * 8, next * 8, 0)
             new_line(mut b, "\t", level)
             b.push_byte(')')
         }
@@ -634,7 +567,7 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
             b.push_byte('[')
             for k in p.x[i].items {
                 new_line(mut b, "\t", next)
-                p.lay_delimited(mut b, k, next * 8, next * 8, 0, true)
+                p.lay(mut b, k, next * 8, next * 8, 0)
             }
             new_line(mut b, "\t", level)
             b.push_byte(']')
@@ -649,17 +582,17 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
                 new_line(mut b, "\t", next)
                 if f.spread {
                     b.push_str("...")
-                    p.lay_delimited(mut b, f.value, next * 8 + 3, next * 8, 1, true)
+                    p.lay(mut b, f.value, next * 8 + 3, next * 8, 1)
                 } else if f.shorthand { p.put_field_key(mut b, f) } else {
                     let mark = b.len()
                     p.put_field_key(mut b, f)
-                    b.push_byte(':')
+                    b.push_str(f.binding)
                     if p.fits(f.value, columns(b.view_of()[mark..], next * 8) + 1, 1) {
                         b.push_byte(' ')
                         p.put(mut b, f.value)
                     } else {
                         new_line(mut b, "\t", next + 1)
-                        p.lay_delimited(mut b, f.value, (next + 1) * 8, (next + 1) * 8, 1, true)
+                        p.lay(mut b, f.value, (next + 1) * 8, (next + 1) * 8, 1)
                     }
                 }
                 b.push_byte(',')
@@ -667,7 +600,25 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
             new_line(mut b, "\t", level)
             b.push_byte('}')
         }
-        .App => { if p.x[i].juxta { p.lay_call(mut b, e, column, indent, tail) } else { p.put(mut b, e) } }
+        .App => {
+            let items = p.x[i].items
+            if !p.x[i].brackets || items.len() < 2 { return p.put(mut b, e) }
+            p.lay(mut b, items[0], column, indent, 1)
+            b.push_byte('[')
+            for k in 1..items.len() {
+                new_line(mut b, "\t", next)
+                let name = p.x[items[k].to_u64()].argument
+                let start = next * 8
+                if !name.is_empty() {
+                    b.push_str(name)
+                    b.push_byte('=')
+                    start = text_columns(name, start) + 1
+                }
+                p.lay(mut b, items[k], start, next * 8, 0)
+            }
+            new_line(mut b, "\t", level)
+            b.push_byte(']')
+        }
         _ => { p.put(mut b, e) }
     }
 }
@@ -679,16 +630,16 @@ fn Px.lay_branches(p: Px, mut b: std.bytes.Bytes, e: u32, level: u64) {
         new_line(mut b, "\t", level)
         let word = if k == 0 { "if " } else { "elif " }
         b.push_str(word)
-        p.lay_delimited(mut b, items[k], level * 8 + word.len(), level * 8, 5, false)
+        p.lay(mut b, items[k], level * 8 + word.len(), level * 8, 5)
         b.push_str(" then")
         new_line(mut b, "\t", level + 1)
-        p.lay_delimited(mut b, items[k + 1], (level + 1) * 8, (level + 1) * 8, 0, false)
+        p.lay(mut b, items[k + 1], (level + 1) * 8, (level + 1) * 8, 0)
         k += 2
     }
     new_line(mut b, "\t", level)
     b.push_str("else")
     new_line(mut b, "\t", level + 1)
-    p.lay_delimited(mut b, items[items.len() - 1], (level + 1) * 8, (level + 1) * 8, 0, false)
+    p.lay(mut b, items[items.len() - 1], (level + 1) * 8, (level + 1) * 8, 0)
 }
 
 // Arms align their arrows in runs that fit the width.
@@ -757,21 +708,18 @@ pub fn Px.format_statement(p: Px, e: u32, indent: str) -> str {
 fn Px.put_statement(p: Px, mut b: std.bytes.Bytes, e: u32, indent: str, level: u64) {
     let i = e.to_u64()
     let kind = p.x[i].kind
-    if (kind == K.Let || kind == K.Set) && indent == "\t" {
-        if kind == K.Let {
-            b.push_str("let ")
-            b.push_str(p.x[i].text)
-        } else {
-            b.push_str("set ")
-            p.put_set_target(mut b, e)
-        }
+    if (kind == K.Let || kind == K.Set) && !p.x[i].infix.is_empty() {
+        p.put_set_target(mut b, e)
+        b.push_byte(' ')
+        b.push_str(p.x[i].infix)
         return p.put_binding(mut b, p.x[i].items[0], indent, level)
     }
-    if kind != K.Graph || !p.nested_graph(e) { p.put(mut b, e) } else { p.put_graph(mut b, e, indent, level) }
+    if kind != K.Graph || !p.nested_graph(e) { return p.put(mut b, e) }
+    if p.x[i].explicit { b.push_str("$$ ") }
+    p.put_graph(mut b, e, indent, level)
 }
 
 fn Px.put_binding(p: Px, mut b: std.bytes.Bytes, value: u32, indent: str, level: u64) {
-    b.push_str(" =")
     if indent != "\t" {
         b.push_byte(' ')
         return p.put(mut b, value)
@@ -850,10 +798,11 @@ fn Px.put_control(p: Px, mut b: std.bytes.Bytes, e: u32, indent: str, level: u64
         }
         .Func => {
             push_times(mut b, indent, level)
-            b.push_str("def ")
+            if !p.x[i].brackets { b.push_str("def ") }
             b.push_str(p.x[i].text)
-            b.push_byte(' ')
+            if !p.x[i].brackets { b.push_byte(' ') }
             p.put_params(mut b, e)
+            if p.x[i].brackets { b.push_str(" =") }
             return p.put_body(mut b, p.x[i].body, indent, level + 1)
         }
         .KMatch => { return p.put_kash_match(mut b, e, indent, level) }
@@ -926,12 +875,13 @@ fn Px.put_body(p: Px, mut b: std.bytes.Bytes, body: Vec<u32>, indent: str, level
         }
         push_times(mut b, indent, level)
         if kind == K.Defn {
-            if p.x[i].flag || p.x[i].explicit { b.push_str("def ") }
+            if p.x[i].explicit { b.push_str("def ") }
             b.push_str(p.x[i].text)
             if p.x[i].flag {
-                b.push_byte(' ')
+                if !p.x[i].brackets { b.push_byte(' ') }
                 p.put_params(mut b, s)
             }
+            b.push_str(" =")
             p.put_binding(mut b, p.x[i].items[0], indent, level)
         } else { p.put_statement(mut b, s, indent, level) }
     }

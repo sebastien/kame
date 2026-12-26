@@ -5,8 +5,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T044-01 value-producing rule bodies"
 cd "$CLI_ROOT"
 cli_build
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_WASM:-}${KAME_TEST_WASM_WRAPPER:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
@@ -18,12 +18,12 @@ for backend in native wasm; do
 	printf 'Ada\n' >"$work/name"
 	printf 'binary\000\377\n' >"$work/binary"
 	cat >"$work/Kamefile" <<'KAME'
-task default : ./greeting ./bytes ./empty ./page
-rule ./greeting : ./name = str "Hello, " (strip (text (read (first inputs)))) "!\n"
-rule ./bytes : ./binary
-	return read (first inputs)
-rule ./empty : ./name = ""
-rule ./page : ./greeting = render {message: strip (text (read (first inputs)))} "plain" ./page.txt
+default : ./greeting ./bytes ./empty ./page
+./greeting : ./name = str["Hello, " strip[text[read[first[inputs]]]] "!\n"]
+./bytes : ./binary
+	return read[first[inputs]]
+./empty : ./name = ""
+./page : ./greeting = render[{message = strip[text[read[first[inputs]]]]} "plain" ./page.txt]
 KAME
 	printf 'Message: @{message}\n' >"$work/page.txt"
 	test-step "$backend publishes exact bytes without processes"
@@ -39,39 +39,39 @@ KAME
 	if [ "$(cat "$work/page")" = 'Message: Hello, Lin!' ]; then test-ok "$backend tracks reads"; else test-fail "$backend dependency invalidation"; fi
 	cat >"$work/Kamefile" <<'KAME'
 SHELL = "/bin/sh"
-rule ./shell : ./name
-	printf '%s' @{strip (text (read (first inputs)))} > @{first outputs}
+./shell : ./name
+	printf '%s' @{strip[text[read[first[inputs]]]]} > @{first[outputs]}
 KAME
 	"${runner[@]}" -C "$work" --allow-read --allow-write --allow-run ./shell >"$work/out" 2>"$work/err"
 	if [ "$(cat "$work/shell")" = Lin ]; then test-ok "$backend retains pure shell interpolation"; else test-fail "$backend shell interpolation"; fi
 
 	test-step "$backend distinguishes returned content from normal completion and exit"
 	cat >"$work/Kamefile" <<'KAME'
-rule ./replacement
-	(write! ./replacement "written")
+./replacement :
+	write![./replacement "written"]
 	return "returned\n"
-rule ./bare
-	(write! ./bare "bare")
+./bare :
+	write![./bare "bare"]
 	return
-rule ./nil
-	(write! ./nil "nil")
+./nil :
+	write![./nil "nil"]
 	return nil
-rule ./exited
-	(write! ./exited "written")
+./exited :
+	write![./exited "written"]
 	exit 0
 	return "unreachable"
-rule ./missing
+./missing :
 	exit 0
 	return "unreachable"
-rule ./protected : ./name
-	(write! ./protected "must remain unchanged")
-	(fail! "intentional failure")
+./protected : ./name
+	write![./protected "must remain unchanged"]
+	fail!["intentional failure"]
 	return "unreachable"
-rule ./first ./second
+./first ./second :
 	return "ambiguous"
-rule ./invalid
+./invalid :
 	return 42
-task ineligible
+ineligible :
 	return "invalid"
 KAME
 	"${runner[@]}" -C "$work" --allow-read --allow-write ./replacement ./bare ./nil ./exited >"$work/out" 2>"$work/err"
@@ -104,13 +104,13 @@ KAME
 	fi
 
 	test-step "$backend rejects effects directly and through lazy definitions"
-	for body in 'out! "bad"' 'err! "bad"' 'write! ./side "bad"' '$(touch side)' 'sh! "touch side"' 'now ()' 'LAZY' 'helper ()'; do
+	for body in 'out!["bad"]' 'err!["bad"]' 'write![./side "bad"]' '$(touch side)' 'sh!["touch side"]' 'now[]' 'LAZY' 'helper[]'; do
 		for context in expression template; do
-			printf 'LAZY = sh! "touch side"\ndef helper () = out! "bad"\n' >"$work/Kamefile"
+			printf 'LAZY = sh!["touch side"]\nhelper[] = out!["bad"]\n' >"$work/Kamefile"
 			if [ "$context" = expression ]; then
-				printf 'rule ./greeting : ./name = %s\n' "$body" >>"$work/Kamefile"
+				printf './greeting : ./name = %s\n' "$body" >>"$work/Kamefile"
 			else
-				printf 'SHELL = "/bin/sh"\nrule ./greeting : ./name\n\tprintf "%%s" @{%s} > @{first outputs}\n' "$body" >>"$work/Kamefile"
+				printf 'SHELL = "/bin/sh"\n./greeting : ./name\n\tprintf "%%s" @{%s} > @{first[outputs]}\n' "$body" >>"$work/Kamefile"
 			fi
 			status=0
 			"${runner[@]}" -C "$work" --allow-read --allow-write --allow-run ./greeting >"$work/out" 2>"$work/err" || status=$?

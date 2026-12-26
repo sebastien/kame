@@ -27,38 +27,38 @@ diag() { # EXPR CODE
 	cli_expect_printable "$CLI_ERR"
 }
 
-test-step "let bindings"
-cli_run -- do run --lang kash -c $'let name = "app"\nlet path = ./src\n(out! (str name " " path))'
+test-step "eager bindings"
+cli_run -- do run --lang kash -c $'name := "app"\npath := ./src\nout![str[name " " path]]'
 cli_expect_status 0
 cli_expect_stdout 'app ./src'
 cli_expect_stderr_empty
-cli_run -- do run --lang kash -c $'let x = 1\nlet y = 2\n(out! (str x "-" y))'
+cli_run -- do run --lang kash -c $'x := 1\ny := 2\nout![str[x "-" y]]'
 cli_expect_status 0
 cli_expect_stdout '1-2'
 cli_expect_stderr_empty
 
-test-step "def bindings"
-cli_run -- do run --lang kash -c $'def greeting = "hello"\n(out! greeting)'
+test-step "reactive bindings"
+cli_run -- do run --lang kash -c $'greeting = "hello"\nout![greeting]'
 cli_expect_status 0
 cli_expect_stdout 'hello'
 cli_expect_stderr_empty
-diag 'eval "def name = 1"' 'PARSE_ERR'
+diag 'eval["def name = 1"]' 'PARSE_ERR'
 
 test-step "eval evaluates expression text"
-evaluates 'eval "join \"-\" [\"a\", \"b\"]"' '"a-b"'
-evaluates 'eval "true"' 'true'
-diag '(eval 1)' 'EXPR_INVALID'
+evaluates 'eval["join[\"-\" [\"a\", \"b\"]]"]' '"a-b"'
+evaluates 'eval["true"]' 'true'
+diag 'eval[1]' 'EXPR_INVALID'
 
 test-step "optional fallback"
 evaluates 'missing-name ?? "fallback"' '"fallback"'
-evaluates '(x => x ?? "fallback") 1' '1'
+evaluates '([x] => x ?? "fallback")[1]' '1'
 
 test-step "pipes"
 evaluates '1 |> str' '"1"'
-evaluates '"a-b" |> subst "-" "+"' '"a+b"'
+evaluates '"a-b" |> subst["-" "+"]' '"a+b"'
 evaluates '"x" |> uppercase' '"X"'
 evaluates '1 |> str |> uppercase' '"1"'
-evaluates '"a" |> uppercase |> str _ "!"' '"A!"'
-evaluates '(add-mark => "a" |> uppercase |> add-mark) (v => str v "!")' '"A!"'
+evaluates '"a" |> uppercase |> str[_ "!"]' '"A!"'
+evaluates '([add-mark] => "a" |> uppercase |> add-mark)[([v] => str[v "!"])]' '"A!"'
 
 test-end

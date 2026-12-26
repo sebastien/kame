@@ -21,6 +21,9 @@ pub struct TaskArg { pub name: str, pub default: str, pub optional: bool, pub sp
 pub struct RLine { pub text: str, pub span: Sp, pub template: Option<Tpl> = Option.None }
 
 pub struct Rule {
+    direct: bool = false
+    grouped: bool = false
+    signature: str = ""
     pub kind: RK
     pub always: bool = false
     pub span: Sp
@@ -98,8 +101,30 @@ fn Px.take(mut p: Px, move got: Got) -> u32 {
 
 /// Length of the declaration keyword at `at`, or 0.
 pub fn Px.declaration_word(p: Px, at: u64) -> u64 {
-    for w in ["rule", "task", "service"] { if p.has(at, w) && (at + w.len() == p.n || white(p.s[at + w.len()])) { return w.len() } }
+    if p.has(at, "service") && white(p.at(at + 7)) { return 7 }
     0
+}
+
+/// A capture may start a task name or follow a prefix such as `build-` or `run@`.
+pub fn capture_subject(s: Vec<u8>, at: u64, end: u64) -> bool {
+    let k = at
+    if k < end && s[k] == '@' { k += 1 }
+    if k >= end || s[k] != '{' { return false }
+    while k < end && !white(s[k]) { k += 1 }
+    while k < end && blank(s[k]) { k += 1 }
+    k < end && s[k] == ':' && (k + 1 == end || s[k + 1] != '=')
+}
+
+fn Px.subject_ahead(p: Px, at: u64) -> bool {
+    let end = p.logical_end(at)
+    if p.has(at, "$${") || explicit_path(p.slice(at, end)) {
+        return top_level(p.s, at, end, ':').is_some() || top_level(p.s, at, end, '=').is_some()
+    }
+    let name = p.plain_name(at, end)
+    if capture_subject(p.s, name, end) { return true }
+    if name == at { return false }
+    let colon = if p.at(name) == '[' { p.after_signature(name) } else { p.past(name, end) }
+    (p.at(colon) == ':' && !p.has(colon, ":=")) || p.has(at, "cached ") || p.has(at, "always ")
 }
 
 /// Reads a declaration used as a value; returns its index and moves past it.
@@ -175,10 +200,13 @@ pub fn Px.declaration(mut p: Px, start: u64) -> Rule {
     let head = p.trim_white(start, line_end)
     let end = head.end
     let width = p.declaration_word(head.start)
-    let kind = if p.has(head.start, "task") { RK.Task } else if p.has(head.start, "service") { RK.Service } else { RK.File }
-    let r = Rule { kind, span: Sp { start, end: line_end }, header: head }
-    if width == 0 {
-        p.error(head.start, end, "expected rule, task or service")
+    let direct = width == 0 && p.subject_ahead(head.start)
+    let kind = if direct {
+        if explicit_path(p.slice(start, end)) || (p.has(start, "always ") && p.at(p.past(start + 6, end)) != ':') || p.has(start, "$${") { RK.File } else { RK.Task }
+    } else { RK.Service }
+    let r = Rule { kind, direct, span: Sp { start, end: line_end }, header: head }
+    if width == 0 && !direct {
+        p.error(head.start, end, "expected a target declaration")
         return r
     }
     let from = p.trim_white(head.start + width, end).start
@@ -186,7 +214,7 @@ pub fn Px.declaration(mut p: Px, start: u64) -> Rule {
     let skip: u64 = 0
     if !words.is_empty() {
         let w = p.slice(words[0].start, words[0].end)
-        if (kind == RK.File && w == "always") || (kind == RK.Task && w == "cached") {
+        if (kind == RK.File && w == "always") || (kind == RK.Task && w == "cached" && p.at(p.past(words[0].end, end)) != ':') {
             if w == "always" { r.always = true } else { r.kind = RK.Cached }
             from = words[0].end
             skip = 1
@@ -210,8 +238,36 @@ pub fn Px.declaration(mut p: Px, start: u64) -> Rule {
         targets = .Some(w.start)
         inputs = w.end
     }
-    p.rule_targets(mut r, from, targets ?? tail)
-    if targets.is_some() { p.rule_inputs(mut r, inputs, tail) }
+    let subject = p.trim_white(from, targets ?? tail)
+    let open = p.plain_name(subject.start, subject.end)
+    if kind != RK.File && open < subject.end && p.at(open) == '[' {
+        p.pos = open
+        let params = p.signature()
+        if p.pos != subject.end { p.error(open, subject.end, "invalid target parameters") }
+        r.signature = p.slice(open, subject.end)
+        for x in params {
+            let default = if x.fallback == NO { "" } else { p.compact(x.fallback) }
+            r.args.push(TaskArg { name: x.name.clone(), default, optional: x.fallback != NO, span: x.span })
+        }
+        subject.end = open
+    }
+    p.rule_targets(mut r, subject.start, subject.end)
+    if targets.is_some() {
+        let deps = p.trim_white(inputs, tail)
+        if direct && deps.start < deps.end && p.at(deps.start) == '(' {
+            r.grouped = true
+            while p.at(deps.end - 1) != ')' && line_end < p.n {
+                line_end = p.logical_end(line_end + 1)
+                deps.end = p.trim_white(deps.start, line_end).end
+                tail = line_end
+                r.span.end = line_end
+            }
+            if p.at(deps.end - 1) != ')' { p.error(deps.start, deps.end, "unclosed dependencies"); return r }
+            deps.start += 1
+            deps.end -= 1
+        }
+        p.rule_inputs(mut r, deps.start, deps.end)
+    }
     p.classify_rule(r)
     p.check_arguments(r)
     let pos = tail
@@ -298,31 +354,13 @@ fn Px.take_goal(mut p: Px, move r: (Goal, Vec<Dg>), offset: u64) -> Goal {
 }
 
 fn Px.rule_targets(mut p: Px, mut r: Rule, start: u64, end: u64) {
-    let items = p.header_words(start, end)
-    if items.is_empty() { return p.error(start, end, "expected rule output") }
-    // Brace blocks after a task name declare its arguments.
-    let blocks = items.len() >= 2 && r.kind != RK.File
-    for k in 1..items.len() {
-        let s = items[k]
-        if s.end - s.start < 3 || p.s[s.start] != '{' || p.s[s.end - 1] != '}' { blocks = false }
-    }
-    let words: Vec<Sp> = []
-    for k in 0..items.len() { if blocks && k > 0 { p.task_argument(mut r, items[k]) } else { words.push(items[k]) } }
-    if r.kind != RK.File {
-        let computed = false
-        for w in words { if has_expansion(p.slice(w.start, w.end)) { computed = true } }
-        if words.len() != 1 && !computed { p.error(start, end, "prefixed rule needs one target") }
-    }
+    let words = p.header_words(start, end)
+    if words.is_empty() { return p.error(start, end, "expected rule output") }
+    if r.kind != RK.File && words.len() != 1 { p.error(start, end, "expected one target") }
     for span in words {
         let text = p.slice(span.start, span.end)
         if r.kind == RK.File && text.byte(0) == '(' {
-            if text.len() < 2 || text.byte(text.len() - 1) != ')' {
-                p.error(span.start, span.end, "expected a parenthesized rule output expression")
-                continue
-            }
-            let e = p.take(p.range(span.start + 1, span.end - 1, "", false))
-            let template = Tpl { span, parts: [TPart { form: 1, node: e, span }] }
-            r.outputs.push(Goer { kind: OK.Expression, text, span, template: .Some(template) })
+            p.error(span.start, span.end, "computed subjects require $${expression}")
             continue
         }
         let value = text.clone()
@@ -358,20 +396,6 @@ fn Px.rule_targets(mut p: Px, mut r: Rule, start: u64, end: u64) {
         out.template = move expansion
         r.outputs.push(out)
     }
-}
-
-fn Px.task_argument(mut p: Px, mut r: Rule, span: Sp) {
-    let content = p.slice(span.start + 1, span.end - 1)
-    let cut: u64 = 0
-    while cut < content.len() && content.byte(cut) != '=' { cut += 1 }
-    let optional = cut < content.len()
-    let name = content[..cut].clone()
-    let default = if optional { content[cut + 1..].clone() } else { "" }
-    let clean = true
-    for k in 0..default.len() { if default.byte(k) == 0 || one_of("{} \t\r\n", default.byte(k)) { clean = false } }
-    if !binding_name(name) || !clean { return p.error(span.start, span.end, "invalid target argument name or default") }
-    for a in r.args { if a.name == name { return p.error(span.start, span.end, "duplicate target argument") } }
-    r.args.push(TaskArg { name, default, optional, span })
 }
 
 fn Px.check_arguments(mut p: Px, r: Rule) {
@@ -423,7 +447,11 @@ fn Px.rule_inputs(mut p: Px, mut r: Rule, start: u64, end: u64) {
             continue
         }
         let input = Goer { kind: OK.Name, text: text.clone(), span, order_only: ordered, sequence_end: comma }
-        if quoted_text(text) {
+        if (r.direct || !r.signature.is_empty()) && (name_start(p.at(span.start)) || p.at(span.start) == '[') && p.at(p.plain_name(span.start, span.end)) != '{' {
+            let e = p.take(p.range(span.start, span.end, "", false))
+            input.kind = OK.Expression
+            input.template = .Some(Tpl { span, parts: [TPart { form: 1, node: e, span }] })
+        } else if quoted_text(text) {
             input.kind = OK.String
             input.template = .Some(p.quoted_operand(span))
         } else if has_expansion(text) {
@@ -530,28 +558,23 @@ fn Px.recipe(mut p: Px, mut r: Rule, from: u64, base: str) {
 pub fn Px.format_rule(p: Px, at: u32, indent: str, body: bool) -> str {
     let r = p.rules[at.to_u64()]
     let b = std.bytes.Bytes.new()
-    b.push_str(match r.kind { .File => "rule ", .Task => "task ", .Cached => "task cached ", .Service => "service " })
+    if r.kind == RK.Cached { b.push_str("cached ") }
+    if r.kind == RK.Service { b.push_str("service ") }
     if r.always { b.push_str("always ") }
     for k in 0..r.outputs.len() {
         if k > 0 { b.push_byte(' ') }
         b.push_str(r.outputs[k].text)
     }
-    for a in r.args {
-        b.push_str(" {")
-        b.push_str(a.name)
-        if a.optional {
-            b.push_byte('=')
-            b.push_str(a.default)
-        }
-        b.push_byte('}')
-    }
-    if !r.inputs.is_empty() { b.push_str(" :") }
+    b.push_str(r.signature)
+    b.push_str(" :")
+    if r.grouped { b.push_str(" (") }
     for k in 0..r.inputs.len() {
         if r.inputs[k].order_only && (k == 0 || !r.inputs[k - 1].order_only) { b.push_str(" |") }
         b.push_byte(' ')
         b.push_str(r.inputs[k].text)
         if r.inputs[k].sequence_end { b.push_byte(',') }
     }
+    if r.grouped { b.push_str(" )") }
     if r.metadata != NO {
         b.push_str(" ; ")
         b.push_str(p.format_at(r.metadata, last_column(b), 0))

@@ -1062,7 +1062,7 @@ fn Vm.compile_entry(mut vm: Vm, name: str, text: str, offset: u64) -> u32 needs 
     let raw = std.bytes.of_str(text)
     for k in 0..offset { if raw[k] != '\n' { raw[k] = ' ' } }
     let p = kame.syntax.Px.new(raw.clone())
-    let s = p.kash_script(false)
+    let s = p.kash_script(true)
     let defs: Vec<(str, kame.syntax.Sp)> = []
     let bad: Vec<kame.syntax.Sp> = []
     for i in s.items {
@@ -1085,7 +1085,7 @@ fn Vm.compile_entry(mut vm: Vm, name: str, text: str, offset: u64) -> u32 needs 
         for d in defs {
             if vm.defined(d.0) is .Some(g) && vm.g.lazy[g.to_u64()] != NONE {
                 let e = vm.placed_error(name, raw.clone(), "DEF_INVALID", "lazy definition already exists in this session: ${d.0}", d.1)
-                vm.errs.all[e.id.to_u64()].tips.push("use let NAME = VALUE to rebind a name interactively")
+                vm.errs.all[e.id.to_u64()].tips.push("use NAME := VALUE to rebind a name interactively")
                 fail e
             }
         }
@@ -1142,7 +1142,8 @@ fn Vm.run_steps(mut vm: Vm, proto: u32, show: bool) -> Flow needs { std.sys.Env,
         let flow = r?
         if !vm.held.is_empty() { vm.print_held() }
         if value && show && !(vm.shown is .Nil) && !is_result(vm, vm.shown) {
-            vm.show(vm.shown)?
+            let shown = vm.shown
+            vm.show(shown)?
             vm.emit("\n")
         }
         vm.idle()?
@@ -1382,12 +1383,10 @@ fn Vm.alias_command(mut vm: Vm, command: str, name: str, text: str, offset: u64)
     let equals = from
     while equals < raw.len() && raw[equals] != '=' { equals += 1 }
     for k in from..equals { raw[k] = ' ' }
-    raw[from] = 'l'
-    raw[from + 1] = 'e'
-    raw[from + 2] = 't'
-    raw[from + 4] = 'z'
-    raw[from + 5] = '_'
-    raw[from + 6] = 'z'
+    raw[from] = 'z'
+    raw[from + 1] = '_'
+    raw[from + 2] = 'z'
+    raw[equals - 1] = ':'
     for k in span.end..raw.len() { if raw[k] != '\n' { raw[k] = ' ' } }
     let count = vm.code.sources.len()
     let r = try vm.compile(name, move raw, false, 0)

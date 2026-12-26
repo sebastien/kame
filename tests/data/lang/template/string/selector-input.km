@@ -1,1 +1,1 @@
-compile @{inputs.0} @{count inputs} @{join " " (map str (slice 1 3 inputs))}
+compile @{inputs[0]} @{count[inputs]} @{join[" " map[str slice[1 3 inputs]]]}

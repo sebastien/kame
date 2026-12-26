@@ -20,35 +20,35 @@ cli_expect_stdout "value = 42
 "
 cli_expect_stderr_empty
 
-printf 'rule ./x\n  true\n' >rule.km
+printf './x :\n  $ true\n' >rule.km
 cli_run --stdin rule.km -- do fmt --lang km
 cli_expect_status 0
-cli_expect_stdout "rule ./x
-	true
+cli_expect_stdout "./x :
+	$ true
 "
 
 cli_run --stdin rule.km -- do fmt --lang km --indent spaces
 cli_expect_status 0
-cli_expect_stdout "rule ./x
-    true
+cli_expect_stdout "./x :
+    $ true
 "
 
 cli_run --stdin rule.km -- do fmt --lang km --indent spaces --indent-width 2
 cli_expect_status 0
-cli_expect_stdout "rule ./x
-  true
+cli_expect_stdout "./x :
+  $ true
 "
 
-printf '( join "," [a,b] )' >expression.km
+printf 'join[ "," [a,b] ]' >expression.km
 cli_run --stdin expression.km -- do fmt --lang expr
 cli_expect_status 0
-cli_expect_stdout '(join "," [a, b])
+cli_expect_stdout 'join["," [a, b]]
 '
 
-printf 'echo ${count [a, b]}' >template.km
+printf 'echo ${count[[a, b]]}' >template.km
 cli_run --stdin template.km -- do fmt --lang template
 cli_expect_status 0
-cli_expect_stdout 'echo ${count [a, b]}'
+cli_expect_stdout 'echo ${count[[a, b]]}'
 
 test-step "-n lists changed files and exits 1"
 fixture_copy fmt fmt-modes

@@ -46,7 +46,7 @@ test-step "value programs, functions, pipes, discovery and lazy failure"
 	cd expressions
 	cli_run -- -f ./01-values.km publication
 	cli_expect_status 0
-	cli_expect_stdout '{title: "Little publication", pages: [./public/hello.txt, ./public/world.txt], count: 2}'
+	cli_expect_stdout '{title = "Little publication", pages = [./public/hello.txt, ./public/world.txt], count = 2}'
 	cli_run -- -f ./01-values.km first-page
 	cli_expect_status 0
 	cli_expect_stdout './public/hello.txt'
@@ -63,14 +63,14 @@ test-step "value programs, functions, pipes, discovery and lazy failure"
 	cli_expect_stdout '[./public/world.txt, ./public/hello.txt, ./public/hello.txt]'
 	cli_run -- -f ./02-functions.km publication
 	cli_expect_status 0
-	cli_expect_stdout '{pages: ["./public/hello.txt", "./public/world.txt"], labels: ["HELLO.TXT", "WORLD.TXT"]}'
+	cli_expect_stdout '{pages = ["./public/hello.txt", "./public/world.txt"], labels = ["HELLO.TXT", "WORLD.TXT"]}'
 	cli_run -- --allow-read -f ./03-resources.km publication
 	cli_expect_status 0
-	cli_expect_stdout '{sources: [./notes/hello.txt, ./notes/world.txt], pages: [./public/hello.txt, ./public/world.txt], count: 2}'
+	cli_expect_stdout '{sources = [./notes/hello.txt, ./notes/world.txt], pages = [./public/hello.txt, ./public/world.txt], count = 2}'
 	printf 'a new note\n' >./notes/third.txt
 	cli_run -- --allow-read -f ./03-resources.km publication
 	cli_expect_status 0
-	cli_expect_stdout_contains './notes/third.txt' './public/third.txt' 'count: 3'
+	cli_expect_stdout_contains './notes/third.txt' './public/third.txt' 'count = 3'
 	if [ ! -e ./public ]; then
 		test-ok "calculating paths did not create artifacts"
 	else
@@ -184,7 +184,7 @@ test-step "native source composition reuses the value program unchanged"
 	cli_expect_status 0
 	cli_run -- --allow-read -f ./publication.km publication
 	cli_expect_status 0
-	cli_expect_stdout_contains 'count: 3'
+	cli_expect_stdout_contains 'count = 3'
 	cp "$CLI_OUT" ./value-result
 	cli_run -- -f ./Makefile.km publication
 	cli_expect_status 0
@@ -208,10 +208,10 @@ test-step "composed Kash lesson invokes Kame subprocesses from PATH"
 )
 
 test-step "available Kash boundary: typed argv, capture, explicit grants"
-cli_run -- do run --lang expr --allow-run -c '(names => $(printf "[%s]\n" $...names)) ["hello world.txt", "second.txt", "a; echo surprise"]'
+cli_run -- do run --lang expr --allow-run -c '([names] => $(printf "[%s]\n" $names))[["hello world.txt", "second.txt", "a; echo surprise"]]'
 cli_expect_status 0
 cli_expect_stdout '"[hello world.txt]\n[second.txt]\n[a; echo surprise]\n"'
-cli_run -- do run --lang expr --allow-run -c '(uppercase (strip $(printf "hello\n")))'
+cli_run -- do run --lang expr --allow-run -c 'uppercase[strip[$(printf "hello\n")]]'
 cli_expect_status 0
 cli_expect_stdout '"HELLO"'
 cli_run -- do run --lang expr -c '$(printf denied)'

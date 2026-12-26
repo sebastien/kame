@@ -18,9 +18,9 @@ cli_build
 project="$TMPDIR/wasm-cache"
 mkdir -p "$project"
 cat >"$project/Makefile.km" <<'EOF'
-task cached replay
-	echo run >> runs.log
-	(out! "cached-output")
+cached replay :
+	$ echo run >> runs.log
+	out!["cached-output"]
 EOF
 
 runs() {
@@ -53,9 +53,9 @@ test-step "the wasm cache matches native"
 native="$TMPDIR/wasm-cache-native"
 mkdir -p "$native"
 cat >"$native/Makefile.km" <<'EOF'
-task cached replay
-	echo run >> runs.log
-	(out! "cached-output")
+cached replay :
+	$ echo run >> runs.log
+	out!["cached-output"]
 EOF
 (cd "$native" && "$CLI_BIN" replay) >"$native/out1.txt" 2>/dev/null
 (cd "$native" && "$CLI_BIN" replay) >"$native/out2.txt" 2>/dev/null

@@ -5,8 +5,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T038-02 wildcard kind masks"
 test-step "build artifacts"
 cd "$CLI_ROOT"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
@@ -39,49 +39,49 @@ for backend in native wasm; do
 		timeout 20 "${runner[@]}" do run -C "$work" --lang expr --allow-read="$work" -c "$expression" >"$work/out" 2>"$work/err" || status=$?
 		if [ "$status" = 1 ] && grep -q "$code" "$work/err" && [ ! -s "$work/out" ]; then test-ok "$backend rejects $code"; else test-fail "$backend $expression ($status)"; cat "$work/out" "$work/err"; fi
 	}
-	test-step "$backend union masks, flag order, duplicates and computed flags"
-	check '[./assets/file]' '(wildcard :+files ./assets/*)'
-	check '[./assets/file]' '(files ./assets/*)'
-	check '[./assets/nested]' '(wildcard ./assets/* :+dir)'
-	check '[./assets/nested]' '(dirs ./assets/*)'
-	check '[./assets/dangling, ./assets/dirlink, ./assets/linkfile, ./assets/loop]' '(wildcard :+symlinks ./assets/*)'
-	check '[./assets/dangling, ./assets/dirlink, ./assets/file, ./assets/linkfile, ./assets/loop]' '(wildcard :+files ./assets/* :+symlinks :-dir :+files)'
-	check '[./assets/file, ./assets/nested]' '(wildcard :-symlinks ./assets/* :+files :+dir)'
-	check '[./assets/fifo]' '(wildcard :-files :-dir :-symlinks ./assets/*)'
-	check '[./assets/file]' '(flags => wildcard flags.0 ./assets/* flags.1) [:+files, :-symlinks]'
-	check '[./+files]' '(wildcard :+files (pattern "./+files"))'
-	check '[./+files]' '(files (pattern "./+files"))'
+	test-step "$backend union masks, named options and computed flags"
+	check '[./assets/file]' 'wildcard[./assets/* files=true]'
+	check '[./assets/file]' 'files[./assets/*]'
+	check '[./assets/nested]' 'wildcard[./assets/* dir=true]'
+	check '[./assets/nested]' 'dirs[./assets/*]'
+	check '[./assets/dangling, ./assets/dirlink, ./assets/linkfile, ./assets/loop]' 'wildcard[./assets/* symlinks=true]'
+	check '[./assets/dangling, ./assets/dirlink, ./assets/file, ./assets/linkfile, ./assets/loop]' 'wildcard[./assets/* files=true symlinks=true dir=false]'
+	check '[./assets/file, ./assets/nested]' 'wildcard[./assets/* symlinks=false files=true dir=true]'
+	check '[./assets/fifo]' 'wildcard[./assets/* files=false dir=false symlinks=false]'
+	check '[./assets/file]' '([flags] => wildcard[./assets/* files=flags[0] symlinks=flags[1]])[[true, false]]'
+	check '[./+files]' 'wildcard[pattern["./+files"] files=true]'
+	check '[./+files]' 'files[pattern["./+files"]]'
 	test-step "$backend traversal, literal matches, dangling links and empty results"
-	check '[./assets/file, ./assets/nested/sub]' '(wildcard :+files ./assets/** ./assets/nested/*)'
-	check '[./assets/file, ./assets/nested/sub]' '(files ./assets/** ./assets/nested/*)'
-	check '[./assets/nested]' '(wildcard :+dir ./assets/**)'
-	check '[./assets/nested]' '(dirs ./assets/**)'
-	check '[./assets/dangling]' '(wildcard :+symlinks (pattern "./assets/dangling"))'
-	check '[./assets/nested/dangling]' '(wildcard :+symlinks ./assets/*/dangling)'
-	check '[]' '(wildcard :+files ./absent/**)'
-	check '[./assets/file]' '(files [./assets/absent, ./assets/file])'
-	check '[./assets/dangling]' '(wildcard :+symlinks [./assets/absent, ./assets/dangling])'
-	reject FS_ERR '(lstat ./assets/absent)'
-	reject FS_ERR '(files [./assets/loop/file])'
-	check '[./assets/dirlink/secret]' '(wildcard :+files ./assets/dirlink/*)'
-	check 'true' '(get "regular" (lstat ./assets/file))'
-	check 'false' '(get "regular" (lstat ./assets/linkfile))'
+	check '[./assets/file, ./assets/nested/sub]' 'wildcard[./assets/** ./assets/nested/* files=true]'
+	check '[./assets/file, ./assets/nested/sub]' 'files[./assets/** ./assets/nested/*]'
+	check '[./assets/nested]' 'wildcard[./assets/** dir=true]'
+	check '[./assets/nested]' 'dirs[./assets/**]'
+	check '[./assets/dangling]' 'wildcard[pattern["./assets/dangling"] symlinks=true]'
+	check '[./assets/nested/dangling]' 'wildcard[./assets/*/dangling symlinks=true]'
+	check '[]' 'wildcard[./absent/** files=true]'
+	check '[./assets/file]' 'files[[./assets/absent, ./assets/file]]'
+	check '[./assets/dangling]' 'wildcard[[./assets/absent, ./assets/dangling] symlinks=true]'
+	reject FS_ERR 'lstat[./assets/absent]'
+	reject FS_ERR 'files[[./assets/loop/file]]'
+	check '[./assets/dirlink/secret]' 'wildcard[./assets/dirlink/* files=true]'
+	check 'true' 'get["regular" lstat[./assets/file]]'
+	check 'false' 'get["regular" lstat[./assets/linkfile]]'
 	test-step "$backend invalid flags and real metadata errors"
-	for expression in '(wildcard :+files)' '(wildcard :-dir :-symlinks)' '(wildcard :+files :-files ./assets/*)' '(wildcard :-symlinks :+symlinks ./assets/*)' '(wildcard "+unknown" ./assets/*)' '(wildcard "-unknown" ./assets/*)' '(wildcard "+files/child")' 'files ()' 'dirs ()' '(files :+dir ./assets/*)' '(dirs :+files ./assets/*)' '(files "+files")'; do reject EXPR_INVALID "$expression"; done
-	reject FS_ERR '(wildcard :+files ./assets/loop/*)'
+	for expression in 'wildcard[files=true]' 'wildcard[dir=false symlinks=false]' 'wildcard[./assets/* files=true files=false]' 'wildcard[./assets/* symlinks=false symlinks=true]' 'wildcard["+unknown" ./assets/*]' 'wildcard["-unknown" ./assets/*]' 'wildcard["+files/child"]' 'files[]' 'dirs[]' 'files[./assets/* dir=true]' 'dirs[./assets/* files=true]' 'files["+files"]'; do reject EXPR_INVALID "$expression"; done
+	reject FS_ERR 'wildcard[./assets/loop/* files=true]'
 	test-step "$backend memory resources expose normalized entry kinds"
-	check '[mem://masks/root]' '(wildcard :+dir (pattern "mem://masks/*"))' --allow-read=mem://masks/ --allow-write=mem://masks/ -c '(write! (resource "mem://masks/root/input") "x")'
-	check '[mem://masks/root/input]' '(wildcard :+files (pattern "mem://masks/**"))' --allow-read=mem://masks/ --allow-write=mem://masks/ -c '(write! (resource "mem://masks/root/input") "x")'
+	check '[mem://masks/root]' 'wildcard[pattern["mem://masks/*"] dir=true]' --allow-read=mem://masks/ --allow-write=mem://masks/ -c 'write![resource["mem://masks/root/input"] "x"]'
+	check '[mem://masks/root/input]' 'wildcard[pattern["mem://masks/**"] files=true]' --allow-read=mem://masks/ --allow-write=mem://masks/ -c 'write![resource["mem://masks/root/input"] "x"]'
 	test-step "$backend kind changes invalidate shared filtered watch consumers"
 	mkdir -p "$work/watch/items/slot"
 	printf x >"$work/watch/seed"
 	cat >"$work/watch/Kamefile" <<'KMK'
 SHELL = kash
-FILES = (wildcard :+files ./items/*)
-DIRS = (wildcard :+dir ./items/*)
-task report
-	(write! ./file-report (join "," (map std/str FILES)))
-	(write! ./dir-report (join "," (map std/str DIRS)))
+FILES = wildcard[./items/* files=true]
+DIRS = wildcard[./items/* dir=true]
+report :
+	write![./file-report join["," map[std.str FILES]]]
+	write![./dir-report join["," map[std.str DIRS]]]
 KMK
 	settled() {
 		local files="$1" dirs="$2" cycles="$3"
@@ -118,10 +118,10 @@ else
 		cp -p "$work/items/visible" "$work/seed"
 		cat >"$work/Kamefile" <<'KMK'
 SHELL = kash
-FILES = (wildcard :+files ./items/*)
-task report
-	(write! ./file-report (join "," (map std/str FILES)))
-	(write! ./content-report (read ./items/visible))
+FILES = wildcard[./items/* files=true]
+report :
+	write![./file-report join["," map[std.str FILES]]]
+	write![./content-report read[./items/visible]]
 KMK
 		fifo_settled() {
 			local files="$1" content="$2" cycles="$3"

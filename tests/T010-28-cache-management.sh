@@ -11,8 +11,8 @@ test-start "T010-28 cache management"
 cd "$CLI_ROOT"
 
 test-step "build native and wasm artifacts"
-if [ -n "${KAME_WASM:-}" ]; then
-	wasm_cli="$CLI_ROOT/dist/kame.js"
+if [ -n "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then
+	wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 else
 	make dist-wasm >/dev/null
 	wasm_cli="$CLI_ROOT/dist/kame.js"
@@ -22,7 +22,7 @@ cli_build
 prepare_project() {
   local project="$1"
   mkdir -p "$project"
-  printf 'task cached memoized\n\techo run >> runs.log\n\t(out! "cached-output")\n\ntask cached other\n\techo other >> runs.log\n\t(out! "other-output")\n' >"$project/Makefile.km"
+  printf 'cached memoized :\n\t$ echo run >> runs.log\n\tout!["cached-output"]\n\ncached other :\n\t$ echo other >> runs.log\n\tout!["other-output"]\n' >"$project/Makefile.km"
 }
 run_native() { (cd "$1" && "$CLI_BIN" "${2:-memoized}") >/dev/null 2>&1; }
 run_wasm() { (cd "$1" && node "$wasm_cli" "${2:-memoized}") >/dev/null 2>&1; }

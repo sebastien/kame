@@ -1,1 +1,1 @@
-cp @{src} @{dest} @{outputs.0} $HOME
+cp @{src} @{dest} @{outputs[0]} $HOME

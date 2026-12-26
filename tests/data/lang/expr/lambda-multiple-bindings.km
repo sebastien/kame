@@ -1,1 +1,1 @@
-(name path => join " " [name, path]) "app" ./src
+([name path] => join[" " [name, path]])["app" ./src]

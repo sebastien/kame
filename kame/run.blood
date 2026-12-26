@@ -748,7 +748,7 @@ fn Vm.entry(mut vm: Vm, name: str, g: u32, print: bool) needs { std.sys.Env, std
     }
     let who = target_fields(name, 1, "definition", name)
     let relay = vm.start_relay(",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0", -1, 0)?
-    let r = try vm.global(g, 0)
+    let r = try vm.entry_value(g, print)
     vm.flush()
     let _ = vm.stop_relay(relay)
     if r is .Err(e) {
@@ -760,6 +760,12 @@ fn Vm.entry(mut vm: Vm, name: str, g: u32, print: bool) needs { std.sys.Env, std
     if print { vm.event("target-value", "$who,\"value\":${vm.typed(r?)}") }
     vm.completed += 1
     vm.event("target-completed", who)
+}
+
+fn Vm.entry_value(mut vm: Vm, g: u32, print: bool) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let v = vm.global(g, 0)?
+    if print { vm.force_data(v, 0, 0)? }
+    v
 }
 
 fn Vm.build_status(vm: Vm) -> u8 { if vm.composed && vm.recipe_status > 0 { vm.recipe_status.to_u8() } else { 1 } }
@@ -811,8 +817,8 @@ fn Vm.display(mut vm: Vm, mut out: std.bytes.Bytes, v: Val) fails { Err } {
             for k in 0..vm.h.recs[id.to_u64()].keys.len() {
                 if k > 0 { out.push_str(", ") }
                 let name = vm.h.names[vm.h.recs[id.to_u64()].keys[k].to_u64()].clone()
-                if is_name(name) { out.push_str(name) } else { push_quoted(mut out, name) }
-                out.push_str(": ")
+                if is_name(name) && !guarded(name) { out.push_str(name) } else { push_quoted(mut out, name) }
+                out.push_str(" = ")
                 vm.display(mut out, vm.h.recs[id.to_u64()].vals[k])?
             }
             out.push_byte('}')
@@ -827,12 +833,14 @@ fn Vm.display(mut vm: Vm, mut out: std.bytes.Bytes, v: Val) fails { Err } {
     }
 }
 
-fn Vm.show(mut vm: Vm, v: Val) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+fn Vm.show(mut vm: Vm, v: Val) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     vm.stack.push(v)
+    let forced = try vm.force_data(v, 0, 0)
+    vm.stack.truncate(vm.stack.len() - 1)
+    forced?
     let out = std.bytes.Bytes.new()
     vm.display(mut out, v)?
     vm.emit(out.view_of())
-    vm.stack.truncate(vm.stack.len() - 1)
 }
 
 /// The module-level definition named `name`, if any.
@@ -846,7 +854,11 @@ fn Vm.defined(vm: Vm, name: str) -> Option<u32> {
     if vm.g.vals[i] is .Unset && vm.g.lazy[i] == NONE && vm.g.more[i].is_empty() { .None } else { .Some(k) }
 }
 
-/// Whether the source text declares a target parameter `{name}`.
+/// A target constructor is a lexical binding, but cannot take a CLI override.
+fn Vm.overridable(vm: Vm, name: str) -> bool {
+    !vm.targets.tasks.contains_str(name) && vm.defined(name).is_some()
+}
+
 fn only_operands(entries: Vec<str>) -> bool {
     for s in entries { if assignment(s).is_none() { return false } }
     true
@@ -883,7 +895,7 @@ fn Vm.check_operands(mut vm: Vm, q: Request) fails { Err } {
     if q.command == "list" || q.command == "pick" { return }
     for f in q.sources { for s in f.entries {
         let .Some(v) = assignment(s) else { continue }
-        if vm.defined(v.0).is_some() || vm.takes_argument(v.0) || vm.targets.tasks.lookup_str(s).is_some() { continue }
+        if vm.overridable(v.0) || vm.takes_argument(v.0) || vm.targets.tasks.lookup_str(s).is_some() { continue }
         fail vm.err("TGT_ARGUMENT", "unknown parameter: ${v.0}", 0)
     } }
 }
@@ -952,18 +964,18 @@ fn Vm.session(mut vm: Vm, mut q: Request) -> bool needs { std.sys.Env, std.os.Li
         vm.run_proto(q.sources[k].proto)?
         vm.loading.clear()
     }
+    vm.index_targets()
     for d in q.defines {
-        if vm.defined(d.0).is_none() { fail vm.err("DEF_INVALID", "--define must name a declared value definition", 0) }
+        if !vm.overridable(d.0) { fail vm.err("DEF_INVALID", "--define must name a declared value definition", 0) }
     }
     for d in q.typed {
-        if vm.defined(d.0).is_none() { fail vm.err("DEF_INVALID", "--set must name a declared value definition", 0) }
+        if !vm.overridable(d.0) { fail vm.err("DEF_INVALID", "--set must name a declared value definition", 0) }
     }
     vm.planning = false
     if q.command == "run" && !q.built && q.ruled && vm.declared.is_empty() {
         vm.exit_code = usage_error(q.json, "OPT_CONFLICT", "option requires rule or process source work").0.to_i64()
         fail Err { id: EXITING }
     }
-    vm.index_targets()
     vm.check_searches()?
     if only_describes(q.command) {
         vm.scouting = true
@@ -981,7 +993,7 @@ fn Vm.session(mut vm: Vm, mut q: Request) -> bool needs { std.sys.Env, std.os.Li
         vm.watch.rows = target_rows(vm.standings(q, ""))
         return true
     }
-    if q.command != "list" { vm.offer_clean() }
+    if q.command != "list" { vm.offer_clean()? }
     if q.command == "list" {
         let names: Vec<str> = []
         for x in q.sources { for t in x.entries { names.push(t.clone()) } }
@@ -1043,7 +1055,7 @@ fn Vm.session(mut vm: Vm, mut q: Request) -> bool needs { std.sys.Env, std.os.Li
         for j in 0..q.sources[k].entries.len() {
             let s = q.sources[k].entries[j].clone()
             if assignment(s) is .Some(v) {
-                if vm.defined(v.0).is_some() { continue }
+                if vm.overridable(v.0) { continue }
                 if q.sources[k].lang == Lang.Kash && !vm.takes_argument(v.0) { fail vm.err("TGT_ARGUMENT", "unknown parameter: ${v.0}", 0) }
                 // An argument belongs to the target before it, or to the default.
                 if roots.is_empty() && vm.entries && !only_operands(q.sources[k].entries) { continue }
@@ -1101,7 +1113,10 @@ fn Vm.session(mut vm: Vm, mut q: Request) -> bool needs { std.sys.Env, std.os.Li
     if vm.look { return vm.inspect(q, roots)? }
     if q.command == "cat" { return vm.cat(q, roots)? }
     if !roots.is_empty() { good = vm.build(q, roots, good)? && good }
-    if result.is_some() { vm.show(vm.shown)? }
+    if result.is_some() {
+        let shown = vm.shown
+        vm.show(shown)?
+    }
     good
 }
 
@@ -1120,6 +1135,10 @@ fn Vm.fragment(mut vm: Vm, q: Request, k: u64) -> bool needs { std.sys.Env, std.
     if q.sources[k].lang == Lang.Expr {
         vm.stack.push(vm.h.func(q.sources[k].proto, []))
         vm.shown = vm.apply(vm.stack.len(), 0)?
+        if vm.json {
+            let shown = vm.shown
+            vm.force_data(shown, 0, 0)?
+        }
         return true
     }
     if q.sources[k].lang == Lang.Km {
@@ -1197,7 +1216,7 @@ fn Vm.cat(mut vm: Vm, q: Request, roots: Vec<(str, Vec<(str, str)>)>) -> bool ne
     let name = roots[0].0.clone()
     let rule = vm.choose(name, false)?
     if rule.is_none() && !pathlike(name) && vm.defined(name) is .Some(k) {
-        let v = vm.global(k, 0)?
+        let v = vm.entry_value(k, true)?
         if vm.json {
             let who = target_fields(name, k.to_u64() + 1, "definition", name).replace("\"attempt\":1", "\"attempt\":2")
             vm.event("target-value", "$who,\"value\":${vm.typed(v)}")

@@ -6,6 +6,9 @@ test-start "T009-15 CLI target arguments"
 test-step "build native CLI"
 cli_build
 test-step "binding, defaults, dependency scope, identity and rejection"
-python3 "$CLI_ROOT/tests/target-arguments.py" "$CLI_BIN"
-test-ok "native CLI binds named target arguments consistently"
+if python3 "$CLI_ROOT/tests/target-arguments.py" "$CLI_BIN"; then
+	test-ok "native CLI binds named target arguments consistently"
+else
+	test-fail "native target argument scenarios"
+fi
 test-end

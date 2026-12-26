@@ -19,23 +19,23 @@ for backend in native wasm; do
 	printf 'other\n' >"$TMPDIR/$backend/sibling/other.txt"
 	cd "$project"
 	cat >Kamefile <<'KAME'
-rule ./value.out : ../sibling/in.txt
-	return (text (read (first inputs)))
-rule ./action.out : ../sibling/in.txt
-	(write! ./action.out (text (read ../sibling/in.txt)))
-rule ./undeclared.out : ../sibling/in.txt
-	return (text (read ../sibling/other.txt))
-rule ./order-only.out : | ../sibling/in.txt
-	return (text (read ../sibling/in.txt))
-task redirected :
-	let old = if (exists? ./redirected.txt) then (text (read ./redirected.txt)) else ""
-	printf "%s" "x${old}" > ./redirected.txt
-task written :
-	let old = if (exists? ./written.txt) then (text (read ./written.txt)) else ""
-	(write! ./written.txt "x${old}")
-task opaque :
-	let old = if (exists? ./opaque.txt) then (text (read ./opaque.txt)) else ""
-	sh -c 'printf y >> ./opaque.txt'
+./value.out : ../sibling/in.txt
+	return text[read[inputs[0]]]
+./action.out : ../sibling/in.txt
+	write![./action.out text[read[../sibling/in.txt]]]
+./undeclared.out : ../sibling/in.txt
+	return text[read[../sibling/other.txt]]
+./order-only.out : | ../sibling/in.txt
+	return text[read[../sibling/in.txt]]
+redirected :
+	old := if exists?[./redirected.txt] then text[read[./redirected.txt]] else ""
+	$ printf "%s" "x${old}" > ./redirected.txt
+written :
+	old := if exists?[./written.txt] then text[read[./written.txt]] else ""
+	write![./written.txt "x${old}"]
+opaque :
+	old := if exists?[./opaque.txt] then text[read[./opaque.txt]] else ""
+	$ sh -c 'printf y >> ./opaque.txt'
 KAME
 
 	test-step "$backend: a body reads exactly its declared inputs"

@@ -11,7 +11,8 @@ test-start "T010-11 wasm plan"
 cd "$CLI_ROOT"
 
 test-step "build artifacts"
-make dist-wasm >/dev/null
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make dist-wasm >/dev/null; fi
+wasm_wrapper=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 cli_build
 
 fixture="$CLI_ROOT/tests/data/cli/plan"
@@ -21,7 +22,7 @@ mkdir -p "$work"
 test-step "plan JSON matches native"
 for target in default ./artifact.txt ./capture-x.o ./dynamic.out ./input.txt input.txt ./nope.txt nope.txt; do
 	set +e
-	(cd "$fixture" && node "$CLI_ROOT/dist/kame.js" do plan --json "$target") >"$work/wasm.json" 2>"$work/wasm.err"
+	(cd "$fixture" && node "$wasm_wrapper" do plan --json "$target") >"$work/wasm.json" 2>"$work/wasm.err"
 	wasm_status=$?
 	(cd "$fixture" && "$CLI_BIN" do plan --json "$target") >"$work/native.json" 2>"$work/native.err"
 	native_status=$?
@@ -47,7 +48,7 @@ done
 
 test-step "an unknown logical target fails with status 1"
 set +e
-(cd "$fixture" && node "$CLI_ROOT/dist/kame.js" do plan no-such-target) >"$work/wasm.out" 2>"$work/wasm.err"
+(cd "$fixture" && node "$wasm_wrapper" do plan no-such-target) >"$work/wasm.out" 2>"$work/wasm.err"
 wasm_status=$?
 (cd "$fixture" && "$CLI_BIN" do plan no-such-target) >"$work/native.out" 2>"$work/native.err"
 native_status=$?

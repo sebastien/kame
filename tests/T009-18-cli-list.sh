@@ -17,46 +17,44 @@ cat >"$project/Makefile.km" <<'KM'
 ROOT = "./build"
 VALUE = 42
 include ./rules/outputs.km
-task build : unknown-prerequisite
-	touch forbidden
-task builder
-task rebuild
-task cached test {mode}
-service daemon
-rule ./café
-def extra () =
-	task generated
-		touch forbidden
-generate extra ()
+build : unknown-prerequisite
+	$ touch forbidden
+builder :
+rebuild :
+cached test[mode] :
+service daemon :
+./café :
+extra[] =
+	generated :
+		$ touch forbidden
+generate extra[]
 KM
 cat >"$project/rules/outputs.km" <<'KM'
-rule ${ROOT}/{name}.o : ./src/{name}.c
-	touch forbidden
-rule ./build/app ./build/app.map : ./missing-input
-	touch forbidden
+${ROOT}/{name}.o : ./src/{name}.c
+	$ touch forbidden
+./build/app ./build/app.map : ./missing-input
+	$ touch forbidden
 KM
 generated_project="$TEST_PATH/generated"
 mkdir -p "$generated_project"
 cat >"$generated_project/Makefile.km" <<'KM'
-import ./constructors.km as constructors
-def local prefix = [
-	(rule ./${prefix}.txt = "local"),
-	(task ${prefix}-plain),
-	(task cached ${prefix}-cache),
-	(service ${prefix}-service {port=8081}),
-]
-generate local "local"
-generate constructors/make "sample"
+constructors = import[./constructors.km]
+file[p] = ./${p}.txt : = "local"
+plain[p] = ${"${p}-plain"} :
+cache[p] = cached ${"${p}-cache"} :
+server[] = service local-service[port?="8081"] :
+local[p] = [file[p], plain[p], cache[p], server[]]
+generate local["local"]
+generate constructors.make["sample"]
 KM
 cat >"$generated_project/constructors.km" <<'KM'
 export make
-task hidden
-def make prefix = [
-	(rule ./${prefix}.txt = "generated"),
-	(task ${prefix}-plain),
-	(task cached ${prefix}-cache),
-	(service ${prefix}-service {port=8080}),
-]
+hidden :
+file[p] = ./${p}.txt : = "generated"
+plain[p] = ${"${p}-plain"} :
+cache[p] = cached ${"${p}-cache"} :
+server[] = service sample-service[port?="8080"] :
+make[p] = [file[p], plain[p], cache[p], server[]]
 KM
 
 for backend in native wasm; do
@@ -89,7 +87,7 @@ for backend in native wasm; do
   cli_run -- do list --json -C "$project" --set 'ROOT="./other"' other
   cli_expect_status 0
   cli_expect_json_query "$CLI_OUT" '. == ["./other/{name}.o"]' true
-  cli_run -- do list --json -c 'task only'
+  cli_run -- do list --json -c 'only :'
   cli_expect_status 0
   cli_expect_json_query "$CLI_OUT" '. == ["only"]' true
   cli_run -- do list --json -c 'VALUE = 1'
@@ -116,7 +114,7 @@ for backend in native wasm; do
   cli_expect_status 0
   cli_expect_json_query "$CLI_OUT" '[.producers[] | .kind] == ["file","target","task","service","file","target","task","service"]' true
   cli_expect_json_query "$CLI_OUT" 'all(.producers[]; .generator.name == "generate")' true
-  cli_expect_json_query "$CLI_OUT" '[.producers[] | select(.kind == "service") | .arguments.port] == ["9090","8081"]' true
+  cli_expect_json_query "$CLI_OUT" '[.producers[] | select(.kind == "service") | .arguments.port] == [{kind:"string",data:"9090"},{kind:"string",data:"8081"}]' true
   cli_expect_json_query "$CLI_OUT" 'all(.producers[] | select(.kind == "task"); .reusePolicy == "fingerprint")' true
   cli_run -- do list --json -C "$generated_project"
   cli_expect_status 0
@@ -129,24 +127,24 @@ for backend in native wasm; do
   mkdir -p "$status_project"
   printf 'unique-seed-content' >"$status_project/seed"
   cat >"$status_project/Makefile.km" <<'KM'
-task build : ./result checked
-service daemon
-	touch forbidden-service
-task cached checked : ./seed
-	(out! (text (read ./seed)))
-task cached never : ./seed
-	touch forbidden-task
-task cached parameterized {mode}
-task cached defaulted {mode=debug} : ./seed
-	(out! mode)
-rule ./result : ./seed = read ./seed
-rule ./absent : ./seed
-	touch forbidden-file
-rule ./downstream : ./obj/one.o = read ./obj/one.o
-rule ./obj/{name}.o : ./src/{name}.c = read inputs.0
-rule ./pair ./pair.map : ./seed
-	cat ./seed > ./pair
-	cp ./pair ./pair.map
+build : ./result checked
+service daemon :
+	$ touch forbidden-service
+cached checked : ./seed
+	out![text[read[./seed]]]
+cached never : ./seed
+	$ touch forbidden-task
+cached parameterized[mode] :
+cached defaulted[mode?="debug"] : ./seed
+	out![mode]
+./result : ./seed = read[./seed]
+./absent : ./seed
+	$ touch forbidden-file
+./downstream : ./obj/one.o = read[./obj/one.o]
+./obj/{name}.o : ./src/{name}.c = read[inputs[0]]
+./pair ./pair.map : ./seed
+	$ cat ./seed > ./pair
+	$ cp ./pair ./pair.map
 KM
   mkdir -p "$status_project/src"
   printf 'pattern-seed' >"$status_project/src/one.c"

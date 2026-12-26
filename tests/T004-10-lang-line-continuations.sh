@@ -18,18 +18,18 @@ cat >"$project/Makefile.km" <<'KAME'
 words = ["one", \
   "two", \
   "three"]
-paths = (list ./a \
-  ./b)
+paths = list[./a \
+  ./b]
 extra = \
   ./a
 raw = """first
 second"""
-rule ./out : ${paths} \
-  ${extra}
-	cat $...inputs \
-	 > $outputs.0
-task default : ./out
-	(out! (join "," words))
+./out : paths \
+  extra
+	$ cat $inputs \
+	 > $outputs[0]
+default : ./out
+	out![join["," words]]
 KAME
 for backend in native wasm; do
 	test-step "$backend continued definitions, expressions and headers"

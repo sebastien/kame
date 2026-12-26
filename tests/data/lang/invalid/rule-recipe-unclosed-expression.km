@@ -1,2 +1,2 @@
-rule ./out : ./in
-  (nop name
+./out : ./in
+  nop[name

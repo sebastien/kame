@@ -66,7 +66,7 @@ cli_expect_printable "$CLI_OUT"
 
 test-step "EOF list errors report the missing delimiter once"
 eof_source="$(mktemp "${TMPDIR:-/tmp}/kame-list-eof.XXXXXX")"
-printf '%s' '[1 2' >"$eof_source"
+printf '%s' '[1, 2' >"$eof_source"
 cli_run --stdin "$eof_source" -- do parse --json --lang expr
 rm -f "$eof_source"
 cli_expect_status 1

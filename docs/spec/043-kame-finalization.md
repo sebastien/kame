@@ -23,15 +23,16 @@ ambient finalizer registration, temporary-resource API or runtime output invento
 ## Public operation
 
 ```kame
-finally! BODY CLEANUP
-finally! {timeout-ms: MILLISECONDS} BODY CLEANUP
+finally![BODY CLEANUP]
+finally![BODY CLEANUP timeout-ms=MILLISECONDS]
+finally![{timeout-ms = MILLISECONDS} BODY CLEANUP]
 ```
 
 `BODY` and `CLEANUP` are callable values accepting zero arguments. Existing
 lambda syntax supplies them without evaluating their bodies prematurely:
 
 ```kame
-finally! {timeout-ms: 2000} (() => "result") (() => out! "cleanup\n")
+finally![([] => "result") ([] => out!["cleanup\n"]) timeout-ms=2000]
 ```
 
 This expression emits `cleanup` and returns `"result"` when both callbacks

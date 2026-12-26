@@ -7,15 +7,15 @@ test-step "build artifacts"
 cli_require_tools
 cli_build
 cd "$CLI_ROOT"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
 work="$TMPDIR/render"
 mkdir -p "$work"
 printf 'Hello @{name}!' >"$work/hello.md"
-printf '@{text (read ./value.txt)}' >"$work/read.md"
+printf '@{text[read[./value.txt]]}' >"$work/read.md"
 printf 'read-value' >"$work/value.txt"
 printf '@if true\nmissing end' >"$work/broken.md"
 for backend in native wasm; do

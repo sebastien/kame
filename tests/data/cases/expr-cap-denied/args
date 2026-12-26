@@ -3,4 +3,4 @@ run
 --lang
 expr
 -c
-(read "x")
+read["x"]

@@ -11,7 +11,7 @@ work="$TMPDIR/json"
 mkdir -p "$work"
 printf 'name = "Ada"\n' >"$work/values.km"
 printf 'include ./values.km\ndefault = name\n' >"$work/includes.km"
-printf 'task build\n\tprintf rule\n' >"$work/rules.km"
+printf 'build :\n\t$ printf rule\n' >"$work/rules.km"
 printf 'name = [\n' >"$work/invalid.km"
 
 parity() {
@@ -26,23 +26,23 @@ parity() {
 }
 
 test-step "values, selected definitions, output effects and process streams"
-parity 0 -c 'name = "Ada"' -c '(out! "notice")' -c '(err! "warning")' -c 'name'
+parity 0 -c 'name = "Ada"' -c 'out!["notice"]' -c 'err!["warning"]' -c 'name'
 parity 0 "$work/values.km" name name
-parity 0 -l kash -c 'printf bytes' -l km -c '42'
-parity 0 -l kash -c 'printf "\\377"' -l expr -c 'nil'
+parity 0 -l kash -c '$ printf bytes' -l km -c '42'
+parity 0 -l kash -c '$ printf "\\377"' -l expr -c 'nil'
 if jq -e -s 'any(.type == "stdout" and .encoding == "base64" and .data == "/w==") and any(.type == "target-value" and .value.kind == "nil")' "$work/native" >/dev/null; then test-ok "binary streams and nil values are represented structurally"; else test-fail "binary/nil JSON encoding"; fi
 parity 0 -C "$work" "$work/rules.km" build -c '42'
 parity 0 "$work/includes.km"
 
 test-step "runtime failures preserve metadata without fabricated values"
-parity 7 -l kash -c '/bin/sh -c "printf secret; exit 7"' -l expr -c '42'
+parity 7 -l kash -c '$ /bin/sh -c "printf secret; exit 7"' -l expr -c '42'
 if jq -e -s 'any(.type == "target-failed" and .diagnostic.cause.status == 7) and (all(.type != "target-value")) and (all((.diagnostic.cause | has("stdout")) | not))' "$work/native" >/dev/null; then test-ok "failure retains exit status without captured diagnostic output"; else test-fail "failure event policy"; fi
 parity 1 -c '$(printf denied)'
 parity 1 --allow-run --capture-limit 1 -c '$(printf abc)'
 
 test-step "preflight errors stay on stdout and run no earlier effects"
-parity 1 -c '(out! "must-not-run")' -l expr -c '['
-parity 1 -c '(out! "must-not-run")' -c 'name = 1' -c 'name = 2'
-parity 1 -c '(out! "must-not-run")' "$work/invalid.km"
-parity 1 -c '(out! "must-not-run")' "$work/missing.km"
+parity 1 -c 'out!["must-not-run"]' -l expr -c '['
+parity 1 -c 'out!["must-not-run"]' -c 'name = 1' -c 'name = 2'
+parity 1 -c 'out!["must-not-run"]' "$work/invalid.km"
+parity 1 -c 'out!["must-not-run"]' "$work/missing.km"
 test-end

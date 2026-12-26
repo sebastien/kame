@@ -3,6 +3,7 @@ namespace kame
 
 @derive(Copy, Eq)
 pub enum Lib {
+    Std
     Not
     Bool
     Neg
@@ -16,6 +17,8 @@ pub enum Lib {
     Finally
     ListOf
     Items
+    Keys
+    Values
     Put
     Merge
     IsNil
@@ -155,6 +158,8 @@ pub fn lib_find(name: str) -> Option<Lib> {
         "finally!" => Lib.Finally,
         "list" => Lib.ListOf,
         "items" => Lib.Items,
+        "keys" => Lib.Keys,
+        "values" => Lib.Values,
         "put" => Lib.Put,
         "merge" => Lib.Merge,
         "nil?" => Lib.IsNil,
@@ -284,6 +289,7 @@ pub fn Lib.is_form(op: Lib) -> bool { op == Lib.Run || op == Lib.RunCapture || o
 
 pub fn Lib.name(op: Lib) -> str {
     match op {
+        .Std => "std",
         .Not => "not",
         .Bool => "bool",
         .Neg => "neg",
@@ -297,6 +303,8 @@ pub fn Lib.name(op: Lib) -> str {
         .Finally => "finally!",
         .ListOf => "list",
         .Items => "items",
+        .Keys => "keys",
+        .Values => "values",
         .Put => "put",
         .Merge => "merge",
         .IsNil => "nil?",

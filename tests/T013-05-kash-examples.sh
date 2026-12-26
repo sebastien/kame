@@ -4,10 +4,9 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T013-05 representative Kash workflows"
 cli_build
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
-	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
 
 for backend in native wasm; do
@@ -75,7 +74,7 @@ for backend in native wasm; do
 	printf 'original' >"$work/published"
 	printf 'replacement' >"$work/staged"
 	status=0
-	invoke --lang kash -c '(publish! ./staged ./published)' >"$work/out" 2>"$work/err" || status=$?
+	invoke --lang kash -c 'publish![./staged ./published]' >"$work/out" 2>"$work/err" || status=$?
 	if [ "$status" != 0 ] && grep -q FS_EXISTS "$work/err" && [ "$(cat "$work/published")" = original ] && [ "$(cat "$work/staged")" = replacement ]; then test-ok "$backend refuses clobber without consuming staging"; else test-fail "$backend publication collision"; fi
 done
 test-end

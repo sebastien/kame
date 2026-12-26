@@ -1,8 +1,8 @@
-task build : ./app
-	echo building
+build : ./app
+	$ echo building
 
-task clean
-	rm -rf ./dist
+clean :
+	$ rm -rf ./dist
 
-task test-{name} : ./{name}.o
-	echo testing $name
+test[name] : ./${name}.o
+	$ echo testing $name

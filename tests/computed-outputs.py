@@ -34,7 +34,7 @@ def check(command: list[str], source: str, target: str, *,
 		(project / 'src').mkdir()
 		(project / 'src/demo.c').write_text('computed-output-ok')
 		(project / 'seed').write_text('seed')
-		(project / 'included.km').write_text('rule ./out/{name}.o : ./src/{name}.c\n\ttouch forbidden\n')
+		(project / 'included.km').write_text('./out/{name}.o : ./src/{name}.c\n\t$ touch forbidden\n')
 		environment = {key: value for key, value in os.environ.items()
 			if not key.startswith('KAME_') or key == 'KAME_WASM'}
 
@@ -107,8 +107,8 @@ def check_watch(command: list[str]) -> None:
 		(project / 'seed').write_text('watch-ok')
 		def source(directory: str) -> None:
 			(project / 'Makefile.km').write_text(
-				f'ROOT = "./{directory}"\ntask default : ${{ROOT}}/demo.o\n'
-				'rule ${ROOT}/{name}.o : ./seed\n\tcat $inputs.0 > $outputs.0\n')
+				f'ROOT = "./{directory}"\ndefault : ${{ROOT}}/demo.o\n'
+				'${ROOT}/{name}.o : ./seed\n\t$ cat $inputs[0] > $outputs[0]\n')
 		source('one')
 		environment = {key: value for key, value in os.environ.items()
 			if not key.startswith('KAME_') or key == 'KAME_WASM'}
@@ -143,7 +143,7 @@ def check_output_membership(command: list[str]) -> None:
 		(project / 'unrelated').write_text('preserve')
 		environment = {key: value for key, value in os.environ.items() if not key.startswith('KAME_') or key == 'KAME_WASM'}
 		def source(members: str) -> None:
-			(project / 'Makefile.km').write_text(f'OUTPUTS = [{members}]\nrule ${{OUTPUTS}} : ./seed\n\tfor path in outputs\n\t\tcat $inputs.0 > $path\n\tprintf x >> runs\n')
+			(project / 'Makefile.km').write_text(f'OUTPUTS = [{members}]\n${{OUTPUTS}} : ./seed\n\tfor path in outputs\n\t\t$ cat $inputs[0] > $path\n\t$ printf x >> runs\n')
 		def build() -> None:
 			result = subprocess.run(command + ['./a'], cwd=project, env=environment, text=True, capture_output=True, timeout=20)
 			assert result.returncode == 0, (result.stdout, result.stderr)
@@ -178,113 +178,116 @@ def main() -> None:
 		print(f'{backend}: computed output watch passed')
 		return
 	cases = [
-		('interpolated capture', 'ROOT = "./build"\nrule ${ROOT}/{name}.o : ./src/{name}.c\n\tcat $inputs.0 > $outputs.0\n', './build/demo.o',
+		('interpolated capture', 'ROOT = "./build"\n${ROOT}/{name}.o : ./src/{name}.c\n\t$ cat $inputs[0] > $outputs[0]\n', './build/demo.o',
 			dict(outputs=['./build/demo.o'], inputs=['./src/demo.c'], build=True, formatting=True)),
-		('arbitrary pure application', 'rule ${str "./build/" "demo.o"} : ./src/demo.c\n\tcat $inputs.0 > $outputs.0\n', './build/demo.o',
+		('arbitrary pure application', '${str["./build/" "demo.o"]} : ./src/demo.c\n\t$ cat $inputs[0] > $outputs[0]\n', './build/demo.o',
 			dict(outputs=['./build/demo.o'], build=True)),
-		('quoted interpolation', 'ROOT = "./build dir"\nrule "${ROOT}/{name}.o" : ./src/{name}.c\n\tcat $inputs.0 > $outputs.0\n', './build dir/demo.o',
+		('quoted interpolation', 'ROOT = "./build dir"\n${"${ROOT}/{name}.o"} : ./src/{name}.c\n\t$ cat $inputs[0] > $outputs[0]\n', './build dir/demo.o',
 			dict(outputs=['./build dir/demo.o'], inputs=['./src/demo.c'], build=True, formatting=True)),
-		('expression-supplied capture', 'PATTERN = (str "./build/" "{" "name" "}.o")\nrule ${PATTERN} : ./src/{name}.c\n\tcat $inputs.0 > $outputs.0\n', './build/demo.o',
+		('expression-supplied capture', 'PATTERN = str["./build/" "{" "name" "}.o"]\n${PATTERN} : ./src/{name}.c\n\t$ cat $inputs[0] > $outputs[0]\n', './build/demo.o',
 			dict(outputs=['./build/demo.o'], inputs=['./src/demo.c'], build=True)),
-		('pattern value output', 'PATTERN = "./build/{name:*}.o"\nrule ${PATTERN} : ./src/{name}.c\n\tcat $inputs.0 > $outputs.0\n', './build/demo.o',
+		('pattern value output', 'PATTERN = "./build/{name:*}.o"\n${PATTERN} : ./src/{name}.c\n\t$ cat $inputs[0] > $outputs[0]\n', './build/demo.o',
 			dict(outputs=['./build/demo.o'], inputs=['./src/demo.c'], build=True)),
-		('nested list order and omissions', 'OUTPUTS = [./one, [./two, nil], []]\nrule ${OUTPUTS} ./three : ./src/demo.c\n\tcat $inputs.0 > ./one\n\tcat $inputs.0 > ./two\n\tcat $inputs.0 > ./three\n', './two',
+		('flat list order', 'OUTPUTS = [./one, ./two]\n${OUTPUTS} ./three : ./src/demo.c\n\t$ cat $inputs[0] > ./one\n\t$ cat $inputs[0] > ./two\n\t$ cat $inputs[0] > ./three\n', './two',
 			dict(outputs=['./one', './two', './three'], build=True)),
-		('nil beside literal', 'rule ${nop nil} ./one :\n', './one', dict(outputs=['./one'])),
-		('computed phony task', 'NAME = "chosen"\ntask ${NAME} :\n\ttouch forbidden\n', 'chosen', dict(outputs=[])),
-		('computed cached task', 'NAME = "chosen"\ntask cached ${NAME} :\n', 'chosen', dict(outputs=[])),
-		('nil beside cached task', 'task cached ${nop nil} chosen :\n', 'chosen', dict(outputs=[])),
-		('pure helper output', 'def output name = str "./" name\nrule ${output "one"} :\n', './one', dict(outputs=['./one'])),
+		('computed phony task', 'NAME = "chosen"\n${NAME} :\n\t$ touch forbidden\n', 'chosen', dict(outputs=[])),
+		('computed cached task', 'NAME = "chosen"\ncached ${NAME} :\n', 'chosen', dict(outputs=[])),
+		('pure helper output', 'output[name] = str["./" name]\n${output["one"]} :\n', './one', dict(outputs=['./one'])),
 		('computed service', 'NAME = "chosen"\nservice ${NAME} :\n', 'chosen', dict(outputs=[])),
-		('always file', 'ROOT = "./build"\nrule always ${ROOT}/demo.o :\n', './build/demo.o', dict(outputs=['./build/demo.o'])),
-		('configured override', 'ROOT = "./old"\nrule ${ROOT}/{name}.o :\n', './new/demo.o',
+		('always file', 'ROOT = "./build"\nalways ${ROOT}/demo.o :\n', './build/demo.o', dict(outputs=['./build/demo.o'])),
+		('configured override', 'ROOT = "./old"\n${ROOT}/{name}.o :\n', './new/demo.o',
 			dict(outputs=['./new/demo.o'], overrides=['--define', 'ROOT=./new'])),
 	]
 	for name in ('plain', 'out file', 'out"quote', 'out\\slash', 'out\ttab', 'out\nline', 'out${missing}'):
 		output = './' + name
 		quoted = json.dumps(output).replace('${', r'\${')
-		cases.append(('quoted literal ' + repr(name), f'SHELL = kash\nrule {quoted} : ./src/demo.c\n\tcat $inputs.0 > $outputs.0\n', output,
+		cases.append(('quoted literal ' + repr(name), f'${{{quoted}}} : ./src/demo.c\n\t$ cat $inputs[0] > $outputs[0]\n', output,
 			dict(outputs=[output], inputs=['./src/demo.c'], build=True, formatting=True)))
-	for sibling in ('./second', '${joinpath ./ "second"}'):
+	for sibling in ('./second', '${joinpath[./ "second"]}'):
 		cases.append(('quoted grouped output ' + sibling,
-			f'SHELL = kash\nrule "./out file" {sibling} : ./src/demo.c\n\tcat $inputs.0 > (nth 0 outputs)\n\tcat $inputs.0 > (nth 1 outputs)\n',
+			f'${{"./out file"}} {sibling} : ./src/demo.c\n\t$ cat $inputs[0] > $outputs[0]\n\t$ cat $inputs[0] > $outputs[1]\n',
 			'./out file', dict(outputs=['./out file', './second'], build=True, formatting=True)))
-	cases.append(('quoted capture', 'SHELL = kash\nrule "./out dir/{name}.o" : ./src/{name}.c\n\tcat $inputs.0 > $outputs.0\n', './out dir/demo.o',
+	cases.append(('quoted capture', '${"./out dir/{name}.o"} : ./src/{name}.c\n\t$ cat $inputs[0] > $outputs[0]\n', './out dir/demo.o',
 		dict(outputs=['./out dir/demo.o'], inputs=['./src/demo.c'], build=True, formatting=True)))
 	for prefix in ('./out\\dir/', './out\t', './out\\'):
 		quoted = json.dumps(prefix + '{name}.o')
 		output = prefix + 'demo.o'
 		cases.append(('quoted escaped capture ' + repr(prefix),
-			f'SHELL = kash\nrule {quoted} : ./src/{{name}}.c\n\tcat $inputs.0 > $outputs.0\n', output,
+			f'${{{quoted}}} : ./src/{{name}}.c\n\t$ cat $inputs[0] > $outputs[0]\n', output,
 			dict(outputs=[output], inputs=['./src/demo.c'], build=True, formatting=True)))
 		cases.append(('computed escaped capture ' + repr(prefix),
-			f'SHELL = kash\nROOT = {json.dumps(prefix.rstrip("/"))}\nrule "${{ROOT}}/{{name}}.o" : ./src/{{name}}.c\n\tcat $inputs.0 > $outputs.0\n', prefix.rstrip('/') + '/demo.o',
+			f'ROOT = {json.dumps(prefix.rstrip("/"))}\n${{"${{ROOT}}/{{name}}.o"}} : ./src/{{name}}.c\n\t$ cat $inputs[0] > $outputs[0]\n', prefix.rstrip('/') + '/demo.o',
 			dict(outputs=[prefix.rstrip('/') + '/demo.o'], inputs=['./src/demo.c'], build=True, formatting=True)))
 	cases.append(('computed string capture with backslash',
-		'SHELL = kash\nrule ${str "./out\\\\dir/" "{" "name" "}.o"} : ./src/{name}.c\n\tcat $inputs.0 > $outputs.0\n', './out\\dir/demo.o',
+		'${str["./out\\\\dir/" "{" "name" "}.o"]} : ./src/{name}.c\n\t$ cat $inputs[0] > $outputs[0]\n', './out\\dir/demo.o',
 		dict(outputs=['./out\\dir/demo.o'], inputs=['./src/demo.c'], build=True, formatting=True)))
 	cases.append(('computed pattern capture with backslash',
-		'SHELL = kash\nPATTERN = ./out\\\\dir/{name:*}.o\nrule ${PATTERN} : ./src/{name}.c\n\tcat $inputs.0 > $outputs.0\n', './out\\dir/demo.o',
+		'PATTERN = ./out\\\\dir/{name:*}.o\n${PATTERN} : ./src/{name}.c\n\t$ cat $inputs[0] > $outputs[0]\n', './out\\dir/demo.o',
 		dict(outputs=['./out\\dir/demo.o'], inputs=['./src/demo.c'], build=True, formatting=True)))
 	for header in ('${PATTERN}', '"${PATTERN}"'):
+		subject = '${' + header + '}' if header.startswith('"') else header
 		cases.append(('pattern segment provenance ' + header,
-			f'SHELL = kash\nPATTERN = ./out\\\\dir/{{name:*}}.o\nrule {header} : ./src/{{name}}.c\n\tcat $inputs.0 > $outputs.0\n', './out\\dir/demo.o',
+			f'PATTERN = ./out\\\\dir/{{name:*}}.o\n{subject} : ./src/{{name}}.c\n\t$ cat $inputs[0] > $outputs[0]\n', './out\\dir/demo.o',
 			dict(outputs=['./out\\dir/demo.o'], inputs=['./src/demo.c'], build=True, formatting=True)))
 		for definition, output in (
 			('ROOT = "./out\\\\dir"\nPATTERN = ${ROOT}/{name:*}.o', './out\\dir/demo.o'),
 			('PATTERN = ./out\\dir/{name:*}.o', './outdir/demo.o'),
 		):
 			cases.append(('pattern spelling provenance ' + header + definition,
-				f'SHELL = kash\n{definition}\nrule {header} : ./src/{{name}}.c\n\tcat $inputs.0 > $outputs.0\n', output,
+				f'{definition}\n{subject} : ./src/{{name}}.c\n\t$ cat $inputs[0] > $outputs[0]\n', output,
 				dict(outputs=[output], inputs=['./src/demo.c'], build=True, formatting=True)))
 	for header in ('${ROOT}{name}.o', '"${ROOT}{name}.o"'):
+		subject = '${' + header + '}' if header.startswith('"') else header
 		cases.append(('literal-only pattern segment ' + header,
-			f'SHELL = kash\nROOT = (pattern "./out\\\\\\\\dir/")\nrule {header} : ./src/{{name}}.c\n\tcat $inputs.0 > $outputs.0\n', './out\\dir/demo.o',
+			f'ROOT = pattern["./out\\\\\\\\dir/"]\n{subject} : ./src/{{name}}.c\n\t$ cat $inputs[0] > $outputs[0]\n', './out\\dir/demo.o',
 			dict(outputs=['./out\\dir/demo.o'], inputs=['./src/demo.c'], build=True, formatting=True)))
 	for header in ('${PATTERN}${TAIL}', '"${PATTERN}${TAIL}"', '"${PATTERN}\\\\tail.o"', '"${PATTERN} ${TAIL}"'):
 		output = './out\\dir/demo' + (' ' if ' ' in header else '') + '\\tail.o'
+		subject = '${' + header + '}' if header.startswith('"') else header
 		cases.append(('mixed pattern and decoded backslashes ' + header,
-			f'SHELL = kash\nPATTERN = ./out\\\\dir/{{name:*}}\nTAIL = "\\\\tail.o"\nrule {header} : ./src/{{name}}.c\n\tcat $inputs.0 > $outputs.0\n', output,
+			f'PATTERN = ./out\\\\dir/{{name:*}}\nTAIL = "\\\\tail.o"\n{subject} : ./src/{{name}}.c\n\t$ cat $inputs[0] > $outputs[0]\n', output,
 			dict(outputs=[output], inputs=['./src/demo.c'], build=True, formatting=True)))
 	cases.append(('pattern escaped braces remain literal',
-		'SHELL = kash\nPATTERN = ./out\\{literal\\}/{name:*}.o\nrule "${PATTERN}" : ./src/{name}.c\n\tcat $inputs.0 > $outputs.0\n', './out{literal}/demo.o',
+		'PATTERN = ./out\\{literal\\}/{name:*}.o\n${"${PATTERN}"} : ./src/{name}.c\n\t$ cat $inputs[0] > $outputs[0]\n', './out{literal}/demo.o',
 		dict(outputs=['./out{literal}/demo.o'], inputs=['./src/demo.c'], build=True, formatting=True)))
 	invalid = [
-		('quoted logical output', 'rule "chosen" :\n', 'PARSE_ERR'),
-		('missing explicit prefix', 'ROOT = "build"\nrule ${ROOT}/{name}.o :\n', 'PARSE_ERR'),
-		('empty list', 'rule ${nop []} :\n', 'EXPR_INVALID'),
-		('nil only', 'rule ${nop nil} :\n', 'EXPR_INVALID'),
-		('empty string', 'rule ${str ""} :\n', 'EXPR_INVALID'),
-		('number', 'rule ${first [42]} :\n', 'EXPR_INVALID'),
-		('record', 'rule ${first [{key: "value"}]} :\n', 'EXPR_INVALID'),
-		('mixed output kinds', 'rule ${nop [./one, "chosen"]} :\n', 'PARSE_ERR'),
-		('multiple task outputs', 'task cached ${nop ["one", "two"]} :\n', 'PARSE_ERR'),
-		('file service', 'service ${str "./one"} :\n', 'PARSE_ERR'),
-		('always logical name', 'rule always ${str "chosen"} :\n', 'PARSE_ERR'),
-		('duplicate literal targets', 'rule ${str "./one"} :\nrule ./one :\n', 'TGT_AMBIG'),
-		('duplicate within rule', 'rule ${nop [./one, ./one]} :\n', 'PARSE_ERR'),
-		('generated collision', 'rule ${str "./one"} :\ngenerate [rule ./one]\n', 'TGT_AMBIG'),
-		('malformed resolved pattern', 'rule ${str "./" "{" "name"} :\n', 'PARSE_ERR'),
-		('malformed mixed resolved pattern', 'PATTERN = ./out\\\\dir/{name:*}\nrule "${PATTERN}{bad" :\n', 'PARSE_ERR'),
-		('mixed pattern cleanup after later failure', 'PATTERN = ./out\\\\dir/{name:*}\nrule "${PATTERN}" ${first [42]} :\n', 'EXPR_INVALID'),
-		('missing reference', 'rule ${missing} :\n', 'REF_MISSING'),
-		('capture unavailable', 'ROOT = (str "./" name)\nrule ${ROOT}/{name}.o :\n', 'REF_MISSING'),
-		('definition cycle', 'ROOT = OTHER\nOTHER = ROOT\nrule ${ROOT} :\n', 'DEP_CYCLE'),
-		('indirect effect', 'ROOT = (out! "forbidden")\nrule ${ROOT}/demo.o :\n', 'PHASE_INVALID'),
-		('indirect read', 'ROOT = (read ./seed)\nrule ${ROOT}/demo.o :\n', ('PHASE_INVALID', 'CAP_DENIED')),
-		('indirect process', 'ROOT = (sh! "touch forbidden")\nrule ${ROOT}/demo.o :\n', ('PHASE_INVALID', 'CAP_DENIED')),
-		('indirect write', 'ROOT = (write! ./forbidden "bad")\nrule ${ROOT}/demo.o :\n', ('PHASE_INVALID', 'CAP_DENIED')),
+		('nested output list', '${[./one, [./two]]} :\n', 'EXPR_INVALID'),
+		('nil beside literal', '${nil} ./one :\n', 'EXPR_INVALID'),
+		('quoted logical output', '"chosen" :\n', 'PARSE_ERR'),
+		('missing explicit prefix', 'ROOT = "build"\n${ROOT}/{name}.o :\n', 'PARSE_ERR'),
+		('empty list', '${nop[[]]} :\n', 'EXPR_INVALID'),
+		('nil only', '${nop[nil]} :\n', 'EXPR_INVALID'),
+		('empty string', '${str[""]} :\n', 'EXPR_INVALID'),
+		('number', '${first[[42]]} :\n', 'EXPR_INVALID'),
+		('record', '${first[[{key = "value"}]]} :\n', 'EXPR_INVALID'),
+		('mixed output kinds', '${nop[[./one, "chosen"]]} :\n', 'PARSE_ERR'),
+		('multiple task outputs', 'cached ${nop[["one", "two"]]} :\n', 'PARSE_ERR'),
+		('file service', 'service ${str["./one"]} :\n', 'PARSE_ERR'),
+		('always logical name', 'always ${str["chosen"]} :\n', 'PARSE_ERR'),
+		('duplicate literal targets', '${str["./one"]} :\n./one :\n', 'TGT_AMBIG'),
+		('duplicate within rule', '${nop[[./one, ./one]]} :\n', 'PARSE_ERR'),
+		('generated collision', '${str["./one"]} :\nfor path in [./one]\n\t${path} :\n', 'TGT_AMBIG'),
+		('malformed resolved pattern', '${str["./" "{" "name"]} :\n', 'PARSE_ERR'),
+		('malformed mixed resolved pattern', 'PATTERN = ./out\\\\dir/{name:*}\n${"${PATTERN}{bad"} :\n', 'PARSE_ERR'),
+		('mixed pattern cleanup after later failure', 'PATTERN = ./out\\\\dir/{name:*}\n${"${PATTERN}"} ${first[[42]]} :\n', 'EXPR_INVALID'),
+		('missing reference', '${missing} :\n', 'REF_MISSING'),
+		('capture unavailable', 'ROOT = str["./" name]\n${ROOT}/{name}.o :\n', 'REF_MISSING'),
+		('definition cycle', 'ROOT = OTHER\nOTHER = ROOT\n${ROOT} :\n', 'DEP_CYCLE'),
+		('indirect effect', 'ROOT = out!["forbidden"]\n${ROOT}/demo.o :\n', 'PHASE_INVALID'),
+		('indirect read', 'ROOT = read[./seed]\n${ROOT}/demo.o :\n', ('PHASE_INVALID', 'CAP_DENIED')),
+		('indirect process', 'ROOT = sh!["touch forbidden"]\n${ROOT}/demo.o :\n', ('PHASE_INVALID', 'CAP_DENIED')),
+		('indirect write', 'ROOT = write![./forbidden "bad"]\n${ROOT}/demo.o :\n', ('PHASE_INVALID', 'CAP_DENIED')),
 	]
 	for name, source, code in invalid:
-		cases.append((name, source + 'task sentinel :\n\ttouch forbidden\n', 'sentinel', dict(code=code)))
+		cases.append((name, source + 'sentinel :\n\t$ touch forbidden\n', 'sentinel', dict(code=code)))
 	failures = []
 	cases.extend([
-		('lazy read output alias', 'OUTPUTS = (text (read ./seed))\nrule ${OUTPUTS} :\n\ttouch forbidden\n', 'default', {'code': ('PHASE_INVALID', 'CAP_DENIED'), 'overrides': ['--allow-read=.']}),
-		('included producer location', 'include ./included.km\nrule ./out/{name}.o : ./src/{name}.cpp\n\ttouch forbidden\n', 'out/demo.o', {'code': 'TGT_AMBIG'}),
-		('competing source patterns', 'rule ./out/{name}.o : ./src/{name}.c\n\ttouch forbidden\nrule ./out/{name}.o : ./src/{name}.cpp\n\ttouch forbidden\n', 'out/demo.o', {'code': 'TGT_AMBIG'}),
-		('canonical duplicate outputs', 'rule ./out/../same :\n\ttouch forbidden\nrule ./same :\n\ttouch forbidden\n', 'same', {'code': 'TGT_AMBIG'}),
-		('quoted canonical duplicate', 'rule "./out/../same" :\n\ttouch forbidden\nrule ./same :\n\ttouch forbidden\n', 'same', {'code': 'TGT_AMBIG'}),
-		('quoted grouped canonical duplicate', 'rule "./out/../same" ./same :\n\ttouch forbidden\n', 'same', {'code': 'PARSE_ERR'}),
+		('lazy read output alias', 'OUTPUTS = text[read[./seed]]\n${OUTPUTS} :\n\t$ touch forbidden\n', 'default', {'code': ('PHASE_INVALID', 'CAP_DENIED'), 'overrides': ['--allow-read=.']}),
+		('included producer location', 'include ./included.km\n./out/{name}.o : ./src/{name}.cpp\n\t$ touch forbidden\n', 'out/demo.o', {'code': 'TGT_AMBIG'}),
+		('competing source patterns', './out/{name}.o : ./src/{name}.c\n\t$ touch forbidden\n./out/{name}.o : ./src/{name}.cpp\n\t$ touch forbidden\n', 'out/demo.o', {'code': 'TGT_AMBIG'}),
+		('canonical duplicate outputs', './out/../same :\n\t$ touch forbidden\n./same :\n\t$ touch forbidden\n', 'same', {'code': 'TGT_AMBIG'}),
+		('quoted canonical duplicate', '${"./out/../same"} :\n\t$ touch forbidden\n./same :\n\t$ touch forbidden\n', 'same', {'code': 'TGT_AMBIG'}),
+		('quoted grouped canonical duplicate', '${"./out/../same"} ./same :\n\t$ touch forbidden\n', 'same', {'code': 'PARSE_ERR'}),
 	])
 	for name, source, target, options in cases:
 		try:

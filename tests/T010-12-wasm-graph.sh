@@ -11,7 +11,8 @@ test-start "T010-12 wasm inputs, outputs, and span"
 cd "$CLI_ROOT"
 
 test-step "build artifacts"
-make dist-wasm >/dev/null
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make dist-wasm >/dev/null; fi
+wasm_wrapper=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 cli_build
 
 fixture="$CLI_ROOT/tests/data/cli/plan"
@@ -22,7 +23,7 @@ compare() {
 	local kind="$1"
 	shift
 	set +e
-	(cd "$fixture" && node "$CLI_ROOT/dist/kame.js" do "$kind" --json "$@") >"$work/wasm.out" 2>"$work/wasm.err"
+	(cd "$fixture" && node "$wasm_wrapper" do "$kind" --json "$@") >"$work/wasm.out" 2>"$work/wasm.err"
 	local wasm_status=$?
 	(cd "$fixture" && "$CLI_BIN" do "$kind" --json "$@") >"$work/native.out" 2>"$work/native.err"
 	local native_status=$?
@@ -46,7 +47,7 @@ compare span --expand --depth -1 default
 test-step "graph option and target errors"
 compare inputs --expand ./artifact.txt
 set +e
-(cd "$fixture" && node "$CLI_ROOT/dist/kame.js" do inputs no-such-target) >"$work/out" 2>"$work/err"
+(cd "$fixture" && node "$wasm_wrapper" do inputs no-such-target) >"$work/out" 2>"$work/err"
 status=$?
 set -e
 if [ "$status" = 1 ] && grep -q 'TGT_NO_RULE' "$work/err"; then

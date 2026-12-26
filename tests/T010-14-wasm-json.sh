@@ -18,7 +18,7 @@ cli_build
 project="$TMPDIR/wasm-json"
 mkdir -p "$project"
 cat >"$project/Makefile.km" <<'EOF'
-rule ./out.txt ; {shell: "sh"}
+./out.txt : ; {shell = "sh"}
 	printf out > out.txt
 	echo to-stdout
 	echo to-stderr 1>&2
@@ -58,8 +58,8 @@ fi
 test-step "direct-argv pipeline display matches native"
 cat >>"$project/Makefile.km" <<'EOF'
 
-task pipeline
-	(out! (pipe! (run! "printf" "one") (run! "cat") (run! "cat") (run! "cat") (run! "cat")))
+pipeline :
+	out![pipe![run!["printf" "one"] run!["cat"] run!["cat"] run!["cat"] run!["cat"]]]
 EOF
 (cd "$project" && node "$wasm_wrapper" --json pipeline) >"$project/pipeline.wasm.jsonl" 2>"$project/pipeline.wasm.err"
 (cd "$project" && "$CLI_BIN" --json pipeline) >"$project/pipeline.native.jsonl" 2>"$project/pipeline.native.err"
@@ -71,7 +71,7 @@ fi
 
 test-step "a failing build stays valid JSON Lines with status 1"
 cat >"$project/Makefile.km" <<'EOF'
-rule ./fail.txt ; {shell: "sh"}
+./fail.txt : ; {shell = "sh"}
 	echo fail-out
 	echo fail-err 1>&2
 	false
@@ -98,7 +98,7 @@ fi
 
 test-step "WASM diagnostic causes omit process captures without filtering live streams"
 set +e
-(cd "$project" && node "$wasm_wrapper" --json -l km -c $'task fails ; {shell: "sh"}\n\tprintf diagnostic-secret-output\n\tprintf diagnostic-secret-error >&2\n\texit 7\n' fails) >"$project/secret.jsonl" 2>"$project/secret.err"
+(cd "$project" && node "$wasm_wrapper" --json -l km -c $'fails : ; {shell = "sh"}\n\tprintf diagnostic-secret-output\n\tprintf diagnostic-secret-error >&2\n\texit 7\n' fails) >"$project/secret.jsonl" 2>"$project/secret.err"
 status=$?
 set -e
 if [ "$status" = 7 ] && jq -e -s 'map(select(.diagnostic.cause != null)) | length > 0 and all(.[]; .diagnostic.cause | .status == 7 and (has("stdout") | not) and (has("stderr") | not))' "$project/secret.jsonl" >/dev/null && jq -e -s 'map(select(.type == "stdout" or .type == "stderr") | .data) | join("") | contains("diagnostic-secret-output") and contains("diagnostic-secret-error")' "$project/secret.jsonl" >/dev/null; then

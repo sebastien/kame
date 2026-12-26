@@ -5,8 +5,8 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T016-03 directive boundaries and canonical interpolation"
 test-step "build both hosts"
 cd "$CLI_ROOT"
-wasm_runner="$CLI_ROOT/dist/kame.js"
-if [ -z "${KAME_WASM:-}" ]; then
+wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
+if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
 fi
@@ -32,33 +32,33 @@ for backend in native wasm; do
 		if [ "$status" = 1 ] && grep -q "$code" "$work/err" && [ ! -s "$work/out" ]; then test-ok "$backend rejects $code"; else test-fail "$backend rejection ($status), expected $code: $*"; cat "$work/out" "$work/err"; fi
 	}
 	test-step "$backend directive operands, bindings and relative includes"
-	check yes do render --allow-read -c "@if exists? $work/input"$'\nyes\n@end if'
-	check yes do render --allow-read -c "@if (exists? $work/input)"$'\nyes\n@end if'
+	check yes do render --allow-read -c "@if exists?[$work/input]"$'\nyes\n@end if'
+	check yes do render --allow-read -c "@if (exists?[$work/input])"$'\nyes\n@end if'
 	check yes do render --define flag=yes -c $'@if flag\nyes\n@else\nno\n@end if'
-	check '"yes\n"' do run --lang expr -c $'render {ready: (() => true)} """@if ready ()\nyes\n@end if"""'
+	check '"yes\n"' do run --lang expr -c $'render[{ready = ([] => true)} """@if ready[]\nyes\n@end if"""]'
 	check right do render --comment hash -c $'# @if false\nwrong\n# @else\nright\n# @end if'
 	check yes do render -c $'@if false\nno\n@elif "x" == "x"\nyes\n@end if'
-	check yes do render -c $'@if (x => x == "yes") "yes"\nyes\n@end if'
-	check Ada do render -c $'@with nop {name: "Ada"}\n@{name}\n@end with'
-	check yes do render -c $'@match str "a" "b"\n@case "ab"\nyes\n@else\nno\n@end match'
-	check first do render -c $'@match "value"\n@case "value"\nfirst\n@case "value"\n@{fail! "second case"}\n@else\n@{fail! "fallback case"}\n@end match'
-	check '"first"' do run --lang expr -c $'match "value"\n\t"value" => "first"\n\t"value" => fail! "second case"\n\telse => fail! "fallback case"'
-	check_bytes '' do render -c $'@match "value"\n@case "different"\n@{fail! "unmatched case"}\n@end match'
+	check yes do render -c $'@if ([x] => x == "yes")["yes"]\nyes\n@end if'
+	check Ada do render -c $'@with nop[{name = "Ada"}]\n@{name}\n@end with'
+	check yes do render -c $'@match str["a" "b"]\n@case "ab"\nyes\n@else\nno\n@end match'
+	check first do render -c $'@match "value"\n@case "value"\nfirst\n@case "value"\n@{fail!["second case"]}\n@else\n@{fail!["fallback case"]}\n@end match'
+	check '"first"' do run --lang expr -c $'match "value"\n\t"value" => "first"\n\t"value" => fail!["second case"]\n\telse => fail!["fallback case"]'
+	check_bytes '' do render -c $'@match "value"\n@case "different"\n@{fail!["unmatched case"]}\n@end match'
 	multiline=$'  before @{match "value"\n    "value" => "first"\n  } after\n'
 	check_bytes $'  before first after\n' do render -c "$multiline"
 	check_bytes 'AyesBC' do render --comment html -c $'A@{match "a"\n\t"a" => "yes"\n}<!-- @if true -->B<!-- @end if -->C'
 	"${runner[@]}" do fmt --lang template -c "$multiline" >"$work/multiline.fmt"
 	check_bytes $'  before @{\nmatch "value"\n\t"value" => "first"} after\n' do fmt --lang template "$work/multiline.fmt"
 	check_bytes $'  before first after\n' do render --comment plain "$work/multiline.fmt"
-	check_bytes $'a\nb\n' do render -c $'@for item in list "a" "b"\n@{item}\n@end for'
-	check_bytes $'a\n, b\n' do render -c $'@for item in list "a" "b" sep str "," " "\n@{item}\n@end for'
-	check 'a/b' do render -c $'@for head rest... in [["a", "b"]]\n@{head}/@{first rest}\n@end for'
-	check Ada do render -c $'@let name = str "A" "da"\n@{name}'
+	check_bytes $'a\nb\n' do render -c $'@for item in list["a" "b"]\n@{item}\n@end for'
+	check_bytes $'a\n, b\n' do render -c $'@for item in list["a" "b"] sep str["," " "]\n@{item}\n@end for'
+	check 'a/b' do render -c $'@for head rest... in [["a", "b"]]\n@{head}/@{first[rest]}\n@end for'
+	check Ada do render -c $'@let name = str["A" "da"]\n@{name}'
 	printf '@{name}' >"$work/child.md"
-	check Ada do render --allow-read -c "@include (str \"$work/\" \"child.md\") {name: \"Ada\"}"
+	check Ada do render --allow-read -c "@include str[\"$work/\" \"child.md\"] {name = \"Ada\"}"
 	printf '<!-- @include ./child.md -->\n' >"$work/second.md"
 	printf '<!-- @include ./second.md -->\n' >"$work/first.md"
-	check Ada do render --allow-read -c "@include \"$work/first.md\" {name: \"Ada\"}"
+	check Ada do render --allow-read -c "@include \"$work/first.md\" {name = first-name, first-name = \"Ada\", unused = missing}"
 	mkdir -p "$work/parts"
 	printf '<!-- @include ./parts/../cycle.md -->\n' >"$work/cycle.md"
 	reject TPL_CYCLE do render --allow-read -c "@include \"$work/cycle.md\""
@@ -66,7 +66,7 @@ for backend in native wasm; do
 	test-step "$backend template dependencies and foreign shell recipes"
 	build="$work/build-$backend"
 	mkdir -p "$build/docs"
-	printf 'rule ./output = render ./docs/page.kmt\n' >"$build/Kamefile"
+	printf './output : = render[./docs/page.kmt]\n' >"$build/Kamefile"
 	printf '@include ./row.kmt\n' >"$build/docs/page.kmt"
 	for content in first second; do
 		printf '%s' "$content" >"$build/docs/row.kmt"
@@ -77,8 +77,8 @@ for backend in native wasm; do
 			test-fail "$backend nested template dependency: $(cat "$work/err")"
 		fi
 	done
-	printf '%s\n' 'rule ./tracked = render ./tracked.kmt' >"$build/Kamefile"
-	printf '%s' '@{join "," (map basename (files ./watched/*.txt))}|@{text (read ./payload)}|@{env/KAME_TEMPLATE_TRACKED}' >"$build/tracked.kmt"
+	printf '%s\n' './tracked : = render[./tracked.kmt]' >"$build/Kamefile"
+	printf '%s' '@{join["," map[basename files[./watched/*.txt]]]}|@{text[read[./payload]]}|@{env.KAME_TEMPLATE_TRACKED}' >"$build/tracked.kmt"
 	mkdir "$build/watched"
 	touch "$build/watched/a.txt"
 	printf before >"$build/payload"
@@ -94,15 +94,15 @@ for backend in native wasm; do
 			'a.txt,b.txt|before|one') printf after >"$build/payload" ;;
 		esac
 	done
-	printf '%s\n' 'SHELL = "/bin/sh"' 'rule ./shell-output' $'\t@if true' \
-		$'\tprintf "%s" "$(printf pass)" > @{first outputs}' $'\t@end if' >"$build/Kamefile"
+	printf '%s\n' 'SHELL = "/bin/sh"' './shell-output :' $'\t@if true' \
+		$'\tprintf "%s" "$(printf pass)" > @{first[outputs]}' $'\t@end if' >"$build/Kamefile"
 	if (cd "$build" && "${runner[@]}" --allow-read --allow-write --allow-run ./shell-output) >"$work/out" 2>"$work/err" &&
 		[ "$(cat "$build/shell-output")" = pass ]; then
 		test-ok "$backend passes command substitution to the foreign shell"
 	else
 		test-fail "$backend foreign shell document: $(cat "$work/err")"
 	fi
-	printf '%s\n' 'SHELL = "/bin/sh"' 'rule ./heredoc' $'\tcat > @{outputs.0} <<\'END\'' \
+	printf '%s\n' 'SHELL = "/bin/sh"' './heredoc :' $'\tcat > @{outputs[0]} <<\'END\'' \
 		$'\tfirst' '' $'\t  ' '' $'\t@{nil}' $'\tlast' $'\tEND' >"$build/Kamefile"
 	printf 'first\n\n  \n\n\nlast\n' >"$work/expected"
 	if (cd "$build" && "${runner[@]}" --allow-read --allow-write --allow-run ./heredoc) >"$work/out" 2>"$work/err" &&
@@ -113,9 +113,9 @@ for backend in native wasm; do
 	fi
 	cat >"$build/Kamefile" <<'KAME'
 SHELL = "/bin/sh"
-rule ./document-heredoc
+./document-heredoc :
 	@if true
-	cat > @{outputs.0} <<'END'
+	cat > @{outputs[0]} <<'END'
 	  first
 	@raw
 	@{missing}
@@ -134,10 +134,10 @@ KAME
 	fi
 	cat >"$build/Kamefile" <<'KAME'
 SHELL = "/bin/sh"
-rule ./multiline-output
+./multiline-output :
 	printf '%s' "@{match "ready"
 		"ready" => "matched"
-	}" > @{outputs.0}
+	}" > @{outputs[0]}
 KAME
 	if (cd "$build" && "${runner[@]}" --allow-read --allow-write --allow-run ./multiline-output) >"$work/out" 2>"$work/err" &&
 		[ "$(cat "$build/multiline-output")" = matched ]; then
@@ -147,11 +147,11 @@ KAME
 	fi
 	cat >"$build/Kamefile" <<'KAME'
 SHELL = "/bin/sh"
-task inspect
+inspect :
 	@raw
-	printf '%s' '@{x/kame-template-raw-tool}'
+	printf '%s' '@{$.kame-template-raw-tool}'
 	@end raw
-	printf '%s' '@{x/sh}'
+	printf '%s' '@{$.sh}'
 KAME
 	if "${runner[@]}" do tools check --json -C "$build" inspect >"$work/out" 2>"$work/err" &&
 		jq -es 'any(.[]; .type == "tools-check-result" and [.tools[].name] == ["sh"])' "$work/out" >/dev/null; then
@@ -168,29 +168,29 @@ KAME
 	fi
 
 	test-step "$backend rendering types and malformed directives"
-	check '"./input"' do run --lang expr -c 'render "./input"'
-	check '"exists"' do run --lang expr --allow-read -c "render (read $work/input)"
-	check '"Ada"' do run --lang expr --allow-read -c "render {name: \"Ada\"} $work/child.md"
-	reject CAP_DENIED do run --lang expr -c "render $work/child.md"
-	reject TPL_STYLE do run --lang expr --allow-read -c "render $work/input"
-	check '"exists"' do run --lang expr --allow-read -c "render \"plain\" $work/input"
-	check '' do render --check -c "@if exists? $work/input"$'\nyes\n@end'
-	reject CAP_DENIED do render -c "@if exists? $work/input"$'\nyes\n@end'
+	check '"./input"' do run --lang expr -c 'render["./input"]'
+	check '"exists"' do run --lang expr --allow-read -c "render[read[$work/input]]"
+	check '"Ada"' do run --lang expr --allow-read -c "render[{name = \"Ada\"} $work/child.md]"
+	reject CAP_DENIED do run --lang expr -c "render[$work/child.md]"
+	reject TPL_STYLE do run --lang expr --allow-read -c "render[$work/input]"
+	check '"exists"' do run --lang expr --allow-read -c "render[\"plain\" $work/input]"
+	check '' do render --check -c "@if exists?[$work/input]"$'\nyes\n@end'
+	reject CAP_DENIED do render -c "@if exists?[$work/input]"$'\nyes\n@end'
 	reject TPL_PARSE do render -c $'@if\nyes\n@end'
 	reject TPL_PARSE do render -c $'@if eq "a""b"\nyes\n@end'
-	reject TPL_PARSE do render -c $'@for item in list "a" sep ,\nyes\n@end'
+	reject TPL_PARSE do render -c $'@for item in list["a"] sep ,\nyes\n@end'
 	reject TPL_BLOCK do render -c $'@if false\nyes'
 	reject TPL_PARSE do render -c '@end if extra'
 	reject TPL_BLOCK do render -c $'@if true\n@end with'
 	reject TPL_PARSE do render -c '@else-'
 	reject TPL_PARSE do render -c $'@match "./a"\n@case ./{\n@end match'
 	reject PAT_INVALID do render -c $'@match "./a"\n@case ./{_1}\n@end match'
-	reject EXPR_INVALID do render -c $'@for x in {a: 1}\n@{fail! "loop body should remain unevaluated"}\n@end for'
+	reject EXPR_INVALID do render -c $'@for x in {a = 1}\n@{fail!["loop body should remain unevaluated"]}\n@end for'
 	reject EXPR_INVALID do render -c $'@for x y in [1]\n@{x}\n@end for'
 	reject EXPR_INVALID do render -c $'@with 1\ntext\n@end with'
 	reject EXPR_INVALID do render -c '@{[1, 2]}'
-	reject EXPR_INVALID do render -c '@{{name: "Ada"}}'
-	check safe do render -c $'@if false\n@if fail! "unselected"\nbad\n@end if\n@else -\n safe\n@-end if'
+	reject EXPR_INVALID do render -c '@{{name = "Ada"}}'
+	check safe do render -c $'@if false\n@if fail!["unselected"]\nbad\n@end if\n@else -\n safe\n@-end if'
 
 	test-step "$backend comment styles and idempotent directive formatting"
 	for style in plain html c hash dash semi percent powershell batch; do
@@ -213,36 +213,36 @@ KAME
 		if cmp -s "$work/formatted" "$work/expected" && cmp -s "$work/formatted" "$work/again"; then test-ok "$backend $style canonical directive"; else test-fail "$backend $style formatting"; fi
 	done
 
-	check 'prefix @{str "A" "B"} suffix' do fmt --lang template --comment plain < <(printf '%s' 'prefix @{ str   "A"   "B" } suffix')
+	check 'prefix @{str["A" "B"]} suffix' do fmt --lang template --comment plain < <(printf '%s' 'prefix @{ str[  "A"   "B" ] } suffix')
 
 	test-step "$backend full expression interpolation and literal bytes"
-	check '"Ada"' do run --lang expr -c '(name => "${name}") "Ada"'
+	check '"Ada"' do run --lang expr -c '([name] => "${name}")["Ada"]'
 	check '"ADA"' do run --lang expr -c '"${"Ada" |> uppercase}"'
-	check '"v1"' do run --lang expr -c '(version => "${version ()}") (() => "v1")'
-	check '"Ada"' do run --lang expr -c '(project => "${project.name}") {name: "Ada"}'
+	check '"v1"' do run --lang expr -c '([version] => "${version[]}")[([] => "v1")]'
+	check '"Ada"' do run --lang expr -c '([project] => "${project.name}")[{name = "Ada"}]'
 	check true do run --lang expr -c '"Values ${["a", [2, true], ./dir]}" == "Values a 2 true ./dir"'
-	check true do run --lang expr -c '"pre${[]}|${nil}|${{key: 1}}|${x => x}post" == "pre||{key: 1}|<callable>post"'
+	check true do run --lang expr -c '"pre${[]}|${nil}|${{key = 1}}|${[x] => x}post" == "pre||{key = 1}|<callable>post"'
 	check Ada do render --define name=Ada -c '@{name}'
 	check '${name} Ada' do render --define name=Ada -c '${name} @{name}'
-	check xy do render -c '@{join "" ["x", "y"]}'
-	check 42 do render -c '@{(x => x + 1) 41}'
-	check 'item-a,item-b' do render -c '@{join "," (map (str "item-" _) ["a", "b"])}'
-	reject EXPR_INVALID do render -c '@{(x => x)}'
+	check xy do render -c '@{join["" ["x", "y"]]}'
+	check 42 do render -c '@{([x] => x + 1)[41]}'
+	check 'item-a,item-b' do render -c '@{join["," map[(str["item-" _]) ["a", "b"]]]}'
+	reject EXPR_INVALID do render -c '@{([x] => x)}'
 	if grep -Fq 'cannot render callable' "$work/err" && grep -Fq 'Invoke the callable explicitly' "$work/err"; then
 		test-ok "$backend names the callable kind and suggests an explicit call"
 	else
 		test-fail "$backend callable interpolation advice: $(cat "$work/err")"
 	fi
 	printf '\377' >"$work/invalid-utf8"
-	reject EXPR_INVALID do render --allow-read -c "@{read $work/invalid-utf8}"
+	reject EXPR_INVALID do render --allow-read -c "@{read[$work/invalid-utf8]}"
 	if grep -Fq 'cannot render bytes' "$work/err"; then
 		test-ok "$backend names the bytes kind"
 	else
 		test-fail "$backend bytes interpolation diagnostic: $(cat "$work/err")"
 	fi
-	reject EXPR_INVALID do run --lang expr --allow-read -c "text (read $work/invalid-utf8)"
-	reject EXPR_INVALID do run --lang expr -c 'template-cat [1]'
-	reject EXPR_INVALID do run --lang expr --allow-read -c "template-cat (read $work/invalid-utf8)"
+	reject EXPR_INVALID do run --lang expr --allow-read -c "text[read[$work/invalid-utf8]]"
+	reject EXPR_INVALID do run --lang expr -c 'template-cat[[1]]'
+	reject EXPR_INVALID do run --lang expr --allow-read -c "template-cat[read[$work/invalid-utf8]]"
 	check_bytes $'@{missing}\n' do render -c $'@@{missing}\n'
 	check 'value=@{missing}' do render -c 'value=@@{missing}'
 	check '@if "x" == "x"' do render -c '@@if "x" == "x"'
@@ -255,25 +255,25 @@ KAME
 	"${runner[@]}" do fmt --lang template --comment plain "$work/raw.tmpl" >"$work/raw.formatted"
 	if cmp -s "$work/raw.tmpl" "$work/raw.formatted"; then test-ok "$backend formatting preserves raw and escaped directives"; else test-fail "$backend raw formatting"; fi
 	test-step "$backend canonical value source and eval"
-	canonical='{"two words": [1, 2.0, -0.0, nil], at: "@{inert}"}'
-	check_bytes "$canonical" do run --lang expr -c '{ "two words": [1,2.0,-0.0,nil], at:"@{inert}" }'
+	canonical='{"two words" = [1, 2.0, -0.0, nil], at = "@{inert}"}'
+	check_bytes "$canonical" do run --lang expr -c '{ "two words" = [1,2.0,-0.0,nil], at ="@{inert}" }'
 	check_bytes "$canonical" do run --lang expr -c "$canonical"
 	value_project="$work/value-$backend"
 	mkdir -p "$value_project"
 	printf 'displayed = %s\n' "$canonical" >"$value_project/Kamefile"
 	check_bytes "$canonical" -C "$value_project" displayed
 	printf '\000\377A\n' >"$work/binary"
-	"${runner[@]}" do run --lang expr --allow-read -c "read $work/binary" >"$work/out" 2>"$work/err"
+	"${runner[@]}" do run --lang expr --allow-read -c "read[$work/binary]" >"$work/out" 2>"$work/err"
 	if cmp -s "$work/out" "$work/binary"; then test-ok "$backend prints byte results verbatim"; else test-fail "$backend byte result changed"; fi
-	check true do run --lang expr -c 'eval (fmt {name: [nil, true, -3, 2.0], "odd key": "value"}) == {name: [nil, true, -3, 2.0], "odd key": "value"}'
-	check true do run --lang expr -c 'float? (eval (fmt -0.0))'
-	check true do run --lang expr -c 'eval (fmt "./@{inert}") == "./@{inert}"'
-	check true do run --lang expr -c 'get "name" (capture (eval (fmt ./src/{name:*}.c)) ./src/read.c) == "read"'
-	check true do run --lang expr -c 'bind (eval (fmt ./out/{name}.c)) {name: "read"} == ./out/read.c'
-	check 42 do run --lang expr -c '(x => std/eval "x + 1") 41'
-	reject EXPR_INVALID do run --lang expr -c 'fmt {nested: [(x => x)]}'
-	reject PARSE_ERR do run --lang expr -c 'eval "out! \"unreached\"\n42"'
-	reject CAP_DENIED do run --lang expr -c "eval 'read $work/input'"
-	check '"exists"' do run --lang expr --allow-read -c "eval 'text (read $work/input)'"
+	check true do run --lang expr -c 'eval[fmt[{name = [nil, true, -3, 2.0], "odd key" = "value"}]] == {name = [nil, true, -3, 2.0], "odd key" = "value"}'
+	check true do run --lang expr -c 'float?[eval[fmt[-0.0]]]'
+	check true do run --lang expr -c 'eval[fmt["./@{inert}"]] == "./@{inert}"'
+	check true do run --lang expr -c 'get["name" capture[eval[fmt[./src/{name:*}.c]] ./src/read.c]] == "read"'
+	check true do run --lang expr -c 'bind[eval[fmt[./out/{name}.c]] {name = "read"}] == ./out/read.c'
+	check 42 do run --lang expr -c '([x] => std.eval["x + 1"])[41]'
+	reject EXPR_INVALID do run --lang expr -c 'fmt[{nested = [([x] => x)]}]'
+	reject PARSE_ERR do run --lang expr -c 'eval["out! \"unreached\"\n42"]'
+	reject CAP_DENIED do run --lang expr -c "eval['read[$work/input]']"
+	check '"exists"' do run --lang expr --allow-read -c "eval['text[read[$work/input]]']"
 done
 test-end

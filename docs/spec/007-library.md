@@ -366,8 +366,9 @@ Callbacks are lexical functions evaluated in item order for deterministic
 effects and diagnostics. Their internally discovered host dependencies may run
 in parallel, but the result preserves input order. `map`, `flatmap`, `filter`,
 and `filter-out` call a unary callback with the item alone and a callable
-declaring two or more parameters with the item followed by its key; further
-parameters are nil. The key of a list item is its zero-based position and the
+requiring a second parameter with the item followed by its key. Optional
+parameters retain their defaults. Further required parameters cause an arity
+error. The key of a list item is its zero-based position and the
 key of a record field is its name. `reduce` likewise appends the item's
 position for a callable declaring three or more parameters.
 

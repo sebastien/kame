@@ -16,7 +16,7 @@ test-step "a diamond executes its shared node once per root"
 mkdir -p deps
 (
 	cd deps
-	printf 'rule ./shared\n\techo run >> runs.log\n\ttouch $outputs.0\nrule ./a : ./shared\n\ttouch $outputs.0\nrule ./b : ./shared\n\ttouch $outputs.0\nrule ./top : ./a ./b\n\ttouch $outputs.0\n' >Makefile.km
+	printf './shared :\n\t$ echo run >> runs.log\n\t$ touch $outputs[0]\n./a : ./shared\n\t$ touch $outputs[0]\n./b : ./shared\n\t$ touch $outputs[0]\n./top : ./a ./b\n\t$ touch $outputs[0]\n' >Makefile.km
 	cli_run -- ./top
 	cli_expect_status 0
 	cli_expect_file ./top
@@ -45,7 +45,7 @@ fixture_copy errors deps-fail
 test-step "a missing declared input fails before execution"
 (
 	cd deps
-	printf 'rule ./missing.out : ./no-such-input.c\n\tcp $inputs.0 $outputs.0\n' >Missing.km
+	printf './missing.out : ./no-such-input.c\n\t$ cp $inputs[0] $outputs[0]\n' >Missing.km
 	cli_run -- -f Missing.km ./missing.out
 	cli_expect_status 1
 	cli_expect_stderr_contains 'required input does not exist' 'no-such-input.c'
@@ -56,7 +56,7 @@ test-step "independent roots continue when another root fails"
 (
 	mkdir mixed
 	cd mixed
-	printf 'rule ./bad.out\n\texit 4\nrule ./good.out\n\techo good > $outputs.0\n' >Makefile.km
+	printf './bad.out :\n\texit 4\n./good.out :\n\t$ echo good > $outputs[0]\n' >Makefile.km
 	cli_run -- ./bad.out ./good.out
 	cli_expect_status 1
 	cli_expect_file ./good.out "good
@@ -68,7 +68,7 @@ test-step "sibling outputs of one declaration share one execution"
 (
 	mkdir siblings
 	cd siblings
-	printf 'rule ./a.o ./b.o\n\techo run >> sib.log\n\ttouch $...outputs\n' >Makefile.km
+	printf './a.o ./b.o :\n\t$ echo run >> sib.log\n\t$ touch $outputs\n' >Makefile.km
 	cli_run -- ./a.o ./b.o
 	cli_expect_status 0
 	cli_expect_file ./a.o
@@ -83,7 +83,7 @@ test-step "sibling outputs of one declaration share one execution"
 test-step "output parent directories are created before execution"
 (
 	cd deps
-	printf 'rule ./nested/deep/out.txt\n\tprintf built > $outputs.0\n' >Nested.km
+	printf './nested/deep/out.txt :\n\t$ printf built > $outputs[0]\n' >Nested.km
 	cli_run -- -f Nested.km ./nested/deep/out.txt
 	cli_expect_status 0
 	cli_expect_file ./nested/deep/out.txt 'built'
