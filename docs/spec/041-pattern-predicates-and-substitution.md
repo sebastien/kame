@@ -4,6 +4,9 @@ revision: 2
 
 # Pattern predicates and substitution
 
+> **Call syntax superseded:** [055](055-unified-kame-kash-language.md) §§3–4
+> govern calls and option binding. Keep matching and substitution behavior.
+
 ## Purpose
 
 `match?` tests whether a complete string or path matches a pattern. `subst`

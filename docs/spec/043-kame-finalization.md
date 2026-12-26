@@ -4,6 +4,10 @@ revision: 2
 
 # Kame Scoped Finalization
 
+> **Source forms superseded:** [055](055-unified-kame-kash-language.md)
+> governs functions, callbacks and commands. Preserve execution-only scope,
+> unwind deadlines, ordering and error precedence.
+
 ## Purpose and scope
 
 `finally!` establishes an explicit execution scope in the Kame value language.

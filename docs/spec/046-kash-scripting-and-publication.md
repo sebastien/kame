@@ -4,6 +4,10 @@ revision: 2
 
 # Kash scripting and safe publication
 
+> **Source forms superseded:** [055](055-unified-kame-kash-language.md)
+> governs scripts, bindings, loops and process syntax. Preserve script
+> arguments, exit boundaries, permissions and safe publication.
+
 ## Purpose
 
 Structured iteration and the pure operations share native/WASM code.

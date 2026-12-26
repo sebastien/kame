@@ -4,6 +4,9 @@ revision: 2
 
 # Kash shell options
 
+> **Invocation syntax superseded:** apply [055](055-unified-kame-kash-language.md)
+> §7 at the command boundary. Preserve option names, defaults and validation.
+
 ## Builtin
 
 `option [-l|--local|-g|--global] [NAME [VALUE]]` is an interactive builtin

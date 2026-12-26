@@ -4,6 +4,11 @@ revision: 5
 
 # Kash command completion
 
+> **Classification superseded:** completion follows [055](055-unified-kame-kash-language.md)
+> §7, including interactive implicit commands, explicit source commands,
+> settings and callable stages. No classification or completion grants
+> permission to execute an unregistered executable or demand an effect.
+
 Tab in [interactive Kash](052-kash-interactive.md#completion) also completes
 subcommands, options, option values, and positional arguments of external
 commands. Completion data is discovered automatically from installed files,

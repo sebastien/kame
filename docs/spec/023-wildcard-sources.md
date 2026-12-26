@@ -4,6 +4,10 @@ revision: 2
 
 # Wildcard dependency sources
 
+> **Syntax superseded:** use [007](007-library.md) named kind controls and
+> [055](055-unified-kame-kash-language.md) dependency expressions. Preserve
+> wildcard sharing, membership ordering and invalidation.
+
 `038-direct-kash-and-values.md` extends this contract with interpolated glob
 atoms and signed entry-kind filters. Filter masks participate in consumer
 identity, and entry-kind changes invalidate filtered membership even when path

@@ -4,6 +4,10 @@ revision: 2
 
 # Streams and Batches
 
+> **Language amendment:** [055](055-unified-kame-kash-language.md) §§6–8
+> supersede old call, generator, symbol and stage spellings. Preserve pull
+> demand, cancellation, bounded buffering, ordering and cleanup.
+
 ## Purpose
 
 This specification defines the portable stream protocol used by the reactive

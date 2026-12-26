@@ -4,6 +4,11 @@ revision: 2
 
 # Diagnostics and Error Reporting
 
+> **Language revision 3:** [055](055-unified-kame-kash-language.md) supersedes
+> earlier syntax and suggested fixes. Preserve codes and authored locations;
+> report demanded binding cycles, specialization argument names and declaration
+> origins without forcing unrelated fields or exposing environment contents.
+
 ## Purpose
 
 This file defines Kame's user-facing failure model, machine-readable

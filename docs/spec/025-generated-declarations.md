@@ -4,6 +4,11 @@ revision: 2
 
 # Generated Declarations
 
+> **Partially superseded:** [055](055-unified-kame-kash-language.md) §10
+> replaces `rule`/`task` constructors, header grammar and examples. Generated
+> declarations, target references and effects are distinct. Retain transaction
+> limits, tracked discovery, provenance, collision checks and atomicity.
+
 ## Purpose
 
 Generated declarations let typed Kame configuration produce a bounded set of

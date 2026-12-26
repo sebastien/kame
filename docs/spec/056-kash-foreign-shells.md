@@ -4,6 +4,10 @@ revision: 1
 
 # Kash foreign-shell integration
 
+> **Source grammar superseded:** [055](055-unified-kame-kash-language.md)
+> §§7 and 12 govern Kame calls and `@{expr}`. Foreign source remains literal
+> under its host rules; preserve chain identity and authorization checks.
+
 Kash can source an unmodified script in another shell, invoke its functions,
 and share exported environment changes without sharing its parser or prompt.
 Bash is the first adapter; the execution and synchronization rules below do

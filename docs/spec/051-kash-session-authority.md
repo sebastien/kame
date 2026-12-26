@@ -4,6 +4,10 @@ revision: 2
 
 # Kash session authority
 
+> **Environment syntax superseded:** [055](055-unified-kame-kash-language.md)
+> §5.3 governs `env.NAME`, `env[key]` and `<-`. Retain per-unit stores,
+> grants, PATH resolution, terminal authority and child isolation.
+
 ## Purpose
 
 A Kash recipe may receive a named, opt-in authority over the child environment

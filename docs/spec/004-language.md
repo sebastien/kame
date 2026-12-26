@@ -1,8 +1,138 @@
 ---
-revision: 2
+revision: 3
 ---
 
 # Kame Language
+
+## Revision 3 grammar
+
+This section and [055](055-unified-kame-kash-language.md) replace the
+productions, examples and language acceptance criteria below the supersession
+boundary. Retain encoding, source locations, literal escapes, numeric limits,
+path matching, and independent resource limits. Parsing never consults
+bindings or performs discovery.
+
+### Expressions
+
+`{ X }` repeats, `[ X ]` is optional, and quoted tokens are literal. `WS`
+separates operands, including newlines within delimiters. `ADJ` requires zero
+intervening bytes. `SEP` is a comma or a logical newline. Lists and records
+allow trailing separators. Calls and signatures separate operands with
+whitespace. A comma within a nested list never separates dependency groups.
+
+```ebnf
+expr       = conditional | lambda | pipe | match
+conditional = "if" expr "then" expr { "elif" expr "then" expr } "else" expr
+lambda     = params "=>" expr
+pipe       = fallback { "|>" postfix }
+fallback   = disjunction [ "??" fallback ]
+disjunction = conjunction { "or" conjunction }
+conjunction = comparison { "and" comparison }
+comparison = sum [ ("==" | "!=" | "<" | "<=" | ">" | ">=") sum ]
+sum        = product { ("+" | "-") product }
+product    = unary { ("*" | "/" | "%") unary }
+unary      = "not" unary | postfix
+postfix    = atom { ADJ ("." member | arguments) }
+member     = NAME | STRING | SIGNED_INTEGER
+atom       = NAME | LITERAL | PATH | list | record | "(" expr ")"
+           | PLACEHOLDER | "$." NAME | capture | qualifier "." NAME
+qualifier  = "self" | "outer" { "." "outer" }
+arguments  = "[" [ argument { WS argument } ] "]"
+argument   = NAME "=" expr | "..." ADJ expr | expr
+params     = "[" [ parameter { WS parameter } ] "]"
+parameter  = NAME [ "?=" expr | ADJ "..." ]
+list       = "[" [ item { SEP item } [ SEP ] ] "]"
+item       = expr | "..." ADJ expr
+record     = "{" [ field { SEP field } [ SEP ] ] "}"
+field      = key bind-op rhs | signature "=" rhs | NAME | "..." ADJ expr
+key        = NAME | STRING
+signature  = NAME ADJ params
+bind-op    = "=" | ":=" | "?=" | "+="
+capture    = ("$(" | "$?(" | "$&(") command-list ")"
+```
+
+`LITERAL` includes numbers, strings, booleans and `nil`. There is no symbol
+token. `PATH` includes path templates starting with `${expr}/` and explicit
+relative, home and absolute paths. Balanced capture or character-class syntax
+inside a path belongs to the path lexer; group a path before applying it.
+Numeric dot selection on lists is equivalent to integer indexing.
+Use `==` for comparison; `=` inside arguments binds a name. Recognize a
+parameter list as a lambda only when followed by `=>`. Its body extends to
+the end of its expression; parentheses bound a lambda used as an operand:
+`map[([x] => x * 2) xs]`. A placeholder section keeps the positional rules of
+014. `match` retains its indented pattern arms `pattern => expr`.
+
+### Statements and declaration headers
+
+```ebnf
+binding    = NAME bind-op rhs | signature "=" rhs
+update     = (NAME | "env." NAME | "env[" expr "]") "<-" expr
+rhs        = expr | declaration-value | NEWLINE INDENT (expr | declaration-value | statements) DEDENT
+declaration-value = declaration-with-colon
+statement  = binding | update | control | application-statement | "$" WS command-list
+application-statement = postfix-ending-in-arguments
+declaration = [ "cached" WS | "service" WS ] named header
+            | [ "always" WS ] outputs (header | "=" expr)
+named      = NAME [ ADJ params ]
+outputs    = subject { WS subject }
+subject    = PATH | "${" expr "}"
+header     = ":" [ dependencies ] [ ";" expr ] [ recipe ]
+recipe     = "=" expr | NEWLINE INDENT statements DEDENT
+dependencies = sequence | "(" sequence ")"
+sequence   = groups [ "|" groups ] | "|" groups
+groups     = group { "," group }
+group      = expr { WS expr }
+```
+
+`declaration-with-colon` uses the `declaration` production with a `header`
+and constructs a value under 055 §10.4. At statement level, classify by
+the operator **after** the complete subject,
+ignoring operators inside balanced delimiters. Thus `f[x] = x` declares a
+function, `f[x] : deps` declares a target and `f[x]` applies a value.
+`items[i] = value` can only declare a function; arbitrary indexed mutation
+is invalid. A computed subject must use `${expr}`, including a list of outputs.
+A bare `name = expr` always declares a value. `cached` applies to named tasks,
+`always` to file producers and `service` to managed named services.
+
+After `=`, a single complete expression (including a call or a continued
+conditional with `then`) is an expression body. A statement-only construct
+or a sequence of statements selects a block. Reject stray non-call expressions
+in a statement block. A recipe introduced by indentation after dependencies
+is always a statement block, even for one call. A dedent closes a block inside
+a record before the next field. `if` without `then` introduces an indented
+statement or declaration branch. `for` and `while` also use indentation.
+`return`, `yield`, `break`, `continue`, `exit`, `defer`, `with` and `match`
+retain their placement constraints and take revision 3 expressions or blocks.
+Program composition admits `include`, `include?`, `generate` and `export`;
+`import[path]` is an expression.
+
+Parse a dependency header enclosed in one outer pair of parentheses as a
+sequence. Otherwise parentheses within operands group expressions. Only
+top-level `,` and `|` separate groups; `|>` is one expression token. Continue
+headers across lines inside delimiters. The closing delimiter ends the header
+unless metadata or an expression recipe follows. Never infer a continuation
+from an indented recipe. Keep `:` even for an empty dependency sequence.
+
+At process boundaries use 055 §7 and 017. In source, bare command words cannot
+be a statement. A command setting requires adjacent `key=word` before the
+head. A command substitution consumes a complete balanced graph. No new
+statement classifier may depend on a successful executable or variable lookup.
+
+### Required parser cases
+
+* `f[x [y]]`, `f[x[y]]`, `f[[x]]` and `f[]` produce four distinct trees.
+* `f[x?=2] = x` declares a default; `f[x=2]` supplies a value.
+  `f[x?=2]` as a call and `f[x=2] = x` as a signature are invalid.
+* `r = {x=1, y?=2}` constructs a record. `r[x=1]` specializes;
+  `r["x"]` selects. `([x] => x)` is a lambda; `[x]` alone is a list.
+* `a : (b, c)` has two groups; `a : [b, c]` has one. `(a) : b` is invalid.
+* `x <- 1` updates; `x < -1` compares. `x := 1` never starts a dependency
+  sequence. Old declaration markers and whitespace calls fail in source.
+
+## Superseded grammar — revision 2
+
+The following text is retained for independent lexical and resource constraints
+only. Its parser, syntax examples and acceptance tests are invalid for revision 3.
 
 ## Purpose
 

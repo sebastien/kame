@@ -4,6 +4,11 @@ revision: 2
 
 # End-to-End Test Suite
 
+> **Revision 3 conformance:** the cases in [055](055-unified-kame-kash-language.md),
+> [004](004-language.md), [005](005-evaluation.md) and [022](022-target-arguments.md)
+> govern. Fixtures accepting superseded syntax cannot demonstrate revision 3
+> conformance. Retain host parity, failure-path, cleanup and isolation checks.
+
 ## Purpose
 
 This specification defines the end-to-end conformance suite for the compiled

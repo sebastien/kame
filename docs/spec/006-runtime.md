@@ -4,6 +4,12 @@ revision: 2
 
 # Program Runtime
 
+> **Partially superseded:** [055](055-unified-kame-kash-language.md) §§9–10
+> and [022](022-target-arguments.md) replace declaration syntax, argument
+> binding and target identity below. Evaluate typed prerequisite expressions
+> only when their group becomes eligible. Retain selection, order-only,
+> cycle, scheduling, freshness and publication requirements.
+
 ## Purpose
 
 The program runtime compiles scripts, selects rules, builds dynamic dependency

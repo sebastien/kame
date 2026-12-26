@@ -4,6 +4,10 @@ revision: 2
 
 # Kash output ports, command lists, and exit fidelity
 
+> **Command spelling superseded:** [055](055-unified-kame-kash-language.md)
+> §§7–8 govern the complete `$ ` command list and string outcome states.
+> Preserve short-circuiting, terminal status and separate output ports.
+
 ## 1. Purpose
 
 This specification extends [017 Kash](017-kash.md),

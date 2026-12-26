@@ -4,6 +4,35 @@ revision: 2
 
 # Standard Library
 
+> **Partially superseded by [055](055-unified-kame-kash-language.md) §§4–7.**
+> The operation inventory, data-last order, effects and error contracts below
+> remain binding. Prior signature notation, symbols, call examples and
+> symbol-specific tests are invalid for revision 3.
+
+## Revision 3 operation interface
+
+Use `std.name[args]` or an unshadowed `name[args]`. `std[key]` enforces
+the same operation visibility and authority. Preserve the operation's declared
+positional arguments and arity; optional control labels become named arguments.
+Use strings for mode, kind and outcome data. Named controls use the previous
+option name without its marker. A positive or negative kind filter supplies
+`true` or `false`; an omitted filter retains the operation's default.
+Unknown, repeated and incompatible controls are errors.
+
+```kame
+sources = wildcard[./src/** files=true symlinks=false]
+names = map[([item] => item.name) items]
+```
+
+`run!["test" "-e" manifest accept-exit=[1]]` supplies one named control after
+the positional words. `capture![program "checkout" stdout=true env=settings]`
+supplies two. `apply[f args]` follows the same dispatch as `f[...args]`.
+Structural record operations observe shape; lookup and serialization obey
+[005](005-evaluation.md). `map` supplies only the item to a collection or a
+constructor with one required positional parameter and optional defaults.
+Pass the index/key only to a callback requesting that second positional
+parameter. Preserve the analogous accumulator convention for `reduce`.
+
 ## Purpose
 
 `038-direct-kash-and-values.md` refines standard operation contracts and owns

@@ -4,6 +4,11 @@ revision: 2
 
 # Managed service rules
 
+> **Header and identity amendment:** `service name[params] : dependencies`
+> uses [055](055-unified-kame-kash-language.md) and [022](022-target-arguments.md).
+> These supersede old headers and parameter identities. Retain provisioning,
+> readiness, restart and shutdown semantics per bound instance.
+
 ## Scope
 
 A `service` rule starts and supervises one long-running process as a shared

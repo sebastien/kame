@@ -4,6 +4,11 @@ revision: 2
 
 # Retained native and WASM watch sessions
 
+> **Revision 3 amendment:** [005](005-evaluation.md) and
+> [022](022-target-arguments.md) replace old binding and root identity
+> assumptions. Rebind affected defaults, recompute tracked subjects and
+> replace obsolete dependency edges. Preserve cancellation and ownership.
+
 ## Contract
 
 `--watch` on a build keeps its selected roots in one portable program. Roots

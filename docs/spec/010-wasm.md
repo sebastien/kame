@@ -4,6 +4,11 @@ revision: 2
 
 # WebAssembly Host
 
+> **Language revision 3:** use [055](055-unified-kame-kash-language.md)
+> for embedded source and parser conformance, superseding older examples.
+> Typed target identity and invalidation must agree with native execution.
+> Host grants and request/completion boundaries remain binding.
+
 ## Purpose
 
 `dist/kame.js` with `dist/kame.wasm` is the counterpart of the native CLI in

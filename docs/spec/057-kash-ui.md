@@ -4,6 +4,10 @@ revision: 2
 
 # Kash UI
 
+> **Language forms superseded:** apply [055](055-unified-kame-kash-language.md)
+> §§4–8 for calls, controls and string labels. Retain terminal and client
+> interaction, cancellation and isolation contracts.
+
 ## Purpose
 
 Kash asks a person for decisions through **interactions**: requests to pick

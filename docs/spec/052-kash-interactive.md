@@ -4,6 +4,16 @@ revision: 5
 
 # Interactive Kash
 
+> **Entry classification superseded:** [055](055-unified-kame-kash-language.md)
+> §7 governs. Only interactive command entries allow implicit `$ `. Keep
+> session, job-control, terminal and authorization requirements.
+
+`git status` and `$ git status` select the same command. `git := "other"`
+does not change that selection. `git[status]` remains application and
+`git[status` remains incomplete input or a syntax error. No parse failure
+retries as a command. Startup files, sourced programs and nested definition
+bodies always use source grammar. History replay retains the entry context.
+
 ## Purpose
 
 Kash can run as a read-eval-print loop over one live execution session. This

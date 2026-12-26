@@ -4,6 +4,10 @@ revision: 2
 
 # Rule precedence
 
+> **Declaration syntax superseded:** apply the ordering below to specialized
+> subjects under [055](055-unified-kame-kash-language.md) §10. Do not use
+> parameter syntax or registration order to mask an ambiguous producer.
+
 ## Purpose
 
 Permit a specialized file-output namespace to override a general template

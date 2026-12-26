@@ -4,6 +4,12 @@ revision: 2
 
 # Architecture
 
+> **Language boundary:** [055](055-unified-kame-kash-language.md) replaces
+> earlier language assumptions. The Blood implementation may keep specialized
+> storage for values, lexical frames and scheduled nodes. All must preserve
+> [005](005-evaluation.md) demand, stale-result rejection and effect isolation.
+> Package, portability and ownership requirements remain in force.
+
 ## Purpose
 
 Kame is a modern build system in the spirit of GNU Make, with a Lisp-like

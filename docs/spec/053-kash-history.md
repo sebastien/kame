@@ -4,6 +4,10 @@ revision: 6
 
 # Kash history
 
+> **Language boundary:** [055](055-unified-kame-kash-language.md) §7
+> governs command recognition. Apply history scope and secret filtering
+> equally to implicit and explicit commands, including leading assignments.
+
 ## Purpose
 
 Terminal Kash sessions retain useful command history without indefinitely

@@ -4,6 +4,11 @@ revision: 2
 
 # Typed process capture, invocation outcomes and optional executable lookup
 
+> **Partially superseded:** [055](055-unified-kame-kash-language.md) §§7–8
+> replace call syntax, executable qualification and symbol tags. Compare
+> `result.state == "completed"`. Preserve raw/effective statuses, capture
+> limits, signals, terminal outcomes and failure distinctions.
+
 ## Scope
 
 This specification defines typed capture for single typed-argv commands, the

@@ -1,8 +1,131 @@
 ---
-revision: 2
+revision: 3
 ---
 
 # Language Evaluation
+
+## Revision 3 evaluation contract
+
+This section and [055](055-unified-kame-kash-language.md) govern bindings,
+application, effects and specialization. Retain independent limits, authority,
+cleanup, ownership and source tracking requirements from the reference below.
+
+### Lexical frames
+
+1. A program, module, function invocation, record instance, loop iteration or
+   scoped block establishes a lexical frame. A function's parameters and outermost
+   body statements share its invocation frame. The enclosing frame of a call is
+   the definition's lexical environment, never the dynamic caller.
+2. Bare names search from the innermost frame outward. A declaration's own
+   name participates in lazy resolution. `self.x` selects only the current
+   frame; `outer.x` selects only its lexical parent. Repeat `outer` to step
+   further. A missing frame or qualified member is an error. These are lexical
+   qualifiers, not values that may be passed, enumerated or serialized. Neither
+   qualifier bypasses module exports or grants.
+3. Establish container shape, supplied bindings, defaults and lazy definitions
+   before running eager initializers in source order. Lazy siblings may refer
+   forward. A read of an uninitialized eager slot fails. Imperative local `:=`
+   bindings become visible when reached; they can shadow an enclosing name.
+   A shorthand record field captures the enclosing binding of the same name.
+4. `<-` evaluates its right side once before updating the nearest eligible
+   `:=` slot in the same invocation. A nearer immutable binding blocks the
+   write. No creation, mutation across captured invocations or update of
+   ordinary record fields is allowed. `env` writes use the separate store
+   and authority rules of 051.
+
+### Container formation and specialization
+
+Record shape includes declared fields, shorthand fields and spread keys in
+insertion order. Evaluate only the structure needed to establish spread keys.
+Duplicate explicit definitions are errors. Later spreads and explicit overrides
+replace earlier spread entries without moving the key. `?=` supplies a default
+only for an absent key, including when the supplied value would be `false` or
+`nil`. A skipped initializer is never evaluated. `+=` contributes lists in
+source order after the selected base (empty list if absent); reject a non-list
+base or contribution. A contribution never implicitly reads its own result.
+
+* `r[k]` selects one string key. `r[]` and `r[k=v]` instantiate the record's
+  declaration with its lexical origin and current overrides. A record spread
+  in arguments supplies named values. Reject positional/named mixtures for
+  records, unknown keys, duplicate arguments, and overrides of fields without
+  a `?=` declaration. Validate the interface before running initializers.
+* Each instance gets fresh eager fields and its own lazy bindings. A supplied
+  parameter takes precedence over a prior specialization and the declared
+  default. Locally defined methods capture the new instance. A field copied
+  by record spread retains its source binding and lexical origin; spreading
+  a record does not copy its specialization interface.
+* An explicit constructor `make[p?=1] = {value = p}` uses the same parameter
+  binder as a function. Its result has no configurable `p` field unless the
+  record declares one. A constructor parameter and a record field are distinct.
+* `keys`, `count`, presence checks and diagnostic previews can inspect shape
+  without demanding lazy field values. Selection observes the key and selected
+  binding. `values` and serialization demand the necessary members. Reject
+  cycles, callable fields and unsupported values during serialization, identifying
+  the failing path. Equality may stop at the first difference.
+
+### Memoization, snapshots and effects
+
+An instance of `=` or selected `?=` has a memoized result per valid dependency
+set. Track actual reads, including selection, conditionals, resource revisions,
+and configuration. Demand joins an in-flight evaluation of the same binding.
+Report a demanded cycle with the chain of bindings. Never publish a result
+after an observed dependency changed during its computation.
+
+An update invalidates transitive dependents. Recompute only on demand or for
+an active subscription. Replace obsolete branch and dynamic-key edges after
+successful reevaluation. A sibling read or an unrelated mutation cannot by
+itself force a field. Sharing across instances requires equivalent captured
+bindings, revisions and authority. `:=` observes its initializer once per
+instantiation; a record snapshot does not recursively force its lazy fields.
+An action's local mutations cannot restart that action through a dependency
+on its own temporary state.
+
+Reads retain provenance and grants on cache hits. No automatic replay of
+processes, writes or other ordered effects through reactive invalidation:
+perform them in explicitly invoked actions, scheduled recipes or eager action
+initializers. Reject a replayable definition that reaches such an effect
+before dispatch; declaring a function containing an effect is safe. A stored
+function value does not cache invocations. No scheduling or authority follows
+from constructing a target reference. Graph implementations may use local slots
+for nonescaping bindings if all observations agree with these rules.
+
+### Required observations
+
+```kame
+observe[] =
+	x := 1
+	y = x * 2
+	a := y
+	x <- 10
+	b := y
+	return [a, b]
+
+base = {
+	debug ?= false
+	mode = if debug then "debug" else "release"
+	label[] = mode
+	unused = fail!["unused"]
+}
+debug = base[debug=true]
+copy = {...base, mode="copy"}
+```
+
+* `observe[]` returns `[2, 20]`. Two demands of `y` before the update
+  perform one multiplication. Removing the first demand still yields `20`
+  at the second. Replacing `y =` by `y :=` yields `[2, 2]`.
+* `base.label[]`, `debug.label[]`, `copy.label[]` yield `"release"`, `"debug"`,
+  `"release"`. `debug[]` retains the override. `base[mode="bad"]` fails.
+  None of these operations, including `keys[base]`, demands `unused`.
+* `{...{x=nil}, x?=fail!["unused"]}.x` yields `nil`. An eager field before
+  another eager field it reads fails. `{a=b, b=a}` fails only on demand.
+* Switching a conditional dependency from `a` to `b` drops the edge to `a`;
+  subsequent updates of `a` alone do not reevaluate the result.
+
+## Superseded evaluation rules — revision 2
+
+The earlier binding, lookup, invocation, symbol, phase and syntax rules below
+are invalid where replaced above or in 055. Old examples do not establish
+revision 3 conformance.
 
 ## Purpose
 

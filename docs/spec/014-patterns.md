@@ -4,6 +4,11 @@ revision: 2
 
 # Placeholder Sections and Patterns
 
+> **Partially superseded:** use [004](004-language.md) for sections inside
+> bracket applications and [055](055-unified-kame-kash-language.md) for paths
+> and declarations. Preserve placeholder numbering, matching and captures.
+> `self` and `outer` are lexical qualifiers, never positional placeholders.
+
 ## Purpose
 
 This specification defines two expression-language features that remove common

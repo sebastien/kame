@@ -4,6 +4,11 @@ revision: 2
 
 # Practical non-interactive Kash
 
+> **Statement grammar superseded:** use [004](004-language.md) and
+> [055](055-unified-kame-kash-language.md). Scripts use explicit `$ `.
+> Preserve stream, iteration and scoped restoration rules. Use strings for
+> framing modes, e.g. `for entry from created "lines"`.
+
 ## 1. Purpose and approach
 
 Kash must support command-oriented utilities without generated shell source,

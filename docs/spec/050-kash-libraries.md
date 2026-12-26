@@ -4,6 +4,26 @@ revision: 2
 
 # Modules: import, export and include
 
+> **Import and name resolution superseded:** [055](055-unified-kame-kash-language.md)
+> §11 governs even where older text claims precedence. Retain source identity,
+> cycle reporting, grants, exports, include composition and invalidation.
+
+```kame
+c = import[./lib/c]
+compile = c.compile
+check = import[./lib/checks.kash].check-config
+export compile, check
+include ./rules/common.km
+```
+
+An import expression takes one module path. An unselected conditional import
+does not load a source. Track the chosen source and resolution dependencies.
+Both static and computed member selection enforce export visibility. Reading
+the export names does not initialize the module. Re-export requires an
+explicit binding and export. Demanding a private member fails before evaluating
+that member. Repeated imports cannot repeat eager initialization in a valid
+instance or register targets in the importer.
+
 ## Purpose
 
 Kame programs (`.km`, `.kame`) and Kash programs (`.kash`, `.ksh`) compose

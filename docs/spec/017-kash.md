@@ -4,6 +4,36 @@ revision: 2
 
 # Kash
 
+> **Partially superseded by [055](055-unified-kame-kash-language.md) §§6–8.**
+> Earlier statement classification, head dispatch, settings, substitutions,
+> symbol forms and source examples are invalid for revision 3. Retain stream,
+> exit, environment, cleanup, process graph and capability contracts.
+
+## Revision 3 command boundaries
+
+One `$ ` opens a complete command statement, including all stages. Capture,
+inspection and async delimiters already open a command context. At the start
+of each stage recognize adjacent `key=word` settings, then one head. Each
+setting consumes one word and validates it under its own typed contract.
+`cwd`, `timeout`, `tty`, `foreground`, `env` and other reserved settings keep
+their effects. An unrecognized key names a stage environment entry. A quoted
+assignment or an assignment after a head is an argument, never a setting.
+Expanded words cannot inject a setting, executable syntax or redirection.
+
+```kame
+$ cwd=./build timeout=30 LANG=C make CC=clang
+$ $CMD $.bun add $packages
+$ producer | normalize[config] | cwd=./out sort > result
+```
+
+`$CMD` supplies a scalar head or a nonempty flat argv prefix. Validate before
+joining subsequent arguments. `$packages` supplies zero or more scalar argv
+entries. Never split strings, drop empty argument strings, flatten nested
+lists, or fall through an empty head. A whole application stage receives
+typed arguments. A bare word command never calls a lexical function. A stage
+can redirect its streams independently of the function's return type.
+`$?()` and `wait` report terminal outcomes with string state tags.
+
 ## Purpose
 
 Kash is Kame's action language: the command and process grammar of the action

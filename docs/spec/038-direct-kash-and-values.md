@@ -4,6 +4,11 @@ revision: 2
 
 # Direct Kash and Explicit Value Boundaries
 
+> **Source grammar and dispatch superseded:** [055](055-unified-kame-kash-language.md)
+> §§4–8 and [017](017-kash.md) govern, including `$ ` in recipes, automatic
+> argv expansion and explicit callable stages. Retain tracked resolution,
+> typed paths, text/JSON separation and execution grants.
+
 ## Purpose and precedence
 
 Kash is a typed process language, not template-generated shell text. A Kash

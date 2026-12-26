@@ -4,6 +4,11 @@ revision: 2
 
 # Text Templates
 
+> **Partially superseded:** [055](055-unified-kame-kash-language.md) §12 and
+> [004](004-language.md) replace embedded expressions, calls and field syntax.
+> Retain `@{expr}`, directive framing, escaping, literal host `${…}` and
+> render dependencies. `@{f[x]}` applies the same binder as ordinary source.
+
 ## Purpose
 
 This specification makes Kame's template language usable on arbitrary text

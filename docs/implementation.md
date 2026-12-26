@@ -1,5 +1,12 @@
 # The implementation
 
+The Blood executable described here uses the revision 2 source language.
+[Language revision 3](spec/055-unified-kame-kash-language.md) defines the
+next grammar and evaluation contract. Its examples and conformance cases
+require changes to the parser, evaluator and scheduler before they can run
+as specified. Use the [current language guide](skills/kame/ref/language.md)
+for executable examples.
+
 Kame is written in [Blood](https://blood-lang.org/): the reactive build runner,
 the Kash scripting language and its interactive shell in one 4.9 MB executable.
 It replaces an implementation in Go, whose last revision is commit `80552207`;

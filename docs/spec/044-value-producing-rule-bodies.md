@@ -4,6 +4,10 @@ revision: 2
 
 # Value-producing rule bodies
 
+> **Declaration grammar superseded:** [055](055-unified-kame-kash-language.md)
+> §10 governs expression artifacts and explicit block returns. Preserve
+> single-output validation, publication safety and read-only rendering.
+
 This specification defines how a rule body produces its output's content as a
 value instead of writing it through a process. It refines the rule body forms
 of `055-unified-kame-kash-language.md` §10.1 and governs build-time content

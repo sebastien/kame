@@ -4,6 +4,11 @@ revision: 2
 
 # Cached Tasks and Fingerprints
 
+> **Identity amendment:** [022](022-target-arguments.md) supersedes any
+> string-only target identity below. Encode the resolved typed argument vector
+> and specialization. Incompatible proofs are misses. Preserve authority,
+> lock, validation and publication requirements. Source examples defer to 055.
+
 ## Purpose
 
 Cached tasks, declared with `task cached NAME`, skip successful repeated work when their implementation and every

@@ -4,6 +4,10 @@ revision: 2
 
 # Pattern extensions
 
+> **Syntax superseded:** use [055](055-unified-kame-kash-language.md) §10
+> for declarations. Pattern captures remain match-time bindings distinct
+> from `${expr}` specialization and bracketed target parameters.
+
 ## Purpose
 
 The shared rule-header and path-pattern machinery supports anonymous

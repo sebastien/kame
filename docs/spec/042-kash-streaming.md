@@ -4,6 +4,11 @@ revision: 2
 
 # Kash Streaming, Channels, and Multiplexing
 
+> **Stage syntax superseded:** [055](055-unified-kame-kash-language.md) §§7–8
+> govern `$ producer | transform[config] | consumer`. Preserve topology,
+> backpressure, channel lifetime and cancellation. A callable stage's return
+> value never becomes its stdout.
+
 ## 1. Purpose and scope
 
 Kash extends familiar byte pipelines into bounded, asynchronous process graphs:

@@ -4,6 +4,10 @@ revision: 2
 
 # Embedding APIs
 
+> **Language boundary:** [055](055-unified-kame-kash-language.md) supersedes
+> all earlier source examples and parse/format expectations. Embedded source
+> uses explicit process syntax. Preserve host API and authority boundaries.
+
 ## Scope
 
 For setup and runnable examples, see the [embedding reference](../ref-embedding.md).

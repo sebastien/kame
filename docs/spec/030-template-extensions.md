@@ -4,6 +4,9 @@ revision: 2
 
 # Template Extensions
 
+> **Expression syntax superseded:** apply [055](055-unified-kame-kash-language.md)
+> §12 inside directives. Preserve directive scopes, matching and layout rules.
+
 ## Purpose
 
 The template language supports matched block labels, pattern matching, whitespace

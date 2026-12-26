@@ -4,6 +4,20 @@ revision: 2
 
 # Canonical Formatting and Source Conventions
 
+> **Revision 3 supersedes the source spellings and examples below.**
+> [004](004-language.md) and [055](055-unified-kame-kash-language.md) govern
+> parse trees. Retain comment attachment, literal fidelity, indentation,
+> diagnostics and idempotence requirements.
+
+Use `f[x y]`, `f[[x]]`, `f[x [y]]`, `([x] => x)` and `f[]`. Never insert a
+space before an application or remove the separator before a list argument.
+Use `name = expr`, `x := expr`, `x <- expr`, `name : deps` and `clean :`.
+Keep short defaults and arguments compact (`f[x?=1]`, `f[x=1]`); space field
+operators in multiline records. Keep dependency commas as scheduling barriers.
+Wrap long sequences with `: (` and a closing `)` aligned with the declaration;
+indent the recipe one level. Preserve explicit `$ ` and adjacent stage
+settings. Formatting an interactive command as source must add the introducer.
+
 ## Purpose
 
 Kame and Kash source should make its structure visible: what data is declared,

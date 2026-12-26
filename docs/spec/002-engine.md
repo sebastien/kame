@@ -4,6 +4,11 @@ revision: 2
 
 # Reactive Engine
 
+> **Revision 3 integration:** [005](005-evaluation.md) governs observable
+> binding invalidation. [022](022-target-arguments.md) defines target keys.
+> Constructing a reference establishes no scheduling demand. Preserve the
+> engine's dependency, subscription, cancellation and revision contracts.
+
 ## Purpose
 
 The engine evaluates lazy computation nodes mapped to resources. A node may

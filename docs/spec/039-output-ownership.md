@@ -4,6 +4,10 @@ revision: 2
 
 # Output ownership and variable membership
 
+> **Subject syntax superseded:** use `${expr}` as defined in
+> [055](055-unified-kame-kash-language.md) §10. Retain ownership and
+> membership checks across all specialized instances.
+
 ## Existing mechanisms
 
 Grouped file targets belong to one producer instance and execute once for a

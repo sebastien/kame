@@ -4,6 +4,11 @@ revision: 2
 
 # Build inspection
 
+> **Revision 3 amendment:** [022](022-target-arguments.md) supersedes
+> string-only argument reporting. Retain captures separately and report
+> unresolved barriers without executing prerequisites or forcing unrelated
+> lazy fields. Earlier source examples defer to 055.
+
 ## Purpose
 
 `do plan` and `do inputs` describe prerequisites reachable upstream from selected
