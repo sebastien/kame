@@ -7,8 +7,8 @@ revision: 2
 ## Purpose
 
 This specification defines the end-to-end conformance suite for the compiled
-`kame` binary. Go package tests exercise the runtime directly, and in-process
-CLI tests exercise `Run()`. The end-to-end suite adds compiled CLI/host
+`kame` binary. Package tests exercise the engine, the language and builds
+directly. The end-to-end suite adds compiled CLI/host
 orchestration against real files, processes, streams, and signals, and
 asserts the behavior promised by the language, host, runtime and CLI specifications.
 
@@ -20,25 +20,13 @@ and no skipped assertions.
 
 | Layer | Command | Scope |
 | --- | --- | --- |
-| Package tests | `cd src/go/kame && go test ./...` | Go runtime and package APIs |
-| Native host tests | `make test-native-host` | Go POSIX host and ownership tests with `checkptr` |
-| Native CLI lifecycle tests | `make test-native-lifecycle` | repeated in-process Go CLI calls with `checkptr` |
-| Engine examples tests | `cd examples/engine && go test ./...` | external-consumer engine examples |
-| CLI black-box tests | `make test-go` | Go subprocess drivers using the compiled debug CLI |
-| End-to-end | `tests/harness.sh`, `make test-cli` | compiled debug binary, real system calls |
-| Pointer checks | `make test-sanitize` | Go package and example tests with `checkptr` |
-| Full pointer-check suite | `make test-leaks` | Go drivers, packages, examples, and CLI suites with `checkptr` |
+| Package tests | `blood check`, `blood test --release` | reactive engine, language, builds |
+| Node host tests | `node --test wasm/*.test.mjs` | lock claims, Windows paths and quoting |
+| End-to-end | `tests/harness.sh`, `make test-cli` | compiled binary and Node runner, real system calls |
+| Curated Node runs | `make test-wasm` | the suites that compare both |
 
-The `test/` directories are separate consumer packages, not privileged access
-to package internals. For example, `operations/test` imports `kame/operations`
-from package `operations_test`.
-
-`make test-go` supplies the compiled CLI and formatter binary paths; direct
-Go driver invocations without those paths skip native subprocess cases.
-
-General end-to-end conformance uses the debug build (`build/kame.debug`); the
-pointer-check suite selects `build/kame.sanitize`. Artifact tests inspect
-release metadata and verify unchanged repository build incrementality.
+`make test-unit` runs the first two. End-to-end conformance uses `dist/kame`:
+Blood 0.0.19 links release builds only, so there is no debug binary.
 
 ## Naming and layout
 
@@ -50,10 +38,6 @@ tests/
   lib-cli.sh                       CLI binary, invocation, assertion helpers
   CATALOG.tsv                      machine-readable test catalog
   T<SSS>-<NN>-<category>-<topic>.sh
-  native/                          C harnesses: argv, posix, CLI lifecycle
-  wasm/                            raw ABI probes, the public header check, import/handle/memory gates
-  windows/                         packaged launcher and PowerShell conformance
-  platform/                        opt-in published-channel gates
   py/                              Python embedding API suite
   *.py                             kebab-case drivers for one T* entry
   data/cli/<fixture>/              build trees, inputs, scripts
@@ -69,14 +53,9 @@ tests/
   `patterns`, `dist`, or `kash`. Later governing specs may reuse these labels.
 - `lib-*.sh` files are support libraries and are never executed as tests.
 - Nothing under `tests/data/` is executed as a test.
-- `tests/native/`, `tests/wasm/`, `tests/windows/`, `tests/platform/` and
-  `tests/py/` hold harness programs and opt-in gates, not catalog entries. They
-  run through make targets, `T010-*`, or CI; the catalog stays flat at the
-  `tests/` root.
+- `tests/py/` holds the Python client's suite, which `T010-33` runs.
 - Top-level `tests/*.py` are kebab-case drivers for exactly one `T*` entry, run
-  as `python3 tests/<name>.py`. They are not catalog rows themselves. A driver
-  may ship a same-named support file beside it, such as the C fault shim
-  `automatic-clean-faults.c`.
+  as `python3 tests/<name>.py`. They are not catalog rows themselves.
 - Every catalog test script has one `CATALOG.tsv` row; `T013-01` enforces both
   directions plus the naming scheme.
 
@@ -118,7 +97,7 @@ tests/
   and `lib-cli.sh`), call `test-start`, run steps and assertions, and finish
   with `test-end`.
 
-The curated `test-wasm` gate prebuilds both its native debug driver and packaged
+The curated `test-wasm` gate prebuilds both the native CLI and the packaged
 WASM pair, then supplies `KAME_TEST_PREBUILT` to every script. Nested Make calls
 reuse these artifacts rather than waiting for the outer gate's project lock.
 
@@ -159,14 +138,9 @@ human stdout/stderr, never the append-only result log or exit codes.
 
 ## Binary contract (`tests/lib-cli.sh`)
 
-- `KAME` points at `build/kame.debug`.
-- Repository artifacts report `debug`, `sanitize` and `release` according to their
-  compiler-bound mode. Shared generated source is target-independent; switching
-  mode alone does not change its bytes or timestamp. Artifact tests verify real
-  binaries and unchanged Kame file-output timestamps.
-- Outside prebuilt runs, `cli_build` asks `make build/kame.debug` to check the
-  default debug binary under a `flock` guard shared by concurrent runs.
-  A caller-selected `CLI_BIN` uses the equivalent direct build when stale.
+- `KAME` points at `dist/kame`.
+- Outside prebuilt runs, `cli_build` runs `build.sh` when a source is newer than
+  the binary. `build.sh` holds a lock, so concurrent runs build once.
 - Every invocation runs with a controlled environment (`LC_ALL=C`, `TZ=UTC`,
   `HOME=$TEST_PATH`, no leaked `TMPDIR`) and a `timeout` safety bound.
 - `CDPATH` is unset so `cd` cannot pollute captured output.
@@ -305,26 +279,6 @@ Native/WASM conformance covers the contracts in 004, 009, 011 and 018:
   and formats idempotently, while `${…}` in a command word reports the
   action-context boundary.
 
-### Artifact identity requirements
-
-JavaScript wrapper and distribution conformance covers 009, 010 and 015:
-
-- Matching local provenance identifies both selected wrapper/module bytes in
-  schema-1 JSON without instantiating the module, loading project sources,
-  launching processes, writing caches or accessing the network.
-- Missing, unreadable, malformed, unsupported, incomplete and mismatched metadata
-  yields unknown build identity with a successful version query. Cover missing
-  modules, wrapper renaming, changed wrapper bytes, different `KAME_WASM` bytes,
-  duplicate subjects, environment version selectors, and provenance lookup
-  independent of cwd. Assembly time must not become compilation time.
-- Human short-format version output remains available without the module or
-  metadata. Signed-manifest provisioning and reuse still reject tampering;
-  metadata-only version reporting is not an authenticity assertion.
-
-These scenarios require no new configuration schema, runtime-discovered output
-inventory, or general cleanup syntax. Output and service acceptance remains
-governed by 024, 039 and 040, including their explicit ownership boundaries.
-
 ### Kame finalization requirements
 
 Conformance for [043-kame-finalization.md](043-kame-finalization.md) covers:
@@ -351,24 +305,10 @@ Conformance for [043-kame-finalization.md](043-kame-finalization.md) covers:
 - Fixing a defect never weakens a test: assertions cite their governing spec in
   a header comment.
 
-## Pointer and lifecycle verification
-
-`make test-leaks` runs Go package, example, and CLI-driver tests with
-`-gcflags "all=-d=checkptr=2"` and runs the CLI harness against the similarly
-instrumented `build/kame.sanitize`. The binary-contract meta test is excluded
-because it verifies the normal debug build.
-
-`make test-native-lifecycle` repeats successful and failing `Run()` calls in
-one process. `make test-native-host` checks native host and ownership paths.
-Use repeated teardown tests for lifecycle regressions, and assert resource
-release directly where possible. `checkptr` detects invalid unsafe-pointer
-operations, not leaks. `mem.Tracker` reports process-wide Go heap statistics
-for allocation-budget checks; it does not track individual owners.
+## Lifecycle verification
 
 Live-output tests require human and JSON chunks before recipe completion and
-watch output before session termination. Embedding fixtures service the public
-host request protocol, including canonical paths and 64-bit timestamp strings.
-Artifact-reuse checks establish a successful Kame record before asserting an
+watch output before session termination. Artifact-reuse checks establish a successful Kame record before asserting an
 unchanged build skips; outputs built by another system are not reuse evidence.
 The revision stays stable during build-mode gates because the generated build ID
 follows Git HEAD.

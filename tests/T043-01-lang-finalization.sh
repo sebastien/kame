@@ -128,59 +128,6 @@ for (const stream of ['stdout', 'stderr', 'json', 'process', 'signal']) {
   if (stream === 'process') assert.match(diagnostics, /body-primary/, 'output timeout masked the body failure');
 }
 console.log('native: stdout, stderr and process-output backpressure deadlines passed');
-const { Kame } = await import(pathToFileURL(wrapper).href);
-for (const mode of ['abort', 'program-dispose', 'owner-dispose', 'abort-cleanup-failure', 'dispose-cleanup-failure']) {
-  const kame = await Kame.create({ wasmPath });
-  const program = await kame.compile('', { language: 'km' });
-  const cancellation = new AbortController();
-  let entered;
-  const started = new Promise(resolve => { entered = resolve; });
-  let bodyStopped = false, cleanups = 0;
-  const cleanupFails = mode.endsWith('cleanup-failure');
-  const cleanup = cleanupFails ? 'nop (write! "cleanup" "done") (fail! "cleanup-secondary")' : '(write! "cleanup" "done")';
-  const running = program.evaluate(`(finally! (() => (read "body")) (() => ${cleanup}))`, {
-    signal: cancellation.signal,
-    grants: [{ capability: 'read' }, { capability: 'write' }],
-    async hostRequest(request) {
-      if (request.kind === 1) {
-        entered();
-        await new Promise(resolve => request.signal.addEventListener('abort', () => setTimeout(resolve, 5), { once: true }));
-        bodyStopped = true;
-        return { type: 'failure', code: 'EXEC_CANCELLED', message: 'stopped' };
-      }
-      assert.equal(request.kind, 2);
-      assert.equal(bodyStopped, true, 'cleanup preceded callback quiescence');
-      assert.equal(request.signal.aborted, false, 'cleanup inherited body cancellation');
-      cleanups++;
-      return { type: 'nil' };
-    },
-  }).then(() => assert.fail('cancelled API invocation succeeded'), error => {
-    assert.equal(error.code, 'EXEC_CANCELLED');
-    assert.equal(error.diagnostics?.[0]?.code, 'EXEC_CANCELLED', mode);
-    if (cleanupFails) assert.match(JSON.stringify(error.diagnostics), /USER_ERROR.*cleanup-secondary/, mode);
-    // This is an owned JS copy, not a view into memory freed during disposal.
-    return error;
-  });
-  await started;
-  if (mode.startsWith('abort')) cancellation.abort();
-  else if (mode === 'program-dispose') await program.dispose();
-  else await kame.dispose();
-  const failure = await running;
-  assert.equal(cleanups, 1, mode);
-  await kame.dispose();
-  if (cleanupFails) assert.match(JSON.stringify(failure.diagnostics), /cleanup-secondary/, mode);
-}
-const kame = await Kame.create({ wasmPath });
-const program = await kame.compile('', { language: 'km' });
-await assert.rejects(program.evaluate('(finally! (() => (fail! "body-primary")) (() => (fail! "cleanup-secondary")))'), error => {
-  assert.equal(error.code, 'USER_ERROR');
-  assert.equal(error.message, 'body-primary');
-  assert.equal(error.diagnostics?.[0]?.message, 'body-primary');
-  assert.match(JSON.stringify(error.diagnostics), /cleanup-secondary/);
-  return true;
-});
-await kame.dispose();
-console.log('WASM API: cancellation, quiescence, disposal and secondary diagnostic ownership passed');
 JS
 then test-ok "native and WASM finalization conformance"; else test-fail "finalization parity checks failed"; fi
 test-end

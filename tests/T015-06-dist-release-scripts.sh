@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Spec: docs/spec/015-distribution.md — manual release and Go release helpers
+# Spec: docs/spec/015-distribution.md — manual release and its helpers
 # Spec: docs/spec/013-tests.md — T015-06-dist-release-scripts
 set -euo pipefail
 
@@ -8,7 +8,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 # shellcheck disable=SC1091
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-release.sh"
 
-test-start "T015-06 release preflight, publication and Go asset staging"
+test-start "T015-06 release preflight, publication and asset staging"
 cd "$CLI_ROOT"
 
 # The operator entry is a Kash script; drive it the way `kame do run` would.
@@ -116,7 +116,7 @@ git -C "$fixture" -c user.name=ReleaseTest -c user.email=release@example.invalid
 git -C "$fixture" checkout -q --detach
 revision=$(git -C "$fixture" rev-parse HEAD)
 # Staging signs the assets `kame release` builds into dist/ before publishing.
-for name in kame-linux-x86_64 kame-linux-arm64 kame-darwin-x86_64 kame-darwin-arm64 kame-windows-x64.zip kame.wasm kame.js; do
+for name in kame-linux-x86_64 kame-linux-arm64 kame-windows-x64.zip kame.wasm kame.js; do
 	printf 'prebuilt %s\n' "$name" >"$fixture/dist/$name"
 done
 release_test_keys "$TMPDIR/keys"

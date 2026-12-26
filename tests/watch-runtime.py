@@ -184,7 +184,7 @@ with tempfile.TemporaryDirectory(prefix='kame-input-warning-') as directory:
     assert warnings[0]['diagnostic']['code'] == 'INPUT_UNSTABLE', warnings
     assert 'input' in warnings[0]['diagnostic']['message'] and 'run the build again' in warnings[0]['diagnostic']['message'], warnings
     assert read(project / 'output') == 'before' and error.read_text() == ''
-    for record_root in (project / '.kame' / 'cache' / 'file-context', project / '.kame' / 'cache' / 'host'):
+    for record_root in (project / '.kame' / 'cache' / 'file-context',):
         assert not any(path.is_file() and path.stat().st_size == 0 for path in record_root.glob('*')), ('suspect cache record was left as an empty file', record_root)
     (project / 'input').write_text('before')
     for shouldExecute in (True, False):

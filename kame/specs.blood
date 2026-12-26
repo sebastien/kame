@@ -1,0 +1,765 @@
+// Completion specs of external commands: Usage files that an embedded Kame
+// program builds in a private root. Tab only reads them; a background child
+// refreshes them. Registered programs are asked directly instead.
+namespace kame
+
+struct ReadSpec { path: str, stamp: i64, size: u64, spec: Spec }
+
+struct Shelf {
+    root: str = ""
+    usage_dirs: Vec<str> = []
+    fish_dirs: Vec<str> = []
+    man_dirs: Vec<str> = []
+    rules: str = ""
+    known: Vec<ReadSpec> = []
+    queue: Vec<str> = []
+    /// What the running child builds.
+    pid: i32 = 0
+    building: Vec<str> = []
+    /// Names refreshed, and when.
+    fresh: Vec<(str, u64)> = []
+    live: Vec<(str, str)> = []
+    envp: Vec<str> = []
+    /// This program.
+    own: str = ""
+}
+
+fn fresh_shelf() -> Shelf { Shelf {} }
+
+const SPEC_WAIT_MS: u64 = 100
+const LIVE_WAIT_MS: u64 = 500
+const REFRESH_MS: u64 = 600000
+const SPEC_BYTES: u64 = 16777216
+const LIVE_BYTES: u64 = 1048576
+
+fn spec_name(s: str) -> bool {
+    let k: u64 = 0
+    for c in std.bytes.of_str(s) {
+        let fine = letter(c) || c >= '0' && c <= '9' || c == '+' || k > 0 && (c == '.' || c == '-')
+        if !fine { return false }
+        k += 1
+    }
+    k > 0
+}
+
+fn once(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in all { if !out.contains(s) { out.push(s.clone()) } }
+    out
+}
+
+/// Settles where specs come from, once, from the environment at the start.
+fn Vm.open_shelf(mut vm: Vm) needs { std.sys.Env, std.os.Libc, Posix } {
+    let home = env_value("HOME") ?? ""
+    let xdg = env_value("XDG_CONFIG_HOME") ?? ""
+    let config = if xdg.starts_with("/") { xdg } else if home.is_empty() { "" } else { "$home/.config" }
+    let kept = env_value("XDG_CACHE_HOME") ?? ""
+    let cache = if kept.starts_with("/") { kept } else if home.is_empty() { "" } else { "$home/.cache" }
+    if cache.is_empty() { return }
+    let s = Shelf { root: normalize("$cache/kash/completions") }
+    if !config.is_empty() {
+        s.usage_dirs.push(normalize("$config/kash/completions"))
+        s.fish_dirs.push(normalize("$config/fish/completions"))
+        s.rules = normalize("$config/kash/completions.km")
+    }
+    let data: Vec<str> = []
+    for d in (env_value("XDG_DATA_DIRS") ?? "").split(":") { if d.starts_with("/") { data.push(d.clone()) } }
+    if data.is_empty() { data = ["/usr/local/share", "/usr/share"] }
+    for d in once(data) {
+        s.usage_dirs.push(normalize("$d/kash/completions"))
+        s.fish_dirs.push(normalize("$d/fish/vendor_completions.d"))
+        s.fish_dirs.push(normalize("$d/fish/completions"))
+    }
+    s.fish_dirs.push(normalize("$cache/fish/generated_completions"))
+    let usual: Vec<str> = ["/usr/local/share/man", "/usr/share/man"]
+    s.man_dirs = usual.clone()
+    if env_value("MANPATH") is .Some(path) {
+        let dirs: Vec<str> = []
+        for d in path.split(":") { if d.is_empty() { for u in usual { dirs.push(u.clone()) } } else if d.starts_with("/") { dirs.push(d.clone()) } }
+        s.man_dirs = once(dirs)
+    }
+    vm.refresh_env()
+    s.envp = vm.envp.clone()
+    s.own = real_path("/proc/self/exe")
+    vm.desk.shelf = s
+}
+
+fn Shelf.path(s: Shelf, name: str) -> str { "${s.root}/specs/$name.usage.kdl" }
+
+fn Shelf.read(mut s: Shelf, path: str) -> Option<Spec> needs { std.os.Libc, Posix } {
+    let .Some(m) = meta(path) else { return .None }
+    if !m.is_file() || m.size > SPEC_BYTES { return .None }
+    let size = m.size
+    for k in 0..s.known.len() { if s.known[k].path == path && s.known[k].stamp == m.mtime && s.known[k].size == size { return .Some(s.known[k].spec.clone()) } }
+    let .Some(b) = slurp(path) else { return .None }
+    let .Ok(spec) = (try read_usage(std.text.from_utf8_lossy(b.view_of()))) else { return .None }
+    let kept: Vec<ReadSpec> = []
+    let total = size
+    for k in s.known { if k.path != path && kept.len() < 31 && total + k.size <= SPEC_BYTES {
+        total += k.size
+        kept.push(k.clone())
+    } }
+    kept.push(ReadSpec { path: path.clone(), stamp: m.mtime, size, spec: spec.clone() })
+    s.known = kept
+    .Some(spec)
+}
+
+/// The built spec of a command, or else a hand-written one, and which.
+fn Shelf.lookup(mut s: Shelf, name: str) -> (Option<Spec>, bool) needs { std.os.Libc, Posix } {
+    if s.root.is_empty() { return (.None, false) }
+    let built = s.read(s.path(name))
+    if built.is_some() { return (built, true) }
+    for d in s.usage_dirs.clone() {
+        let found = s.read("$d/$name.usage.kdl")
+        if found.is_some() { return (found, false) }
+    }
+    (.None, false)
+}
+
+// ---------------------------------------------------------------------------
+// Building specs
+
+/// Queues a build unless one is pending or recent. False when none will run.
+fn Vm.want_spec(mut vm: Vm, name: str) -> bool needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let s = vm.desk.shelf
+    if s.root.is_empty() { return false }
+    if s.queue.contains(name) || s.building.contains(name) { return true }
+    let now = now_ms()
+    for k in 0..s.fresh.len() { if s.fresh[k].0 == name && now - s.fresh[k].1 < REFRESH_MS { return false } }
+    vm.desk.shelf.note(name, now)
+    vm.desk.shelf.queue.push(name.clone())
+    vm.next_build()
+    true
+}
+
+fn Shelf.note(mut s: Shelf, name: str, now: u64) {
+    for k in 0..s.fresh.len() { if s.fresh[k].0 == name {
+        s.fresh[k] = (name.clone(), now)
+        return
+    } }
+    s.fresh.push((name.clone(), now))
+}
+
+/// Starts the queued builds when none is running.
+fn Vm.next_build(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.desk.shelf.pid != 0 || vm.desk.shelf.queue.is_empty() { return }
+    let names = std.mem.replace(mut vm.desk.shelf.queue, [])
+    names.sort_by({ a, b => std.text.cmp(a, b) })
+    if vm.write_program() is .Some(_) { return }
+    let null = (try std.os.Libc.open("/dev/null", O_WRONLY | O_CLOEXEC, 0)).ok() ?? -1
+    let argv = vm.desk.shelf.build_words([], ["./specs/$n.usage.kdl" for n in names], 60000)
+    let pid = vm.start_helper(argv, [vm.void_fd, null, null], "", vm.desk.shelf.envp)
+    if null >= 0 { let _ = Posix.close(null) }
+    if pid > 0 {
+        vm.desk.shelf.pid = pid
+        vm.desk.shelf.building = names
+    }
+}
+
+/// Looks whether the running build has ended. True when it just has.
+fn Vm.poll_build(mut vm: Vm) -> bool needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.desk.shelf.pid == 0 { return false }
+    if reap(vm.desk.shelf.pid, false).is_none() { return false }
+    vm.desk.shelf.pid = 0
+    vm.desk.shelf.building = []
+    vm.next_build()
+    true
+}
+
+/// Refreshes a spec that is missing, and waits for it a moment.
+fn Vm.await_spec(mut vm: Vm, name: str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !vm.want_spec(name) { return }
+    let end = now_ms() + SPEC_WAIT_MS
+    while vm.desk.shelf.queue.contains(name) || vm.desk.shelf.building.contains(name) {
+        let now = now_ms()
+        if now >= end || vm.watch.stop != 0 { return }
+        // The end of a child is a signal.
+        let _ = vm.watch.listen([], (end - now).to_i32())
+        let _ = vm.poll_build()
+    }
+}
+
+fn Shelf.build_words(s: Shelf, command: Vec<str>, targets: Vec<str>, limit: u64) -> Vec<str> needs { std.os.Libc } {
+    let argv: Vec<str> = ["kame"]
+    for c in command { argv.push(c.clone()) }
+    for a in ["-C", s.root.clone(), "--allow-read", "--allow-run", "--color", "never", "-o", "text", "-j", "${processors()}", "--timeout", "$limit"] { argv.push(a.clone()) }
+    for t in targets { argv.push(t.clone()) }
+    argv
+}
+
+fn processors() -> u64 needs { std.os.Libc } { std.num.max(1, std.os.cpu_count()) }
+
+/// Starts this program again in a group of its own. The descriptors become
+/// its standard streams.
+fn Vm.start_helper(mut vm: Vm, argv: Vec<str>, fds: [i32; 3], dir: str, envp: Vec<str>) -> i32 needs { std.os.Libc, std.sys.ProcSys, Posix } {
+    vm.start_program_at(vm.desk.shelf.own.clone(), argv, fds, dir, envp)
+}
+
+fn Vm.start_program_at(mut vm: Vm, path: str, argv: Vec<str>, fds: [i32; 3], dir: str, envp: Vec<str>) -> i32 needs { std.os.Libc, std.sys.ProcSys, Posix } {
+    if std.os.target() is .Wasm { return -1 }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    for k in 0..3 { if fds[k] >= 0 { let _ = std.sys.ProcSys.actions_dup(mut actions, fds[k], k.to_i32()) } }
+    if !dir.is_empty() { let _ = try std.sys.ProcSys.actions_dir(mut actions, dir) }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let graph = std.mem.replace(mut vm.desk.graph, -1)
+    let code = vm.spawn_apart(mut pid, path, false, mut actions, argv, envp)
+    vm.desk.graph = graph
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    if code == 0 { pid.value } else { -1 }
+}
+
+/// Runs a build to its end: its status, output and messages.
+fn Vm.run_build(mut vm: Vm, command: Vec<str>, targets: Vec<str>, limit: u64) -> (i64, str, str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.write_program() is .Some(e) { return (1, "", "complete: cannot prepare the completion cache: $e\n") }
+    let out = memory_file()
+    let err = memory_file()
+    let pid = vm.start_helper(vm.desk.shelf.build_words(command, targets, limit), [vm.void_fd, out, err], "", vm.desk.shelf.envp)
+    if pid < 0 { return (1, "", "complete: cannot locate kame\n") }
+    let end = vm.await_helper(pid, 0)
+    (end.status, all_of(out), all_of(err))
+}
+
+/// Waits for a child in its own group; an interrupt or the time limit ends it.
+fn Vm.await_helper(mut vm: Vm, pid: i32, limit: u64) -> Exit needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let end = now_ms() + limit
+    while true {
+        if reap(pid, false) is .Some(e) { return e }
+        let now = now_ms()
+        if vm.watch.stop != 0 || limit > 0 && now >= end {
+            let _ = send_signal(-pid, 9)
+            let _ = reap(pid, true)
+            return Exit { status: 130, signal: 9, raw: 0 }
+        }
+        let _ = vm.watch.listen([], if limit > 0 { std.num.min(end - now, 1000).to_i32() } else { 1000 })
+    }
+    Exit { status: 1, signal: 0, raw: 0 }
+}
+
+/// What was written to a memory file, which this closes.
+fn all_of(fd: i32) -> str needs { std.os.Libc, Posix } {
+    if fd < 0 { return "" }
+    let b = std.bytes.Bytes.new()
+    let _ = Posix.lseek(fd, 0, 0)
+    while read_fd(fd, mut b, 65536) > 0 {}
+    let _ = Posix.close(fd)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Writes the program when it changed. The answer says what went wrong.
+fn Vm.write_program(mut vm: Vm) -> Option<str> needs { std.os.Libc, Posix } {
+    let root = vm.desk.shelf.root.clone()
+    let at: u64 = 1
+    let folder = "$root/user"
+    while at <= folder.len() {
+        if at == folder.len() || folder.byte(at) == '/' { let _ = Posix.make_dir(c_path(folder[..at]), if at > root.len() || at == root.len() { 448 } else { 493 }) }
+        at += 1
+    }
+    if !is_dir(folder) { return .Some("$folder is no directory") }
+    let text = vm.desk.shelf.program()
+    let path = "$root/Kamefile"
+    if slurp(path) is .Some(b) && std.text.from_utf8_lossy(b.view_of()) == text { return .None }
+    if private_write(path, text) { .None } else { .Some("cannot write $path") }
+}
+
+fn path_literal(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(path) {
+        if !(letter(c) || c >= '0' && c <= '9' || c == '/' || c == '.' || c == '-' || c == '+') { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
+fn Shelf.program(s: Shelf) -> str {
+    let out = "# Kash command completion specs, written by kash: edits are replaced.\n# kame $VERSION (Blood)\n"
+    if !s.rules.is_empty() { out.push("include? ${path_literal(s.rules)}\n") }
+    out.push("usage-dirs = ${text_list(s.usage_dirs)}\nfish-dirs = ${text_list(s.fish_dirs)}\nman-dirs = ${text_list(s.man_dirs)}\n")
+    out.push(SPEC_PROGRAM)
+    out
+}
+
+fn text_list(all: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in all { out.push(quoted(s)) }
+    "[${std.text.join(out, ", ")}]"
+}
+
+// Merges, the first winning: a hand-written Usage file, the output of a user
+// rule, a fish file and man pages, with the NAME-SUB(1) pages whose synopsis
+// starts with "NAME SUB". Only user rules can run programs.
+const SPEC_PROGRAM: str = "
+def first-existing paths = paths |> filter exists? |> first
+def compressed path = [path, \"$${path}.gz\", \"$${path}.bz2\"]
+def usage-path name = first-existing (usage-dirs |> map (dir => joinpath dir \"$${name}.usage.kdl\"))
+def user-path name = first-existing [\"./user/$${name}.usage.kdl\"]
+def fish-path name = first-existing (fish-dirs |> map (dir => joinpath dir \"$${name}.fish\"))
+
+def read-usage path = if path then parse-usage (read path) else nil
+def read-fish name path = if path then parse-fish-completions name (read path) else nil
+
+def man-page name = first-existing (man-dirs |> flatmap (dir => [\"1\", \"8\"] |> flatmap (section => compressed (joinpath dir \"man$${section}\" \"$${name}.$${section}\"))))
+def man-spec path = parse-man (man-follow path (read path))
+def man-follow path page = man-read page (man-target path (man-redirect page))
+def man-target path target = if target and not (includes? \"..\" target) then first-existing (compressed (joinpath (dirname (dirname path)) target)) else nil
+def man-read page target = if target then read target else page
+def page-spec name = if man-page name then man-spec (man-page name) else nil
+
+def sub-name name path = (capture (pattern \"$${name}-{sub:*}.{section:*}\") (basename path)).sub ?? nil
+def sub-pages name = man-dirs |> flatmap (dir => wildcard $${dir}/man1/$${name}-*.1*)
+def sub-spec name path = sub-check name (sub-name name path) (man-spec path)
+def sub-check name sub spec = if sub and (spec.name ?? nil) == \"$${name} $${sub}\" then put \"name\" sub spec else nil
+def man-commands name = sub-pages name |> map (path => sub-spec name path) |> filter (spec => spec)
+def man-tree name = merge-usage [page-spec name, {commands: man-commands name}]
+
+completion-candidates = []
+def completion-has-source name = (usage-path name) or (fish-path name) or (man-page name) or (user-path name) or (not (empty? (man-commands name)))
+rule ./{batch:.eligible-*}/names.json = json (filter completion-has-source completion-candidates)
+
+rule ./specs/{name}.usage.kdl =
+	render-usage (put \"name\" name (merge-usage [(read-usage (usage-path name)), (read-usage (user-path name)), (read-fish name (fish-path name)), (man-tree name)]))
+"
+
+// ---------------------------------------------------------------------------
+// The `complete` command
+
+const COMPLETE_FORMS: str = "complete: expected complete --refresh [--all | NAME...], --show NAME, or --live [cobra|clap PATH]\n"
+
+fn Vm.complete_command(mut vm: Vm, w: Vec<str>) -> i64 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if w.len() < 2 {
+        vm.say(COMPLETE_FORMS)
+        return 2
+    }
+    if vm.desk.shelf.root.is_empty() {
+        vm.say("complete: no cache directory\n")
+        return 1
+    }
+    if w[1] == "--live" {
+        if w.len() == 2 {
+            let rows: Vec<str> = []
+            for x in vm.desk.shelf.live { rows.push("complete --live ${x.1} ${x.0}\n") }
+            rows.sort_by({ a, b => std.text.cmp(a[a.find("/") ?? 0..], b[b.find("/") ?? 0..]) })
+            vm.emit(std.bytes.of_str(std.text.join(rows, "")))
+            return 0
+        }
+        if w.len() != 4 || w[2] != "cobra" && w[2] != "clap" {
+            vm.say(COMPLETE_FORMS)
+            return 2
+        }
+        if !w[3].starts_with("/") || !can_run(w[3]) {
+            vm.say("complete: ${w[3]} is not an absolute path to an executable\n")
+            return 2
+        }
+        let path = normalize(w[3])
+        let kept: Vec<(str, str)> = []
+        for x in vm.desk.shelf.live { if x.0 != path { kept.push(x.clone()) } }
+        kept.push((path, w[2].clone()))
+        vm.desk.shelf.live = kept
+        return 0
+    }
+    let names = w[2..].to_vec()
+    let all = w[1] == "--refresh" && names.len() == 1 && names[0] == "--all"
+    if !all { for n in names { if !spec_name(n) {
+        vm.say("complete: invalid command name ${json_text(n)}\n")
+        return 2
+    } } }
+    if w[1] == "--show" && names.len() == 1 {
+        let (found, built) = vm.desk.shelf.lookup(names[0])
+        let .Some(s) = found.clone() else {
+            vm.say("complete: no spec for ${names[0]}; run complete --refresh ${names[0]}\n")
+            return 1
+        }
+        if built { vm.emit(std.bytes.of_str("// ${vm.desk.shelf.path(names[0])}\n")) }
+        vm.emit(std.bytes.of_str(render_usage(s)))
+        return 0
+    }
+    if w[1] != "--refresh" || names.is_empty() {
+        vm.say(COMPLETE_FORMS)
+        return 2
+    }
+    if all {
+        let (status, found) = vm.described_programs()
+        if status != 0 { return status }
+        names = found.clone()
+    }
+    if names.is_empty() { return 0 }
+    names.sort_by({ a, b => std.text.cmp(a, b) })
+    let (status, out, err) = vm.run_build([], ["./specs/$n.usage.kdl" for n in once(names)], if all { 1800000 } else { 60000 })
+    if status != 0 { vm.say("$out$err") } else { vm.emit(std.bytes.of_str("complete: refreshed ${names.len()} command specs in ${vm.desk.shelf.root}\n")) }
+    let now = now_ms()
+    for n in names { vm.desk.shelf.note(n, now) }
+    status
+}
+
+/// Programs along `PATH` for which the builder finds a source.
+fn Vm.described_programs(mut vm: Vm) -> (i64, Vec<str>) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let seen: Map<str, bool> = Map.new()
+    let all: Vec<str> = []
+    for d in vm.path_folders() {
+        let .Some(found) = list_folder(d) else { continue }
+        for x in found { if spec_name(x.name) && !seen.contains_str(x.name) && can_run("$d/${x.name}") {
+            seen.insert(x.name.clone(), true)
+            all.push(x.name.clone())
+        } }
+    }
+    all.sort_by({ a, b => std.text.cmp(a, b) })
+    let out: Vec<str> = []
+    let at: u64 = 0
+    // Of its own, so that shells refreshing at once do not mix their lists.
+    let folder = ".eligible-${own_pid()}-${now_ns()}"
+    while at < all.len() {
+        // An argument has a size limit.
+        let part: Vec<str> = []
+        let size: u64 = 0
+        while at < all.len() && size < 65536 {
+            size += all[at].len() + 4
+            part.push(all[at].clone())
+            at += 1
+        }
+        let (status, text, err) = vm.run_build(["do", "cat"], ["--set", "completion-candidates=${text_list(part)}", "./$folder/names.json"], 1800000)
+        if status != 0 {
+            vm.say(err)
+            vm.drop_folder(folder)
+            return (status, [])
+        }
+        for n in json_words(text) {
+            if !spec_name(n) {
+                vm.say("complete: invalid command name ${json_text(n)}\n")
+                vm.drop_folder(folder)
+                return (1, [])
+            }
+            out.push(n.clone())
+        }
+    }
+    vm.drop_folder(folder)
+    (0, out)
+}
+
+fn Vm.drop_folder(vm: Vm, name: str) needs { std.os.Libc, Posix } {
+    let path = "${vm.desk.shelf.root}/$name"
+    std.os.unlink_quiet("$path/names.json")
+    let _ = try std.os.rmdir(path)
+}
+
+/// The strings of a JSON list of plain names.
+fn json_words(text: str) -> Vec<str> {
+    let parts = text.split("\"")
+    let out: Vec<str> = []
+    let k: u64 = 1
+    while k < parts.len() {
+        out.push(parts[k].clone())
+        k += 2
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The command around the cursor
+
+/// `plain` words are exact argument values, no substitutions or patterns.
+struct Typed { raw: str, text: str, plain: bool }
+
+fn typed_word(raw: str) -> Typed {
+    let text = literal_word(raw)
+    Typed { raw: raw.clone(), plain: text.is_some(), text: text ?? raw.clone() }
+}
+
+struct Segment { words: Vec<Typed>, start: i64, close: u8, inner: bool }
+
+fn Segment.end(mut s: Segment, b: [u8], at: u64) {
+    if s.start >= 0 { s.words.push(typed_word(piece(b, s.start.to_u64(), at))) }
+    s.start = -1
+}
+
+fn redirects(w: str) -> bool { w.starts_with(">") || w.starts_with("<") || w.starts_with("2>") || w.starts_with("&>") }
+
+/// Splits the command that the end of the text belongs to into the words
+/// before the last one, and the last one. `.None` inside a quote or a group
+/// of an expression, and for the target of a redirection.
+fn command_words(text: str) -> Option<(Vec<Typed>, Typed)> {
+    let b = std.bytes.of_str(text)
+    let stack: Vec<Segment> = []
+    let now = Segment { words: [], start: -1, close: 0, inner: false }
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if quote != 0 {
+            if c == quote { quote = 0 } else if c == '\\' && quote == '"' { i += 1 }
+            i += 1
+            continue
+        }
+        let start = if now.start < 0 { i.to_i64() } else { now.start }
+        let first = start.to_u64() == i
+        match c {
+            '\\' => {
+                // A continued line ends no word.
+                let k = i + 1
+                while k < b.len() && (b[k] == ' ' || b[k] == '\t' || b[k] == '\r') { k += 1 }
+                if k < b.len() && b[k] == '\n' { i = k } else {
+                    now.start = start
+                    if i + 1 < b.len() { i += 1 }
+                }
+            }
+            '\'' | '"' => {
+                quote = c
+                now.start = start
+            }
+            ' ' | '\t' | '\r' => { now.end(b, i) }
+            '\n' => {
+                now.end(b, i)
+                if now.close == 0 { now.words = [] }
+            }
+            '#' if first && !now.inner => {
+                while i < b.len() && b[i] != '\n' { i += 1 }
+                if i >= b.len() { return .None }
+                continue
+            }
+            '|' | ';' | '&' | '?' => {
+                // As in 2>&1 or &>file, & is part of the word.
+                if c == '&' && (!first && (b[i - 1] == '>' || b[i - 1] == '<') || i + 1 < b.len() && b[i + 1] == '>') { now.start = start } else {
+                    now.end(b, i)
+                    now.words = []
+                }
+            }
+            '(' | '{' => {
+                let filled = !first && b[i - 1] == '$' && !is_escaped(text, i - 1)
+                now.start = start
+                if c == '(' || filled || now.close == '}' {
+                    stack.push(now)
+                    now = Segment { words: [], start: -1, close: if c == '{' { '}' } else { ')' }, inner: c == '{' || !filled }
+                }
+            }
+            ')' | '}' => {
+                if c != now.close {
+                    if c == ')' { return .None }
+                    now.start = start
+                } else {
+                    let .Some(outer) = stack.try_pop() else { return .None }
+                    now = outer
+                }
+            }
+            _ => { now.start = start }
+        }
+        i += 1
+    }
+    if quote != 0 || now.inner { return .None }
+    let last = typed_word(if now.start < 0 { "" } else { piece(b, now.start.to_u64(), b.len()) })
+    let words: Vec<Typed> = []
+    let k: u64 = 0
+    while k < now.words.len() {
+        let w = now.words[k].raw.clone()
+        k += 1
+        if w == ">" || w == ">>" || w == "<" || w == "2>" || w == "2>>" || w == "&>" {
+            if k == now.words.len() { return .None }
+            k += 1
+        } else if !(redirects(w) || words.is_empty() && (w == "if" || w == "elif" || w == "while")) { words.push(now.words[k - 1].clone()) }
+    }
+    if redirects(last.raw) { return .None }
+    .Some((words, last))
+}
+
+/// The program that is being called, and its arguments so far.
+struct Called { typed: str, name: str, args: Vec<str>, plain: bool }
+
+fn Vm.called(vm: Vm, words: Vec<Typed>, last: Typed) -> Option<Called> {
+    if words.is_empty() || !words[0].plain { return .None }
+    let typed = words[0].text.clone()
+    let args: Vec<str> = []
+    let plain = last.plain
+    let a = vm.desk.alias(typed)
+    if a < vm.desk.aliases.len() && !vm.desk.aliases[a].1.is_empty() {
+        let full = vm.desk.aliases[a].1.clone()
+        typed = full[0].clone()
+        for k in 1..full.len() { args.push(full[k].clone()) }
+    }
+    for k in 1..words.len() {
+        args.push(words[k].text.clone())
+        if !words[k].plain { plain = false }
+    }
+    if typed.starts_with("x/") { typed = typed[2..].clone() }
+    let name = basename(typed)
+    if session_words(typed) || !spec_name(name) { return .None }
+    .Some(Called { typed, name, args, plain })
+}
+
+fn Vm.program_of(vm: Vm, typed: str) -> str needs { std.os.Libc } {
+    if typed.contains("/") {
+        let path = absolute(vm.dir, typed)
+        return if can_run(path) { normalize(path) } else { "" }
+    }
+    vm.desk_tool(typed) ?? ""
+}
+
+/// Whether a program is this one, which may have several names.
+fn Vm.is_self(vm: Vm, path: str) -> bool needs { std.os.Libc, Posix } { !path.is_empty() && !vm.desk.shelf.own.is_empty() && real_path(path) == vm.desk.shelf.own }
+
+/// The option around the cursor, from specs at hand only. A missing spec is
+/// queued, and the hint appears when it is there.
+fn Vm.option_hint(mut vm: Vm, before: str) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !before.contains("-") && vm.desk.aliases.is_empty() { return "" }
+    let .Some(all) = command_words(before) else { return "" }
+    let (words, last) = all.clone()
+    if words.is_empty() || !words[0].plain || !last.plain { return "" }
+    let dashed = last.text.starts_with("-")
+    if dashed && (words[0].text == "history" || words[0].text == "option") {
+        let lead = before[..before.len() - last.raw.len()].clone()
+        let found = own_arguments(last.text, lead[after_delimiter(lead, "\n")..].clone()) ?? []
+        if found.len() == 1 { return "${found[0].text} — ${found[0].about}" }
+        if found.len() > 1 { return spellings([c.text.clone() for c in found]) }
+    }
+    if vm.desk.shelf.root.is_empty() { return "" }
+    let .Some(c) = vm.called(words, last) else { return "" }
+    if !dashed && !c.args.any({ a => a.starts_with("-") }) { return "" }
+    let (found, _) = vm.desk.shelf.lookup(c.name)
+    let .Some(s) = found.clone() else {
+        if dashed {
+            let path = vm.program_of(c.typed)
+            if !path.is_empty() && !vm.is_self(path) { let _ = vm.want_spec(c.name) }
+        }
+        return ""
+    }
+    let (flag, some) = s.hint(c.args, last.text)
+    let .Some(f) = flag.clone() else { return spellings([m.text.clone() for m in some if uncontrolled(m.text) == m.text]) }
+    let text = std.text.join(f.names, ", ")
+    if !f.value.is_empty() { text = if f.optional { "$text[=<${f.value}>]" } else { "$text <${f.value}>" } }
+    if !f.help.is_empty() { text = "$text — ${f.help}" }
+    if !f.choices.is_empty() { text = "$text · ${std.text.join(f.choices, ", ")}" }
+    uncontrolled(text)
+}
+
+fn spellings(all: Vec<str>) -> str {
+    let out = once(all)
+    out.sort_by({ a, b => std.text.cmp(a, b) })
+    std.text.join(out, "  ")
+}
+
+/// Text without control characters.
+fn uncontrolled(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < b.len() {
+        if b[k] == 194 && k + 1 < b.len() && b[k + 1] < 160 { k += 2 } else {
+            if b[k] >= 32 && b[k] != 127 { out.push_byte(b[k]) }
+            k += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// The arguments that `word` could become; `.None` when nothing describes
+/// the command.
+fn Vm.command_arguments(mut vm: Vm, word: str, before: str) -> Option<Vec<Cand>> needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let .Some(all) = command_words("$before$word") else { return .None }
+    let (words, last) = all.clone()
+    if !last.raw.ends_with(word) { return .None }
+    let .Some(c) = vm.called(words, last) else { return .None }
+    // The word starts after a delimiter such as =, which the spec sees.
+    let .Some(prefix) = literal_word(last.raw[..last.raw.len() - word.len()].clone()) else { return .None }
+    let path = vm.program_of(c.typed)
+    let own = vm.is_self(path)
+    let found: Vec<Offer> = []
+    let files = NO_FILES
+    let live = false
+    if c.plain {
+        let form = value_of(vm.desk.shelf.live, path) ?? (if own { "cobra" } else { "" })
+        if !form.is_empty() { if vm.ask_program(form, if own { vm.desk.shelf.own.clone() } else { path.clone() }, c, last.text) is .Some(reply) {
+            found = [m.clone() for m in reply.0 if m.text.starts_with(last.text)]
+            files = reply.1
+            live = true
+        } }
+    }
+    if !live {
+        if vm.desk.shelf.root.is_empty() { return .None }
+        let (spec, built) = vm.desk.shelf.lookup(c.name)
+        let s = spec.clone()
+        if !built && !own && !path.is_empty() {
+            vm.await_spec(c.name)
+            s = vm.desk.shelf.lookup(c.name).0.clone()
+        }
+        let .Some(known) = s else { return .None }
+        let (more, kind) = known.complete(c.args, last.text)
+        found = more.clone()
+        files = kind
+    }
+    let out: Vec<Cand> = []
+    for m in found {
+        if !m.text.starts_with(prefix) || uncontrolled(m.text) != m.text { continue }
+        let text = m.text[prefix.len()..].clone()
+        out.push(Cand { text: escaped_name(text), shown: text, about: uncontrolled(m.help), tag: if m.kind == "command" { "subcommands" } else if m.kind == "flag" { "options" } else { "values" } })
+    }
+    if files != NO_FILES {
+        let dir = vm.dir.clone()
+        if live && own {
+            let (to, shell) = presented(c.args)
+            let at = Asked.of(c.args, is_shell(to) && shell).dir
+            if !at.is_empty() { vm.dir = absolute(vm.dir, at) }
+        }
+        for p in vm.paths(word, files == FOLDERS) { out.push(p.clone()) }
+        vm.dir = dir
+    }
+    .Some(out)
+}
+
+/// Asks a program for candidates. `.None` on any failure, so that the spec
+/// answers.
+fn Vm.ask_program(mut vm: Vm, form: str, path: str, c: Called, word: str) -> Option<(Vec<Offer>, u8)> needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let argv: Vec<str> = if form == "clap" { [path.clone(), "--", c.typed.clone()] } else { [path.clone(), "__complete"] }
+    for a in c.args { argv.push(a.clone()) }
+    argv.push(word.clone())
+    vm.refresh_env()
+    let envp = [e.clone() for e in vm.envp if !e.starts_with("PWD=") && !e.starts_with("COMPLETE=") && !e.starts_with("KAME_COMPLETE=")]
+    envp.push("PWD=${vm.dir}")
+    envp.push(if form == "clap" { "COMPLETE=fish" } else { "KAME_COMPLETE=1" })
+    let .Ok(pair) = (try open_pipe()) else { return .None }
+    let null = (try std.os.Libc.open("/dev/null", O_WRONLY | O_CLOEXEC, 0)).ok() ?? -1
+    let pid = vm.start_program_at(path, argv, [vm.void_fd, pair.write, null], vm.dir, envp)
+    let _ = Posix.close(pair.write)
+    if null >= 0 { let _ = Posix.close(null) }
+    let out = std.bytes.Bytes.new()
+    let fine = pid > 0
+    let end = now_ms() + LIVE_WAIT_MS
+    while fine {
+        let now = now_ms()
+        if now >= end || out.len() > LIVE_BYTES || vm.watch.stop != 0 { fine = false } else if vm.watch.listen([pair.read], (end - now).to_i32())[0] && read_fd(pair.read, mut out, 65536) <= 0 { break }
+    }
+    let _ = Posix.close(pair.read)
+    if pid <= 0 { return .None }
+    let e = vm.await_helper(pid, if fine { std.num.max(end - std.num.min(end, now_ms()), 1) } else { 1 })
+    if !fine || e.status != 0 { return .None }
+    let found: Vec<Offer> = []
+    let told_all: i64 = -1
+    for line in out.into_str_lossy().split("\n") {
+        if form == "cobra" && line.starts_with(":") {
+            let .Some(n) = parse_int(std.text.trim_end(line[1..].clone())) else { return .None }
+            told_all = n
+            continue
+        }
+        if line.is_empty() || told_all >= 0 { continue }
+        let cut = line.find("\t") ?? line.len()
+        found.push(Offer { text: line[..cut].clone(), help: if cut < line.len() { line[cut + 1..].clone() } else { "" }, kind: if line.starts_with("-") { "flag" } else { "value" } })
+    }
+    if form == "clap" { return .Some((found, NO_FILES)) }
+    if told_all < 0 || told_all & 1 != 0 { return .None }
+    if told_all & 16 != 0 { return .Some(([], FOLDERS)) }
+    if told_all & 8 != 0 { return .Some(([], ANY_FILES)) }
+    let closed = told_all & 4 != 0 || !found.is_empty()
+    .Some((found, if closed { NO_FILES } else { ANY_FILES }))
+}
+
+/// Refreshes the specs of the programs that an entry uses.
+fn Vm.refresh_specs(mut vm: Vm, text: str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.desk.shelf.root.is_empty() { return }
+    let l = Lexer { s: std.bytes.of_str(text), kinds: [0 for _ in 0..text.len()], commands: [] }
+    let _ = l.run(0, 0)
+    for w in l.commands {
+        let .Some(name) = literal_word(text[w.0..w.1]) else { continue }
+        let a = vm.desk.alias(name)
+        if a < vm.desk.aliases.len() && !vm.desk.aliases[a].1.is_empty() { name = vm.desk.aliases[a].1[0].clone() }
+        if name.starts_with("x/") { name = name[2..].clone() }
+        if !spec_name(name) || session_words(name) { continue }
+        let path = vm.program_of(name)
+        if !path.is_empty() && !vm.is_self(path) { let _ = vm.want_spec(name) }
+    }
+}

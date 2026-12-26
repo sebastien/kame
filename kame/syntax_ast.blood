@@ -1,0 +1,1106 @@
+// Schema-2 AST JSON of `do parse`.
+namespace kame.syntax
+
+/// Incremental JSON writer; `bad` records depth overruns and invalid text.
+pub struct Js { pub out: std.bytes.Bytes, open: Vec<bool>, first: bool, after_key: bool, pub bad: bool, depth: u64 }
+
+pub fn Js.new() -> Js { Js { out: std.bytes.Bytes.new(), open: [], first: true, after_key: false, bad: false, depth: 0 } }
+
+fn Js.sep(mut j: Js) {
+    if !j.after_key && !j.first { j.out.push_byte(',') }
+    j.first = false
+    j.after_key = false
+}
+fn Js.begin(mut j: Js, object: bool) {
+    if j.open.len() >= 256 { j.bad = true }
+    j.sep()
+    j.out.push_byte(if object { '{' } else { '[' })
+    j.open.push(object)
+    j.first = true
+}
+fn Js.end(mut j: Js) {
+    let n = j.open.len() - 1
+    j.out.push_byte(if j.open[n] { '}' } else { ']' })
+    j.open.truncate(n)
+    j.first = false
+}
+fn Js.quote(mut j: Js, s: str) {
+    let b: [u8] = s
+    j.out.push_byte('"')
+    let from: u64 = 0
+    let k: u64 = 0
+    while k < b.len {
+        let c = b[k]
+        // U+2028 and U+2029 are escaped, as in encoding/json.
+        let line = c == 226 && k + 2 < b.len && b[k + 1] == 128 && (b[k + 2] == 168 || b[k + 2] == 169)
+        if c >= 32 && c != '"' && c != '\\' && !line {
+            k += 1
+            continue
+        }
+        j.out.push_bytes(b[from..k])
+        k += 1
+        if line {
+            j.out.push_str(if b[k + 1] == 168 { "\\u2028" } else { "\\u2029" })
+            k += 2
+        } else {
+            match c {
+                '"' => j.out.push_str("\\\""),
+                '\\' => j.out.push_str("\\\\"),
+                8 => j.out.push_str("\\b"),
+                12 => j.out.push_str("\\f"),
+                '\n' => j.out.push_str("\\n"),
+                '\r' => j.out.push_str("\\r"),
+                '\t' => j.out.push_str("\\t"),
+                _ => {
+                    j.out.push_str("\\u")
+                    j.out.push_hex(c.to_u64(), 4, std.enc.Case.Lower)
+                }
+            }
+        }
+        from = k
+    }
+    j.out.push_bytes(b[from..])
+    j.out.push_byte('"')
+}
+pub fn Js.str(mut j: Js, s: str) {
+    j.sep()
+    j.quote(s)
+}
+pub fn Js.key(mut j: Js, s: str) {
+    j.sep()
+    j.quote(s)
+    j.out.push_byte(':')
+    j.after_key = true
+}
+fn Js.int(mut j: Js, n: i64) {
+    j.sep()
+    j.out.push_i64(n)
+}
+fn Js.bool(mut j: Js, v: bool) {
+    j.sep()
+    j.out.push_str(if v { "true" } else { "false" })
+}
+fn Js.nil(mut j: Js) {
+    j.sep()
+    j.out.push_str("null")
+}
+fn Js.text(mut j: Js, key: str, s: str) {
+    j.key(key)
+    j.str(s)
+}
+fn Js.flag(mut j: Js, key: str, v: bool) {
+    j.key(key)
+    j.bool(v)
+}
+fn Js.num(mut j: Js, key: str, n: i64) {
+    j.key(key)
+    j.int(n)
+}
+/// Writes the key only for a set flag.
+fn Js.mark(mut j: Js, key: str, v: bool) { if v { j.flag(key, true) } }
+fn Js.span(mut j: Js, key: str, s: Sp) {
+    j.key(key)
+    j.begin(true)
+    j.num("start", s.start.to_i64())
+    j.num("end", s.end.to_i64())
+    j.end()
+}
+fn Js.list(mut j: Js, key: str) {
+    j.key(key)
+    j.begin(false)
+}
+fn Js.node(mut j: Js, kind: str, s: Sp) {
+    j.begin(true)
+    j.text("kind", kind)
+    j.span("span", s)
+}
+fn Js.params(mut j: Js, params: Vec<Prm>) {
+    j.list("parameters")
+    for x in params {
+        j.begin(true)
+        j.text("name", x.name)
+        j.span("span", x.span)
+        j.flag("rest", x.rest)
+        j.end()
+    }
+    j.end()
+}
+
+fn kind_name(k: K) -> str {
+    match k {
+        .Bool => "boolean", .Nil => "nil", .Int => "integer", .Float => "float", .String => "string", .Symbol => "symbol", .Name => "name"
+        .Path => "path", .Ref => "reference", .List => "list", .Record => "record", .App => "application", .Lambda => "lambda", .Hole => "placeholder"
+        .Section => "section", .Capture => "command-capture", .Word => "command-word", .Stage => "command-stage", .Redirect => "command-redirection"
+        .Setup => "command-setup", .Graph => "command-graph", .CmdList => "command-list", .Recovery => "value-recovery", .Test => "command-test"
+        .If => "kash-if", .Branch => "kash-branch", .Defn => "kash-definition", .Comment => "kash-comment", .KMatch => "kash-match"
+        .EnvRef => "environment-reference", .VPipe => "value-pipe", .CmdGroup => "command-group", .Mux => "command-mux", .Input => "command-input"
+        .Stream => "channel-declaration", .Reader => "channel-reader", .Writer => "channel-writer", .Operand => "stream-operand", .Defer => "kash-defer"
+        .For => "kash-for", .While => "kash-while", .Spread => "list-spread", .Func => "kash-function", .Let => "kash-let", .Exit => "kash-exit"
+        .With => "kash-with", .Break => "kash-break", .Continue => "kash-continue", .Records => "kash-records", .Group => "group", .Cond => "conditional"
+        .Match => "match", .Arm => "match-arm", .VBlock => "value-block", .Return => "return", .Set => "set", .Yield => "yield", .RuleVal => "rule-value"
+    }
+}
+
+fn Px.ast_list(p: Px, mut j: Js, key: str, items: Vec<u32>) {
+    j.list(key)
+    for k in items { p.ast(mut j, k) }
+    j.end()
+}
+fn Px.ast_key(p: Px, mut j: Js, key: str, e: u32) {
+    j.key(key)
+    p.ast(mut j, e)
+}
+fn first_of(items: Vec<u32>) -> u32 { if items.is_empty() { NO } else { items[0] } }
+
+pub fn Px.ast(p: Px, mut j: Js, e: u32) {
+    if e == NO { return j.nil() }
+    let i = e.to_u64()
+    if p.x[i].pattern is .Some(pat) { return p.ast_pattern(mut j, e, pat) }
+    let kind = p.x[i].kind
+    j.node(if kind == K.Path && p.x[i].glob { "path-pattern" } else { kind_name(kind) }, p.x[i].span)
+    if p.x[i].rule != NO {
+        j.key("declaration")
+        p.ast_rule(mut j, p.x[i].rule, .None)
+    }
+    if kind == K.Mux {
+        j.text("operator", p.x[i].text)
+        if p.x[i].int != 0 { j.num("bufferBytes", p.x[i].int) }
+        if p.x[i].overflow != 0 {
+            j.text("overflow", overflow_name(p.x[i].overflow))
+            j.num("bufferItems", p.x[i].buffer_items)
+        }
+        if p.x[i].order != 0 { j.text("order", "round-robin") }
+        if p.x[i].failure != 0 { j.text("failure", failure_name(p.x[i].failure)) }
+        if !p.x[i].body.is_empty() { p.ast_key(mut j, "selected", p.x[i].body[0]) }
+    }
+    if !p.x[i].exit.is_empty() { j.text("rejoin", p.x[i].exit) }
+    if kind == K.Records { j.text("frame", p.x[i].frame) }
+    if !p.x[i].prefix.is_empty() { j.text("actionPrefix", p.x[i].prefix) }
+    if !p.x[i].infix.is_empty() { j.text("operator", p.x[i].infix) }
+    let process = kind == K.Graph || kind == K.Capture
+    match kind {
+        .Group => { p.ast_key(mut j, "expression", first_of(p.x[i].items)) }
+        .Match => {
+            p.ast_key(mut j, "subject", first_of(p.x[i].body))
+            p.ast_list(mut j, "arms", p.x[i].items)
+        }
+        .Arm => {
+            if !p.x[i].items.is_empty() { p.ast_key(mut j, "pattern", p.x[i].items[0]) }
+            p.ast_key(mut j, "result", first_of(p.x[i].body))
+        }
+        .Cond | .VPipe => { p.ast_list(mut j, "items", p.x[i].items) }
+        .Graph | .Capture => {
+            if j.depth == 0 {
+                for k in p.x[i].items {
+                    let c = p.kind(k)
+                    if c == K.Mux || c == K.CmdGroup || c == K.Reader || c == K.Writer {
+                        p.ast_topology(mut j, e)
+                        break
+                    }
+                }
+            }
+            j.depth += 1
+        }
+        .Bool => { j.flag("value", p.x[i].flag) }
+        .Int => { j.num("value", p.x[i].int) }
+        .Float => {
+            j.key("value")
+            j.sep()
+            if p.x[i].float.is_finite() { kame.push_float(mut j.out, p.x[i].float) } else { j.bad = true }
+        }
+        _ => {}
+    }
+    if kind == K.String || kind == K.Word || (kind == K.Path && !p.x[i].parts.is_empty()) {
+        if kind == K.Word { j.flag("splice", p.x[i].flag) }
+        j.list("parts")
+        for part in p.x[i].parts {
+            j.begin(true)
+            j.span("span", part.span)
+            if part.node == NO { j.text("text", part.text) } else {
+                if kind == K.Word { j.text("form", part.form) }
+                p.ast_key(mut j, "expression", part.node)
+                if kind != K.Word { j.text("form", part.form) }
+            }
+            j.end()
+        }
+        j.end()
+    }
+    match kind {
+        .Symbol | .Name | .Path | .Redirect | .Setup | .Branch | .Defn | .Let | .Set | .Comment => { j.text("text", p.x[i].text) }
+        .Stream | .Reader | .Writer => { j.text("channel", p.x[i].text) }
+        .Operand => {
+            if !p.x[i].body.is_empty() {
+                j.text("sourceKind", "producer")
+                p.ast_key(mut j, "source", p.x[i].body[0])
+            } else if p.x[i].text.is_empty() {
+                j.text("sourceKind", "current")
+                j.text("source", "current")
+            } else {
+                j.text("sourceKind", "named")
+                j.text("source", p.x[i].text)
+            }
+        }
+        .Ref | .EnvRef => {
+            if kind == K.Ref && !p.x[i].items.is_empty() { p.ast_key(mut j, "base", p.x[i].items[0]) }
+            j.list("parts")
+            for r in p.x[i].refs {
+                j.begin(true)
+                j.text("kind", if r.index { "index" } else { "name" })
+                j.text("text", r.text)
+                j.mark("quoted", r.quoted)
+                j.span("span", r.span)
+                j.end()
+            }
+            j.end()
+        }
+        _ => {}
+    }
+    match kind {
+        .List | .Spread | .Return | .Set | .Yield | .Exit | .Let | .App | .Capture | .Stage | .CmdGroup | .Mux | .Redirect | .Setup | .Graph | .CmdList | .Recovery | .Test | .If | .KMatch | .For | .While | .With | .Records | .Branch | .Defn | .Defer => {
+            j.mark("acceptExit", p.x[i].accept)
+            j.mark("async", p.x[i].async_)
+            if process && !p.x[i].body.is_empty() { p.ast_key(mut j, "fallback", p.x[i].body[0]) }
+            p.ast_list(mut j, "items", p.x[i].items)
+            if kind == K.CmdList {
+                j.list("operators")
+                for o in p.x[i].ops {
+                    j.begin(true)
+                    j.text("text", o.text)
+                    j.span("span", o.span)
+                    j.flag("afterNewline", o.after_newline)
+                    j.end()
+                }
+                j.end()
+                j.flag("capture", p.x[i].captured)
+                j.flag("condition", p.x[i].condition)
+            }
+        }
+        _ => {}
+    }
+    match kind {
+        .Record => {
+            j.list("fields")
+            for f in p.x[i].fields {
+                j.begin(true)
+                j.text("key", f.key)
+                j.mark("shorthand", f.shorthand)
+                j.mark("spread", f.spread)
+                j.mark("quoted", f.quoted)
+                j.span("span", f.span)
+                p.ast_key(mut j, "value", f.value)
+                j.end()
+            }
+            j.end()
+        }
+        .Branch => {
+            j.mark("inline", p.x[i].flag)
+            p.ast_list(mut j, "body", p.x[i].body)
+        }
+        .With | .VBlock => { p.ast_list(mut j, "body", p.x[i].body) }
+        .KMatch => {
+            if !p.x[i].body.is_empty() {
+                p.ast_key(mut j, "subject", p.x[i].body[0])
+                if p.x[i].body.len() > 1 { p.ast_list(mut j, "comments", p.x[i].body[1..].to_vec()) }
+            }
+        }
+        .Lambda | .Defn | .Func => {
+            if kind == K.Defn { j.flag("function", p.x[i].flag) }
+            if kind == K.Func {
+                j.text("name", p.x[i].text)
+                j.mark("generator", p.x[i].flag)
+            }
+            j.params(p.x[i].params)
+            p.ast_list(mut j, "body", p.x[i].body)
+        }
+        .Section => {
+            j.num("arity", p.x[i].int)
+            p.ast_list(mut j, "body", p.x[i].body)
+        }
+        .Hole => { j.num("index", p.x[i].int) }
+        _ => {}
+    }
+    if process { j.depth -= 1 }
+    j.end()
+}
+
+fn Px.ast_pattern(p: Px, mut j: Js, e: u32, pat: Pat) {
+    let i = e.to_u64()
+    j.node(if p.x[i].kind != K.Path { "pattern" } else if pat.references != 0 { "path-template" } else { "path-pattern" }, p.x[i].span)
+    j.text("text", p.x[i].text)
+    j.list("parts")
+    for x in pat.parts {
+        j.begin(true)
+        j.text("kind", match x.kind { .Literal => "literal", .Matcher => "matcher", .Reference => "reference", .Interpolation => "interpolation", .Glob => "glob" })
+        j.span("span", x.span)
+        match x.kind {
+            .Literal | .Glob => { j.text("text", x.text) }
+            .Interpolation => {
+                j.num("index", x.index)
+                let next: i64 = 0
+                for part in p.x[i].parts {
+                    if part.node == NO { continue }
+                    if next == x.index {
+                        p.ast_key(mut j, "expr", part.node)
+                        break
+                    }
+                    next += 1
+                }
+            }
+            .Matcher => {
+                j.text("pattern", x.pattern)
+                j.flag("regex", x.regex)
+                if !x.text.is_empty() { j.text("name", x.text) }
+                j.num("index", x.index)
+            }
+            .Reference => { if x.text.is_empty() { j.num("index", x.index) } else { j.text("name", x.text) } }
+        }
+        j.end()
+    }
+    j.end()
+    j.end()
+}
+
+fn Px.ast_template(p: Px, mut j: Js, t: Option<Tpl>) {
+    j.key("template")
+    let .Some(t) = t else { return j.nil() }
+    j.node("template", t.span)
+    j.list("parts")
+    for x in t.parts {
+        j.begin(true)
+        j.text("kind", match x.form { 0 => "literal", 1 => "expression", 2 => "reference", _ => "tool" })
+        j.span("span", x.span)
+        if x.node != NO { p.ast_key(mut j, "expression", x.node) } else { j.text("text", x.text) }
+        j.end()
+    }
+    j.end()
+    j.end()
+}
+
+pub fn Px.ast_document(p: Px, mut j: Js, root: u32) {
+    j.node("template", p.x[root.to_u64()].span)
+    p.ast_key(mut j, "body", root)
+    j.end()
+}
+
+fn Js.goal(mut j: Js, g: Goal, at: u64) {
+    j.key("pattern")
+    j.node("target-template", Sp { start: at, end: at + g.size })
+    j.list("parts")
+    for x in g.parts {
+        j.begin(true)
+        j.span("span", Sp { start: x.span.start + at, end: x.span.end + at })
+        if x.capture {
+            j.text("kind", "capture")
+            j.text("name", x.name)
+            j.text("pattern", x.pattern)
+            j.flag("regex", x.regex)
+        } else {
+            j.text("kind", "literal")
+            j.text("text", x.text)
+        }
+        j.end()
+    }
+    j.end()
+    j.end()
+}
+
+fn goer_kind(k: OK, output: bool) -> str {
+    match k { .Name => "name", .Path => "path", .Template => "template", .Expression => "expression", .String => "string", .Wildcard => if output { "template" } else { "wildcard" } }
+}
+
+pub fn Px.ast_rule(p: Px, mut j: Js, at: u32, body: Option<Script>) {
+    let r = p.rules[at.to_u64()]
+    j.node(match r.kind { .File => "file", .Task => "task", .Cached => "cached-task", .Service => "service" }, r.span)
+    if r.metadata != NO { p.ast_key(mut j, "metadata", r.metadata) }
+    j.mark("always", r.always)
+    j.span("header", r.header)
+    j.list("outputs")
+    for o in r.outputs {
+        j.begin(true)
+        j.text("kind", goer_kind(o.kind, true))
+        j.text("text", o.text)
+        j.span("span", o.span)
+        if o.template.is_some() { p.ast_template(mut j, o.template) }
+        if o.goal is .Some(g) { j.goal(g, o.span.start + if quoted_text(o.text) { 1 } else { 0 }) }
+        j.end()
+    }
+    j.end()
+    if !r.args.is_empty() {
+        j.list("arguments")
+        for a in r.args {
+            j.begin(true)
+            j.text("name", a.name)
+            j.flag("optional", a.optional)
+            if a.optional { j.text("default", a.default) }
+            j.span("span", a.span)
+            j.end()
+        }
+        j.end()
+    }
+    j.list("inputs")
+    for x in r.inputs {
+        j.begin(true)
+        j.flag("sequenceEnd", x.sequence_end)
+        j.mark("orderOnly", x.order_only)
+        j.text("kind", goer_kind(x.kind, false))
+        j.text("text", x.text)
+        j.span("span", x.span)
+        if x.template.is_some() { p.ast_template(mut j, x.template) }
+        if x.goal is .Some(g) { j.goal(g, x.span.start) }
+        j.end()
+    }
+    j.end()
+    if r.value != NO { p.ast_key(mut j, "bodyExpression", r.value) }
+    if body is .Some(s) { p.ast_items(mut j, "bodyStatements", s.items) }
+    if r.doc != NO {
+        j.key("bodyDocument")
+        p.ast_document(mut j, r.doc)
+    }
+    j.list("body")
+    for line in r.body {
+        j.begin(true)
+        j.text("text", line.text)
+        j.span("span", line.span)
+        if r.doc == NO { p.ast_template(mut j, line.template) }
+        j.end()
+    }
+    j.end()
+    j.end()
+}
+
+fn branches_load(branches: Vec<Branched>) -> bool {
+    for b in branches { for x in b.items { if x.kind == SK.Include || (x.kind == SK.Composition && branches_load(x.branches)) { return true } } }
+    false
+}
+fn branches_scoped(branches: Vec<Branched>) -> bool {
+    for b in branches {
+        for x in b.items {
+            if x.kind == SK.Let || x.kind == SK.For || (x.kind == SK.Include && x.value != NO && !x.batch) || (x.kind == SK.Composition && branches_scoped(x.branches)) { return true }
+        }
+    }
+    false
+}
+fn declares_work(x: Item) -> bool {
+    match x.kind {
+        .Rule | .Generate => true
+        .Include => x.value != NO
+        .For => {
+            if x.over is .Some(l) { for y in l.items { if declares_work(y) { return true } } }
+            false
+        }
+        .Composition => {
+            for b in x.branches { for y in b.items { if declares_work(y) { return true } } }
+            false
+        }
+        _ => false
+    }
+}
+
+fn item_name(k: SK) -> str {
+    match k {
+        .Comment => "comment", .Defn => "definition", .Rule => "rule", .Expr => "expression", .Include => "include", .Command => "command", .Generate => "generate"
+        .Composition => "composition", .Session => "session-command", .Import => "import", .From => "from", .Export => "export", .For => "for", .Let => "let"
+    }
+}
+
+fn Px.ast_items(p: Px, mut j: Js, key: str, items: Vec<Item>) {
+    j.list(key)
+    for x in items { p.ast_item(mut j, x) }
+    j.end()
+}
+
+fn Px.ast_item(p: Px, mut j: Js, x: Item) {
+    j.node(item_name(x.kind), x.span)
+    let loads = x.kind == SK.Include || (x.kind == SK.Composition && branches_load(x.branches))
+    if loads {
+        j.flag("loadsSources", true)
+        j.flag("expandsSources", if x.kind == SK.Include { x.value == NO || x.batch } else { !branches_scoped(x.branches) })
+    }
+    j.mark("declaresRuleWork", declares_work(x))
+    if x.kind == SK.Comment || x.kind == SK.Session { j.text("text", x.text) }
+    if x.kind == SK.Include {
+        if x.value == NO { j.text("path", x.include) }
+        j.mark("optional", x.optional)
+        j.mark("batch", x.batch)
+    }
+    if x.module is .Some(m) {
+        if !m.path.is_empty() {
+            j.text("path", m.path)
+            j.span("pathSpan", m.path_span)
+        }
+        if !m.alias.is_empty() {
+            j.text("alias", m.alias)
+            j.span("aliasSpan", m.alias_span)
+        }
+        if !m.names.is_empty() {
+            j.list("names")
+            for n in m.names {
+                j.begin(true)
+                j.text("name", n.name)
+                j.span("span", n.span)
+                if !n.alias.is_empty() {
+                    j.text("alias", n.alias)
+                    j.span("aliasSpan", n.alias_span)
+                }
+                j.end()
+            }
+            j.end()
+        }
+    }
+    if x.def is .Some(d) {
+        j.key("definition")
+        j.node("definition", d.span)
+        j.text("name", d.name)
+        j.flag("function", d.function)
+        j.mark("eager", d.eager)
+        j.mark("default", d.default)
+        j.mark("contribution", d.contribution)
+        j.span("nameSpan", d.name_span)
+        j.params(d.params)
+        if d.value != NO { p.ast_key(mut j, "expression", d.value) }
+        j.end()
+    }
+    if x.rule != NO {
+        j.key("rule")
+        p.ast_rule(mut j, x.rule, x.recipe.clone())
+    }
+    if x.kind == SK.Composition {
+        j.list("branches")
+        for b in x.branches {
+            j.begin(true)
+            j.span("span", b.span)
+            if b.condition != NO { p.ast_key(mut j, "condition", b.condition) }
+            p.ast_items(mut j, "items", b.items)
+            j.end()
+        }
+        j.end()
+    }
+    if x.over is .Some(l) {
+        j.text("binding", l.name)
+        j.span("bindingSpan", l.span)
+        p.ast_items(mut j, "items", l.items)
+    }
+    if x.value != NO { p.ast_key(mut j, "expression", x.value) }
+    j.end()
+}
+
+/// Whole AST document; `false` when the source has errors.
+pub fn Js.document(mut j: Js, lang: str, name: str) {
+    j.begin(true)
+    j.num("schema", 2)
+    j.text("lang", lang)
+    j.text("source", name)
+    j.key("ast")
+}
+pub fn Px.ast_script(p: Px, mut j: Js, s: Script) {
+    j.node("script", Sp { start: 0, end: p.s.len() })
+    p.ast_items(mut j, "items", s.items)
+    j.end()
+}
+pub fn Js.finish(mut j: Js, diags: Vec<Dg>) -> bool {
+    let good = true
+    j.list("diagnostics")
+    for d in diags {
+        if !d.warning { good = false }
+        j.begin(true)
+        j.text("code", d.code)
+        j.text("severity", if d.warning { "warning" } else { "error" })
+        j.text("message", d.message)
+        j.span("span", d.span)
+        j.end()
+    }
+    j.end()
+    j.end()
+    j.out.push_byte('\n')
+    good && !j.bad
+}
+
+// ---------------------------------------------------------------------------
+// Static process topology, as the runtime connects it
+
+struct Tn { kind: K, text: str, span: Sp, int: i64 = 0, each: bool = false, overflow: u8 = 0, order: u8 = 0, failure: u8 = 0, queue: i64 = 0, items: Vec<u32> = [] }
+struct Te { from: u64, to: u64, arg: i64 }
+struct Topo { nodes: Vec<Tn>, edges: Vec<Te>, bad: str, span: Sp, kinds: Vec<i64>, failure: u8 }
+struct Ports { inputs: Vec<u64>, outputs: Vec<u64> }
+
+const ARITY: str = "KASH_MUX_ARITY"
+const FRAMED: str = "KASH_FRAME_REQUIRED"
+const DOUBLE: str = "KASH_DOUBLE_CONSUME"
+const UNBOUND: str = "KASH_CHANNEL_UNBOUND"
+
+fn Topo.stop(mut t: Topo, code: str, span: Sp) {
+    t.bad = code.clone()
+    t.span = span
+}
+fn Topo.link(mut t: Topo, from: u64, to: u64) { t.edges.push(Te { from, to, arg: 0 }) }
+fn Topo.adapter(mut t: Topo, name: str, span: Sp) -> u64 {
+    t.nodes.push(Tn { kind: K.Mux, text: name.clone(), span })
+    t.nodes.len() - 1
+}
+fn Px.topo_node(p: Px, mut t: Topo, e: u32) -> u64 {
+    let i = e.to_u64()
+    t.nodes.push(Tn {
+        kind: p.x[i].kind, text: p.x[i].text.clone(), span: p.x[i].span, int: p.x[i].int, overflow: p.x[i].overflow, order: p.x[i].order
+        failure: p.x[i].failure, queue: p.x[i].buffer_items, items: p.x[i].items.clone(),
+    })
+    t.nodes.len() - 1
+}
+
+fn Px.lower(p: Px, mut t: Topo, e: u32, each: bool) -> Ports {
+    let ports = Ports { inputs: [], outputs: [] }
+    if !t.bad.is_empty() { return ports }
+    let i = e.to_u64()
+    match p.x[i].kind {
+        .Reader => {
+            ports.outputs.push(p.topo_node(mut t, e))
+            return ports
+        }
+        .Writer => {
+            let n = p.topo_node(mut t, e)
+            if p.x[i].text == "out" || p.x[i].text == "err" { t.nodes[n].kind = K.Mux }
+            ports.inputs.push(n)
+            return ports
+        }
+        .Stage => { return p.lower_stage(mut t, e, each) }
+        .Input => {
+            let n = p.topo_node(mut t, e)
+            t.nodes[n].kind = K.Mux
+            t.nodes[n].text = "copy"
+            ports.inputs.push(n)
+            ports.outputs.push(n)
+            return ports
+        }
+        .CmdGroup => {
+            for m in p.x[i].items {
+                let k = m.to_u64()
+                if p.x[k].async_ || p.x[k].accept || !p.x[k].body.is_empty() {
+                    t.stop(ARITY, p.x[k].span)
+                    return ports
+                }
+                let child = p.lower(mut t, m, false)
+                for n in child.inputs { ports.inputs.push(n) }
+                for n in child.outputs { ports.outputs.push(n) }
+            }
+            return ports
+        }
+        _ => {}
+    }
+    let items = p.x[i].items.clone()
+    if items.is_empty() { return ports }
+    ports = p.lower(mut t, items[0], false)
+    let joins: Vec<(u64, u64)> = []
+    let k: u64 = 1
+    while k < items.len() {
+        let c = items[k].to_u64()
+        let at = p.x[c].span
+        let mux = p.x[c].kind == K.Mux
+        let name = if mux { p.x[c].text.clone() } else { "" }
+        let joined: Vec<u64> = []
+        for q in joins { if q.0 == k { joined.push(q.1) } }
+        if !joined.is_empty() {
+            if ports.outputs.len() != 1 { t.stop(ARITY, at) }
+            let merge = t.adapter("merge", at)
+            for o in ports.outputs { t.link(o, merge) }
+            for o in joined { t.link(o, merge) }
+            ports.outputs = [merge]
+        }
+        if name == "each" {
+            if ports.outputs.len() != 1 || k + 1 >= items.len() || p.kind(items[k + 1]) != K.Stage {
+                t.stop(ARITY, at)
+                return ports
+            }
+            k += 1
+            for w in p.x[items[k].to_u64()].items { if p.kind(w) == K.Operand { t.stop(DOUBLE, p.x[w.to_u64()].span) } }
+            let right = p.lower(mut t, items[k], true)
+            if right.inputs.len() != 1 || right.outputs.len() != 1 { t.stop(ARITY, at) } else { t.link(ports.outputs[0], right.inputs[0]) }
+            ports.outputs = right.outputs
+            k += 1
+            continue
+        }
+        if name == "frame" || name == "encode" || name == "filter" || name == "tee" {
+            if ports.outputs.len() != 1 { t.stop(ARITY, at) }
+            let n = p.topo_node(mut t, items[k])
+            for o in ports.outputs { t.link(o, n) }
+            ports.outputs = [n]
+            if name == "filter" && !p.x[c].body.is_empty() {
+                let b = p.x[c].body[0]
+                let exit = p.x[b.to_u64()].exit.clone()
+                let span = p.x[b.to_u64()].span
+                let selected = p.lower(mut t, b, false)
+                if selected.inputs.len() != 1 || (selected.outputs.len() != 1 && !(selected.outputs.is_empty() && exit.is_empty())) { t.stop(ARITY, span) }
+                for x in selected.inputs { t.link(n, x) }
+                if !exit.is_empty() {
+                    let target = k + 1
+                    if exit == "otherwise" { while target < items.len() && p.kind(items[target]) == K.Mux && p.x[items[target].to_u64()].text == "filter" { target += 1 } }
+                    if target >= items.len() { t.stop("KASH_REJOIN_OUT_OF_SCOPE", span) } else { for o in selected.outputs { joins.push((target, o)) } }
+                }
+            }
+            k += 1
+            continue
+        }
+        if p.x[c].kind == K.Writer {
+            let right = p.lower(mut t, items[k], false)
+            if ports.outputs.len() != 1 || right.inputs.is_empty() { t.stop(ARITY, at) } else { t.link(ports.outputs[0], right.inputs[0]) }
+            ports.outputs = right.outputs
+            k += 1
+            continue
+        }
+        if name == "merge" && (k + 1 == items.len() || p.kind(items[k + 1]) == K.Mux) {
+            if ports.outputs.len() < 2 { t.stop(ARITY, at) }
+            let n = p.topo_node(mut t, items[k])
+            for o in ports.outputs { t.link(o, n) }
+            ports.outputs = [n]
+            k += 1
+            continue
+        }
+        let policy = items[k]
+        if !name.is_empty() {
+            k += 1
+            if k == items.len() {
+                t.stop(ARITY, at)
+                break
+            }
+        }
+        let right = p.lower(mut t, items[k], false)
+        if name.is_empty() {
+            if ports.outputs.len() != 1 || right.inputs.len() != 1 { t.stop(ARITY, at) } else { t.link(ports.outputs[0], right.inputs[0]) }
+        } else {
+            if (name == "merge" && (ports.outputs.len() < 2 || right.inputs.len() != 1)) || (name != "merge" && (ports.outputs.len() != 1 || right.inputs.len() < 2)) { t.stop(ARITY, at) }
+            let n = p.topo_node(mut t, policy)
+            for o in ports.outputs { t.link(o, n) }
+            for x in right.inputs { t.link(n, x) }
+        }
+        ports.outputs = right.outputs
+        k += 1
+    }
+    let last = items[items.len() - 1]
+    if p.kind(last) == K.Mux && p.x[last.to_u64()].text == "filter" {
+        let sink = t.adapter("copy", p.x[i].span)
+        for o in ports.outputs { t.link(o, sink) }
+        ports.outputs = [sink]
+    }
+    ports
+}
+
+fn Px.lower_stage(p: Px, mut t: Topo, e: u32, each: bool) -> Ports {
+    let n = p.topo_node(mut t, e)
+    t.nodes[n].each = each
+    let items = p.x[e.to_u64()].items.clone()
+    for k in 0..items.len() {
+        if !t.bad.is_empty() { break }
+        let o = items[k].to_u64()
+        if p.x[o].kind != K.Operand { continue }
+        let slot = (k + 1).to_i64()
+        if p.x[o].body.is_empty() {
+            if !p.x[o].text.is_empty() {
+                t.nodes.push(Tn { kind: K.Reader, text: p.x[o].text.clone(), span: p.x[o].span })
+                t.edges.push(Te { from: t.nodes.len() - 1, to: n, arg: slot })
+            } else if t.nodes[n].int != 0 { t.stop(DOUBLE, p.x[o].span) } else { t.nodes[n].int = slot }
+            continue
+        }
+        let child = p.x[o].body[0]
+        let c = child.to_u64()
+        if p.x[c].async_ || p.x[c].accept || !p.x[c].body.is_empty() || !p.x[c].exit.is_empty() {
+            t.stop("KASH_REJOIN_OUT_OF_SCOPE", p.x[c].span)
+            continue
+        }
+        let start = t.nodes.len()
+        let _ = p.lower(mut t, child, false)
+        let terminal: u64 = 0
+        let count: u64 = 0
+        for q in start..t.nodes.len() {
+            let taken = t.nodes[q].kind == K.Writer
+            for d in t.edges { if d.from == q { taken = true } }
+            for w in t.nodes[q].items { if p.kind(w) == K.Redirect && p.x[w.to_u64()].text != "<" { taken = true } }
+            if !taken {
+                terminal = q
+                count += 1
+            }
+        }
+        if !t.bad.is_empty() { continue }
+        if count != 1 { t.stop("KASH_AMBIGUOUS_CAPTURE", p.x[o].span) } else { t.edges.push(Te { from: terminal, to: n, arg: slot }) }
+    }
+    Ports { inputs: [n], outputs: [n] }
+}
+
+// Connects the endpoints of named channels, then removes them.
+fn Topo.resolve_channels(mut t: Topo, channels: Vec<str>) -> str {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].kind != K.Reader && t.nodes[i].kind != K.Writer { continue }
+        if !channels.contains(t.nodes[i].text) { return UNBOUND }
+        let writer: Option<u64> = .None
+        let reader: Option<u64> = .None
+        for j in 0..t.nodes.len() {
+            if t.nodes[j].text != t.nodes[i].text { continue }
+            if t.nodes[j].kind == K.Reader {
+                if reader.is_some() { return "KASH_CHANNEL_DUP_READER" }
+                reader = .Some(j)
+            }
+            if t.nodes[j].kind == K.Writer {
+                if writer.is_some() { return "KASH_CHANNEL_DUP_WRITER" }
+                writer = .Some(j)
+            }
+        }
+        let .Some(w) = writer else { return UNBOUND }
+        let .Some(r) = reader else { return UNBOUND }
+        if i == w { t.link(w, r) }
+    }
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        if t.nodes[i].kind != K.Reader && t.nodes[i].kind != K.Writer {
+            i += 1
+            continue
+        }
+        let input: Option<u64> = .None
+        let output: Option<u64> = .None
+        for j in 0..t.edges.len() {
+            if t.edges[j].to == i { input = .Some(j) }
+            if t.edges[j].from == i { output = .Some(j) }
+        }
+        let .Some(a) = input else { return UNBOUND }
+        if output is .Some(b) && t.edges[a].from != i && t.edges[b].to != i {
+            t.edges[a].to = t.edges[b].to
+            t.edges[a].arg = t.edges[b].arg
+            let _ = try t.edges.remove(b)
+            let _ = try t.nodes.remove(i)
+            for j in 0..t.edges.len() {
+                if t.edges[j].from > i { t.edges[j].from -= 1 }
+                if t.edges[j].to > i { t.edges[j].to -= 1 }
+            }
+            continue
+        }
+        t.nodes[i].kind = K.Mux
+        t.nodes[i].text = "copy"
+        i += 1
+    }
+    ""
+}
+
+fn Topo.acyclic(t: Topo) -> bool {
+    let waits: Vec<u64> = []
+    for _ in t.nodes { waits.push(0) }
+    for e in t.edges { waits[e.to] += 1 }
+    let ready: Vec<u64> = []
+    for i in 0..waits.len() { if waits[i] == 0 { ready.push(i) } }
+    let k: u64 = 0
+    while k < ready.len() {
+        for e in t.edges {
+            if e.from == ready[k] {
+                waits[e.to] -= 1
+                if waits[e.to] == 0 { ready.push(e.to) }
+            }
+        }
+        k += 1
+    }
+    ready.len() == t.nodes.len()
+}
+
+// Decides which nodes carry framed lines, and adds the encoders that need it.
+fn Topo.frames(mut t: Topo) -> str {
+    for n in t.nodes { t.kinds.push(if n.kind == K.Stage && !n.each { 0 } else { -1 }) }
+    while true {
+        let progress = false
+        let remaining = false
+        for i in 0..t.nodes.len() {
+            if t.kinds[i] >= 0 { continue }
+            remaining = true
+            let input: i64 = -1
+            let ready = true
+            let count: u64 = 0
+            for e in t.edges {
+                if e.to != i { continue }
+                let kind = t.kinds[e.from]
+                if kind < 0 {
+                    ready = false
+                    continue
+                }
+                if input >= 0 && input != kind { return "KASH_FRAME_MISMATCH" }
+                input = kind
+                count += 1
+            }
+            if !ready { continue }
+            if count == 0 { return ARITY }
+            if (t.nodes[i].overflow != 0 || t.nodes[i].order != 0 || t.nodes[i].each) && input != 1 { return FRAMED }
+            let output = input
+            if t.nodes[i].each { output = 0 } else {
+                match t.nodes[i].text {
+                    "frame" => {
+                        if input != 0 { return "KASH_FRAME_MISMATCH" }
+                        output = 1
+                    }
+                    "encode" | "filter" | "balance" => {
+                        if input != 1 { return FRAMED }
+                        if t.nodes[i].text == "encode" { output = 0 }
+                    }
+                    _ => {}
+                }
+            }
+            t.kinds[i] = output
+            progress = true
+        }
+        if !remaining { break }
+        if !progress { return "KASH_GRAPH_CYCLE" }
+    }
+    for i in 0..t.edges.len() {
+        let to = t.edges[i].to
+        if t.kinds[t.edges[i].from] == 1 && t.nodes[to].kind == K.Stage && !t.nodes[to].each {
+            let a = t.adapter("encode", t.nodes[to].span)
+            t.kinds.push(0)
+            let arg = t.edges[i].arg
+            t.edges[i].to = a
+            t.edges[i].arg = 0
+            t.edges.push(Te { from: a, to, arg })
+        }
+    }
+    let i: u64 = 0
+    while i < t.nodes.len() {
+        if t.nodes[i].kind == K.Mux && (t.nodes[i].text == "out" || t.nodes[i].text == "err") && t.kinds[i] == 1 {
+            let incoming: Option<u64> = .None
+            for j in 0..t.edges.len() { if t.edges[j].to == i { incoming = .Some(j) } }
+            let .Some(e) = incoming else { return ARITY }
+            let a = t.adapter("encode", t.nodes[i].span)
+            t.kinds.push(0)
+            t.edges[e].to = a
+            t.link(a, i)
+            t.kinds[i] = 0
+        }
+        i += 1
+    }
+    for i in 0..t.nodes.len() {
+        if t.kinds[i] != 1 { continue }
+        let connected = false
+        for e in t.edges { if e.from == i { connected = true } }
+        if !connected {
+            let a = t.adapter("encode", t.nodes[i].span)
+            t.kinds.push(0)
+            t.link(i, a)
+        }
+    }
+    ""
+}
+
+// Connects one graph; the result is its error code, or empty.
+fn Px.connect(p: Px, mut t: Topo, e: u32) -> str {
+    let _ = p.lower(mut t, e, false)
+    if !t.bad.is_empty() { return t.bad.clone() }
+    for n in t.nodes {
+        if n.failure == 0 { continue }
+        if t.failure != 0 && t.failure != n.failure { return "KASH_FAILURE_POLICY" }
+        t.failure = n.failure
+    }
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].kind != K.Stage || t.nodes[i].int == 0 { continue }
+        let claims: u64 = 0
+        for j in 0..t.edges.len() {
+            if t.edges[j].to == i && t.edges[j].arg == 0 {
+                t.edges[j].arg = t.nodes[i].int
+                claims += 1
+            }
+        }
+        if claims != 1 { return UNBOUND }
+    }
+    let bad = t.resolve_channels(p.x[e.to_u64()].channels)
+    if !bad.is_empty() { return bad }
+    if !t.acyclic() { return "KASH_GRAPH_CYCLE" }
+    let bad = t.frames()
+    if !bad.is_empty() { return bad }
+    let terminals: u64 = 0
+    for i in 0..t.nodes.len() {
+        let incoming = false
+        let outgoing = false
+        // A direct consumer keeps stdout in the graph.
+        let direct = false
+        for d in t.edges {
+            if d.from == i { outgoing = true }
+            if d.to == i && d.arg == 0 { incoming = true }
+            if d.from == i && d.arg == 0 && (t.nodes[d.to].kind == K.Stage || (t.nodes[d.to].kind == K.Mux && t.nodes[d.to].text == "out")) { direct = true }
+        }
+        let redirected = false
+        let alias = false
+        if t.nodes[i].kind == K.Stage {
+            for w in t.nodes[i].items {
+                if p.kind(w) != K.Redirect { continue }
+                let k = w.to_u64()
+                match p.x[k].text {
+                    "<" => { if incoming { return DOUBLE } }
+                    "2>&1" => { if !redirected && !p.x[k].flag { alias = true } }
+                    ">" | ">>" => {
+                        redirected = true
+                        if outgoing { return DOUBLE }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !outgoing && !redirected && !(t.nodes[i].kind == K.Mux && t.nodes[i].text == "err") { terminals += 1 } else if alias && !direct { terminals += 1 }
+    }
+    if p.kind(e) == K.Capture && terminals > 1 { return "KASH_AMBIGUOUS_CAPTURE" }
+    ""
+}
+
+fn Px.ast_topology(p: Px, mut j: Js, e: u32) {
+    let t = Topo { nodes: [], edges: [], bad: "", span: p.x[e.to_u64()].span, kinds: [], failure: 0 }
+    let bad = p.connect(mut t, e)
+    j.key("topology")
+    j.begin(true)
+    j.text("failure", failure_name(t.failure))
+    if !p.x[e.to_u64()].channels.is_empty() {
+        j.list("channels")
+        for c in p.x[e.to_u64()].channels { j.str(c) }
+        j.end()
+    }
+    if !bad.is_empty() {
+        j.text("diagnostic", bad)
+        j.span("span", t.span)
+        j.end()
+        return
+    }
+    j.list("nodes")
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        j.begin(true)
+        j.num("id", i.to_i64())
+        j.text("kind", if n.each { "each" } else if n.kind == K.Stage { "process" } else { n.text })
+        if n.each { j.num("maxWorkers", 1) }
+        j.span("span", n.span)
+        j.text("outputKind", if t.kinds[i] == 1 { "lines" } else { "bytes" })
+        if n.kind == K.Mux {
+            let inputs: i64 = 0
+            let outputs: i64 = 0
+            for d in t.edges {
+                if d.to == i { inputs += 1 }
+                if d.from == i { outputs += 1 }
+            }
+            j.num("inputCount", inputs)
+            j.num("outputCount", outputs)
+            let budget = if n.int != 0 { n.int } else if t.kinds[i] == 1 || n.text == "encode" { 65536 } else { 16384 }
+            j.num("bufferBytes", budget)
+            j.text("bufferScope", "per-input")
+            j.text("overflow", overflow_name(n.overflow))
+            if n.overflow != 0 {
+                j.num("queueItems", n.queue)
+                j.num("queueBufferBytes", budget)
+                j.num("inFlightRecords", 1)
+            }
+            j.text("failure", failure_name(t.failure))
+            if n.text == "balance" { j.text("strategy", "round-robin") }
+            if n.text == "merge" {
+                j.text("ordering", if n.order == 1 { "round-robin" } else { "per-input" })
+                j.text("strategy", if n.order == 1 { "round-robin" } else { "round-robin-ready" })
+            }
+            if n.text == "filter" && !n.items.is_empty() { j.span("predicateSpan", p.x[n.items[0].to_u64()].span) }
+        }
+        j.end()
+    }
+    j.end()
+    j.list("edges")
+    for d in t.edges {
+        j.begin(true)
+        j.num("from", d.from.to_i64())
+        j.num("to", d.to.to_i64())
+        if d.arg != 0 { j.num("argumentItem", d.arg) }
+        j.end()
+    }
+    j.end()
+    j.end()
+}

@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T048-08 Kash regular-file record loops"
 cli_build
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
@@ -31,6 +31,8 @@ let checks = 0;
 for (const runner of [[process.env.CLI_BIN], [process.execPath, process.env.WASM_RUNNER]]) {
   const run = (source, output, expected = 0, code, extra = []) => {
     const result = spawnSync(runner[0], [...runner.slice(1), 'do', 'run', '-C', work, ...extra, '-l', 'kash', '-c', source], { input: 'borrowed', encoding: 'utf8', timeout: 12000, maxBuffer: 4 * 1024 * 1024 });
+    // A script may end before all of the input that it does not read is written.
+    if (result.error?.code === 'EPIPE') delete result.error;
     assert.equal(result.error, undefined, source);
     assert.equal(result.status, expected, `${source}: ${result.stderr}`);
     assert.equal(result.stdout, output, source);

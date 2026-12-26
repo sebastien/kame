@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T009-20 watch-retained services"
 cli_build
-if [ -n "${KAME_WASM:-}" ]; then wasm_cli="$CLI_ROOT/src/js/kame.js"; else
+if [ -n "${KAME_WASM:-}" ]; then wasm_cli="$CLI_ROOT/dist/kame.js"; else
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_cli="$CLI_ROOT/dist/kame.js"
 fi

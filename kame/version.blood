@@ -1,0 +1,14 @@
+// What `--version` tells. `build.sh` fills in the build for as long as it runs;
+// a plain `blood build` leaves these as they are.
+namespace kame
+
+/// The release, from the file VERSION.
+pub const VERSION: str = "0.7.6"
+const REVISION: str = "unknown"
+const BUILD_TIME: str = "development"
+const BUILD_MODE: str = "development"
+
+/// Answers `--version`, for `kame` and for `kash`.
+fn write_version(json: bool) needs { std.os.Libc, Posix } {
+    let _ = write_fd(1, if json { "{\"schema\":1,\"type\":\"version\",\"version\":\"$VERSION\",\"buildID\":\"$REVISION\",\"buildTime\":\"$BUILD_TIME\",\"buildMode\":\"$BUILD_MODE\",\"runtime\":\"Blood\"}\n" } else { "kame $VERSION ($REVISION; $BUILD_TIME; $BUILD_MODE; Blood)\n" })
+}

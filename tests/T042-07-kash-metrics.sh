@@ -87,43 +87,4 @@ for backend in native wasm; do
 	run_graph lossy 'cat < ./input |(frame :lines) |(broadcast :buffer 4096 :items 2 :overflow drop-old) (sh -c "while [ ! -e done ]; do sleep 0.01; done; cat" > ./left, sh -c "while [ ! -e done ]; do sleep 0.01; done; cat" > ./right, sh -c "cat > /dev/null; touch done")'
 done
 
-test-step "optional and malformed forwarded telemetry cannot fabricate measurements"
-if timeout 30 node --input-type=module <<'NODE'
-import assert from 'node:assert/strict';
-import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-const { Kame } = await import(process.env.KAME_TEST_WASM_WRAPPER);
-const directory = mkdtempSync(join(tmpdir(), 'kame-metrics-'));
-const kame = await Kame.create({ wasmPath: process.env.KAME_WASM });
-const source = 'task probe\n\tlet result = $?(printf "x\\n" |(frame :lines) |(broadcast) (cat > ./left, cat > ./right))\n\t(out! (json result.graph))\n';
-const program = await kame.compile(source, { name: 'metrics.km' });
-const prototype = Object.getPrototypeOf(program.module), complete = prototype.completeJSON;
-let mutate, calls = 0;
-prototype.completeJSON = function (instance, request, value) {
-  if (Array.isArray(value?.edgeMetrics)) { calls++; mutate(value); }
-  return complete.call(this, instance, request, value);
-};
-const options = { cwd: directory, grants: [{ capability: 'run', names: [] }, { capability: 'write', names: [directory] }] };
-try {
-  mutate = (value) => { delete value.edgeMetrics; };
-  const built = await program.build('probe', options);
-  const graph = JSON.parse(built.events.filter((event) => event.type === 'stdout').map((event) => event.data).join(''));
-  assert.ok(graph.edges.every((edge) => edge.measurement === 'unavailable' && edge.bytes === null && edge.items === null));
-  for (mutate of [
-    (value) => { value.edgeMetrics[0] = [1]; },
-    (value) => { value.edgeMetrics[0][1] = -2; },
-    (value) => { value.edgeMetrics[0][0] = 4; },
-    (value) => { value.edgeMetrics[0][1] = Number.MAX_SAFE_INTEGER + 1; },
-  ]) {
-    await assert.rejects(program.build('probe', options), (error) => error.code === 'HOST_FAIL' && /telemetry/.test(error.message));
-  }
-  assert.equal(calls, 5);
-} finally {
-  prototype.completeJSON = complete;
-  await kame.dispose();
-  unlinkSync(join(directory, 'left')); unlinkSync(join(directory, 'right')); rmdirSync(directory);
-}
-NODE
-then test-ok "missing counters remain unknown and malformed rows are rejected"; else test-fail "forwarded telemetry validation"; fi
 test-end

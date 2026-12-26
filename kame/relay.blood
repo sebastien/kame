@@ -1,0 +1,108 @@
+// Standard streams that arrive in nonblocking mode. Programs expect blocking
+// ones, and the mode belongs to the caller, who keeps it.
+namespace kame
+
+/// Processes that pass a socket on: the end of `hold` tells them to finish,
+/// and `done` ends with them.
+pub struct Relays { hold: i32 = -1, stop: i32 = -1, owner: i64 = 0, all: Vec<(i32, i32)> = [] }
+
+/// Gives this process blocking standard streams of its own.
+pub fn calm_streams() -> Relays needs { std.os.Libc, std.sys.ProcSys, Posix } {
+    let r = Relays {}
+    if !(std.os.target() is .Linux) { return r }
+    for fd in [0i32, 1, 2] {
+        let flags = (try std.os.Libc.fcntl(fd, 3, 0)).ok() ?? 0
+        if flags & O_NONBLOCK == 0 { continue }
+        let link = read_link("/proc/self/fd/$fd")
+        if link.starts_with("socket:") {
+            r.relay(fd)
+            continue
+        }
+        if !link.starts_with("pipe:") && !link.starts_with("/dev/pts/") { continue }
+        // A description of our own; without the terminal becoming ours.
+        let .Ok(own) = (try std.os.Libc.open("/proc/self/fd/$fd", flags & 3 | O_NONBLOCK | O_CLOEXEC | 256, 0)) else { continue }
+        let _ = try std.os.Libc.fcntl(own, 4, flags & O_APPEND)
+        let _ = try Posix.dup2(own, fd)
+        let _ = Posix.close(own)
+    }
+    r
+}
+
+fn Relays.relay(mut r: Relays, fd: i32) needs { std.os.Libc, std.sys.ProcSys, Posix } {
+    if r.hold < 0 {
+        let .Ok(p) = (try open_pipe()) else { return }
+        r.owner = own_pid()
+        r.stop = p.read
+        r.hold = p.write
+    }
+    let .Ok(data) = (try open_pipe()) else { return }
+    let .Ok(done) = (try open_pipe()) else { return }
+    let input = fd == 0
+    let mine = if input { data.write } else { data.read }
+    let theirs = if input { data.read } else { data.write }
+    let .Ok(pid) = (try Posix.fork()) else { return }
+    if pid == 0 {
+        // Its parent leaves at once, so that nobody mistakes it for a child.
+        let again = (try Posix.fork()).ok() ?? -1
+        if again != 0 { quit(0) }
+        let _ = write_fd(done.write, "${own_pid()}\n")
+        let _ = on_signal(2, 1)
+        let _ = on_signal(15, 1)
+        for x in [r.hold, theirs, done.read] { let _ = Posix.close(x) }
+        for x in [0i32, 1, 2] { if x != fd { let _ = Posix.close(x) } }
+        if input { pass_on(fd, mine, r.stop, true) } else { pass_on(mine, fd, r.stop, false) }
+        quit(0)
+    }
+    let _ = reap(pid, true)
+    let _ = Posix.close(done.write)
+    let _ = try Posix.dup2(theirs, fd)
+    let _ = Posix.close(theirs)
+    let _ = Posix.close(mine)
+    let b = std.bytes.Bytes.new()
+    let _ = read_fd(done.read, mut b, 32)
+    let text = std.text.from_utf8_lossy(b.view_of()).trim()
+    r.all.push((done.read, (parse_int(text) ?? 0).to_i32()))
+}
+
+/// Copies until the source ends, or `stop` does and nothing is left.
+fn pass_on(from: i32, to: i32, stop: i32, input: bool) needs { std.os.Libc, Posix } {
+    let ended = false
+    while true {
+        let batch: Vec<u64> = [poll_entry(from), poll_entry(if ended { -1 } else { stop })]
+        let n = Posix.poll_fds(mut batch, std.ffi.CNfds.from_u64(2), if ended { 0 } else { -1 })
+        if n < 0 { continue }
+        if batch[1] >> 48 != 0 { ended = true }
+        if batch[0] >> 48 == 0 {
+            if ended && n == 0 { return }
+            continue
+        }
+        if ended && input { return }
+        let b = std.bytes.Bytes.new()
+        if read_fd(from, mut b, 65536) == 0 { return }
+        let v = b.view_of()
+        let at: u64 = 0
+        while at < v.len {
+            match (try std.os.Libc.write(to, v[at..])) {
+                .Ok(k) => { at += k.to_u64() }
+                .Err(e) => {
+                    if e.code == 4 { continue }
+                    if e.code != 11 { return }
+                    let _ = writable(to, 1000)
+                }
+            }
+        }
+    }
+}
+
+/// Lets the relays deliver what is left, until `limit` (ns) unless it is 0.
+pub fn Relays.finish(mut r: Relays, limit: u64) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    // A process forked for a time limit leaves them to its parent.
+    if r.all.is_empty() || r.owner != own_pid() { return }
+    let _ = Posix.close(r.hold)
+    for x in [0i32, 1, 2] { let _ = Posix.close(x) }
+    for x in r.all {
+        while !readable(x.0, 20) {
+            if limit > 0 && now_ns() > limit && x.1 > 0 { let _ = send_signal(x.1, 9) }
+        }
+    }
+}

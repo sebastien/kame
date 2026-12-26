@@ -11,12 +11,12 @@ We start from a profile page and scale to a complete blog, following
 the [Alpine](https://vercel.com/templates/nuxt/alpine) layout: a hero,
 a posts list, and a projects list. No JavaScript, no framework.
 
-You need the `kame` binary built (`make build/kame.debug` from the
+You need the `kame` binary built (`make dist/kame` from the
 repository root), plus `pandoc` and `python3` on your `PATH`. Check
 with:
 
 ```sh
-../../build/kame.debug do tools
+../../dist/kame do tools
 ```
 
 You should see `pandoc` and `python3` with resolved paths. If `pandoc`
@@ -30,7 +30,7 @@ All commands below run from this directory
 First, build everything:
 
 ```sh
-../../build/kame.debug
+../../dist/kame
 ```
 
 The CLI reports target completion and a final summary. The build produces:
@@ -47,7 +47,7 @@ build/tools/row.sh
 Now open the result:
 
 ```sh
-../../build/kame.debug serve
+../../dist/kame serve
 ```
 
 Visit <http://localhost:8000>. You will see the hero, one post, one
@@ -91,8 +91,8 @@ body changed, the index's contents remain the same.
 Check what kame sees for this page:
 
 ```sh
-../../build/kame.debug do plan ./build/posts/hello-world.html
-../../build/kame.debug do inputs ./build/posts/hello-world.html
+../../dist/kame do plan ./build/posts/hello-world.html
+../../dist/kame do inputs ./build/posts/hello-world.html
 ```
 
 ## 3. Add a second post and watch the index update
@@ -112,7 +112,7 @@ Edit one file, rebuild, and only that page plus the index update.
 Now rebuild:
 
 ```sh
-../../build/kame.debug
+../../dist/kame
 ```
 
 Reload the index. Notice the new post appears first — the index sorts
@@ -138,7 +138,7 @@ Adding a `.md` file changes the glob result, so the index
 rebuilds. See the full dependency closure with:
 
 ```sh
-../../build/kame.debug do span --expand ./build/index.html
+../../dist/kame do span --expand ./build/index.html
 ```
 
 ## 4. Meet the generated helper
@@ -147,7 +147,7 @@ The index rows are built by a helper script that lives inside
 `Makefile.km` and is materialized as `./build/tools/row.sh`:
 
 ```sh
-../../build/kame.debug do cat ./build/tools/row.sh
+../../dist/kame do cat ./build/tools/row.sh
 ```
 
 You will see a short shell script: slug and section from the path,
@@ -189,8 +189,8 @@ restores it.
 
 You have built a static blog: author bio, posts, projects, and an
 auto-generated index, all orchestrated by kame. Serve it with
-`../../build/kame.debug serve`, publish `build/` anywhere static,
-and remove it with `../../build/kame.debug clean`.
+`../../dist/kame serve`, publish `build/` anywhere static,
+and remove it with `../../dist/kame clean`.
 
 Where to go next: `kame do plan`, `kame do inputs`, and
 `kame do span --expand` on any target to see what kame knows before it

@@ -1,0 +1,389 @@
+// Locks between processes that build the same things.
+//
+// A producer holds the lease of the project (`.kame/outputs/lock`) shared, and
+// one lock for each output or task name while its recipe runs. Cached tasks hold
+// one of 256 locks from the lookup of their record until they are done. Names
+// and content of these files are those of the Go implementation, so that both
+// can work in one directory. What a file says about its holder is only for
+// people: the lock itself belongs to the kernel.
+namespace kame
+
+const RESOURCES: str = ".kame/outputs/locks"
+const STRIPES: str = ".kame/cache/locks"
+const RETRY_MS: i32 = 20
+
+struct Held { file: str, fd: i32, users: Vec<u32> }
+
+/// A step that waits for a lock of another process.
+struct Parked { task: Task, since: u64, said: u64 }
+
+struct LockName { kind: str, shown: str, file: str }
+
+struct Owner { pid: i64 = 0, command: str = "", verified: bool = false, held: i64 = -1 }
+
+/// Takes a lock without waiting: 0 when held, 1 when busy, -1 when impossible.
+fn try_hold(fd: i32, how: i32) -> i32 needs { std.os.Libc } {
+    while true {
+        match (try std.os.Libc.flock(fd, how | LOCK_NB)) {
+            .Ok(_) => { return 0 }
+            .Err(e) => {
+                if e.code == 4 { continue }
+                return if e.code == 11 || e.code == 35 { 1 } else { -1 }
+            }
+        }
+    }
+    -1
+}
+
+/// Whether a Kame on Node has claimed `file`: it cannot use `flock`, and leaves
+/// entries `PID-BIRTH-s|x` in `FILE.held` instead (`wasm/claims.mjs`). It looks
+/// for locks after making its entry, and this is asked after locking, so one of
+/// two that try at once always sees the other.
+fn claimed(file: str, shared: bool) -> bool needs { Posix, std.os.Libc } {
+    if std.os.target() is .Wasm { return false }
+    for x in list_folder("$file.held") ?? [] {
+        let f = x.name.split("-")
+        if f.len() != 3 || shared && f[2] == "s" { continue }
+        let pid = parse_int(f[0]) ?? 0
+        if pid > 0 && is_running(pid.to_i32()) && process_birth(pid) == f[1] { return true }
+    }
+    false
+}
+
+/// Gives a lock on `file` back when a Kame on Node has it: true when it does.
+fn yielded(fd: i32, file: str, shared: bool) -> bool needs { Posix, std.os.Libc } {
+    if !claimed(file, shared) { return false }
+    let _ = try std.os.Libc.flock(fd, 8)
+    true
+}
+
+/// Only a regular file with one name may be written to.
+fn is_private(fd: i32) -> bool needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if (try std.os.Libc.fstat(fd, mut st)) is .Err(_) { return false }
+    std.sys.stat_mode(st).to_u32() & 61440 == 32768 && std.sys.stat_nlink(st) == 1
+}
+
+fn process_birth(pid: i64) -> str needs { Posix, std.os.Libc } {
+    if !(std.os.target() is .Linux) { return "0" }
+    let .Some(raw) = slurp("/proc/$pid/stat") else { return "0" }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let at = text.len()
+    while at > 0 && text.byte(at - 1) != ')' { at -= 1 }
+    let tail = text[at..].clone()
+    let k: u64 = 0
+    for s in tail.split(" ") {
+        if s.is_empty() { continue }
+        if k == 19 { return s.trim().clone() }
+        k += 1
+    }
+    "0"
+}
+
+fn printable(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) { out.push_byte(if c < 32 || c == 127 { '?' } else { c }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn sign_lock(fd: i32, who: str) needs { Posix, std.os.Libc, std.sys.Clock } {
+    if !is_private(fd) { return }
+    let _ = try Posix.ftruncate(fd, 0)
+    let pid = own_pid()
+    let text = "kame-lock-v1 $pid ${process_birth(pid)} ${wall_ns() / 1000000}\n$who\n"
+    let _ = Posix.pwrite_bytes(fd, std.bytes.of_str(text), text.len(), 0)
+}
+
+fn drop_lock(fd: i32, clear: bool) needs { Posix, std.os.Libc } {
+    // The last holder of a shared lock removes what is written there.
+    if (clear || try_hold(fd, LOCK_EX) == 0) && is_private(fd) { let _ = try Posix.ftruncate(fd, 0) }
+    let _ = try std.os.Libc.flock(fd, 8)
+    let _ = Posix.close(fd)
+}
+
+/// Who holds the lock on an open file, as far as that can be told.
+fn owner_of(fd: i32) -> Owner needs { Posix, std.os.Libc, std.sys.Clock } {
+    let o = Owner {}
+    if std.os.target() is .Wasm {
+        o.pid = Posix.host_owner(fd).to_i64()
+        o.verified = o.pid > 0
+    }
+    if std.os.target() is .Linux {
+        let st = std.sys.zero_stat()
+        if (try std.os.Libc.fstat(fd, mut st)) is .Ok(_) && slurp("/proc/locks") is .Some(raw) {
+            let end = ":${std.sys.stat_ino(st)}"
+            for line in std.text.from_utf8_lossy(raw.view_of()).lines() {
+                let f = [s.clone() for s in line.split(" ") if !s.is_empty()]
+                // `->` marks one that waits.
+                if f.len() > 5 && f[1] == "FLOCK" && f[5].ends_with(end) {
+                    let pid = parse_int(f[4]) ?? 0
+                    if pid > 0 && pid != own_pid() {
+                        o.pid = pid
+                        o.verified = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let raw: Vec<u8> = std.Vec.zeroed_u8(320)
+    let n = Posix.pread_bytes(fd, mut raw, 320, 0)
+    if n > 0 {
+        let lines = std.text.from_utf8_lossy(raw[..n.to_u64()]).split("\n")
+        let f = lines[0].split(" ")
+        if lines.len() > 1 && f.len() == 4 && f[0] == "kame-lock-v1" {
+            let pid = parse_int(f[1]) ?? 0
+            let same = pid > 0 && (f[2] == "0" || f[2] == process_birth(pid))
+            if same && (pid == o.pid || o.pid == 0 && is_running(pid.to_i32())) {
+                o.pid = pid
+                o.command = printable(lines[1])
+                let since = parse_int(f[3]) ?? 0
+                let now = wall_ns() / 1000000
+                if since > 0 && since <= now { o.held = now - since }
+            }
+        }
+    }
+    if o.pid > 0 && o.command.is_empty() && slurp("/proc/${o.pid}/comm") is .Some(name) { o.command = printable(std.text.from_utf8_lossy(name.view_of()).trim()) }
+    o
+}
+
+/// `PID 12 — kame all`
+fn owner_text(o: Owner) -> str {
+    if o.pid == 0 { return "unavailable" }
+    "PID ${o.pid}${if o.command.is_empty() { "" } else { " — ${o.command}" }}${if o.verified { "" } else { " (recorded)" }}"
+}
+
+fn lock_fields(kind: str, shown: str, ms: u64, o: Owner) -> str {
+    let who = if o.pid == 0 { "null" } else { "{\"pid\":${o.pid},\"command\":${json_text(o.command)},\"verified\":${o.verified}${if o.held >= 0 { ",\"heldMs\":${o.held}" } else { "" }}}" }
+    "\"kind\":\"$kind\",\"path\":${json_text(shown)},\"elapsedMs\":$ms,\"owner\":$who"
+}
+
+fn lock_row(color: bool, label: str, value: str, style: str) -> str {
+    let gap = ""
+    for _ in label.len()..8 { gap.push(" ") }
+    let shown = printable_text(value)
+    if !color { return "  $label$gap$shown\n" }
+    "  ${paint(if label == "Ctrl-C" { "1;36" } else { "2" }, label)}$gap${paint(style, shown)}\n"
+}
+
+/// Control characters would disturb the terminal.
+fn printable_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) { out.push_byte(if c < 32 || c == 127 { '?' } else { c }) }
+    out.to_str() ?? ""
+}
+
+/// Says that a lock is awaited, or that it was obtained.
+fn Vm.lock_notice(mut vm: Vm, name: LockName, fd: i32, waited: u64, got: bool) needs { Posix, std.os.Libc, std.sys.Clock } {
+    let o = if got && !vm.json { Owner {} } else { owner_of(fd) }
+    let ms = waited / 1000000
+    if vm.json { return vm.event(if got { "lock-acquired" } else { "lock-waiting" }, ",${lock_fields(name.kind, name.shown, ms, o)}") }
+    if vm.hushed { return }
+    if got {
+        vm.watch.screen.blocked = .None
+        vm.watch.screen.say("${vm.tint("32", "  ✓ lock acquired after ${seconds(waited)}; continuing")}\n")
+        return
+    }
+    let text = "\n  ${vm.tint("93", "! BLOCKED")}  waiting for ${name.kind} lock\n"
+    text.push(lock_row(vm.color, "lock:", name.shown, "36"))
+    text.push(lock_row(vm.color, "owner:", owner_text(o), "1"))
+    text.push(lock_row(vm.color, "time:", "waiting ${seconds(waited)}${if o.held >= 0 { " · held ${seconds(o.held.to_u64() * 1000000)}" } else { "" }}", "2"))
+    text.push(lock_row(vm.color, "Ctrl-C", "cancel this invocation; leave the lock in place", "2"))
+    vm.watch.screen.blocked = .Some(Blocked { kind: name.kind.clone(), path: name.shown.clone(), owner: owner_text(o), from: now_ns() - waited })
+    vm.watch.screen.say("$text\n")
+}
+
+/// Tells why cleaning may not start now.
+fn busy_text(color: bool, path: str, o: Owner) -> str {
+    let text = "\n  ${if color { paint("93", "! BUSY") } else { "! BUSY" }}  exclusive project lock\n"
+    text.push(lock_row(color, "lock:", path, "36"))
+    text.push(lock_row(color, "owner:", owner_text(o), "1"))
+    if o.held >= 0 { text.push(lock_row(color, "time:", "held ${seconds(o.held.to_u64() * 1000000)}", "2")) }
+    text.push("\n")
+    text
+}
+
+/// What an instance must hold before `work`.
+fn Build.lock_names(b: Build, vm: Vm, i: u64, work: Work) -> Vec<LockName> {
+    let r = b.insts[i].rule
+    if b.opt.dry || b.unowned || r == NONE { return [] }
+    let rule = r.to_u64()
+    let out: Vec<LockName> = []
+    if work == Work.Check {
+        if vm.rules[rule].flags & RULE_CACHED != 0 {
+            let file = "$STRIPES/${text_digest(b.record_key(vm, i))[..2]}.lock"
+            out.push(LockName { kind: "cache", shown: normalize(absolute(vm.dir, file)), file })
+        }
+        return out
+    }
+    if work != Work.Start || vm.rules[rule].kind == 0 || vm.rules[rule].kind == CLEANING { return out }
+    if vm.rules[rule].flags & 3 == RULE_FILE {
+        let paths = b.owned(vm, i)
+        // One order for everybody, so that nobody waits in a circle.
+        paths.sort()
+        for p in paths { out.push(LockName { kind: "output", shown: p.clone(), file: "$RESOURCES/${text_digest("output\u{0}$p")}" }) }
+    } else {
+        let name = b.insts[i].name.clone()
+        out.push(LockName { kind: "task", shown: name.clone(), file: "$RESOURCES/${text_digest("task\u{0}$name")}" })
+    }
+    out
+}
+
+/// Takes the locks that `t` needs. False when it has to wait for one.
+fn Build.locked(mut b: Build, mut vm: Vm, t: Task, since: u64, mut said: u64) -> bool needs { std.os.Libc, Posix, std.sys.Clock } {
+    let i = t.inst.to_u64()
+    let names = b.lock_names(vm, i, t.work)
+    if names.is_empty() { return true }
+    if t.work == Work.Start && b.lease < 0 {
+        if (try std.os.mkdir_all(OUTPUTS)) is .Err(_) { return true }
+        let .Ok(fd) = (try std.os.Libc.open("$OUTPUTS/lock", O_RDWR | O_CREAT | O_CLOEXEC, 384)) else { return true }
+        let r = if is_private(fd) { try_hold(fd, LOCK_SH) } else { -1 }
+        if r == 0 && yielded(fd, "$OUTPUTS/lock", true) { r = 1 }
+        if r == 1 {
+            b.await_lock(mut vm, LockName { kind: "project", shown: normalize(absolute(vm.dir, "$OUTPUTS/lock")), file: "" }, fd, since, mut said)
+            let _ = Posix.close(fd)
+            return false
+        }
+        if r < 0 {
+            let _ = Posix.close(fd)
+            return true
+        }
+        sign_lock(fd, b.opt.who)
+        b.lease = fd
+    }
+    for name in names {
+        let mine = false
+        for k in 0..b.held.len() {
+            if b.held[k].file != name.file { continue }
+            mine = true
+            if !b.held[k].users.contains(t.inst) { b.held[k].users.push(t.inst) }
+        }
+        if mine { continue }
+        let k: u64 = 0
+        while k < vm.watch.locks.len() && vm.watch.locks[k].file != name.file { k += 1 }
+        if k < vm.watch.locks.len() {
+            let last = vm.watch.locks.len() - 1
+            vm.watch.locks.swap(k, last)
+            b.held.push(Held { file: name.file.clone(), fd: vm.watch.locks[last].fd, users: [t.inst] })
+            vm.watch.locks.truncate(last)
+            continue
+        }
+        let _ = try std.os.mkdir_all(dirname(name.file))
+        let .Ok(fd) = (try std.os.Libc.open(name.file, O_RDWR | O_CREAT | O_CLOEXEC, 438)) else { continue }
+        // A file with a second name belongs to somebody else.
+        let r = if is_private(fd) { try_hold(fd, LOCK_EX) } else { -1 }
+        if r == 0 && yielded(fd, name.file, false) { r = 1 }
+        if r == 0 {
+            // A Kame on Node takes a file without a name in it for free, so this
+            // is looked at again once ours is there.
+            sign_lock(fd, b.opt.who)
+            if claimed(name.file, false) {
+                let _ = try Posix.ftruncate(fd, 0)
+                let _ = try std.os.Libc.flock(fd, 8)
+                r = 1
+            }
+        }
+        if r == 0 {
+            b.held.push(Held { file: name.file.clone(), fd, users: [t.inst] })
+            if said > 0 { vm.lock_notice(name, fd, now_ns() - since, true) }
+            said = 0
+            continue
+        }
+        if r == 1 { b.await_lock(mut vm, name, fd, since, mut said) }
+        let _ = Posix.close(fd)
+        if r == 1 { return false }
+    }
+    true
+}
+
+/// Mentions a wait at once, and then every five seconds.
+fn Build.await_lock(mut b: Build, mut vm: Vm, name: LockName, fd: i32, since: u64, mut said: u64) needs { Posix, std.os.Libc, std.sys.Clock } {
+    let now = now_ns()
+    if said > 0 && now - said < 5000000000 { return }
+    said = now
+    vm.lock_notice(name, fd, now - since, false)
+}
+
+/// Tries again what waits. True when something could start.
+fn Build.unpark(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let any = false
+    for p in std.mem.take(mut b.parked) {
+        let said = p.said
+        if b.locked(mut vm, p.task, p.since, mut said) {
+            any = true
+            b.perform(mut vm, mut e, p.task)
+        } else { b.parked.push(Parked { task: p.task, since: p.since, said }) }
+    }
+    if b.parked.is_empty() { vm.watch.screen.blocked = .None }
+    any
+}
+
+/// Gives up what an instance held.
+fn Build.unlock(mut b: Build, inst: u32) needs { std.os.Libc, Posix } {
+    let k = b.held.len()
+    while k > 0 {
+        k -= 1
+        if !b.held[k].users.contains(inst) { continue }
+        b.held[k].users = [u for u in b.held[k].users if u != inst]
+        if !b.held[k].users.is_empty() { continue }
+        drop_lock(b.held[k].fd, true)
+        let last = b.held.len() - 1
+        b.held.swap(k, last)
+        b.held.truncate(last)
+    }
+}
+
+fn Build.unlock_all(mut b: Build) needs { std.os.Libc, Posix } {
+    for h in b.held { drop_lock(h.fd, true) }
+    b.held.clear()
+    b.parked.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Records of cached tasks
+
+const TASKS: str = ".kame/cache/tasks"
+const RECORD: str = "kame-task-record-v1"
+const MAX_RECORDS: u64 = 1024
+
+fn task_file(key: str) -> str { "$TASKS/${text_digest(key)}.kmkr" }
+
+/// Reads the record of a cached task; a damaged one does not count.
+fn Build.recall(mut b: Build, vm: Vm, i: u64) needs { Posix, std.os.Libc } {
+    b.damaged = false
+    if b.insts[i].rule == NONE || vm.rules[b.insts[i].rule.to_u64()].flags & RULE_CACHED == 0 { return }
+    let key = b.record_key(vm, i)
+    let _ = b.records.remove(key)
+    let .Some(raw) = slurp(task_file(key)) else { return }
+    b.damaged = true
+    let v = raw.view_of()
+    let one = std.bytes.find_byte(v, 0, v.len, '\n')
+    if one >= v.len || v[v.len - 1] != '\n' { return }
+    let head = std.text.from_utf8_lossy(v[..one])
+    if head != "$RECORD ${std.text.to_hex(std.crypto.sha256(v[one + 1..]).to_vec())}" { return }
+    let f = fields(v[one + 1..v.len - 1])
+    if f.len() < 2 || f[0] != "R" || f[1] != key { return }
+    let items: Vec<Item> = []
+    let j: u64 = 2
+    while j + 2 < f.len() {
+        items.push(Item { kind: if f[j].is_empty() { ' ' } else { f[j].byte(0) }, name: f[j + 1].clone(), id: f[j + 2].clone() })
+        j += 3
+    }
+    b.records.insert(key, move items)
+    b.damaged = false
+}
+
+fn store_task(key: str, line: str) needs { Posix, std.os.Libc } {
+    let sum = std.text.to_hex(std.crypto.sha256(std.bytes.of_str(line)).to_vec())
+    let own = task_file(key)
+    if !write_atomic(own, std.bytes.of_str("$RECORD $sum\n$line")) { return }
+    // The oldest records make room.
+    let all: Vec<(i64, str)> = []
+    for x in list_folder(TASKS) ?? [] {
+        let path = "$TASKS/${x.name}"
+        if path != own && link_meta(path) is .Some(m) && m.is_file() { all.push((m.mtime, path)) }
+    }
+    if all.len() < MAX_RECORDS { return }
+    all.sort()
+    for k in 0..all.len() + 1 - MAX_RECORDS { std.os.unlink_quiet(all[k].1) }
+}

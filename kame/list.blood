@@ -1,0 +1,188 @@
+// `do list`: declared targets, ranked against an optional query.
+namespace kame
+
+struct Listed { name: str, score: u64, rule: u32, output: u64, group: str, status: str, summary: str }
+
+/// Edits (insert, delete, replace, swap) from `a` to `b`, or `limit + 1`.
+fn edit_distance(a: str, b: str, limit: u64) -> u64 {
+    let x: Vec<std.text.Char> = [c for c in std.text.chars(a)]
+    let y: Vec<std.text.Char> = [c for c in std.text.chars(b)]
+    if x.len() > y.len() + limit || y.len() > x.len() + limit { return limit + 1 }
+    let older: Vec<u64> = [0 for _ in 0..y.len() + 1]
+    let last: Vec<u64> = [j for j in 0..y.len() + 1]
+    for i in 1..x.len() + 1 {
+        let row: Vec<u64> = [i]
+        for j in 1..y.len() + 1 {
+            let cost: u64 = if x[i - 1] == y[j - 1] { 0 } else { 1 }
+            let d = std.num.min(std.num.min(last[j] + 1, row[j - 1] + 1), last[j - 1] + cost)
+            if i > 1 && j > 1 && x[i - 1] == y[j - 2] && x[i - 2] == y[j - 1] { d = std.num.min(d, older[j - 2] + 1) }
+            row.push(d)
+        }
+        older = std.mem.replace(mut last, move row)
+    }
+    std.num.min(last[y.len()], limit + 1)
+}
+
+/// Rank of a name for a query: exact, prefix, substring, then typos.
+fn match_score(name: str, query: str) -> Option<u64> {
+    if query.is_empty() || name == query { return .Some(0) }
+    let n = if name.starts_with("./") { name[2..].clone() } else { name.clone() }
+    let q = if query.starts_with("./") { query[2..].clone() } else { query.clone() }
+    if n == q { return .Some(0) }
+    if n.starts_with(q) { return .Some(1) }
+    if n.contains(q) { return .Some(2) }
+    let size: u64 = 0
+    for _ in std.text.chars(q) { size += 1 }
+    let limit: u64 = if size >= 5 { 2 } else { 1 }
+    let d = std.num.min(edit_distance(q, n, limit), edit_distance(q, basename(n), limit))
+    if d <= limit { .Some(2 + d) } else { .None }
+}
+
+fn Vm.listed(vm: Vm, query: str) -> Vec<Listed> {
+    let found: Vec<Listed> = []
+    for id in vm.declared {
+        let flags = vm.rules[id.to_u64()].flags
+        for k in 0..vm.rules[id.to_u64()].outputs.len() {
+            let full = vm.rules[id.to_u64()].outputs[k].clone()
+            let name = (vm.tildes.lookup_str(full) ?? full).clone()
+            let .Some(score) = match_score(name, query) else { continue }
+            let group = if flags & 3 == RULE_FILE { "artifacts" } else if templated(name) { "rules" } else {
+                match rule_kind(flags) {
+                    "service" => "services",
+                    "task" => "tasks",
+                    _ => "rules",
+                }
+            }
+            found.push(Listed { name, score, rule: id, output: k, group, status: "", summary: "" })
+        }
+    }
+    found.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    let out: Vec<Listed> = []
+    for score in 0..5 {
+        for x in found {
+            if x.score != score || (!out.is_empty() && out[out.len() - 1].name == x.name) { continue }
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+/// Literal `summary` of a rule's settings.
+fn Look.summary(g: Look, vm: Vm, rule: u32) -> str {
+    let at = g.authored(vm, rule)
+    if at.1 == NONE { return "" }
+    let .Some(t) = g.trees[at.0] else { return "" }
+    let m = t.px.rules[at.1.to_u64()].metadata
+    if m == NONE { return "" }
+    t.px.literal_field(m, "summary")
+}
+
+/// A record proves reuse only while everything it consumed is current too.
+fn Look.current(mut g: Look, mut vm: Vm, inst: u32, mut path: Vec<u32>) -> Vec<str> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let out = g.standing(mut vm, inst)
+    if !out.contains("built") { return out }
+    path.push(inst)
+    let ready = true
+    g.b.recall(vm, inst.to_u64())
+    let old = g.b.records.lookup_str(g.b.record_key(vm, inst.to_u64())) ?? []
+    for x in old {
+        if x.kind != 'i' && x.kind != 'r' { continue }
+        let full = normalize(absolute(vm.dir, x.name))
+        match (try g.select(mut vm, full)) {
+            .Ok(next) => {
+                if next == NONE || next == inst { continue }
+                if path.contains(next) { ready = false } else { for s in g.current(mut vm, next, mut path) { if s != "built" { ready = false } } }
+            }
+            .Err(_) => { ready = false }
+        }
+    }
+    path.truncate(path.len() - 1)
+    if ready { return out }
+    [if s == "built" { "unknown" } else { s.clone() } for s in out]
+}
+
+/// Whether an instance depends on files this run may not read.
+fn Look.refused(mut g: Look, mut vm: Vm, inst: u32) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let i = inst.to_u64()
+    let paths: Vec<str> = []
+    if vm.rules[g.b.insts[i].rule.to_u64()].flags & 3 == RULE_FILE { for s in g.b.insts[i].outputs { paths.push(s.clone()) } }
+    if (try g.inputs(mut vm, inst, false)) is .Ok(plan) { for x in plan.inputs { if !x.computed && pathlike(x.text) { paths.push(x.text.clone()) } } }
+    for p in paths { if (try vm.need_read(p, "read", 0)) is .Err(_) { return true } }
+    false
+}
+
+/// Chooses the colours of a report, which goes to stdout.
+fn Vm.tone(mut vm: Vm, q: Request) needs { std.os.Libc, Posix } { vm.color = q.color == "always" || (q.color == "auto" && !q.text && !q.plain && vm.wants_color(1)) }
+
+fn Vm.wants_color(mut vm: Vm, fd: i32) -> bool needs { std.os.Libc, Posix } { colors_wanted(fd, vm.env_get("NO_COLOR") ?? "", vm.env_get("CLICOLOR") ?? "", vm.env_get("CLICOLOR_FORCE") ?? "", vm.env_get("TERM") ?? "") }
+
+/// `text` in a colour of the report, when it has any.
+fn Vm.toned(vm: Vm, style: str, text: str) -> str { if vm.color { paint(style, text) } else { text.clone() } }
+
+/// The declared targets with what is known about their artifacts.
+fn Vm.standings(mut vm: Vm, q: Request, query: str) -> Vec<Listed> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let items = vm.listed(query)
+    let b = Build.new(q.options(true))
+    b.load()
+    let g = Look.new(b, vm, "list", 0)
+    for k in 0..items.len() {
+        items[k].summary = g.summary(vm, items[k].rule)
+        if templated(items[k].name) || (items[k].group != "artifacts" && items[k].group != "tasks") { continue }
+        items[k].status = "unknown"
+        let r = items[k].rule.to_u64()
+        let open = false
+        for d in vm.rules[r].defaults { if d is .Unset { open = true } }
+        for s in vm.rules[r].outputs { if templated(s) { open = true } }
+        if open { continue }
+        let name = unescape(vm.rules[r].outputs[0])
+        if (try g.select(mut vm, name)) is .Ok(inst) && inst != NONE {
+            let path: Vec<u32> = []
+            let all = g.current(mut vm, inst, mut path)
+            if items[k].output < all.len() { items[k].status = all[items[k].output].clone() }
+            // What may not be read proves nothing.
+            if !vm.caps.read.all && (items[k].group == "artifacts" || items[k].status != "missing") && g.refused(mut vm, inst) { items[k].status = "unknown" }
+        }
+    }
+    items
+}
+
+fn Vm.list(mut vm: Vm, q: Request, query: str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if q.json {
+        let names: Vec<str> = [x.name.clone() for x in vm.listed(query)]
+        vm.emit(std.bytes.of_str("${json_list(names)}\n"))
+        return
+    }
+    let items = vm.standings(q, query)
+    vm.tone(q)
+    let out = "${vm.toned("1", "list")}\n"
+    if items.is_empty() { out.push("  no entries\n") }
+    for group in [("rules", "Rules", "33"), ("services", "Services", "36"), ("tasks", "Tasks", "35"), ("artifacts", "Artifacts", "34")] {
+        let shown = false
+        // Artifacts without a status, which are patterns, come first.
+        for pass in 0..2 {
+            for x in items {
+                if x.group != group.0 || (if group.0 == "artifacts" { x.status.is_empty() != (pass == 0) } else { pass != 0 }) { continue }
+                if !shown { out.push("  ${vm.toned(group.2, group.1)}\n") }
+                shown = true
+                out.push("    ${vm.toned(group.2, report_text(x.name))}")
+                if !x.status.is_empty() {
+                    let label = match x.status {
+                        "built" => "ok",
+                        "outdated" => "out of date",
+                        _ => x.status.clone(),
+                    }
+                    let tone = match x.status {
+                        "built" => "32",
+                        "outdated" => "93",
+                        "missing" => "1;31",
+                        _ => "2",
+                    }
+                    out.push("  ${vm.toned(tone, label)}")
+                }
+                if !x.summary.is_empty() { out.push("  ${vm.toned("2", report_text(x.summary))}") }
+                out.push("\n")
+            }
+        }
+    }
+    vm.emit(std.bytes.of_str(out))
+}

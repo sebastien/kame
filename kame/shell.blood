@@ -1,0 +1,1820 @@
+// The interactive session: entries, jobs, aliases and settings.
+//
+// Every entry is a task. A task that stops, or goes on in the background, is
+// parked where it waits: another prompt runs there, on the same stack, until
+// the task can go on. The innermost parked task goes on by itself; one below it
+// runs its remaining statements once those above it have finished.
+namespace kame
+
+const RUNNING: u8 = 0
+const STOPPED: u8 = 1
+const DONE: u8 = 2
+/// How long programs may take to end when an entry is interrupted.
+const GRACE_NS: u64 = 1000000000
+const WNOHANG: i32 = 1
+const WSTOPPED: i32 = if std.os.target() is .MacOs { 8 } else { 2 }
+const WEXITED: i32 = 4
+const WNOWAIT: i32 = if std.os.target() is .MacOs { 32 } else { 16777216 }
+const MODES: u64 = 16
+
+struct Shift {
+    seq: u64
+    /// Zero until the task becomes a numbered job.
+    id: u64 = 0
+    text: str
+    state: u8 = 0
+    signal: i64 = 0
+    status: i64 = 0
+    cancelled: bool = false
+    background: bool = false
+    notify: bool = false
+    stopped_at: u64 = 0
+    /// Its statements have not all returned.
+    framed: bool = true
+    /// Nothing follows the command it waits for.
+    last: bool = false
+    /// Asked back to the foreground.
+    front: bool = false
+    pids: Vec<i32> = []
+    group: i32 = 0
+    /// What it made of the terminal before it stopped.
+    modes: Vec<u64> = []
+}
+
+struct Desk {
+    on: bool = false
+    /// Entries are typed on a terminal, and programs may use it.
+    terminal: bool = false
+    /// The task being run, or 0.
+    now: u64 = 0
+    seq: u64 = 0
+    tasks: Vec<Shift> = []
+    /// Process group of the commands being started: -1 makes one, 0 is ours.
+    graph: i32 = 0
+    /// What starts now does not get the terminal.
+    behind: bool = false
+    own: i32 = 0
+    modes: Vec<u64> = []
+    aliases: Vec<(str, Vec<str>)> = []
+    /// `kill` with literal numbers means the program.
+    outside: bool = false
+    ending: bool = false
+    /// Everything still running ends with the session.
+    killed: bool = false
+    /// Nothing is finalized any more.
+    forced: bool = false
+    status: i64 = 0
+    limit: u64 = 0
+    entries: u64 = 0
+    warned: bool = false
+    failure: Option<Err> = Option.None
+    defers: Vec<Deferred> = []
+    awaited: Vec<u64> = []
+    waiting: bool = false
+    waiting_all: bool = false
+    local: Vec<(str, str)> = []
+    global: Vec<(str, str)> = []
+    /// What the environment says about settings.
+    given: Vec<(str, str)> = []
+    options: str = ""
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    input_at: u64 = 0
+    input_ended: bool = false
+    /// Bytes of input before `input`.
+    passed: u64 = 0
+    /// The entry being put together.
+    reading: bool = false
+    block: bool = false
+    lines: str = ""
+    tty: bool = false
+    edit: Edit = fresh_edit()
+    past: Past = fresh_past()
+    shelf: Shelf = fresh_shelf()
+}
+
+/// What a frame of evaluation has to find again after another prompt.
+struct Aside {
+    saved: Saved
+    out: std.bytes.Bytes
+    streams: (i32, i32, i32)
+    stdin: std.bytes.Bytes
+    stdin_at: u64
+    tty: bool
+    deadline: u64
+    who: str
+    stage_dir: str
+    base_dir: str
+    flags: (bool, bool, bool, bool)
+    held: Vec<(bool, std.bytes.Bytes, u32)>
+    fault: Option<Err>
+    fault_at: u32
+    stages: Vec<Exit>
+    words: Vec<str>
+    defers: Vec<Deferred>
+    exit_code: i64
+    graph: i32
+    graphs: (Vec<i32>, i32)
+}
+
+enum Next { Entry(str, bool), Resume, Interrupt, Signal(i64), Ended }
+
+fn Desk.at(d: Desk, seq: u64) -> u64 {
+    for k in 0..d.tasks.len() { if d.tasks[k].seq == seq { return k } }
+    d.tasks.len()
+}
+
+/// A forked child is no part of the session.
+fn Desk.leave(mut d: Desk) needs { Posix, std.sys.ProcSys } {
+    if !d.on { return }
+    if d.graph != 0 { let _ = Posix.setpgid(0, if d.graph > 0 { d.graph } else { 0 }) }
+    d.on = false
+    d.terminal = false
+    d.graph = 0
+    d.defers = []
+    let _ = on_signal(3, 0)
+}
+
+// ---------------------------------------------------------------------------
+// The terminal and process groups
+
+fn terminal_modes() -> Vec<u64> needs { Posix } {
+    let modes: Vec<u64> = [0 for _ in 0..MODES]
+    if Posix.tcgetattr(0, mut modes) != 0 { return [] }
+    modes
+}
+
+fn set_modes(modes: Vec<u64>) needs { Posix } { if !modes.is_empty() { let _ = Posix.tcsetattr(0, 1, modes) } }
+
+/// Gives the commands started from now on a process group and the terminal.
+fn Vm.lend(mut vm: Vm) -> bool {
+    if !vm.desk.on || vm.desk.graph != 0 || vm.cleaning || vm.out_fd == MEMORY || vm.inert || vm.dry { return false }
+    vm.desk.graph = -1
+    true
+}
+
+fn Vm.regain(mut vm: Vm) needs { Posix } {
+    let group = std.mem.replace(mut vm.desk.graph, 0)
+    if group <= 0 || vm.desk.behind { return }
+    vm.take_terminal()
+}
+
+fn Vm.take_terminal(mut vm: Vm) needs { Posix } {
+    if !vm.desk.terminal { return }
+    let _ = Posix.tcsetpgrp(0, vm.desk.own)
+    // The next prompt finds the terminal as it was.
+    set_modes(vm.desk.modes)
+}
+
+fn Vm.join_group(mut vm: Vm, pid: i32) needs { Posix, std.sys.ProcSys } {
+    if vm.desk.graph == 0 || pid <= 0 { return }
+    if vm.desk.graph > 0 {
+        let _ = Posix.setpgid(pid, vm.desk.graph)
+        return
+    }
+    let _ = Posix.setpgid(pid, pid)
+    vm.desk.graph = pid
+    if vm.desk.behind || !vm.desk.terminal { return }
+    let _ = Posix.tcsetpgrp(0, pid)
+    // It may have asked for the terminal a moment too early.
+    let _ = send_signal(-pid, std.os.SIGCONT)
+}
+
+/// Starts a program with the signals of a new process, in the current group.
+fn Vm.spawn_apart(vm: Vm, mut pid: std.sys.SpawnPid, path: str, plain: bool, mut actions: std.sys.SpawnActions, argv: Vec<str>, envp: Vec<str>) -> i32 needs { std.sys.ProcSys, Posix } {
+    if std.os.target() is .Wasm { return 38 }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let none = std.sys.SigSet { words: [0; 16] }
+    let usual = std.sys.SigSet { words: [0; 16] }
+    // Also SIGQUIT and SIGPIPE.
+    usual.words[0] = DESK_SIGNALS | 20486
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut usual)
+    let flags: i16 = 12
+    if vm.desk.graph != 0 {
+        flags = 14
+        let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, if vm.desk.graph > 0 { vm.desk.graph } else { 0 })
+    }
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, flags)
+    let r = if plain { try std.sys.ProcSys.spawn_attrs(mut pid, path, .None, .Some(attrs), argv, envp) } else { try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attrs), argv, envp) }
+    let code: i32 = match r {
+        .Ok(k) => k,
+        .Err(e) => e.code,
+    }
+    if code == 1 && flags == 14 && vm.desk.graph > 0 {
+        // The first program of the group is already gone.
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, 12)
+        let r = if plain { try std.sys.ProcSys.spawn_attrs(mut pid, path, .None, .Some(attrs), argv, envp) } else { try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attrs), argv, envp) }
+        code = match r {
+            .Ok(k) => k,
+            .Err(e) => e.code,
+        }
+    }
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    code
+}
+
+/// Asks about a child without waiting: its code and status, or zeros.
+fn child_state(pid: i32, options: i32) -> (i64, i64) needs { Posix } {
+    if std.os.target() is .Wasm { return (0, 0) }
+    let info: Vec<u64> = [0 for _ in 0..16]
+    if Posix.waitid(1, pid, mut info, options | WNOHANG) != 0 { return (0, 0) }
+    let code = (info[1] & 4294967295).to_i64()
+    if std.os.target() is .MacOs { return if info[1] >> 32 == 0 { (0, 0) } else { (code, (info[2] >> 32).to_i64()) } }
+    if info[2] & 4294967295 == 0 { return (0, 0) }
+    (code, (info[3] & 4294967295).to_i64())
+}
+
+/// The signal that has just stopped a child, or 0.
+fn stop_of(pid: i32) -> i64 needs { Posix } { child_state(pid, WSTOPPED).1 }
+
+/// How a child ended, which stays to be reaped.
+fn end_of(pid: i32) -> Option<Exit> needs { Posix } {
+    let s = child_state(pid, WEXITED | WNOWAIT)
+    if s.0 == 0 { return .None }
+    if s.0 == 1 { return .Some(Exit { status: s.1, signal: 0, raw: 0 }) }
+    let sig = s.1 & 127
+    .Some(Exit { status: 128 + sig, signal: sig, raw: 0 })
+}
+
+fn signal_all(pids: Vec<i32>, group: i32, sig: i32) needs { std.os.Libc, Posix, std.sys.ProcSys } {
+    for p in pids { kill_tree(p, sig) }
+    if group > 0 { let _ = send_signal(-group, sig) }
+}
+
+/// Lets programs end on their own for a while.
+fn Vm.grace(mut vm: Vm, pids: Vec<i32>) needs { std.sys.Clock, std.os.Libc, Posix } {
+    let end = now_ns() + GRACE_NS
+    while now_ns() < end && !vm.watch.again {
+        if pids.all({ p => end_of(p).is_some() }) { return }
+        let _ = vm.watch.listen([], 10)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tasks
+
+fn Vm.number(mut vm: Vm, k: u64) {
+    if vm.desk.tasks[k].id != 0 { return }
+    let id: u64 = 1
+    for t in vm.desk.tasks { if t.id >= id { id = t.id + 1 } }
+    vm.desk.tasks[k].id = id
+}
+
+fn Vm.suspend(mut vm: Vm, k: u64, sig: i64) needs { std.sys.Clock, Posix } {
+    if vm.desk.tasks[k].state != RUNNING { return }
+    vm.desk.tasks[k].state = STOPPED
+    vm.desk.tasks[k].signal = sig
+    vm.desk.tasks[k].stopped_at = now_ns()
+    vm.number(k)
+    vm.desk.tasks[k].notify = vm.desk.tasks[k].background
+}
+
+/// Processes a task waits for: those of its statement, or of its `&` graphs.
+fn Vm.task_pids(vm: Vm, k: u64) -> Vec<i32> {
+    if vm.desk.tasks[k].framed && !vm.desk.tasks[k].pids.is_empty() { return vm.desk.tasks[k].pids.clone() }
+    let out: Vec<i32> = []
+    for j in vm.jobs { if !j.done && j.owner == vm.desk.tasks[k].seq { out.push(j.pid) } }
+    out
+}
+
+/// Called wherever an entry waits: notices that it stopped, and parks it.
+fn Vm.tend(mut vm: Vm, pids: Vec<i32>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !vm.desk.on || vm.watch.stop != 0 { return }
+    let k = vm.desk.at(vm.desk.now)
+    if vm.desk.now == 0 || k >= vm.desk.tasks.len() || vm.cleaning {
+        vm.watch.halt = false
+        // Nothing can bring such a program back.
+        for p in pids { if p > 0 && stop_of(p) != 0 { kill_tree(p, std.os.SIGCONT) } }
+        return
+    }
+    vm.desk.tasks[k].pids = [p for p in pids if p > 0]
+    let stopped: i64 = 0
+    for p in pids {
+        if p <= 0 { continue }
+        let s = stop_of(p)
+        if s != 0 { stopped = s }
+    }
+    if vm.watch.halt {
+        vm.watch.halt = false
+        if vm.desk.terminal && stopped == 0 {
+            stopped = SIGTSTP.to_i64()
+            for p in pids { if p > 0 { kill_tree(p, std.os.SIGSTOP) } }
+        }
+    }
+    if vm.desk.ending {
+        if stopped != 0 { vm.watch.stop = 2 }
+        return
+    }
+    if stopped != 0 { vm.suspend(k, stopped) }
+    if vm.desk.tasks[k].state == STOPPED || vm.desk.tasks[k].background { vm.park(vm.desk.now) }
+}
+
+/// Runs prompts until a task can go on, and leaves everything as it was.
+fn Vm.park(mut vm: Vm, seq: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.out_fd != MEMORY { vm.flush() }
+    let k = vm.desk.at(seq)
+    let p = Aside {
+        saved: vm.save(), out: std.mem.take(mut vm.out), streams: (vm.in_fd, vm.out_fd, vm.err_fd), stdin: std.mem.take(mut vm.stdin), stdin_at: vm.stdin_at, tty: vm.tty,
+        deadline: vm.deadline, who: std.mem.take(mut vm.who), stage_dir: std.mem.take(mut vm.stage_dir), base_dir: std.mem.take(mut vm.base_dir),
+        flags: (vm.bare, vm.preparing, vm.gauging, vm.collecting), held: std.mem.take(mut vm.held), fault: vm.fault, fault_at: vm.fault_at, stages: std.mem.take(mut vm.stages),
+        words: std.mem.take(mut vm.words), defers: std.mem.take(mut vm.defers), exit_code: vm.exit_code, graph: vm.desk.graph, graphs: (std.mem.take(mut vm.graph_fds), vm.graph_out),
+    }
+    if p.graph > 0 { vm.desk.tasks[k].group = p.graph }
+    vm.desk.graph = 0
+    if !vm.desk.tasks[k].background {
+        if vm.desk.terminal { vm.desk.tasks[k].modes = terminal_modes() }
+        vm.take_terminal()
+        vm.end_line()
+        vm.say(vm.job_line(k))
+        vm.desk.tasks[k].notify = false
+        vm.desk.status = 128 + SIGTSTP.to_i64()
+    }
+    vm.desk.behind = false
+    vm.desk.now = 0
+    vm.busy += 1
+    vm.base = vm.stack.len()
+    vm.func = NONE
+    vm.deadline = 0
+    vm.in_fd = if vm.desk.terminal { 0 } else { vm.void_fd }
+    vm.out_fd = 1
+    vm.err_fd = 2
+    vm.stdin_at = 0
+    vm.tty = vm.desk.tty
+    vm.bare = false
+    vm.preparing = false
+    vm.gauging = false
+    vm.collecting = false
+    vm.fault = .None
+    vm.graph_out = -1
+    vm.converse(seq)
+    vm.flush()
+    vm.keep_defers()
+    vm.restore(p.saved)
+    vm.out = p.out
+    vm.in_fd = p.streams.0
+    vm.out_fd = p.streams.1
+    vm.err_fd = p.streams.2
+    vm.stdin = p.stdin
+    vm.stdin_at = p.stdin_at
+    vm.tty = p.tty
+    vm.deadline = p.deadline
+    vm.who = p.who
+    vm.stage_dir = p.stage_dir
+    vm.base_dir = p.base_dir
+    vm.bare = p.flags.0
+    vm.preparing = p.flags.1
+    vm.gauging = p.flags.2
+    vm.collecting = p.flags.3
+    vm.held = p.held
+    vm.fault = p.fault
+    vm.fault_at = p.fault_at
+    vm.stages = p.stages
+    vm.words = p.words
+    vm.defers = p.defers
+    vm.exit_code = p.exit_code
+    vm.desk.graph = p.graph
+    vm.graph_fds = p.graphs.0
+    vm.graph_out = p.graphs.1
+    vm.desk.now = seq
+    let k = vm.desk.at(seq)
+    if k >= vm.desk.tasks.len() || vm.desk.tasks[k].cancelled || vm.desk.killed || (vm.desk.ending && vm.desk.tasks[k].state == STOPPED) {
+        // Stopped programs only notice other signals once they continue.
+        if k < vm.desk.tasks.len() {
+            vm.desk.tasks[k].cancelled = true
+            signal_all(vm.desk.tasks[k].pids, 0, 15)
+            signal_all(vm.desk.tasks[k].pids, 0, std.os.SIGCONT)
+        }
+        vm.watch.stop = 2
+        return
+    }
+    vm.desk.behind = true
+    if vm.desk.tasks[k].front {
+        vm.desk.tasks[k].front = false
+        vm.desk.tasks[k].background = false
+        vm.desk.behind = false
+        vm.go_on(k, true)
+    }
+}
+
+/// Continues what a task had started.
+fn Vm.go_on(mut vm: Vm, k: u64, front: bool) needs { std.os.Libc, std.sys.ProcSys, Posix } {
+    let stopped = vm.desk.tasks[k].state == STOPPED
+    vm.desk.tasks[k].state = RUNNING
+    let group = vm.desk.tasks[k].group
+    let pids = vm.task_pids(k)
+    if front && vm.desk.terminal {
+        if !vm.desk.tasks[k].framed && !pids.is_empty() { group = pids[0] }
+        if group > 0 {
+            if stopped { set_modes(vm.desk.tasks[k].modes) }
+            let _ = Posix.tcsetpgrp(0, group)
+        }
+    }
+    if stopped { signal_all(pids, group, std.os.SIGCONT) }
+}
+
+/// Looks at the tasks that nobody waits for. True when the parked task `top`
+/// can go on.
+fn Vm.poll_tasks(mut vm: Vm, top: u64) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let ready = false
+    for k in 0..vm.desk.tasks.len() {
+        if vm.desk.tasks[k].state == DONE { continue }
+        let pids = vm.task_pids(k)
+        for p in pids {
+            let s = stop_of(p)
+            if s != 0 { vm.suspend(k, s) }
+        }
+        if vm.desk.tasks[k].state != RUNNING { continue }
+        let ended = pids.all({ p => end_of(p).is_some() })
+        if !ended { continue }
+        if vm.desk.tasks[k].framed {
+            if vm.desk.tasks[k].seq == top { ready = true } else if vm.desk.tasks[k].last && !pids.is_empty() {
+                let e = end_of(pids[pids.len() - 1]) ?? Exit { status: 0, signal: 0, raw: 0 }
+                vm.finish_task(k, e.status)
+            }
+            continue
+        }
+        vm.settle_task(k)
+    }
+    ready
+}
+
+/// Ends a task of which only `&` graphs were left, all of them over.
+fn Vm.settle_task(mut vm: Vm, k: u64) needs { std.sys.ProcSys, std.sys.Env, Posix, std.sys.Clock, std.os.Libc } {
+    let status: i64 = 0
+    for j in 0..vm.jobs.len() {
+        if vm.jobs[j].owner != vm.desk.tasks[k].seq { continue }
+        let seen = vm.jobs[j].done && vm.jobs[j].link < 0
+        let e = vm.finish_job(j)
+        vm.fault = .None
+        if e.status != 0 && !seen { status = e.status }
+    }
+    vm.finish_task(k, status)
+}
+
+/// Ends the background tasks whose `&` graphs an entry has waited for, so
+/// that the next prompt does not count them.
+fn Vm.settle_awaited(mut vm: Vm) needs { std.sys.ProcSys, std.sys.Env, Posix, std.sys.Clock, std.os.Libc } {
+    for k in 0..vm.desk.tasks.len() {
+        let t = vm.desk.tasks[k]
+        if t.id > 0 && t.state == RUNNING && t.background && !t.framed && vm.task_pids(k).is_empty() { vm.settle_task(k) }
+    }
+}
+
+fn Vm.finish_task(mut vm: Vm, k: u64, status: i64) {
+    vm.desk.tasks[k].state = DONE
+    vm.desk.tasks[k].status = status
+    if vm.desk.tasks[k].id == 0 { vm.forget_task(vm.desk.tasks[k].seq) } else { vm.desk.tasks[k].notify = vm.desk.tasks[k].background }
+}
+
+fn Vm.forget_task(mut vm: Vm, seq: u64) {
+    let k = vm.desk.at(seq)
+    if k < vm.desk.tasks.len() { let _ = try vm.desk.tasks.remove(k) }
+    for j in 0..vm.jobs.len() { if vm.jobs[j].owner == seq && !vm.jobs[j].done { vm.jobs[j].owner = 0 } }
+}
+
+fn Vm.cancel_task(mut vm: Vm, k: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.desk.tasks[k].state == DONE { return }
+    let seq = vm.desk.tasks[k].seq
+    vm.desk.tasks[k].cancelled = true
+    let own: Vec<i32> = []
+    for j in vm.jobs { if !j.done && j.owner == seq { own.push(j.pid) } }
+    let all = vm.task_pids(k)
+    for p in all { own.push(p) }
+    signal_all(own, 0, 15)
+    signal_all(own, 0, std.os.SIGCONT)
+    vm.grace(own)
+    signal_all([p for p in own if end_of(p).is_none()], 0, 9)
+    for j in 0..vm.jobs.len() {
+        if vm.jobs[j].done || vm.jobs[j].owner != seq { continue }
+        let _ = vm.finish_job(j)
+        vm.fault = .None
+    }
+    vm.finish_task(k, 130)
+}
+
+/// Waits for a job of the session, which may stop or go to the background.
+fn Vm.follow_job(mut vm: Vm, k: u64) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let pid = vm.jobs[k].pid
+    while true {
+        vm.tend([pid])
+        if vm.jobs[k].done { return true }
+        if reap(pid, false) is .Some(e) {
+            vm.jobs[k].exit = e
+            vm.jobs[k].done = true
+            return true
+        }
+        if vm.watch.stop != 0 && !vm.cleaning { return false }
+        if vm.deadline > 0 && now_ns() >= vm.deadline { return false }
+        let _ = vm.watch.listen([], if vm.deadline > 0 { 50 } else { 1000 })
+    }
+    false
+}
+
+/// Runs a task that is not the innermost one in the foreground.
+fn Vm.follow_task(mut vm: Vm, seq: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let k = vm.desk.at(seq)
+    vm.desk.tasks[k].background = false
+    vm.go_on(k, true)
+    vm.watch.stop = 0
+    while true {
+        let _ = vm.poll_tasks(0)
+        let k = vm.desk.at(seq)
+        if k >= vm.desk.tasks.len() { break }
+        if vm.desk.tasks[k].state == STOPPED {
+            if vm.desk.terminal { vm.desk.tasks[k].modes = terminal_modes() }
+            vm.take_terminal()
+            vm.end_line()
+            vm.say(vm.job_line(k))
+            vm.desk.tasks[k].notify = false
+            vm.desk.status = 128 + SIGTSTP.to_i64()
+            return
+        }
+        if vm.desk.tasks[k].state == DONE {
+            vm.desk.status = vm.desk.tasks[k].status
+            vm.take_terminal()
+            if vm.desk.status == 130 { vm.end_line() }
+            if !vm.desk.tasks[k].framed { vm.forget_task(seq) }
+            return
+        }
+        if vm.desk.tasks[k].framed && vm.task_pids(k).all({ p => end_of(p).is_some() }) {
+            // Its other statements follow once this one is the innermost.
+            vm.desk.tasks[k].background = true
+            break
+        }
+        if vm.watch.stop == 2 {
+            vm.watch.stop = 0
+            vm.cancel_task(k)
+            vm.take_terminal()
+            vm.end_line()
+            vm.desk.status = 130
+            return
+        }
+        if vm.watch.stop != 0 { break }
+        let _ = vm.watch.listen([], 1000)
+    }
+    vm.take_terminal()
+}
+
+// ---------------------------------------------------------------------------
+// What the session says about jobs
+
+fn Vm.say(mut vm: Vm, s: str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.flush()
+    let _ = write_fd(2, s)
+}
+
+/// Ends the line on which the terminal echoed a control character.
+fn Vm.end_line(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } { if vm.desk.terminal { vm.say("\n") } }
+
+/// Live jobs, the current one first: stopped ones from the last one stopped,
+/// then running ones from the last one started.
+fn Vm.ranked(vm: Vm) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 0..vm.desk.tasks.len() {
+        if vm.desk.tasks[k].id == 0 || vm.desk.tasks[k].state == DONE { continue }
+        let at = out.len()
+        for j in 0..out.len() {
+            let a = (vm.desk.tasks[k].state, vm.desk.tasks[k].stopped_at, vm.desk.tasks[k].seq)
+            let b = (vm.desk.tasks[out[j]].state, vm.desk.tasks[out[j]].stopped_at, vm.desk.tasks[out[j]].seq)
+            let before = if a.0 != b.0 { a.0 > b.0 } else if a.0 == STOPPED && a.1 != b.1 { a.1 > b.1 } else { a.2 > b.2 }
+            if before && at == out.len() { at = j }
+        }
+        let _ = try out.insert(at, k)
+    }
+    out
+}
+
+fn signal_name(sig: i64) -> str {
+    match sig {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        _ => {
+            if sig == std.os.SIGUSR1.to_i64() { "SIGUSR1" } else if sig == std.os.SIGUSR2.to_i64() { "SIGUSR2" } else if sig == 7 { "SIGBUS" } else { "$sig" }
+        }
+    }
+}
+
+fn Vm.job_line(vm: Vm, k: u64) -> str {
+    let mark = " "
+    let r = vm.ranked()
+    if r.len() > 0 && r[0] == k { mark = "+" } else if r.len() > 1 && r[1] == k { mark = "-" }
+    let status = vm.desk.tasks[k].status
+    let state = match vm.desk.tasks[k].state {
+        0 => "running",
+        1 => if vm.desk.tasks[k].signal == SIGTTIN.to_i64() { "stopped (tty input)" } else if vm.desk.tasks[k].signal == SIGTTOU.to_i64() { "stopped (tty output)" } else { "stopped" },
+        _ => if vm.desk.tasks[k].cancelled { "killed" } else if status == 0 { "done" } else if status > 128 { "signal ${signal_name(status - 128)}" } else { "exit $status" },
+    }
+    "[${vm.desk.tasks[k].id}]$mark $state  ${vm.desk.tasks[k].text}\n"
+}
+
+fn Vm.notify_jobs(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let seqs: Vec<u64> = [t.seq for t in vm.desk.tasks if t.notify]
+    for s in seqs {
+        let k = vm.desk.at(s)
+        vm.desk.tasks[k].notify = false
+        if vm.desk.terminal { vm.say(vm.job_line(k)) }
+        if vm.desk.tasks[k].state == DONE { vm.forget_task(s) }
+    }
+}
+
+fn Vm.warn_stopped(mut vm: Vm) -> bool needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.desk.warned || !vm.desk.tasks.any({ t => t.state == STOPPED }) { return false }
+    vm.desk.warned = true
+    vm.say("kash: there are stopped jobs\n")
+    for k in 0..vm.desk.tasks.len() { if vm.desk.tasks[k].state == STOPPED { vm.say(vm.job_line(k)) } }
+    vm.desk.status = 1
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Job commands
+
+/// The task that `%N`, `%+` or `%-` names, or `NONE`.
+fn Vm.find_job(mut vm: Vm, name: str, operand: str) -> u64 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let none = vm.desk.tasks.len()
+    if operand == "%+" || operand == "%%" || operand == "%-" {
+        let at: u64 = if operand == "%-" { 1 } else { 0 }
+        let r = vm.ranked()
+        if at < r.len() { return r[at] }
+        vm.say("$name: no ${if at == 1 { "previous" } else { "current" }} job\n")
+        return none
+    }
+    if operand.starts_with("%") {
+        if parse_int(operand[1..]) is .Some(n) {
+            for k in 0..none { if vm.desk.tasks[k].id.to_i64() == n && n > 0 && vm.desk.tasks[k].state != DONE { return k } }
+            vm.say("$name: no such job: $operand\n")
+            return none
+        }
+    }
+    vm.say("$name: expected %N: $operand\n")
+    none
+}
+
+fn signal_number_of(text: str) -> i32 {
+    if parse_int(text) is .Some(n) { return if n > 0 && n < 65 { n.to_i32() } else { 0 } }
+    let name = std.text.upper(text)
+    if !name.starts_with("SIG") { name = "SIG$name" }
+    match name {
+        "SIGHUP" => 1,
+        "SIGINT" => 2,
+        "SIGQUIT" => 3,
+        "SIGABRT" => 6,
+        "SIGKILL" => 9,
+        "SIGPIPE" => 13,
+        "SIGALRM" => 14,
+        "SIGTERM" => 15,
+        "SIGUSR1" => std.os.SIGUSR1,
+        "SIGUSR2" => std.os.SIGUSR2,
+        "SIGCHLD" => std.os.SIGCHLD,
+        "SIGCONT" => std.os.SIGCONT,
+        "SIGSTOP" => std.os.SIGSTOP,
+        "SIGTSTP" => SIGTSTP,
+        "SIGTTIN" => SIGTTIN,
+        "SIGTTOU" => SIGTTOU,
+        "SIGWINCH" => 28,
+        _ => 0,
+    }
+}
+
+/// Whether a line is `kill` with nothing but a signal and process numbers.
+fn literal_kill(text: str) -> bool {
+    if text.contains("\n") || text.contains("\r") { return false }
+    let w = std.text.split_whitespace(text)
+    if w.len() < 2 || w[0] != "kill" { return false }
+    let from: u64 = 1
+    if w[1].starts_with("-") {
+        if w[1] != "-0" && signal_number_of(w[1][1..]) == 0 { return false }
+        from = 2
+    }
+    for k in from..w.len() {
+        let n = parse_int(w[k]) ?? 0
+        if n <= 0 || n > 2147483647 || w[k].starts_with("+") { return false }
+    }
+    from < w.len()
+}
+
+/// Runs a command about jobs; false when the line is something else.
+fn Vm.job_command(mut vm: Vm, w: Vec<str>, top: u64) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let none = vm.desk.tasks.len()
+    let _ = vm.poll_tasks(top)
+    match w[0] {
+        "jobs" => {
+            if w.len() != 1 {
+                vm.say("jobs: expected no operand\n")
+                vm.desk.status = 1
+                return true
+            }
+            vm.desk.status = 0
+            let seqs: Vec<u64> = [t.seq for t in vm.desk.tasks if t.id != 0]
+            for s in seqs {
+                let k = vm.desk.at(s)
+                vm.emit(vm.job_line(k))
+                if vm.desk.tasks[k].state == DONE { vm.forget_task(s) }
+            }
+            true
+        }
+        "fg" | "bg" => {
+            vm.desk.status = 1
+            if w.len() > 2 {
+                vm.say("${w[0]}: expected at most one job\n")
+                return true
+            }
+            let k = none
+            if w.len() == 2 { k = vm.find_job(w[0], w[1]) } else {
+                let r = vm.ranked()
+                if r.is_empty() { vm.say("${w[0]}: no current job\n") } else { k = r[0] }
+            }
+            if k == none { return true }
+            if w[0] == "bg" {
+                if vm.desk.tasks[k].state != STOPPED {
+                    vm.say("bg: job ${vm.desk.tasks[k].id} is already running\n")
+                    return true
+                }
+                vm.desk.status = 0
+                vm.desk.tasks[k].background = true
+                vm.go_on(k, false)
+                return true
+            }
+            vm.desk.status = 0
+            vm.say("${vm.desk.tasks[k].text}\n")
+            if vm.desk.tasks[k].framed && vm.desk.tasks[k].seq == top { vm.desk.tasks[k].front = true } else { vm.follow_task(vm.desk.tasks[k].seq) }
+            true
+        }
+        "kill" => {
+            if !w.any({ x => x.starts_with("%") }) { return false }
+            vm.desk.status = 1
+            let sig: i32 = 0
+            let from: u64 = 1
+            if w[1].starts_with("-") {
+                sig = signal_number_of(w[1][1..])
+                if sig == 0 {
+                    vm.say("kill: unknown signal: ${w[1]}\n")
+                    return true
+                }
+                from = 2
+            }
+            let seqs: Vec<u64> = []
+            for j in from..w.len() {
+                let k = vm.find_job("kill", w[j])
+                if k == none { return true }
+                seqs.push(vm.desk.tasks[k].seq)
+            }
+            vm.desk.status = 0
+            for s in seqs {
+                let k = vm.desk.at(s)
+                if k >= vm.desk.tasks.len() { continue }
+                if sig == 0 { vm.cancel_task(k) } else if sig == std.os.SIGCONT {
+                    vm.desk.tasks[k].background = true
+                    vm.go_on(k, false)
+                } else {
+                    signal_all(vm.task_pids(k), 0, sig)
+                    if sig == std.os.SIGSTOP || sig == SIGTSTP { vm.suspend(k, sig.to_i64()) } else if vm.desk.tasks[k].state == STOPPED {
+                        vm.desk.tasks[k].background = true
+                        vm.go_on(k, false)
+                    }
+                }
+            }
+            true
+        }
+        "wait" => {
+            if w.len() > 1 && !w[1].starts_with("%") { return false }
+            let seqs: Vec<u64> = []
+            for j in 1..w.len() {
+                let k = vm.find_job("wait", w[j])
+                if k == none {
+                    vm.desk.status = 1
+                    return true
+                }
+                seqs.push(vm.desk.tasks[k].seq)
+            }
+            if w.len() == 1 { seqs = [t.seq for t in vm.desk.tasks if t.state == RUNNING] }
+            vm.desk.awaited = seqs
+            vm.desk.waiting = true
+            vm.desk.waiting_all = w.len() == 1
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Goes on with `wait`. True when the parked task `top` can go on first.
+fn Vm.wait_more(mut vm: Vm, top: u64) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let ready = vm.poll_tasks(top)
+    let left = false
+    for s in vm.desk.awaited {
+        let k = vm.desk.at(s)
+        if k < vm.desk.tasks.len() && vm.desk.tasks[k].state == RUNNING { left = true }
+    }
+    if left {
+        if ready { return true }
+        let _ = vm.watch.listen([], 1000)
+        if vm.watch.stop == 0 && !vm.watch.halt { return false }
+        // This ends the waiting, not the jobs.
+        vm.desk.status = if vm.watch.stop == 0 { 128 + SIGTSTP.to_i64() } else { 128 + vm.watch.stop }
+        if vm.watch.stop != 0 && vm.watch.stop != 2 {
+            vm.desk.ending = true
+            vm.desk.killed = true
+        }
+        vm.end_line()
+    } else {
+        let status: i64 = 0
+        for s in vm.desk.awaited {
+            let k = vm.desk.at(s)
+            if k >= vm.desk.tasks.len() { continue }
+            if vm.desk.tasks[k].state == DONE {
+                status = vm.desk.tasks[k].status
+                vm.forget_task(s)
+            } else { status = 128 + vm.desk.tasks[k].signal }
+        }
+        vm.desk.status = if vm.desk.waiting_all { 0 } else { status }
+    }
+    vm.watch.stop = 0
+    vm.watch.halt = false
+    vm.desk.waiting = false
+    vm.desk.awaited = []
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Reading entries
+
+const OPEN: u8 = 1
+const BLOCK: u8 = 2
+
+/// Whether text is a whole entry (0), ends inside an expression, or ends with
+/// a header that still needs a body.
+fn entry_state(given: str) -> u8 {
+    let text = trim_blanks(given)
+    if std.text.trim(text).is_empty() { return 0 }
+    let raw = std.bytes.of_str(text)
+    raw.push('\n')
+    let end = raw.len()
+    while end > 0 && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\n' || raw[end - 1] == '\r') { end -= 1 }
+    let p = kame.syntax.Px.new(move raw)
+    let _ = p.kash_script(true)
+    let state: u8 = 0
+    for d in p.diags {
+        if d.warning { continue }
+        if d.message == "empty Kash control body" && d.span.end >= end { return BLOCK }
+        if d.span.start >= end || d.message.starts_with("unclosed") { state = OPEN }
+    }
+    state
+}
+
+/// Leading blanks of the first line mean nothing.
+fn trim_blanks(s: str) -> str {
+    let k: u64 = 0
+    while k < s.len() && (s.byte(k) == ' ' || s.byte(k) == '\t') { k += 1 }
+    s[k..].clone()
+}
+
+/// Waits for input: 0 when there is some, 1 when `top` can go on, 2 after an
+/// interrupt and 3 after another signal.
+fn Vm.wait_input(mut vm: Vm, top: u64, limit: i32) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    while true {
+        let ready = vm.poll_tasks(top)
+        let got = vm.watch.listen([0], if ready { 0 } else { limit })[0]
+        let built = vm.poll_build()
+        vm.watch.halt = false
+        if vm.watch.stop == 2 {
+            vm.watch.stop = 0
+            return 2
+        }
+        if vm.watch.stop != 0 { return 3 }
+        if got { return 0 }
+        if ready { return 1 }
+        if vm.watch.resized || built && vm.desk.edit.on {
+            vm.watch.resized = false
+            return 5
+        }
+        if limit >= 0 { return 4 }
+    }
+    0
+}
+
+/// The next line of input that is not a terminal.
+fn Vm.input_line(mut vm: Vm, top: u64) -> Next needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    while true {
+        let all = vm.desk.input.view_of()
+        let end = std.bytes.find_byte(all, vm.desk.input_at, all.len, '\n')
+        if end < all.len || vm.desk.input_ended && vm.desk.input_at < all.len {
+            let stop = end
+            while stop > vm.desk.input_at && all[stop - 1] == '\r' { stop -= 1 }
+            let line = std.text.from_utf8_lossy(all[vm.desk.input_at..stop])
+            vm.desk.input_at = std.num.min(end + 1, all.len)
+            return .Entry(line, false)
+        }
+        if vm.desk.input_ended { return .Ended }
+        match vm.wait_input(top, -1) {
+            0 => {
+                if vm.desk.input_at > 0 {
+                    let rest = std.bytes.Bytes.new()
+                    rest.push_bytes(vm.desk.input.view_range(vm.desk.input_at, vm.desk.input.len()))
+                    vm.desk.input = rest
+                    vm.desk.input_at = 0
+                }
+                if read_fd(0, mut vm.desk.input, 65536) == 0 { vm.desk.input_ended = true }
+            }
+            1 => { return .Resume }
+            2 => { return .Interrupt }
+            _ => { return .Signal(vm.watch.stop) }
+        }
+    }
+    .Ended
+}
+
+/// The next entry. What was read of it is kept when a task goes on first.
+fn Vm.next_entry(mut vm: Vm, top: u64) -> Next needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    while true {
+        let got = vm.input_line(top)
+        let line = match got {
+            .Entry(s, _) => s,
+            .Ended => {
+                if !vm.desk.reading { return .Ended }
+                return vm.whole_entry(false)
+            }
+            _ => { return got }
+        }
+        if vm.take_line(line) is .Some(e) { return e }
+    }
+    .Ended
+}
+
+fn Vm.whole_entry(mut vm: Vm, background: bool) -> Next {
+    vm.desk.reading = false
+    vm.desk.block = false
+    .Entry(std.mem.replace(mut vm.desk.lines, ""), background)
+}
+
+/// Adds a line to the entry being read, and returns a finished one.
+fn Vm.take_line(mut vm: Vm, line: str) -> Option<Next> {
+    let bare = std.text.trim(line)
+    if bare == "&" { return if vm.desk.reading { .Some(vm.whole_entry(true)) } else { .None } }
+    if bare.is_empty() {
+        if !vm.desk.reading { return .None }
+        if vm.desk.block { return .Some(vm.whole_entry(false)) }
+    }
+    if vm.desk.reading { vm.desk.lines = "${vm.desk.lines}\n$line" } else { vm.desk.lines = line.clone() }
+    vm.desk.reading = true
+    if vm.desk.block { return .None }
+    match entry_state(vm.desk.lines) {
+        0 => .Some(vm.whole_entry(false)),
+        2 => {
+            vm.desk.block = true
+            .None
+        }
+        _ => .None,
+    }
+}
+
+/// Reads and runs entries until the session ends or the task `top` goes on.
+fn Vm.converse(mut vm: Vm, top: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    while !vm.desk.ending {
+        if top != 0 {
+            let k = vm.desk.at(top)
+            if k >= vm.desk.tasks.len() || vm.desk.tasks[k].cancelled || vm.desk.tasks[k].front { return }
+        }
+        if vm.desk.waiting {
+            if vm.wait_more(top) { return }
+            continue
+        }
+        let got = if vm.desk.edit.ready { vm.edit_entry(top) } else { vm.next_entry(top) }
+        match got {
+            .Resume => { return }
+            .Interrupt => { vm.desk.status = 130 }
+            .Signal(n) => {
+                vm.desk.status = 128 + n
+                vm.desk.ending = true
+                vm.desk.killed = true
+            }
+            .Ended => { if !vm.warn_stopped() { vm.desk.ending = true } }
+            .Entry(text, background) => {
+                let w = std.text.split_whitespace(text)
+                if !text.contains("\n") && w.len() > 0 && w.len() <= 2 && w[0] == "exit" && vm.warn_stopped() { continue }
+                vm.desk.warned = false
+                vm.desk.entries += 1
+                let text = trim_blanks(text)
+                let outside = vm.desk.terminal && !background && literal_kill(text) && vm.defined("kill").is_none()
+                vm.run_entry("<kash:${vm.desk.entries}>", text, 0, background, outside, top)
+            }
+        }
+        if !vm.desk.reading {
+            vm.settle_awaited()
+            vm.notify_jobs()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running entries
+
+/// Keeps what top-level `defer` asked for until the session ends.
+fn Vm.keep_defers(mut vm: Vm) { for d in std.mem.take(mut vm.defers) { vm.desk.defers.push(Deferred { node: d.node, locals: d.locals.clone(), func: d.func }) } }
+
+fn Vm.run_entry(mut vm: Vm, name: str, text: str, offset: u64, background: bool, outside: bool, top: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let own = if offset == 0 { text.clone() } else { text[offset..].clone() }
+    let w = std.text.split_whitespace(own)
+    if !w.is_empty() && vm.defined(w[0]).is_none() {
+        if vm.session_command(name, text, offset, w, own, top) {
+            vm.flush()
+            return
+        }
+    }
+    let marks = (vm.code.nodes.len(), vm.code.extra.len(), vm.code.consts.len(), vm.code.protos.len(), vm.code.sources.len(), vm.errs.all.len(), vm.jobs.len(), vm.desk.defers.len())
+    match (try vm.compile_entry(name, text, offset)) {
+        .Err(e) => {
+            vm.desk.failure = .Some(e)
+            vm.report(e)
+            vm.desk.status = 1
+        }
+        .Ok(proto) => {
+            vm.desk.outside = outside
+            let clean = vm.run_task(proto, own, background)
+            if vm.desk.terminal { vm.refresh_specs(own) }
+            vm.desk.outside = false
+            // An entry that left nothing behind takes no memory.
+            let kept = false
+            for k in marks.0..vm.code.nodes.len() { if vm.code.nodes[k].op == Op.Lazy || vm.code.nodes[k].op == Op.Def { kept = true } }
+            if clean && !kept && vm.code.protos.len() == marks.3 + 1 && vm.errs.all.len() == marks.5 && vm.jobs.len() == marks.6 && vm.desk.defers.len() == marks.7 && vm.desk.now == 0 && !vm.desk.tasks.any({ t => t.framed }) {
+                vm.code.nodes.truncate(marks.0)
+                vm.code.extra.truncate(marks.1)
+                vm.code.consts.truncate(marks.2)
+                vm.code.protos.truncate(marks.3)
+                vm.code.sources.truncate(marks.4)
+            }
+        }
+    }
+}
+
+/// Compiles the text from `offset`; positions count from the start of the text.
+fn Vm.compile_entry(mut vm: Vm, name: str, text: str, offset: u64) -> u32 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let raw = std.bytes.of_str(text)
+    for k in 0..offset { if raw[k] != '\n' { raw[k] = ' ' } }
+    let p = kame.syntax.Px.new(raw.clone())
+    let s = p.kash_script(false)
+    let defs: Vec<(str, kame.syntax.Sp)> = []
+    let bad: Vec<kame.syntax.Sp> = []
+    for i in s.items {
+        match i.kind {
+            .Include | .Rule | .Generate | .Composition | .Import | .From | .Export => bad.push(i.span),
+            .Defn => { if i.def is .Some(d) && !d.function && !d.eager { defs.push((d.name.clone(), d.name_span)) } }
+            _ => {}
+        }
+    }
+    let failed = p.diags.any({ d => !d.warning })
+    if !failed && !bad.is_empty() {
+        let e = vm.placed_error(name, raw.clone(), "FEATURE_UNSUP", "this declaration is not supported interactively", bad[0])
+        for k in 1..bad.len() {
+            let x = vm.err("FEATURE_UNSUP", "this declaration is not supported interactively", vm.code.sources[vm.code.sources.len() - 1].base + bad[k].start.to_u32())
+            vm.errs.all[e.id.to_u64()].more.push(x)
+        }
+        fail e
+    }
+    if !failed {
+        for d in defs {
+            if vm.defined(d.0) is .Some(g) && vm.g.lazy[g.to_u64()] != NONE {
+                let e = vm.placed_error(name, raw.clone(), "DEF_INVALID", "lazy definition already exists in this session: ${d.0}", d.1)
+                vm.errs.all[e.id.to_u64()].tips.push("use let NAME = VALUE to rebind a name interactively")
+                fail e
+            }
+        }
+    }
+    let count = vm.code.sources.len()
+    let r = try vm.compile(name, move raw, false, 0)
+    if vm.code.sources.len() > count { vm.code.sources[count].text = std.bytes.of_str(text) }
+    if r is .Err(e) && e.id < STOPPING && vm.code.sources.len() > count {
+        for b in bad {
+            let x = vm.err("FEATURE_UNSUP", "this declaration is not supported interactively", vm.code.sources[count].base + b.start.to_u32())
+            vm.errs.all[x.id.to_u64()].past = vm.code.sources[count].base + b.end.to_u32()
+            vm.errs.all[e.id.to_u64()].more.push(x)
+        }
+    }
+    r?
+}
+
+/// A failure in a source that will not be compiled.
+fn Vm.placed_error(mut vm: Vm, name: str, move text: Vec<u8>, code: str, message: str, span: kame.syntax.Sp) -> Err {
+    let code_ = std.mem.replace(mut vm.code, Code.new())
+    let p = Parser.new(move code_, name, move text, false)
+    vm.code = p.finish()
+    let base = vm.code.sources[vm.code.sources.len() - 1].base
+    let e = vm.err(code, message.clone(), base + span.start.to_u32())
+    vm.errs.all[e.id.to_u64()].past = base + span.end.to_u32()
+    e
+}
+
+fn is_result(vm: Vm, v: Val) -> bool {
+    let .Rec(id) = v else { return false }
+    vm.h.field(v, "stages").is_some() && vm.h.field(v, "stdoutCaptured").is_some()
+}
+
+/// Runs the statements of an entry one by one and shows their values.
+fn Vm.run_steps(mut vm: Vm, proto: u32, show: bool) -> Flow needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let body = vm.code.nodes[vm.code.protos[proto.to_u64()].body.to_u64()]
+    vm.base = vm.stack.len()
+    vm.func = NONE
+    for _ in 0..vm.code.protos[proto.to_u64()].slots { vm.stack.push(Val.Nil) }
+    let count = vm.code.count(body.a)
+    for k in 0..count {
+        let step = vm.code.item(body.a, k)
+        let n = vm.code.nodes[step.to_u64()]
+        let at = vm.desk.at(vm.desk.now)
+        if vm.desk.now != 0 && at < vm.desk.tasks.len() {
+            vm.desk.tasks[at].last = k + 1 == count && (n.op == Op.Pipe || n.op == Op.Cmd && n.b == NONE)
+            vm.desk.tasks[at].pids = []
+        }
+        let value = n.op == Op.Eval
+        if value { vm.shown = Val.Nil }
+        let keep = std.mem.replace(mut vm.keep, value)
+        let r = try vm.exec(step)
+        vm.keep = keep
+        let flow = r?
+        if !vm.held.is_empty() { vm.print_held() }
+        if value && show && !(vm.shown is .Nil) && !is_result(vm, vm.shown) {
+            vm.show(vm.shown)?
+            vm.emit("\n")
+        }
+        vm.idle()?
+        if !(flow is .Next) { return flow }
+    }
+    Flow.Next
+}
+
+/// Runs a compiled entry as a task. True when it left nothing behind.
+fn Vm.run_task(mut vm: Vm, proto: u32, text: str, background: bool) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.desk.seq += 1
+    let seq = vm.desk.seq
+    let line = text.clone()
+    if (try line.find("\n")) is .Ok(k) { line = "${text[..k]} ..." }
+    vm.desk.tasks.push(Shift { seq, text: line, background })
+    if background && vm.desk.terminal { vm.number(vm.desk.tasks.len() - 1) }
+    if background { vm.desk.status = 0 }
+    vm.desk.now = seq
+    vm.desk.behind = background
+    vm.watch.stop = 0
+    vm.watch.again = false
+    vm.watch.halt = false
+    vm.fault = .None
+    vm.exit_cause = .None
+    if vm.desk.limit > 0 { vm.deadline = now_ns() + vm.desk.limit }
+    let saved = vm.save()
+    let r = try vm.run_steps(proto, true)
+    vm.restore(saved)
+    vm.flush()
+    vm.held = []
+    vm.keep_defers()
+    let late = vm.deadline > 0 && now_ns() >= vm.deadline
+    vm.deadline = 0
+    vm.desk.now = 0
+    vm.desk.behind = false
+    let k = vm.desk.at(seq)
+    let stop = std.mem.replace(mut vm.watch.stop, 0)
+    vm.stage_held = true
+    // The task may have been given up, or counted as finished, before this.
+    if k >= vm.desk.tasks.len() { return false }
+    vm.desk.tasks[k].framed = false
+    vm.desk.tasks[k].pids = []
+    let aside = vm.desk.tasks[k].background
+    if vm.desk.tasks[k].state == DONE {
+        if vm.desk.tasks[k].cancelled && vm.desk.tasks[k].id == 0 { vm.forget_task(seq) }
+        return false
+    }
+    if vm.desk.tasks[k].cancelled || vm.desk.killed {
+        vm.cancel_task(k)
+        return false
+    }
+    let status: i64 = 0
+    let good = false
+    if stop == 2 {
+        status = 130
+        vm.end_line()
+        if vm.watch.again {
+            vm.desk.ending = true
+            vm.desk.killed = true
+            vm.desk.forced = true
+        }
+    } else if stop != 0 {
+        status = 128 + stop
+        vm.desk.ending = true
+        vm.desk.killed = true
+        aside = false
+    } else if late {
+        vm.say("error[RECIPE_TIMEOUT]: invocation timed out\n")
+        status = 1
+        vm.desk.ending = true
+        vm.desk.killed = true
+        aside = false
+    } else {
+        match r {
+            .Ok(_) => { good = true }
+            .Err(e) => {
+                if e.id == EXITING {
+                    if vm.exit_cause is .Some(c) { vm.report(c) }
+                    status = vm.exit_code
+                    vm.desk.ending = true
+                    aside = false
+                } else if e.id < STOPPING { status = vm.entry_failed(e) }
+            }
+        }
+    }
+    vm.watch.again = false
+    if good {
+        let left = false
+        for j in 0..vm.jobs.len() {
+            if vm.jobs[j].owner != seq { continue }
+            if vm.jobs[j].done { if vm.jobs[j].link >= 0 && vm.jobs[j].exit.status != 0 { status = vm.jobs[j].exit.status } } else { left = true }
+        }
+        if left {
+            // The prompt returns while the `&` graphs run on.
+            vm.number(k)
+            vm.desk.tasks[k].background = true
+            if !aside { vm.desk.status = 0 }
+            return false
+        }
+    }
+    if !aside { vm.desk.status = status }
+    vm.finish_task(k, status)
+    if !aside { vm.forget_task(seq) }
+    good
+}
+
+/// Reports a failed entry and returns its status.
+fn Vm.entry_failed(mut vm: Vm, e: Err) -> i64 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let i = e.id.to_u64()
+    let s = vm.status_of(e)
+    if vm.desk.terminal && s.signal == 2 {
+        vm.end_line()
+        return 130
+    }
+    vm.desk.failure = .Some(e)
+    // A program that failed has said why itself.
+    if !(vm.desk.terminal && vm.errs.all[i].code == "RECIPE_FAIL" && (vm.errs.all[i].status != 0 || vm.errs.all[i].signal != 0)) { vm.report(e) }
+    s.status
+}
+
+// ---------------------------------------------------------------------------
+// Session commands
+
+fn Vm.session_command(mut vm: Vm, name: str, text: str, offset: u64, w: Vec<str>, own: str, top: u64) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let line = !own.contains("\n")
+    match w[0] {
+        "option" => {
+            vm.desk.status = vm.option_command(own)
+            true
+        }
+        "jobs" | "fg" | "bg" | "kill" | "wait" => vm.desk.terminal && line && vm.job_command(w, top),
+        "explain" if line => {
+            vm.desk.status = 0
+            if w.len() != 1 {
+                vm.say("explain: expected no operand\n")
+                vm.desk.status = 2
+            } else if vm.desk.failure is .Some(e) { vm.report(e) } else {
+                vm.say("explain: no failure to explain\n")
+                vm.desk.status = 1
+            }
+            true
+        }
+        "complete" if line && vm.desk.edit.ready => {
+            vm.desk.status = vm.complete_command(w)
+            true
+        }
+        "history" if vm.desk.edit.ready => vm.history_command(own, w),
+        "alias" | "unalias" => {
+            vm.alias_command(w[0], name, text, offset)
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The single session command of a text, or a message about what it lacks.
+fn whole_command(p: kame.syntax.Px, s: kame.syntax.Script) -> Result<u64, str> {
+    for d in p.diags { if !d.warning { return .Err(d.message.clone()) } }
+    let at = s.items.len()
+    for k in 0..s.items.len() {
+        if s.items[k].kind is .Comment { continue }
+        if at < s.items.len() || !(s.items[k].kind is .Session) { return .Err("expected one whole session entry") }
+        at = k
+    }
+    if at == s.items.len() { return .Err("expected one whole session entry") }
+    .Ok(at)
+}
+
+fn Vm.refuse(mut vm: Vm, command: str, message: str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.say("$command: $message\n")
+    vm.desk.status = 2
+}
+
+fn Desk.alias(d: Desk, name: str) -> u64 {
+    for k in 0..d.aliases.len() { if d.aliases[k].0 == name { return k } }
+    d.aliases.len()
+}
+
+fn quoted(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_quoted(mut b, s)
+    b.to_str() ?? ""
+}
+
+fn Vm.alias_command(mut vm: Vm, command: str, name: str, text: str, offset: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let raw = std.bytes.of_str(text)
+    for k in 0..offset { if raw[k] != '\n' { raw[k] = ' ' } }
+    let p = kame.syntax.Px.new(raw.clone())
+    let s = p.kash_script(true)
+    let at = match whole_command(p, s) {
+        .Ok(k) => k,
+        .Err(m) => {
+            vm.refuse(command, m)
+            return
+        }
+    }
+    let w = std.text.split_whitespace(s.items[at].text)
+    vm.desk.status = 0
+    if command == "unalias" {
+        for k in 1..w.len() {
+            if vm.desk.alias(w[k]) == vm.desk.aliases.len() {
+                vm.refuse(command, "unknown alias: ${w[k]}")
+                return
+            }
+        }
+        for k in 1..w.len() {
+            let i = vm.desk.alias(w[k])
+            if i < vm.desk.aliases.len() { let _ = try vm.desk.aliases.remove(i) }
+        }
+        return
+    }
+    let one = if w.len() == 2 { w[1].clone() } else { "" }
+    let value = s.items[at].value
+    if value == kame.syntax.NO {
+        let names: Vec<str> = [a.0.clone() for a in vm.desk.aliases]
+        names.sort()
+        if !one.is_empty() {
+            if vm.desk.alias(one) == vm.desk.aliases.len() {
+                vm.refuse(command, "unknown alias: $one")
+                return
+            }
+            names = [one.clone()]
+        }
+        for n in names {
+            let words: Vec<str> = [quoted(x) for x in vm.desk.aliases[vm.desk.alias(n)].1]
+            vm.emit("alias $n = [${joined(words, ", ")}]\n")
+        }
+        return
+    }
+    if !alias_name(one) {
+        vm.refuse(command, "expected an unreserved command name")
+        return
+    }
+    // The value is that of a binding which only this command sees.
+    let span = p.x[value.to_u64()].span
+    let from = s.items[at].span.start
+    let equals = from
+    while equals < raw.len() && raw[equals] != '=' { equals += 1 }
+    for k in from..equals { raw[k] = ' ' }
+    raw[from] = 'l'
+    raw[from + 1] = 'e'
+    raw[from + 2] = 't'
+    raw[from + 4] = 'z'
+    raw[from + 5] = '_'
+    raw[from + 6] = 'z'
+    for k in span.end..raw.len() { if raw[k] != '\n' { raw[k] = ' ' } }
+    let count = vm.code.sources.len()
+    let r = try vm.compile(name, move raw, false, 0)
+    if vm.code.sources.len() > count { vm.code.sources[count].text = std.bytes.of_str(text) }
+    match r {
+        .Err(e) => {
+            vm.desk.failure = .Some(e)
+            vm.report(e)
+            vm.desk.status = 1
+        }
+        .Ok(proto) => {
+            let _ = vm.run_task(proto, text[offset..].clone(), false)
+            let .Some(g) = vm.defined("z_z") else { return }
+            let v = std.mem.replace(mut vm.g.vals[g.to_u64()], Val.Unset)
+            if vm.desk.status != 0 { return }
+            let i = vm.desk.alias(one)
+            let words: Vec<str> = []
+            match v {
+                .Nil => {
+                    if i < vm.desk.aliases.len() { let _ = try vm.desk.aliases.remove(i) }
+                    return
+                }
+                .Str(_) => words.push(vm.text_or(v)),
+                .List(id) => {
+                    for x in vm.h.lists[id.to_u64()].clone() {
+                        if !(x is .Str(_)) || vm.text_or(x).contains("\0") {
+                            vm.refuse(command, "expected strings without NUL bytes")
+                            return
+                        }
+                        words.push(vm.text_or(x))
+                    }
+                }
+                _ => {}
+            }
+            if words.is_empty() { vm.refuse(command, "expected nil, a string, or a nonempty list of strings") } else if words[0].contains("\0") { vm.refuse(command, "expected strings without NUL bytes") } else if words[0].is_empty() { vm.refuse(command, "expected a nonempty executable") } else if i < vm.desk.aliases.len() { vm.desk.aliases[i].1 = words } else { vm.desk.aliases.push((one, words)) }
+        }
+    }
+}
+
+fn Vm.text_or(vm: Vm, v: Val) -> str { if v is .Str(k) { vm.h.strs[k.to_u64()].clone() } else { "" } }
+
+const SESSION_COMMANDS: [str; 13] = ["alias", "bg", "cd", "complete", "exit", "explain", "fg", "history", "jobs", "option", "source", "unalias", "wait"]
+const KEYWORDS: [str; 24] = ["and", "break", "continue", "def", "defer", "elif", "else", "export", "false", "for", "if", "in", "let", "match", "nil", "not", "or", "return", "set", "true", "while", "with", "yield", "from"]
+
+fn alias_name(s: str) -> bool {
+    if s.is_empty() || s == "kill" || s.starts_with("-") { return false }
+    for k in SESSION_COMMANDS { if k == s { return false } }
+    for k in KEYWORDS { if k == s { return false } }
+    for c in std.bytes.of_str(s) { if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') { return false } }
+    true
+}
+
+/// Puts the words of an alias in front of a command named by a plain word.
+fn Vm.expand_alias(vm: Vm, n: Node, mut p: Prepared) {
+    if n.flag != HEAD_AUTO || n.b != NONE || p.argv.is_empty() || vm.code.item(n.a, 0) != ITEM_TEXT { return }
+    let k = vm.desk.alias(p.argv[0])
+    if k == vm.desk.aliases.len() { return }
+    let argv: Vec<str> = vm.desk.aliases[k].1.clone()
+    for j in 1..p.argv.len() { argv.push(p.argv[j].clone()) }
+    p.argv = argv
+}
+
+// ---------------------------------------------------------------------------
+// Settings of the shell
+
+struct Setting { name: str, about: str, usual: str, variable: str, choices: str, most: i64 }
+
+fn settings_known() -> Vec<Setting> {
+    [Setting { name: "history-max-age-days", about: "retention in 24-hour days", usual: "15", variable: "KASH_HISTORY_MAX_AGE_DAYS", choices: "", most: 106751 },
+        Setting { name: "history-max-bytes", about: "persisted bytes per history scope", usual: "1048576", variable: "KASH_HISTORY_MAX_BYTES", choices: "", most: 4611686018427387903 },
+        Setting { name: "history-scope", about: "history recall view", usual: "local", variable: "KASH_HISTORY_SCOPE", choices: "local|global", most: 0 }]
+}
+
+fn Setting.allowed(s: Setting) -> str { if s.choices.is_empty() { "1..${s.most}" } else { s.choices.clone() } }
+
+fn Setting.valid(s: Setting, value: str) -> Option<str> {
+    if !s.choices.is_empty() { return if value == "local" || value == "global" { .Some(value.clone()) } else { .None } }
+    let n = parse_int(value) ?? 0
+    if n < 1 || n > s.most { .None } else { .Some("$n") }
+}
+
+fn value_of(all: Vec<(str, str)>, name: str) -> Option<str> {
+    for v in all { if v.0 == name { return .Some(v.1.clone()) } }
+    .None
+}
+
+/// The value of a setting and where it comes from.
+fn Vm.setting(vm: Vm, s: Setting) -> (str, str) {
+    if value_of(vm.desk.local, s.name) is .Some(v) { return (v, "local") }
+    if value_of(vm.desk.global, s.name) is .Some(v) { return (v, "global") }
+    if value_of(vm.desk.given, s.variable) is .Some(v) && s.valid(v) is .Some(x) { return (x, "environment") }
+    (s.usual.clone(), "default")
+}
+
+/// The user's configuration directory, or "".
+fn config_dir() -> str needs { std.sys.Env, Posix } {
+    let dir = env_value("XDG_CONFIG_HOME") ?? ""
+    if !dir.is_empty() { return dir }
+    let home = env_value("HOME") ?? ""
+    if home.is_empty() { "" } else { "$home/.config" }
+}
+
+fn safe_directory(path: str, mask: u32) -> Option<str> needs { std.os.Libc, Posix } {
+    let .Some(m) = link_meta(path) else { return .None }
+    if !m.is_dir() || m.mode & mask != 0 { return .Some("unsafe options directory") }
+    if uid_of(path) != Posix.geteuid() { return .Some("unsafe options directory owner") }
+    .None
+}
+
+fn uid_of(path: str) -> u32 needs { std.os.Libc } { if (try std.os.lstat_bytes(path)) is .Ok(st) { std.sys.stat_uid(st) } else { 4294967295 } }
+fn links_of(path: str) -> u64 needs { std.os.Libc } { if (try std.os.lstat_bytes(path)) is .Ok(st) { std.sys.stat_nlink(st) } else { 0 } }
+
+/// Opens a file only this user may use, without following links.
+fn private_open(path: str, create: bool) -> i32 needs { std.os.Libc, Posix } {
+    let flags = O_RDWR | nofollow_flag() | O_NONBLOCK | O_CLOEXEC | (if create { O_CREAT } else { 0 })
+    let .Ok(fd) = (try std.os.Libc.open(path, flags, 384)) else { return if exists(path) || link_meta(path).is_some() { -2 } else { -1 } }
+    let .Some(m) = link_meta(path) else {
+        let _ = Posix.close(fd)
+        return -2
+    }
+    if !m.is_file() || uid_of(path) != Posix.geteuid() || links_of(path) != 1 {
+        let _ = Posix.close(fd)
+        return -2
+    }
+    let _ = try Posix.chmod_bytes(c_path(path), 384)
+    fd
+}
+
+/// Replaces a private file at once.
+fn private_write(path: str, data: [u8]) -> bool needs { std.os.Libc, Posix } {
+    let part = "$path.${own_pid()}.tmp"
+    let .Ok(fd) = (try std.os.Libc.open(part, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 384)) else { return false }
+    let good = write_fd(fd, data)
+    let _ = Posix.close(fd)
+    if good && (try std.os.rename(part, path)) is .Ok(_) { return true }
+    std.os.unlink_quiet(part)
+    false
+}
+
+/// Takes the lock beside a private file, or returns -1 after a moment.
+fn private_lock(path: str) -> i32 needs { std.os.Libc, Posix, std.sys.Clock } {
+    let fd = private_open("$path.lock", true)
+    if fd < 0 { return -1 }
+    let end = now_ns() + 200000000
+    while Posix.flock(fd, 6) != 0 || yielded(fd, "$path.lock", false) {
+        if now_ns() > end {
+            let _ = Posix.close(fd)
+            return -1
+        }
+        pause(5000000)
+    }
+    fd
+}
+
+fn read_settings(path: str) -> Result<Vec<(str, str)>, str> needs { std.os.Libc, Posix } {
+    let out: Vec<(str, str)> = []
+    if link_meta(dirname(path)).is_none() { return .Ok(out) }
+    if safe_directory(dirname(path), 18) is .Some(m) { return .Err(m) }
+    let fd = private_open(path, false)
+    if fd == -1 { return .Ok(out) }
+    if fd < 0 { return .Err("cannot safely open options file") }
+    let b = std.bytes.Bytes.new()
+    while b.len() <= 65536 && read_fd(fd, mut b, 65536) > 0 {}
+    let _ = Posix.close(fd)
+    let .Ok(text) = (try b.to_str()) else { return .Err("options file is unreadable, invalid UTF-8, or exceeds 64 KiB") }
+    if b.len() > 65536 { return .Err("options file is unreadable, invalid UTF-8, or exceeds 64 KiB") }
+    let known = settings_known()
+    let line: u64 = 0
+    for raw in text.split("\n") {
+        line += 1
+        let s = std.text.trim(raw)
+        if s.is_empty() || s.starts_with("#") { continue }
+        let at = s.find(":") ?? s.len()
+        let name = std.text.trim(s[..at])
+        let k = known.len()
+        for j in 0..known.len() { if known[j].name == name { k = j } }
+        if at == s.len() || k == known.len() { return .Err("invalid option at line $line") }
+        if value_of(out, name).is_some() { return .Err("duplicate option at line $line") }
+        let .Some(v) = known[k].valid(std.text.trim(s[at + 1..])) else { return .Err("invalid option value at line $line") }
+        out.push((name.clone(), v))
+    }
+    .Ok(out)
+}
+
+fn Vm.load_settings(mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    for x in settings_known() { if env_value(x.variable) is .Some(v) { vm.desk.given.push((x.variable.clone(), v)) } }
+    let dir = config_dir()
+    if dir.is_empty() {
+        vm.say("kash: option: cannot load global defaults: user configuration directory unavailable\n")
+        return
+    }
+    vm.desk.options = "$dir/kash/options"
+    match read_settings(vm.desk.options) {
+        .Ok(all) => { vm.desk.global = all }
+        .Err(m) => vm.say("kash: option: cannot load global defaults: $m\n"),
+    }
+}
+
+fn Vm.save_setting(mut vm: Vm, name: str, value: str) -> Option<str> needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.desk.options.is_empty() { return .Some("user configuration directory unavailable") }
+    let path = vm.desk.options.clone()
+    make_private(dirname(path))
+    if safe_directory(dirname(path), 18) is .Some(m) { return .Some(m) }
+    let lock = private_lock(path)
+    if lock < 0 { return .Some("options lock unavailable") }
+    let out: Option<str> = .None
+    match read_settings(path) {
+        .Err(m) => { out = .Some(m) }
+        .Ok(all) => {
+            let next: Vec<(str, str)> = []
+            let text = ""
+            for s in settings_known() {
+                let v: Option<str> = if s.name == name { .Some(value.clone()) } else { value_of(all, s.name) }
+                if v is .Some(x) {
+                    next.push((s.name.clone(), x.clone()))
+                    text = "$text${s.name}: $x\n"
+                }
+            }
+            if private_write(path, text) { vm.desk.global = next } else { out = .Some("cannot write options file") }
+        }
+    }
+    let _ = Posix.close(lock)
+    out
+}
+
+/// Makes a directory for this user, with its parents.
+fn make_private(path: str) needs { std.os.Libc, Posix } {
+    if path.is_empty() || path == "/" || exists(path) { return }
+    make_private(dirname(path))
+    let _ = Posix.make_dir(c_path(path), 448)
+}
+
+fn Vm.option_command(mut vm: Vm, text: str) -> i64 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let p = kame.syntax.Px.new(std.bytes.of_str(text))
+    let s = p.kash_script(true)
+    let at = match whole_command(p, s) {
+        .Ok(k) => k,
+        .Err(m) => {
+            vm.say("option: $m\n")
+            return 2
+        }
+    }
+    let w = std.text.split_whitespace(s.items[at].text)
+    let k: u64 = 1
+    let global = false
+    if w.len() > 1 { match w[1] {
+        "-g" | "--global" => {
+            global = true
+            k = 2
+        }
+        "-l" | "--local" => { k = 2 }
+        _ => {}
+    } }
+    let chosen = settings_known()
+    if w.len() > k {
+        let j: u64 = 0
+        while j < chosen.len() { if chosen[j].name != w[k] { let _ = try chosen.remove(j) } else { j += 1 } }
+        if chosen.is_empty() {
+            vm.say("option: unknown option\n")
+            return 2
+        }
+    }
+    if w.len() > k + 1 {
+        let .Some(v) = chosen[0].valid(w[k + 1]) else {
+            vm.say("option: ${chosen[0].name} expects ${chosen[0].allowed()}\n")
+            return 2
+        }
+        if global {
+            if vm.save_setting(chosen[0].name, v) is .Some(m) {
+                vm.say("option: $m\n")
+                return 2
+            }
+        } else {
+            vm.desk.local = [(x.0.clone(), x.1.clone()) for x in vm.desk.local if x.0 != chosen[0].name]
+            vm.desk.local.push((chosen[0].name.clone(), v))
+        }
+        vm.apply_history_settings()
+        return 0
+    }
+    for x in chosen {
+        let v = vm.setting(x)
+        if global {
+            let .Some(g) = value_of(vm.desk.global, x.name) else { continue }
+            v = (g, "global")
+        }
+        vm.emit("${x.name}: ${v.0} (${v.1}; ${x.allowed()}) # ${x.about}\n")
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// The session as a whole
+
+/// Runs a startup file as entries that keep their place in it.
+fn Vm.startup(mut vm: Vm, variable: str, usual: str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let given = env_value(variable)
+    let path = if given is .Some(p) { p } else { 
+        let dir = config_dir()
+        if dir.is_empty() { "" } else { "$dir/kash/$usual" }
+    }
+    if path.is_empty() { return }
+    let data: Option<std.bytes.Bytes> = if is_dir(path) { .None } else { slurp(path) }
+    let .Some(b) = data else {
+        if given.is_some() || exists(path) {
+            vm.say("error[HOST_FAIL]: cannot read startup file: open $path: ${if is_dir(path) { "is a directory" } else if exists(path) { "permission denied" } else { "no such file or directory" }}\n")
+            vm.desk.status = 1
+        }
+        return
+    }
+    let text = std.text.from_utf8_lossy(b.view_of()).replace("\r\n", "\n")
+    let k: u64 = 0
+    let from: u64 = 0
+    while k < text.len() && !vm.desk.ending {
+        let end = std.bytes.find_byte(std.bytes.of_str(text), k, text.len(), '\n')
+        let first = !vm.desk.reading
+        let got = vm.take_line(text[k..end].clone())
+        if first { from = k }
+        k = end + 1
+        let e: Next = if got is .Some(x) { x } else if k >= text.len() && vm.desk.reading { vm.whole_entry(false) } else { continue }
+        if e is .Entry(s, background) { vm.run_entry(path, text[..from + s.len()].clone(), from, background, false, 0) }
+        if background_done(vm) { vm.notify_jobs() }
+    }
+}
+
+fn background_done(vm: Vm) -> bool { vm.desk.tasks.any({ t => t.notify }) }
+
+/// Runs the session; the caller reads its status from `desk`.
+fn Vm.interact(mut vm: Vm, q: Request) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.open_desk(q.interactive)
+    vm.g.session = true
+    if q.login { vm.startup("KASH_PROFILE", "profile.kash") }
+    if !q.interactive {
+        vm.desk.terminal = false
+        return
+    }
+    for k in 0..q.sources.len() {
+        if q.sources[k].done || vm.desk.ending { continue }
+        let _ = vm.run_task(q.sources[k].proto, q.sources[k].name, false)
+        vm.index_targets()
+    }
+    if !vm.desk.ending { vm.startup("KASH_INIT", "init.kash") }
+    vm.notify_jobs()
+    vm.converse(0)
+}
+
+fn Vm.open_desk(mut vm: Vm, interactive: bool) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.void_fd < 0 { vm.void_fd = (try std.os.Libc.open("/dev/null", O_RDONLY | O_CLOEXEC, 0)).ok() ?? -1 }
+    vm.desk.on = true
+    vm.desk.terminal = interactive && Posix.isatty(0) == 1
+    vm.desk.tty = vm.tty
+    vm.watch.let_go()
+    vm.watch.desk = true
+    vm.watch.guard()
+    let _ = on_signal(3, 1)
+    vm.stage_held = true
+    vm.desk.own = Posix.getpgid(0)
+    if vm.desk.terminal {
+        vm.desk.modes = terminal_modes()
+        let _ = Posix.tcsetpgrp(0, vm.desk.own)
+    } else { vm.in_fd = vm.void_fd }
+    vm.load_settings()
+    if vm.desk.terminal {
+        vm.open_editor()
+        vm.open_history()
+        vm.open_shelf()
+    }
+}
+
+/// Settles what is left, runs deferred work and returns the exit status.
+fn Vm.close_desk(mut vm: Vm) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.flush()
+    vm.leave_raw()
+    vm.watch.stop = 0
+    if vm.desk.forced {
+        for j in vm.jobs { if !j.done { kill_tree(j.pid, 9) } }
+        return (vm.desk.status & 255).to_u8()
+    }
+    while !vm.desk.tasks.is_empty() {
+        let left = false
+        for k in 0..vm.desk.tasks.len() { if vm.desk.tasks[k].state != DONE { left = true } }
+        if !left { break }
+        for s in [t.seq for t in vm.desk.tasks if t.state == STOPPED || t.state == RUNNING && vm.desk.killed] {
+            let k = vm.desk.at(s)
+            if k < vm.desk.tasks.len() { vm.cancel_task(k) }
+        }
+        let _ = vm.poll_tasks(0)
+        if !vm.desk.tasks.any({ t => t.state != DONE }) { break }
+        let _ = vm.watch.listen([], 1000)
+        if vm.watch.stop != 0 {
+            vm.watch.stop = 0
+            vm.desk.killed = true
+        }
+    }
+    vm.desk.now = 0
+    for j in 0..vm.jobs.len() { if vm.jobs[j].link >= 0 { vm.jobs[j].owner = 0 } }
+    if vm.desk.killed { for j in vm.jobs { if !j.done { kill_tree(j.pid, 15) } } }
+    let trouble = vm.join_jobs(0, .None)
+    if vm.desk.killed { trouble = .None }
+    vm.deadline = now_ns() + 5000000000
+    while vm.desk.defers.len() > 0 {
+        let .Some(d) = vm.desk.defers.try_pop() else { break }
+        let inner = vm.save()
+        vm.base = vm.stack.len()
+        vm.func = d.func
+        for v in d.locals { vm.stack.push(v) }
+        vm.cleaning = true
+        let done = try vm.exec(d.node)
+        vm.cleaning = false
+        vm.restore(inner)
+        if done is .Err(e) && e.id < STOPPING { if trouble is .Some(t) { vm.note_cleanup(t, "deferred cleanup failed", e) } else { trouble = .Some(e) } }
+    }
+    vm.flush()
+    if trouble is .Some(t) {
+        vm.report(t)
+        if vm.desk.status == 0 { vm.desk.status = vm.status_of(t).status }
+    }
+    if vm.desk.status == 0 && vm.io_error { vm.desk.status = 1 }
+    (vm.desk.status & 255).to_u8()
+}
+
+/// Finds a program along the session's own `PATH`.
+fn Vm.desk_tool(vm: Vm, name: str) -> Option<str> needs { std.os.Libc } {
+    let path = if vm.env.lookup_str("PATH") is .Some(p) { p.clone() } else { "" }
+    let here = if vm.stage_dir.is_empty() { vm.dir.clone() } else { absolute(vm.dir, vm.stage_dir) }
+    for d in path.split(":") {
+        let full = if d.is_empty() { "$here/$name" } else { absolute(here, "$d/$name") }
+        if meta(full) is .Some(m) && m.is_file() && m.mode & 73 != 0 { return .Some(full) }
+    }
+    .None
+}

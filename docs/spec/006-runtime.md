@@ -155,12 +155,21 @@ widen that set. A Kash body, an expression body, `SHELL = "bash"`, a per-rule
 Pure/declarative rules depend only on environment names read by Kame, through
 `env/NAME`, a bare `ENV-NAME` reference, `$NAME` or `${env/NAME}` in Kash words,
 or the same operation reached indirectly
-from a definition or function. Process-executing rules additionally consume the complete
-effective child environment after rule overrides. This includes `PATH`, loader
-variables such as `LD_LIBRARY_PATH` and `LD_PRELOAD`, `LANG`, `LC_ALL`, `LC_*`,
-`TZ`, and application-specific variables. Kash can track its own reads, but cannot
-infer environment reads inside invoked binaries; opaque shell recipes are not parsed
-to infer reads. Environment snapshots are persisted as digests, never plaintext.
+from a definition or function. Process-executing rules additionally consume:
+
+- the variables that the rule sets, and those given with `--env` or `env/NAME=`;
+- the variables that the text of a foreign-shell recipe names;
+- the *monitored* inherited variables. The default set has `PATH`, `HOME`, the
+  locale, `TZ`, loader variables such as `LD_LIBRARY_PATH`, and what common
+  compilers and languages read.
+
+The definition `ENV_INPUTS` changes the monitored set: a list of names where `*`
+stands for any text and a leading `-` removes; the last entry that matches
+decides. `KAME_ENV_INPUTS`, separated by spaces, does the same and goes before a
+Kamefile. A value of another kind is `EXPR_INVALID`. Kame cannot infer
+environment reads inside invoked binaries: a variable that only a program reads
+must be monitored to cause a rebuild. Changes of other variables, such as `_` or
+`SHLVL`, do not. Environment snapshots are persisted as digests, never plaintext.
 
 The interpreter is an execution dependency, not a render input. Changing it
 requires execution. It does not by itself require rendering, and it does not
@@ -433,9 +442,9 @@ as specified in 007/009; a recipe PATH assignment changes child command lookup.
 Assignments do not introduce undeclared Kame variables or perform evaluation
 during registration.
 
-Inherited environment values are what the child process receives. Changing that
-effective snapshot invalidates a process-executing rule, including when no Kame
-expression reads the changed name. Pure/declarative rules retain selective
+Inherited environment values are what the child process receives. Changing a
+variable that the rule consumes, as listed above, invalidates a process-executing
+rule, including when no Kame expression reads the changed name. Pure/declarative rules retain selective
 tracking: an unread inherited value does not invalidate them. Selecting a shell
 without executing a process does not consume the snapshot. Hosts supply resource bytes
 and states; the portable engine computes digests and decides freshness.

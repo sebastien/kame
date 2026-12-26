@@ -1,0 +1,105 @@
+/// Which variables of the environment make a recipe run again.
+///
+/// A program sees every variable, but few change what it makes. Shells and
+/// terminals set others anew each time, and those would rebuild everything.
+namespace kame
+
+/// Variables that commonly change what programs make. `*` stands for any text.
+const MONITORED: str = "PATH PATHEXT HOME LANG LANGUAGE LC_* TZ LD_* DYLD_* ENV BASH_ENV POSIXLY_CORRECT SOURCE_DATE_EPOCH CC CXX CPP FC AR AS LD NM RANLIB STRIP OBJCOPY CFLAGS CXXFLAGS CPPFLAGS FFLAGS ASFLAGS ARFLAGS LDFLAGS LDLIBS LIBS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH LIBRARY_PATH INCLUDE LIB LIBPATH ARCH CROSS_COMPILE SDKROOT DEVELOPER_DIR MACOSX_DEPLOYMENT_TARGET PKG_CONFIG* CMAKE_* CGO_* GOOS GOARCH GOAMD64 GOARM* GOFLAGS GOEXPERIMENT GOTOOLCHAIN GOPATH GOROOT GOWORK GO111MODULE RUSTFLAGS RUSTC* RUSTUP_* CARGO_HOME CARGO_BUILD_* CARGO_TARGET_* CARGO_PROFILE_* CARGO_ENCODED_RUSTFLAGS PYTHON* VIRTUAL_ENV NODE_ENV NODE_OPTIONS NODE_PATH JAVA_HOME CLASSPATH JAVA_TOOL_OPTIONS JDK_JAVA_OPTIONS MAVEN_OPTS GRADLE_OPTS RUBYOPT RUBYLIB GEM_HOME GEM_PATH BUNDLE_GEMFILE PERL5LIB PERL5OPT DOTNET_ROOT"
+
+/// Whether `name` is what `pattern` describes; `*` matches any text.
+fn env_matches(pattern: str, name: str) -> bool {
+    let p: [u8] = pattern
+    let s: [u8] = name
+    let i: u64 = 0
+    let k: u64 = 0
+    // The last `*`, and how much of the name it has taken.
+    let star = p.len
+    let taken: u64 = 0
+    while k < s.len {
+        if i < p.len && p[i] == '*' {
+            star = i
+            taken = k
+            i += 1
+        } else if i < p.len && p[i] == s[k] {
+            i += 1
+            k += 1
+        } else if star < p.len {
+            taken += 1
+            i = star + 1
+            k = taken
+        } else { return false }
+    }
+    while i < p.len && p[i] == '*' { i += 1 }
+    i == p.len
+}
+
+/// Whether the environment of a build counts `name`. The last entry of `own`
+/// that matches decides, else the default set.
+fn env_counts(own: Vec<str>, usual: Vec<str>, name: str) -> bool {
+    for k in 0..own.len() {
+        let x = own[own.len() - 1 - k].clone()
+        let drop = x.starts_with("-")
+        if env_matches(if drop { x[1..].clone() } else { x }, name) { return !drop }
+    }
+    usual.any({ x => env_matches(x, name) })
+}
+
+/// The variables that a script for another shell names, as `$NAME` or
+/// `${NAME`, in order. Those that shells set themselves are left out.
+fn env_names(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let out: Vec<str> = []
+    let k: u64 = 0
+    while k < b.len {
+        if b[k] != '$' {
+            k += 1
+            continue
+        }
+        k += 1
+        // `${#NAME}` and `${!NAME}` read it as well.
+        if k < b.len && b[k] == '{' {
+            k += 1
+            if k < b.len && (b[k] == '#' || b[k] == '!') { k += 1 }
+        }
+        let from = k
+        while k < b.len && (std.text.is_ascii_alnum(b[k]) || b[k] == '_') { k += 1 }
+        if k == from || std.text.is_ascii_digit(b[from]) { continue }
+        let name = text[from..k].clone()
+        match name {
+            "_" | "SHLVL" | "PWD" | "OLDPWD" | "PPID" | "RANDOM" | "SECONDS" | "LINENO" | "OPTIND" => {}
+            _ => { if !out.contains(name) { out.push(name) } }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Reads `ENV_INPUTS`, a definition of the Kamefile. Without one,
+/// `KAME_ENV_INPUTS` may hold the entries for every project.
+fn Build.monitor(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    b.monitored = []
+    let pos: u32 = 0
+    if vm.h.name_ids_find("ENV_INPUTS") is .Some(id) && vm.g.find(0, id) is .Some(k) {
+        if vm.g.lazy[k.to_u64()] != NONE { pos = vm.code.nodes[vm.g.lazy[k.to_u64()].to_u64()].pos }
+        vm.deciding = true
+        let r = try vm.global(k, pos)
+        vm.deciding = vm.scouting
+        match r? {
+            .Str(s) => { b.monitored = words_of(vm.h.strs[s.to_u64()]) }
+            .List(l) => {
+                for j in 0..vm.h.lists[l.to_u64()].len() {
+                    let .Str(s) = vm.h.lists[l.to_u64()][j] else { fail vm.err("EXPR_INVALID", "ENV_INPUTS requires a list of environment names", pos) }
+                    b.monitored.push(vm.h.strs[s.to_u64()].clone())
+                }
+            }
+            _ => fail vm.err("EXPR_INVALID", "ENV_INPUTS requires a list of environment names", pos),
+        }
+    } else if vm.env.lookup_str("KAME_ENV_INPUTS") is .Some(s) { b.monitored = words_of(s) }
+    for x in b.monitored {
+        let name = if x.starts_with("-") { x[1..].clone() } else { x.clone() }
+        if name.is_empty() || name.starts_with("-") || name.contains("=") || words_of(name).len() != 1 || words_of(name)[0] != name {
+            fail vm.err("EXPR_INVALID", "ENV_INPUTS entries are NAME, -NAME, or patterns such as PREFIX_*: \"$x\"", pos)
+        }
+    }
+}

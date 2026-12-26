@@ -1,0 +1,979 @@
+// Command grammar of the full-fidelity tree: words, stages and pipelines.
+namespace kame.syntax
+
+/// What a stream operator takes between its name and `)`.
+@derive(Copy, Eq)
+enum Takes { Nothing, Lines, Predicate, Target }
+
+fn operator_known(name: str) -> bool {
+    match name { "merge" | "broadcast" | "balance" | "frame" | "encode" | "filter" | "each" | "tee" => true, _ => false }
+}
+fn operator_takes(name: str) -> Takes {
+    match name { "frame" | "encode" => Takes.Lines, "filter" => Takes.Predicate, "tee" => Takes.Target, _ => Takes.Nothing }
+}
+/// Its following stage is a destination, not a pipe continuation.
+pub fn fans_out(name: str) -> bool { name == "merge" || name == "broadcast" || name == "balance" }
+/// A stage may follow without `|`.
+pub fn implicit_stage(name: str) -> bool { fans_out(name) || name == "each" }
+
+pub fn setup_byte(b: u8, first: bool) -> bool { b == '_' || std.text.is_ascii_alpha(b) || (!first && (b == '-' || digit(b))) }
+
+pub fn channel_name(s: str) -> bool {
+    if s.is_empty() || s == "in" || s == "out" || s == "err" { return false }
+    for k in 0..s.len() { if !setup_byte(s.byte(k), k == 0) { return false } }
+    true
+}
+
+/// `KEY:` at `at`: its name and the position after the colon, or empty.
+pub fn Px.setup_key(p: Px, at: u64) -> (str, u64) {
+    let k = at
+    while k < p.n && setup_byte(p.s[k], false) { k += 1 }
+    if k == at || p.at(k) != ':' { return ("", at) }
+    let c = p.at(k + 1)
+    if k + 1 < p.n && !white(c) && c != ')' && c != ',' { return ("", at) }
+    (p.slice(at, k), k + 1)
+}
+
+/// Whether `key` may set up a stage. `async` is only for `with`.
+pub fn setup_valid(key: str) -> bool {
+    if key == "accept-exit" { return true }
+    if key.is_empty() || digit(key.byte(0)) { return false }
+    !key.contains("-")
+}
+
+fn command_operator(b: u8) -> bool { one_of("|<>&?;(", b) }
+
+pub fn Px.boundary(p: Px, at: u64) -> bool { at >= p.n || white(p.s[at]) || one_of("|&;),#?<>", p.s[at]) }
+
+/// Whether `(` at `start` opens a process group: it then has a comma at its own level.
+pub fn Px.is_group(p: Px, start: u64) -> bool {
+    if p.at(start) != '(' { return false }
+    let depth: i64 = 0
+    let nested: i64 = 0
+    let quoted = false
+    let k = start
+    while k < p.n {
+        let b = p.s[k]
+        if b == '\\' { k += 1 } else if b == '"' { quoted = !quoted } else if !quoted {
+            if b == '#' && (k == start || white(p.s[k - 1])) { while k < p.n && p.s[k] != '\n' { k += 1 } }
+            if b == '[' || b == '{' { nested += 1 }
+            if b == ']' || b == '}' { nested -= 1 }
+            if b == '(' { depth += 1 }
+            if b == ')' {
+                depth -= 1
+                if depth == 0 { return false }
+            }
+            if b == ',' && depth == 1 && nested == 0 { return true }
+        }
+        k += 1
+    }
+    false
+}
+
+/// Parses one raw command graph.
+pub fn Px.command_prefix(mut p: Px, start: u64) -> Got {
+    let indent = p.structural.clone()
+    let old = p.enter(start, p.n, indent, false)
+    let e = p.command_list(start, false)
+    p.leave(move old, e)
+}
+
+pub fn Px.setup_prefix(mut p: Px, start: u64, key: str) -> Got {
+    let indent = p.structural.clone()
+    let old = p.enter(start, p.n, indent, false)
+    let e = p.setup_value(key)
+    p.leave(move old, e)
+}
+
+fn Px.setup_value(mut p: Px, key: str) -> u32 {
+    if p.eof() {
+        p.error(p.pos, p.pos, "expected Kash stage setup value")
+        return NO
+    }
+    if (key == "env" && p.at(p.pos) == '{') || (key == "accept-exit" && p.at(p.pos) == '[') {
+        let w = p.add(K.Word, p.pos)
+        p.x[w.to_u64()].flag = true
+        let inner = p.operand()
+        if inner != NO { p.x[w.to_u64()].parts = [Part { node: inner, form: "(", span: p.x[inner.to_u64()].span }] }
+        p.close(w, p.pos)
+        return w
+    }
+    p.word(false)
+}
+
+/// Value of a Kash statement operand, with `??` recovery.
+pub fn Px.kash_value(mut p: Px, start: u64) -> Got {
+    let end = p.n
+    if start < p.n && !one_of("([\"$@", p.s[start]) {
+        // `;` ends the statement, so bound the scanners that would take it.
+        let depth: u64 = 0
+        let k = start
+        while k < p.n {
+            let b = p.s[k]
+            if b == '\\' {
+                k += 2
+                continue
+            }
+            if b == '{' { depth += 1 }
+            if b == '}' && depth > 0 { depth -= 1 }
+            if depth == 0 && b == ';' {
+                end = k
+                break
+            }
+            if depth == 0 && white(b) { break }
+            k += 1
+        }
+    }
+    let whole = p.n
+    let indent = p.structural.clone()
+    let old = p.enter(start, end, indent, true)
+    p.value_start = start + 1
+    let e = NO
+    if p.at(start) == '$' && action_prefix(p, start).is_empty() {
+        let w = p.word(false)
+        if p.x[w.to_u64()].flag { e = p.x[w.to_u64()].parts[0].node } else {
+            p.error(start, p.pos, "definition value must be one Kame expression or standalone substitution")
+        }
+    } else { e = p.operand() }
+    p.n = whole
+    let at = p.pos
+    while at < p.n && (blank(p.s[at]) || p.s[at] == '\r') { at += 1 }
+    if p.diags.is_empty() && at > p.pos && p.has(at, "??") && at + 2 < p.n && white(p.s[at + 2]) {
+        let right = at + 2
+        while right < p.n && (blank(p.s[right]) || p.s[right] == '\r') { right += 1 }
+        if right == p.n || one_of("\n;#", p.s[right]) { p.error(at, right, "expected value after ??") } else {
+            let r = p.kash_value(right)
+            for d in move r.diags { p.diags.push(d) }
+            let v = p.add(K.Recovery, start)
+            p.close(v, r.end)
+            p.x[v.to_u64()].kash = false
+            p.x[v.to_u64()].items = [e, r.node]
+            e = v
+            p.pos = r.end
+        }
+    }
+    p.leave(move old, e)
+}
+
+pub fn Px.command_capture(mut p: Px) -> u32 {
+    let start = p.pos
+    let prefix = action_prefix(p, start)
+    p.pos += prefix.len()
+    let e = p.command_list(start, true)
+    if prefix != "$(" { p.x[e.to_u64()].prefix = prefix }
+    e
+}
+
+fn Px.command_list(mut p: Px, start: u64, capture: bool) -> u32 {
+    let first = p.pipeline(start, capture, false, false)
+    if !p.diags.is_empty() { return first }
+    let operands: Vec<u32> = []
+    let ops: Vec<ListOp> = []
+    while p.has(p.pos, "&&") || p.has(p.pos, "||") {
+        let from = p.pos
+        let k = from
+        while k > 0 && (blank(p.s[k - 1]) || p.s[k - 1] == '\r') { k -= 1 }
+        if k > 0 && p.s[k - 1] == '\n' {
+            p.error(from, from + 2, "a command-list operator cannot start a new line")
+            break
+        }
+        p.pos += 2
+        let after_newline = false
+        while p.pos < p.n && white(p.s[p.pos]) {
+            if p.s[p.pos] == '\n' { after_newline = true }
+            p.pos += 1
+        }
+        if p.eof() || one_of(");#", p.s[p.pos]) {
+            p.error(from, p.pos, "expected command after command-list operator")
+            break
+        }
+        if operands.is_empty() { operands.push(first) }
+        ops.push(ListOp { text: p.slice(from, from + 2), span: Sp { start: from, end: from + 2 }, after_newline })
+        operands.push(p.pipeline(p.pos, capture, false, false))
+        if !p.diags.is_empty() { break }
+    }
+    let result = first
+    if operands.len() > 1 {
+        for o in operands {
+            if p.x[o.to_u64()].async_ {
+                let s = p.x[o.to_u64()].span
+                p.error(s.start, s.end, "asynchronous command lists are not supported")
+                break
+            }
+        }
+        result = p.add(K.CmdList, start)
+        let i = result.to_u64()
+        p.x[i].kash = true
+        p.x[i].captured = capture
+        p.x[i].items = move operands
+        p.x[i].ops = move ops
+    }
+    if capture {
+        if p.at(p.pos) != ')' { p.error(start, p.pos, "unclosed Kash command substitution") } else {
+            p.pos += 1
+            p.close(result, p.pos)
+        }
+    }
+    result
+}
+
+fn Px.command_space(mut p: Px, all: bool) {
+    if all {
+        p.skip()
+        return
+    }
+    while p.pos < p.n && (blank(p.s[p.pos]) || p.s[p.pos] == '\r') { p.pos += 1 }
+}
+
+fn Px.runs(p: Px, stage: u32) -> bool {
+    let i = stage.to_u64()
+    match p.x[i].kind {
+        .Mux | .Input | .Reader | .Writer => { return true }
+        .CmdGroup => { return p.x[i].items.len() >= 2 }
+        _ => {}
+    }
+    for k in p.x[i].items { if p.kind(k) == K.Word { return true } }
+    false
+}
+
+/// The descriptor form at `at`: its end and operator, empty when unsupported.
+fn Px.descriptor(p: Px, at: u64) -> Option<(u64, str)> {
+    let k = at
+    while digit(p.at(k)) { k += 1 }
+    if k == at || p.at(k) != '>' { return .None }
+    let c = p.at(k + 1)
+    if k != at + 1 || p.at(at) != '2' { return .Some((if c == '>' || c == '&' { k + 2 } else { k + 1 }, "")) }
+    if c == '>' { return .Some((k + 2, "2>>")) }
+    if c == '&' {
+        if p.at(k + 2) == '1' && p.boundary(k + 3) { return .Some((k + 3, "2>&1")) }
+        return .Some((if k + 2 < p.n { k + 3 } else { k + 2 }, ""))
+    }
+    .Some((k + 1, "2>"))
+}
+
+fn Px.has_stderr(p: Px, stage: u32) -> bool {
+    for k in p.x[stage.to_u64()].items { if p.kind(k) == K.Redirect && p.x[k.to_u64()].text.starts_with("2>") { return true } }
+    false
+}
+
+/// Whether no word can start here after a redirection or setup key.
+fn Px.no_word(p: Px) -> bool {
+    let c = p.at(p.pos)
+    p.eof() || c == ')' || c == '\n' || c == '#' || (command_operator(c) && c != '(')
+}
+
+fn Px.pipeline(mut p: Px, start: u64, capture: bool, grouped: bool, branch: bool) -> u32 {
+    let kash = p.kash
+    let group = p.group
+    p.kash = true
+    p.group = grouped
+    let e = p.add(if capture { K.Capture } else { K.Graph }, start)
+    let stage = p.add(K.Stage, p.pos)
+    if branch || grouped {
+        p.command_space(true)
+        if p.at(p.pos) == '|' { p.x[stage.to_u64()].kind = K.Input }
+    }
+    p.child(e, stage)
+    stage = p.stages(e, stage, start, capture, grouped, branch)
+    if !p.runs(stage) { p.error(start, p.pos, "expected Kash executable") }
+    if p.kind(stage) == K.Mux && (p.x[stage.to_u64()].text == "broadcast" || p.x[stage.to_u64()].text == "balance") {
+        p.error(p.start_of(stage), p.pos, "fan-out requires a destination group")
+    }
+    let all = p.x[e.to_u64()].items.clone()
+    for k in 1..all.len() {
+        if p.kind(all[k]) != K.Stage { continue }
+        let words = p.x[all[k].to_u64()].items.clone()
+        let claimed = false
+        for w in words { if p.kind(w) == K.Operand && p.x[w.to_u64()].text.is_empty() && p.x[w.to_u64()].body.is_empty() { claimed = true } }
+        for w in words {
+            if p.kind(w) == K.Redirect && p.x[w.to_u64()].text == "<" && !claimed {
+                let s = p.x[w.to_u64()].span
+                p.error(s.start, s.end, "stdin redirection conflicts with pipeline input")
+            }
+        }
+    }
+    if p.end_of(stage) == p.start_of(stage) { p.close(stage, p.pos) }
+    p.close(e, p.pos)
+    if !p.x[e.to_u64()].body.is_empty() {
+        let b = p.x[e.to_u64()].body[0].to_u64()
+        if p.x[b].async_ {
+            p.x[e.to_u64()].async_ = true
+            p.x[b].async_ = false
+        }
+    }
+    p.kash = kash
+    p.group = group
+    e
+}
+
+fn Px.replace_last(mut p: Px, e: u32, stage: u32) {
+    let n = p.x[e.to_u64()].items.len()
+    p.x[e.to_u64()].items[n - 1] = stage
+}
+
+// Reads stages and connections; returns the last one.
+fn Px.stages(mut p: Px, e: u32, first: u32, start: u64, capture: bool, grouped: bool, branch: bool) -> u32 {
+    let stage = first
+    let i = e.to_u64()
+    let input = false
+    let output = false
+    let nested = grouped || branch
+    while true {
+        p.command_space(capture || nested)
+        if !capture && !grouped && p.at(p.pos) == '\n' {
+            let next = p.pos + 1
+            while next < p.n && white(p.s[next]) { next += 1 }
+            if p.at(next) == '|' && p.at(next + 1) != '|' { p.pos = next }
+        }
+        if p.cont(p.pos) != p.pos {
+            p.pos = p.cont(p.pos)
+            continue
+        }
+        if p.eof() {
+            if capture { p.error(start, p.pos, "unclosed Kash command substitution") }
+            break
+        }
+        let at = p.pos
+        let c = p.s[at]
+        let d = p.at(at + 1)
+        if (nested && c == ')') || (grouped && c == ',') { break }
+        if p.has(at, "&&") || p.has(at, "||") {
+            if nested { p.error(at, at + 2, "command lists require a complete synchronous graph") }
+            break
+        }
+        let kind = p.kind(stage)
+        if kind == K.Mux && implicit_stage(p.x[stage.to_u64()].text) && !one_of("|?&)\n;#", c) {
+            stage = p.add(K.Stage, at)
+            input = false
+            p.child(e, stage)
+            continue
+        }
+        if kind == K.Stage && p.x[stage.to_u64()].items.is_empty() && p.is_group(at) {
+            stage = p.process_group()
+            p.replace_last(e, stage)
+            continue
+        }
+        if !capture && (c == '\n' || c == ';' || c == '#') { break }
+        if capture && c == ';' {
+            p.error(at, at + 1, "command substitution contains exactly one process expression")
+            break
+        }
+        if c == '?' {
+            p.pos += 1
+            if !p.runs(stage) {
+                p.error(at, p.pos, "acceptance requires a complete process graph")
+                break
+            }
+            if d == '?' {
+                p.error(at, p.pos + 1, "?? is not a raw-command operator")
+                break
+            }
+            p.close(stage, at)
+            let apart = at > start && white(p.s[at - 1]) && white(d)
+            p.command_space(capture)
+            let next = p.at(p.pos)
+            if p.has(p.pos, "&&") || p.has(p.pos, "||") || (!capture && next == '&') {
+                p.x[i].accept = true
+                continue
+            }
+            let done = p.eof() || ((capture || grouped) && next == ')') || (grouped && next == ',') || (!capture && one_of("\n;#", next))
+            if done {
+                p.x[i].accept = true
+                break
+            }
+            if !apart {
+                p.error(at, p.pos, "command recovery requires whitespace around ?")
+                break
+            }
+            let other = p.pipeline(p.pos, capture, false, false)
+            p.x[i].body.push(other)
+            break
+        }
+        if c == '&' {
+            if p.x[stage.to_u64()].items.is_empty() && !p.runs(stage) && setup_byte(d, true) {
+                stage = p.endpoint(K.Reader, 1)
+                p.replace_last(e, stage)
+                continue
+            }
+            p.pos += 1
+            if capture || !p.runs(stage) {
+                p.error(at, p.pos, "async syntax requires a complete command statement")
+                break
+            }
+            p.command_space(false)
+            if p.pos < p.n && !one_of("\n;#", p.s[p.pos]) {
+                p.error(at, p.pos, "& must terminate the process expression")
+                break
+            }
+            p.x[i].async_ = true
+            break
+        }
+        if c == ')' {
+            if !capture { p.error(at, at + 1, "unexpected Kash closing parenthesis") } else { p.close(stage, at) }
+            break
+        }
+        if c == '|' {
+            if !p.runs(stage) {
+                p.error(at, at + 1, "expected Kash executable before pipe")
+                break
+            }
+            if output {
+                p.error(at, at + 1, "stdout redirection conflicts with pipeline output")
+                break
+            }
+            p.close(stage, at)
+            p.pos += 1
+            if d == '(' {
+                let mux = p.stream_operator()
+                if mux == NO { break }
+                p.child(e, mux)
+                stage = mux
+                input = false
+                continue
+            }
+            stage = p.add(K.Stage, p.pos)
+            input = false
+            p.child(e, stage)
+            p.command_space(capture || nested)
+            continue
+        }
+        if p.descriptor(at) is .Some(form) {
+            if form.1.is_empty() {
+                p.error(at, form.0, "unsupported descriptor redirection")
+                break
+            }
+            let target = stage
+            let after = kind == K.Writer
+            if after {
+                let n = p.x[i].items.len()
+                if n < 2 || p.kind(p.x[i].items[n - 2]) != K.Stage {
+                    p.error(at, form.0, "stderr redirection requires a command")
+                    break
+                }
+                target = p.x[i].items[n - 2]
+            } else if kind != K.Stage {
+                p.error(at, form.0, "stderr redirection requires a command")
+                break
+            }
+            if p.has_stderr(target) {
+                p.error(at, form.0, "duplicate stderr redirection")
+                break
+            }
+            p.pos = form.0
+            let path = NO
+            if form.1 != "2>&1" {
+                p.command_space(capture)
+                if p.no_word() {
+                    p.error(at, p.pos, "expected redirection path")
+                    break
+                }
+                path = p.word(false)
+            }
+            let r = p.add(K.Redirect, at)
+            p.x[r.to_u64()].text = form.1
+            if path == NO { p.x[r.to_u64()].flag = after } else { p.child(r, path) }
+            p.child(target, r)
+            if !p.diags.is_empty() { break }
+            continue
+        }
+        if c == '>' && (d == '&' || d == '@') {
+            let own = p.x[stage.to_u64()].items.is_empty()
+            if d == '&' && setup_byte(p.at(at + 2), true) {
+                if output || !p.x[i].exit.is_empty() || kind == K.Writer {
+                    p.error(at, at + 2, "duplicate channel output disposition")
+                    break
+                }
+                let runs = p.runs(stage)
+                if !runs && !own {
+                    p.error(at, at + 2, "channel endpoints cannot carry stage setup or redirections")
+                    break
+                }
+                let w = p.endpoint(K.Writer, 2)
+                if !runs { p.replace_last(e, w) } else {
+                    p.close(stage, at)
+                    p.child(e, w)
+                }
+                stage = w
+                output = true
+                continue
+            }
+            if !branch || !p.runs(stage) || output || !p.x[i].exit.is_empty() {
+                p.error_code("KASH_REJOIN_OUT_OF_SCOPE", at, at + 2, "branch rejoin has no valid continuation scope")
+                break
+            }
+            p.x[i].exit = if d == '@' { "otherwise" } else { "next" }
+            p.pos += 2
+            p.command_space(true)
+            if p.at(p.pos) != ')' { p.error(at, p.pos, "rejoin must be the final branch disposition") }
+            break
+        }
+        if kind == K.CmdGroup || kind == K.Mux || kind == K.Reader || kind == K.Writer {
+            p.error(at, at + 1, "expected a process connection or statement end after graph operand")
+            break
+        }
+        if c == '<' && (d == '&' || d == '(') {
+            if at > start && !white(p.s[at - 1]) {
+                p.error(at, at + 2, "live stream operands must be standalone arguments")
+                break
+            }
+            if !p.runs(stage) {
+                p.error(at, at + 2, "live stream operands cannot be command heads")
+                break
+            }
+            let o = p.add(K.Operand, at)
+            p.pos += 2
+            if d == '(' {
+                p.command_space(true)
+                let body = p.pipeline(p.pos, false, false, true)
+                p.x[o.to_u64()].body = [body]
+                if p.at(p.pos) != ')' { p.error(at, p.pos, "unclosed live producer graph") } else { p.pos += 1 }
+            } else {
+                let from = p.pos
+                while p.pos < p.n && setup_byte(p.s[p.pos], p.pos == from) { p.pos += 1 }
+                let name = p.slice(from, p.pos)
+                if !name.is_empty() && !channel_name(name) { p.error(from, p.pos, "invalid or reserved channel name") }
+                p.x[o.to_u64()].text = name
+            }
+            if p.pos < p.n && !white(p.s[p.pos]) && !one_of("),;|>&?#", p.s[p.pos]) {
+                p.error(at, p.pos + 1, "live stream operands must be standalone arguments")
+            }
+            p.close(o, p.pos)
+            p.child(stage, o)
+            if !p.diags.is_empty() { break }
+            continue
+        }
+        if c == '<' || c == '>' {
+            let op = if c == '<' { "<" } else if d == '>' { ">>" } else { ">" }
+            p.pos += op.len()
+            if c == '<' && input {
+                p.error(at, p.pos, "duplicate stdin redirection")
+                break
+            }
+            if c == '>' && output {
+                p.error(at, p.pos, "duplicate stdout redirection")
+                break
+            }
+            p.command_space(capture)
+            if p.no_word() {
+                p.error(at, p.pos, "expected redirection path")
+                break
+            }
+            let r = p.add(K.Redirect, at)
+            p.x[r.to_u64()].text = op
+            let w = p.word(false)
+            p.child(r, w)
+            p.close(r, p.pos)
+            p.child(stage, r)
+            if c == '<' { input = true } else { output = true }
+            if !p.diags.is_empty() { break }
+            continue
+        }
+        if !p.runs(stage) {
+            if c == ':' {
+                p.error(at, at + 1, "invalid Kash stage setup key")
+                break
+            }
+            let key = p.setup_key(at)
+            if key.1 != at {
+                p.pos = key.1
+                if !setup_valid(key.0) || key.0 == "async" {
+                    p.error(at, p.pos, "invalid Kash stage setup key")
+                    break
+                }
+                let twice = false
+                for k in p.x[stage.to_u64()].items { if p.kind(k) == K.Setup && p.x[k.to_u64()].text == key.0 { twice = true } }
+                if twice {
+                    p.error(at, p.pos, "duplicate Kash stage setup key")
+                    break
+                }
+                p.command_space(capture)
+                if p.no_word() || p.at(p.pos) == ',' {
+                    p.error(at, p.pos, "expected Kash stage setup value")
+                    break
+                }
+                let s = p.add(K.Setup, at)
+                let v = p.setup_value(key.0)
+                p.x[s.to_u64()].text = key.0
+                p.child(s, v)
+                p.close(s, p.pos)
+                p.child(stage, s)
+                if !p.diags.is_empty() { break }
+                continue
+            }
+        }
+        if c == '#' {
+            p.line_comment()
+            continue
+        }
+        let w = p.word(true)
+        if !p.runs(stage) {
+            let s = p.slice(at, p.pos)
+            if s == "exit" || s == "with" || s == "break" || s == "continue" { p.error(at, p.pos, "control keywords are statements, not process stages") }
+        }
+        p.child(stage, w)
+        if !p.diags.is_empty() || p.pos == at { break }
+    }
+    stage
+}
+
+fn Px.endpoint(mut p: Px, kind: K, prefix: u64) -> u32 {
+    let e = p.add(kind, p.pos)
+    p.pos += prefix
+    let from = p.pos
+    while p.pos < p.n && setup_byte(p.s[p.pos], p.pos == from) { p.pos += 1 }
+    let name = p.slice(from, p.pos)
+    p.close(e, p.pos)
+    if !(kind == K.Writer && (name == "out" || name == "err")) && !channel_name(name) { p.error(from, p.pos, "invalid or reserved channel name") }
+    p.x[e.to_u64()].text = name
+    e
+}
+
+fn Px.process_group(mut p: Px) -> u32 {
+    let g = p.add(K.CmdGroup, p.pos)
+    p.pos += 1
+    while true {
+        p.command_space(true)
+        let member = p.pipeline(p.pos, false, true, false)
+        p.child(g, member)
+        if !p.diags.is_empty() { break }
+        if p.eof() {
+            p.error(p.start_of(g), p.pos, "unclosed Kash process group")
+            break
+        }
+        if p.s[p.pos] == ')' {
+            p.pos += 1
+            break
+        }
+        if p.s[p.pos] != ',' {
+            p.error(p.pos, p.pos + 1, "expected comma between process group members")
+            break
+        }
+        p.pos += 1
+    }
+    p.close(g, p.pos)
+    g
+}
+
+// `|(NAME …)`, from its parenthesis; the span starts at the bar.
+fn Px.stream_operator(mut p: Px) -> u32 {
+    let start = p.pos - 1
+    let mux = p.add(K.Mux, start)
+    let m = mux.to_u64()
+    p.pos += 1
+    p.command_space(true)
+    let from = p.pos
+    while p.pos < p.n && setup_byte(p.s[p.pos], p.pos == from) { p.pos += 1 }
+    let name = p.slice(from, p.pos)
+    p.x[m].text = name.clone()
+    p.command_space(true)
+    match operator_takes(name) {
+        .Lines => {
+            let a = p.operand()
+            if a != NO { p.child(mux, a) }
+            if a == NO || p.kind(a) != K.Symbol || p.x[a.to_u64()].text != "lines" { p.error(start, p.pos, "line adapters require :lines") }
+            p.command_space(true)
+        }
+        .Predicate => {
+            let a = p.operand()
+            if a != NO { p.child(mux, a) }
+            p.command_space(true)
+            if p.at(p.pos) != '|' { p.error(start, p.pos, "filter requires a predicate and selected branch") } else {
+                if p.at(p.pos + 1) != '(' { p.pos += 1 }
+                p.command_space(true)
+                let body = p.pipeline(p.pos, false, false, true)
+                p.x[m].body = [body]
+            }
+        }
+        .Target => {
+            if p.has(p.pos, ":append") && p.boundary(p.pos + 7) {
+                p.pos += 7
+                p.x[m].flag = true
+                p.command_space(true)
+            }
+            if p.eof() || p.at(p.pos) == ')' { p.error(start, p.pos, "tee requires a path") } else {
+                let w = p.word(false)
+                p.child(mux, w)
+                p.command_space(true)
+            }
+        }
+        .Nothing => { if fans_out(name) { p.stream_policy(mux) } }
+    }
+    if !operator_known(name) || p.at(p.pos) != ')' || !p.diags.is_empty() {
+        p.error(start, p.pos, "invalid Kash stream operator")
+        return NO
+    }
+    p.pos += 1
+    p.close(mux, p.pos)
+    mux
+}
+
+fn Px.stream_policy(mut p: Px, mux: u32) {
+    let m = mux.to_u64()
+    let name = p.x[m].text.clone()
+    let head = p.start_of(mux)
+    let seen: Set<str> = Set.new()
+    while p.pos < p.n && p.s[p.pos] != ')' && p.diags.is_empty() {
+        let start = p.pos
+        let k = p.operand()
+        if k != NO { p.child(mux, k) }
+        p.command_space(true)
+        let key = if k != NO && p.kind(k) == K.Symbol { p.x[k.to_u64()].text.clone() } else { "" }
+        let known = match key { "buffer" | "strategy" | "overflow" | "items" | "order" | "failure" => true, _ => false }
+        if !known || p.eof() || p.at(p.pos) == ')' {
+            p.error(start, p.pos, "expected a literal stream policy option and value")
+            break
+        }
+        let v = p.operand()
+        if v != NO { p.child(mux, v) }
+        let word = if v != NO && p.kind(v) == K.Name { p.x[v.to_u64()].text.clone() } else { "" }
+        let n = if v != NO && p.kind(v) == K.Int { p.x[v.to_u64()].int } else { 0 }
+        let again = !seen.insert(key.clone())
+        match key {
+            "buffer" => {
+                if again || n < 1 || n > 65536 { p.error(start, p.pos, ":buffer requires one literal byte budget in 1..65536") } else { p.x[m].int = n }
+            }
+            "strategy" => { if again || name != "balance" || word != "round-robin" { p.error(start, p.pos, "only balance :strategy round-robin is supported") } }
+            "order" => {
+                if again || name != "merge" || (word != "ready" && word != "round-robin") { p.error(start, p.pos, "merge :order requires ready or round-robin") } else if word == "round-robin" { p.x[m].order = 1 }
+            }
+            "failure" => {
+                if again || (word != "fail-fast" && word != "collect") { p.error(start, p.pos, ":failure requires fail-fast or collect") } else {
+                    p.x[m].failure = if word == "collect" { 2 } else { 1 }
+                }
+            }
+            "items" => {
+                if again || n < 1 || n > 1024 { p.error(start, p.pos, ":items requires one literal pending-record limit in 1..1024") } else { p.x[m].buffer_items = n }
+            }
+            _ => {
+                let policy: i64 = match word { "block" => 0, "drop-new" => 1, "drop-old" => 2, "latest" => 3, _ => -1 }
+                if again || policy < 0 || (policy != 0 && name != "broadcast") {
+                    p.error(start, p.pos, "lossy overflow is supported only for framed broadcast: drop-new, drop-old, latest")
+                } else { p.x[m].overflow = policy.to_u8() }
+            }
+        }
+        p.command_space(true)
+    }
+    let items = p.x[m].buffer_items
+    if p.x[m].overflow == 0 && items != 0 { p.error(head, p.pos, ":items requires an explicit lossy broadcast overflow policy") }
+    if p.x[m].overflow != 0 && items == 0 { p.x[m].buffer_items = if p.x[m].overflow == 3 { 1 } else { 64 } }
+    if p.x[m].overflow == 3 && p.x[m].buffer_items != 1 { p.error(head, p.pos, "latest retains exactly one pending record per destination") }
+}
+
+pub fn overflow_name(k: u8) -> str { match k { 1 => "drop-new", 2 => "drop-old", 3 => "latest", _ => "block" } }
+pub fn failure_name(k: u8) -> str { if k == 2 { "collect" } else { "fail-fast" } }
+
+// ---------------------------------------------------------------------------
+// Words
+
+const TEMPLATE_WORD: str = "template interpolation is invalid in a Kash word; use $${expr}, or quote it to pass it literally"
+
+fn Px.template_word(p: Px, at: u64) -> u64 {
+    if p.at(at) != '@' { return at }
+    let k = at + 1
+    while p.cont(k) != k { k = p.cont(k) }
+    if p.at(k) == '{' { k + 1 } else { at }
+}
+
+fn Px.glob_class(p: Px, at: u64) -> u64 {
+    for k in at + 1..p.n {
+        let c = p.s[k]
+        if c == ']' { return if valid_glob(p.s[at..k + 1]) { k + 1 - at } else { 0 } }
+        if one_of(" \t\r\n'\"$\\/|&;<>(),", c) { return 0 }
+    }
+    0
+}
+
+struct Wd { text: std.bytes.Bytes, pattern: std.bytes.Bytes, from: u64 }
+
+fn Wd.literal(mut w: Wd, b: u8) {
+    if one_of("\\*?[]{}", b) {
+        if w.pattern.is_empty() { w.pattern.push_bytes(w.text.view_of()) }
+        w.pattern.push_byte('\\')
+    }
+    w.text.push_byte(b)
+    if !w.pattern.is_empty() { w.pattern.push_byte(b) }
+}
+
+fn Px.flush_word(mut p: Px, mut w: Wd, e: u32) {
+    if !w.text.is_empty() {
+        p.text_part(e, mut w.text, w.from, p.pos)
+        if !w.pattern.is_empty() {
+            let n = p.x[e.to_u64()].parts.len() - 1
+            p.x[e.to_u64()].parts[n].spelling = std.text.from_utf8_lossy(w.pattern.view_of())
+        }
+    }
+    w.pattern.clear()
+}
+
+pub fn Px.word(mut p: Px, spreads: bool) -> u32 {
+    let start = p.pos
+    let e = p.add(K.Word, start)
+    let i = e.to_u64()
+    let w = Wd { text: std.bytes.Bytes.new(), pattern: std.bytes.Bytes.new(), from: start }
+    let quoted = false
+    let single = false
+    let had_quote = false
+    let spread = false
+    let braces: u64 = 0
+    let continued: Vec<Sp> = []
+    if p.at(start) == '~' { p.x[i].home = p.at(start + 1) == '/' || p.boundary(start + 1) }
+    while p.pos < p.n {
+        let b = p.s[p.pos]
+        let c = p.at(p.pos + 1)
+        if b == '\n' && (quoted || single) && !p.indent.is_empty() && p.has(p.pos + 1, p.indent) {
+            w.literal(b)
+            p.pos += 1 + p.indent.len()
+            continue
+        }
+        if single {
+            p.pos += 1
+            if b == '\'' { single = false } else { w.literal(b) }
+            continue
+        }
+        if !quoted && ((p.group && b == ',' && braces == 0) || (b == '&' && c == '&') || one_of("?);|<>", b) || white(b)) { break }
+        if b == '"' {
+            quoted = !quoted
+            had_quote = true
+            p.pos += 1
+            continue
+        }
+        if b == '\'' && !quoted {
+            single = true
+            had_quote = true
+            p.pos += 1
+            continue
+        }
+        if !quoted && b == '(' {
+            p.flush_word(mut w, e)
+            let from = p.pos
+            let kash = p.kash
+            p.kash = true
+            let inner = p.paren()
+            p.kash = kash
+            if inner != NO { p.x[i].parts.push(Part { node: inner, form: "(", span: Sp { start: from, end: p.pos } }) }
+            w.from = p.pos
+            if !p.diags.is_empty() { break }
+            continue
+        }
+        if b == '\\' {
+            let from = p.pos
+            p.pos += 1
+            if !quoted && p.template_word(p.pos) != p.pos {
+                p.error(p.pos, p.template_word(p.pos), TEMPLATE_WORD)
+                break
+            }
+            if p.eof() {
+                p.error(from, p.pos, "unfinished Kash escape")
+                break
+            }
+            if !quoted && p.cont(from) != from {
+                p.pos = p.cont(from)
+                continued.push(Sp { start: from, end: p.pos })
+                continue
+            }
+            if quoted {
+                if c == 'n' { c = '\n' } else if c == 'r' { c = '\r' } else if c == 't' { c = '\t' } else if !one_of("\"\\$@", c) {
+                    p.error(from, p.pos + 1, "invalid Kash quoted escape; double the backslash or use single quotes for literal text")
+                }
+            }
+            w.literal(c)
+            p.pos += 1
+            continue
+        }
+        if !quoted && b == '@' && p.template_word(p.pos) != p.pos {
+            p.error(p.pos, p.template_word(p.pos), TEMPLATE_WORD)
+            break
+        }
+        if b == '$' {
+            p.flush_word(mut w, e)
+            let from = p.pos
+            let form = "$"
+            let inner = NO
+            if c == '(' {
+                form = "$("
+                inner = p.command_capture()
+            } else if c == '{' {
+                form = "$${"
+                inner = p.interpolation(form)
+            } else {
+                p.pos += 1
+                if p.has(p.pos, "...") {
+                    form = "$..."
+                    spread = true
+                    p.pos += 3
+                }
+                let braced = p.at(p.pos) == '{'
+                if braced {
+                    form = "$...{"
+                    p.pos += 1
+                }
+                if !name_start(p.at(p.pos)) { p.error(from, p.pos, "expected Kame reference after $") } else {
+                    let at = p.pos
+                    let name = p.name()
+                    inner = p.reference_after(name, at, braced)
+                }
+                if braced { if p.at(p.pos) != '}' { p.error(from, p.pos, "unclosed braced Kame reference") } else { p.pos += 1 } }
+            }
+            if inner != NO { p.x[i].parts.push(Part { node: inner, form, span: Sp { start: from, end: p.pos } }) }
+            w.from = p.pos
+            if !p.diags.is_empty() { break }
+            continue
+        }
+        if !quoted && command_operator(b) {
+            p.error(p.pos, p.pos + 1, "unsupported Kash process operator or reserved syntax")
+            break
+        }
+        if !quoted {
+            if b == '[' && spreads {
+                let size = p.glob_class(p.pos)
+                if size > 0 {
+                    p.x[i].glob = true
+                    w.text.push_bytes(p.s[p.pos..p.pos + size])
+                    if !w.pattern.is_empty() { w.pattern.push_bytes(p.s[p.pos..p.pos + size]) }
+                    p.pos += size
+                    continue
+                }
+            }
+            if b == '{' || b == '[' { braces += 1 }
+            if (b == '}' || b == ']') && braces > 0 { braces -= 1 }
+        }
+        if !quoted && spreads && b == '*' {
+            p.x[i].glob = true
+            w.text.push_byte(b)
+            if !w.pattern.is_empty() { w.pattern.push_byte(b) }
+        } else { w.literal(b) }
+        p.pos += 1
+    }
+    p.flush_word(mut w, e)
+    if quoted || single { p.error(start, p.pos, "unclosed Kash quoted word") }
+    // A lone unquoted substitution keeps its typed value.
+    p.x[i].flag = !had_quote && p.x[i].parts.len() == 1 && p.x[i].parts[0].node != NO
+    if spread && (!spreads || !p.x[i].flag) { p.error(start, p.pos, "list spread requires a standalone unquoted command argv word") }
+    p.close(e, p.pos)
+    if p.diags.is_empty() { p.keep_spelling(e, continued) }
+    e
+}
+
+// Keeps the authored text around substitutions that are formatted.
+fn Px.keep_spelling(mut p: Px, e: u32, continued: Vec<Sp>) {
+    let chunks: Vec<str> = []
+    let from = p.start_of(e)
+    let next: u64 = 0
+    let ends: Vec<Sp> = []
+    for x in p.x[e.to_u64()].parts { if formats(x) { ends.push(x.span) } }
+    ends.push(Sp { start: p.end_of(e), end: p.end_of(e) })
+    for x in ends {
+        let text = ""
+        while next < continued.len() && continued[next].start < x.start {
+            text.push(p.slice(from, continued[next].start))
+            from = continued[next].end
+            next += 1
+        }
+        text.push(p.slice(from, x.start))
+        chunks.push(text)
+        from = x.end
+    }
+    p.x[e.to_u64()].chunks = .Some(chunks)
+}
+
+pub fn formats(x: Part) -> bool { x.form == "(" || x.form == "$(" }

@@ -1,0 +1,1984 @@
+// Standard library operations. Arguments are `stack[mark..]`, which keeps
+// them rooted while callbacks run.
+namespace kame
+
+fn Vm.want(mut vm: Vm, op: Lib, mark: u64, count: u64, pos: u32) fails { Err } {
+    let got = vm.stack.len() - mark
+    if got != count {
+        let noun = if count == 1 { "argument" } else { "arguments" }
+        fail vm.err("EXPR_INVALID", "`${op.name()}` expects $count $noun; got $got", pos)
+    }
+}
+
+fn Vm.arg_text(mut vm: Vm, op: Lib, mark: u64, k: u64, pos: u32) -> u32 fails { Err } {
+    match vm.stack[mark + k] {
+        .Str(id) => id,
+        _ => { fail vm.expects(op.name(), k + 1, "string", vm.stack[mark + k], pos) }
+    }
+}
+
+/// A string or path operand.
+fn Vm.arg_path(mut vm: Vm, op: Lib, mark: u64, k: u64, pos: u32) -> str fails { Err } {
+    match vm.stack[mark + k] {
+        .Str(id) | .Path(id) => {
+            vm.homed(vm.h.strs[id.to_u64()])
+        }
+        _ => { fail vm.expects(op.name(), k + 1, "path", vm.stack[mark + k], pos) }
+    }
+}
+
+/// A failure to look at the operand at `at`, which the trace names.
+fn Vm.no_file(mut vm: Vm, what: str, at: u64, pos: u32) -> Err {
+    let e = vm.err("FS_ERR", what.clone(), pos)
+    vm.errs.all[e.id.to_u64()].whole = true
+    vm.errs.all[e.id.to_u64()].frames.push(Frame { kind: "resource", label: match vm.stack[at] { .Str(id) | .Path(id) => vm.h.strs[id.to_u64()].clone(), _ => "" }, pos: 0 })
+    e
+}
+
+/// The file an operand names, resources included.
+fn Vm.arg_file(mut vm: Vm, op: Lib, mark: u64, k: u64, pos: u32) -> str fails { Err } {
+    let s = vm.arg_path(op, mark, k, pos)?
+    vm.host_file(s)
+}
+
+/// A path operand of an operation on names, which resources are not.
+fn Vm.arg_name(mut vm: Vm, op: Lib, mark: u64, k: u64, pos: u32) -> str fails { Err } {
+    if is_resource(vm.h, vm.stack[mark + k]) { fail vm.expects(op.name(), k + 1, "string", vm.stack[mark + k], pos) }
+    vm.arg_path(op, mark, k, pos)?
+}
+
+fn Vm.arg_list(mut vm: Vm, op: Lib, mark: u64, k: u64, pos: u32) -> u64 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let v = vm.materialize(vm.stack[mark + k], -1, pos)?
+    vm.stack[mark + k] = v
+    match v {
+        .List(id) => id.to_u64(),
+        _ => { fail vm.expects(op.name(), k + 1, "list", v, pos) }
+    }
+}
+
+/// A record argument whose keys do not repeat, as those of JSON text may.
+fn Vm.arg_unique(mut vm: Vm, op: Lib, mark: u64, k: u64, pos: u32) -> u64 fails { Err } {
+    if vm.stack[mark + k] is .Rec(id) {
+        let r = id.to_u64()
+        let good = true
+        if vm.h.recs[r].keys.len() > 1 {
+            let seen: Set<u32> = Set.new()
+            for x in vm.h.recs[r].keys { if !seen.insert(x) { good = false } }
+        }
+        if good { return r }
+    }
+    fail vm.expects(op.name(), k + 1, "record with unique keys", vm.stack[mark + k], pos)
+}
+
+fn Vm.arg_rec(mut vm: Vm, op: Lib, mark: u64, k: u64, pos: u32) -> u64 fails { Err } {
+    match vm.stack[mark + k] {
+        .Rec(id) => id.to_u64(),
+        _ => { fail vm.expects(op.name(), k + 1, "record", vm.stack[mark + k], pos) }
+    }
+}
+
+fn Vm.arg_int(mut vm: Vm, op: Lib, mark: u64, k: u64, pos: u32) -> i64 fails { Err } {
+    match vm.stack[mark + k] {
+        .Int(n) => n,
+        _ => { fail vm.expects(op.name(), k + 1, "int", vm.stack[mark + k], pos) }
+    }
+}
+
+fn chars(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for c in b { if c < 128 || c >= 192 { n += 1 } }
+    n
+}
+
+/// Byte offset of the `n`th code point.
+fn char_offset(b: [u8], n: u64) -> u64 {
+    let k: u64 = 0
+    let seen: u64 = 0
+    while k < b.len {
+        if b[k] < 128 || b[k] >= 192 {
+            if seen == n { return k }
+            seen += 1
+        }
+        k += 1
+    }
+    b.len
+}
+
+fn text_find(b: [u8], needle: [u8], from: u64) -> u64 {
+    if needle.len == 1 { return std.bytes.find_byte(b, from, b.len, needle[0]) }
+    std.bytes.find(b, from, b.len, needle)
+}
+
+fn replace_text(s: str, from: str, to: str) -> str {
+    let b: [u8] = s
+    let f: [u8] = from
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while true {
+        let at = text_find(b, f, k)
+        out.push_bytes(b[k..at])
+        if at >= b.len { break }
+        out.push_str(to)
+        k = at + f.len
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Whether an operation writes, runs a process or reads a clock.
+fn acts(op: Lib) -> bool {
+    match op {
+        .Out | .ErrOut | .WriteFile | .Publish | .Run | .RunCapture | .Sh | .PipeRun | .Now | .Monotonic => true,
+        _ => false,
+    }
+}
+
+/// Whether declarations may not use an operation: it acts, or reads what
+/// nothing tracks while the graph is still being made.
+fn unplanned(op: Lib) -> bool {
+    match op {
+        .Now | .Monotonic | .Wildcard | .Files | .Env => false,
+        .Stat | .Lstat | .Tool => true,
+        _ => acts(op) || looks(op),
+    }
+}
+
+fn Vm.phase_error(mut vm: Vm, op: Lib, pos: u32) -> Err {
+    if !vm.selecting_sources { return vm.err("PHASE_INVALID", "`${op.name()}` is invalid during declaration registration", pos) }
+    if op != Lib.Out && op != Lib.ErrOut && op != Lib.Tool { return vm.err("CAP_DENIED", "operation is outside source-selection authority", pos) }
+    let e = vm.err("PHASE_INVALID", "configuration conditions must be pure; runtime effects are not allowed", pos)
+    vm.errs.all[e.id.to_u64()].tips.push("move effects into runtime statements or rule recipes")
+    e
+}
+
+/// Whether an operation observes files or the environment.
+fn looks(op: Lib) -> bool {
+    match op {
+        .Read | .Exists | .Wildcard | .Files | .Env | .Readlink => true,
+        _ => false,
+    }
+}
+
+const PRINTED: str = "bytes or text-coercible value (nil, bool, int, float, string, symbol, path, pattern, list, or record)"
+
+/// Whether an operation takes paths.
+fn rooted(op: Lib) -> bool {
+    match op {
+        .Read | .WriteFile | .Publish | .Exists | .Stat | .Lstat | .Readlink | .Wildcard | .Files | .Dirs | .Abspath | .Relpath => true,
+        _ => false,
+    }
+}
+
+/// Runs an operation; paths of expressions do not follow `with cwd:`.
+pub fn Vm.lib(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if vm.base_dir.is_empty() || !rooted(op) { return vm.operate(op, mark, pos)? }
+    let dir = std.mem.replace(mut vm.dir, vm.base_dir.clone())
+    let _ = chdir(vm.dir)
+    let r = try vm.operate(op, mark, pos)
+    vm.dir = dir
+    let _ = chdir(vm.dir)
+    r?
+}
+
+fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let argc = vm.stack.len() - mark
+    if vm.pure > 0 && (acts(op) || looks(op)) { fail vm.err("KASH_PREDICATE_EFFECT", "stream predicates cannot call effectful or unclassified operations", pos) }
+    if vm.planning && unplanned(op) && !vm.declaring { fail vm.phase_error(op, pos) }
+    if vm.deciding && acts(op) {
+        if op == Lib.Out || op == Lib.ErrOut {
+            let e = vm.err("PHASE_INVALID", "build effects are invalid while planning", 0)
+            fail e
+        }
+        fail vm.err("PHASE_INVALID", match op {
+            .Run | .RunCapture | .PipeRun => "process execution is invalid in this phase",
+            .Sh => "sh! is invalid outside evaluation",
+            _ => "${op.name().replace("!", "")} is invalid while planning",
+        }, pos)
+    }
+    if vm.declaring && (acts(op) || op == Lib.Read || op == Lib.Exists || op == Lib.Readlink || op == Lib.Lstat || op == Lib.Stat || op == Lib.Tool) {
+        let e = vm.err("PHASE_INVALID", "`${op.name()}` is invalid during declaration registration", pos)
+        vm.errs.all[e.id.to_u64()].tips.push("Declare a source-independent output pattern or a pure configured output list; discover file membership in prerequisites, not during registration.")
+        fail e
+    }
+    if vm.inert && acts(op) { fail vm.err("PHASE_INVALID", "`${op.name()}` is invalid in a value-producing rule body or shell-template expansion; use an action block to perform effects", pos) }
+    match op {
+        .Nop => if argc == 0 { Val.Nil } else { vm.stack[mark + argc - 1] },
+        .Not | .Bool => {
+            vm.want(op, mark, 1, pos)?
+            Val.Bool(vm.stack[mark].truthy() == (op == Lib.Bool))
+        }
+        .Neg => {
+            vm.want(op, mark, 1, pos)?
+            match vm.stack[mark] {
+                .Int(n) => Val.Int(-n),
+                .Float(x) => Val.Float(-x),
+                _ => { fail vm.expects("neg", 1, "number", vm.stack[mark], pos) }
+            }
+        }
+        .Str => {
+            let buf = std.bytes.Bytes.new()
+            for k in 0..argc {
+                let v = vm.stack[mark + k]
+                if v is .Nil { buf.push_str("nil") } else if !vm.h.push_scalar(mut buf, v) || v is .Pat(_) { fail vm.expects("str", k + 1, "textual scalar (nil, bool, int, float, string, symbol, or path); use json for collections", v, pos) }
+            }
+            vm.h.str((try buf.to_str()).ok() ?? "")
+        }
+        .Json => {
+            vm.want(op, mark, 1, pos)?
+            let buf = std.bytes.Bytes.new()
+            let v = vm.stack[mark]
+            if !vm.h.push_json(mut buf, v) {
+                fail vm.expects("json", 1, "JSON-compatible value without bytes, nonfinite numbers, patterns, resources, or callables", v, pos)
+            }
+            vm.h.str((try buf.into_str()).ok() ?? "")
+        }
+        .Fmt => {
+            vm.want(op, mark, 1, pos)?
+            let buf = std.bytes.Bytes.new()
+            if !vm.h.push_source(mut buf, vm.stack[mark]) { fail vm.err("EXPR_INVALID", "`fmt` cannot format callable as value source", pos) }
+            vm.h.str((try buf.to_str()).ok() ?? "")
+        }
+        .Count => {
+            vm.want(op, mark, 1, pos)?
+            match vm.stack[mark] {
+                .Str(id) => Val.Int(chars(vm.h.strs[id.to_u64()]).to_i64()),
+                .List(id) => Val.Int(vm.h.lists[id.to_u64()].len().to_i64()),
+                .Rec(id) => Val.Int(vm.h.recs[id.to_u64()].keys.len().to_i64()),
+                .Bytes(id) => Val.Int(vm.h.blobs[id.to_u64()].len().to_i64()),
+                _ => { fail vm.expects("count", 1, "string, bytes, list, or record", vm.stack[mark], pos) }
+            }
+        }
+        .Get => {
+            if argc != 2 && argc != 3 { vm.want(op, mark, 2, pos)? }
+            let key = vm.arg_text(op, mark, 0, pos)?
+            let r = vm.arg_rec(op, mark, argc - 1, pos)?
+            let found: Option<Val> = if vm.h.name_ids_find(vm.h.strs[key.to_u64()]) is .Some(k) { vm.h.recs[r].find(k) } else { .None }
+            found ?? (if argc == 3 { vm.stack[mark + 1] } else { Val.Nil })
+        }
+        .HasKey => {
+            vm.want(op, mark, 2, pos)?
+            let key = vm.arg_text(op, mark, 0, pos)?
+            let r = vm.arg_rec(op, mark, 1, pos)?
+            Val.Bool(if vm.h.name_ids_find(vm.h.strs[key.to_u64()]) is .Some(k) { vm.h.recs[r].find(k).is_some() } else { false })
+        }
+        .Put => {
+            vm.want(op, mark, 3, pos)?
+            let r = vm.arg_unique(op, mark, 2, pos)?
+            let key = vm.arg_text(op, mark, 0, pos)?
+            let text = vm.h.strs[key.to_u64()].clone()
+            let k = vm.h.name(text)
+            let out = vm.copy_rec(r)
+            out.put(k, vm.stack[mark + 1])
+            vm.h.rec(move out)
+        }
+        .Merge => {
+            let out = Rec.new()
+            for k in 0..argc {
+                let r = vm.arg_unique(op, mark, k, pos)?
+                for j in 0..vm.h.recs[r].keys.len() { out.put(vm.h.recs[r].keys[j], vm.h.recs[r].vals[j]) }
+            }
+            vm.h.rec(move out)
+        }
+        .Items => {
+            vm.want(op, mark, 1, pos)?
+            let r = vm.arg_unique(op, mark, 0, pos)?
+            let key = vm.h.name("key")
+            let value = vm.h.name("value")
+            let out: Vec<Val> = []
+            for j in 0..vm.h.recs[r].keys.len() {
+                let text = vm.h.names[vm.h.recs[r].keys[j].to_u64()].clone()
+                let e = Rec.new()
+                e.put(key, vm.h.str(move text))
+                e.put(value, vm.h.recs[r].vals[j])
+                out.push(vm.h.rec(move e))
+            }
+            vm.h.list(move out)
+        }
+        .First => {
+            vm.want(op, mark, 1, pos)?
+            vm.nth(0, vm.stack[mark], op, pos)?
+        }
+        .Nth => {
+            vm.want(op, mark, 2, pos)?
+            let k = vm.arg_int(op, mark, 0, pos)?
+            vm.nth(k, vm.stack[mark + 1], op, pos)?
+        }
+        .Apply => {
+            vm.want(op, mark, 2, pos)?
+            let xs = vm.arg_list(op, mark, 1, pos)?
+            let f = vm.stack[mark]
+            vm.stack.push(f)
+            let at = vm.stack.len()
+            for k in 0..vm.h.lists[xs].len() { vm.stack.push(vm.h.lists[xs][k]) }
+            vm.apply(at, pos)?
+        }
+        .Finally => {
+            if argc < 2 { vm.want(op, mark, 2, pos)? }
+            if vm.rendering > 0 { fail vm.err("PHASE_INVALID", "finally! is invalid in this execution phase", pos) }
+            let body = vm.stack[mark + argc - 2]
+            let clean = vm.stack[mark + argc - 1]
+            let limit: i64 = 5000
+            if argc > 2 {
+                if vm.h.field(vm.stack[mark], "timeout-ms") is .Some(v) {
+                    limit = if v is .Int(n) { n } else { 0 }
+                    if limit < 1 || limit > 60000 { fail vm.err("EXPR_INVALID", "timeout-ms must be an integer from 1 through 60000", vm.operand_pos(pos, 0)) }
+                }
+            }
+            vm.hold_stage()
+            let saved = vm.save()
+            let owned = vm.jobs.len()
+            vm.stack.push(body)
+            // What a failing body printed does not count.
+            let shown = vm.held.len()
+            let preparing = std.mem.replace(mut vm.preparing, true)
+            let r = try vm.apply(vm.stack.len(), pos)
+            vm.preparing = preparing
+            vm.accept_held(shown, r is .Err(x) && x.id < STOPPING)
+            // What the body started ends before the cleanup.
+            let late = vm.join_jobs(owned, if r is .Err(e) { .Some(e) } else { .None })
+            if late is .Some(e) && r is .Ok(_) { r = .Err(e) }
+            let code = vm.exit_code
+            vm.restore(saved)
+            vm.stack.push(if r is .Ok(v) { v } else { Val.Nil })
+            vm.stack.push(clean)
+            let outer = vm.deadline
+            let end = now_ns() + limit.to_u64() * 1000000
+            vm.deadline = if outer > 0 { std.num.min(outer, end) } else { end }
+            let cleaning = std.mem.replace(mut vm.cleaning, true)
+            let input = vm.close_input()
+            let begun = vm.jobs.len()
+            let told = vm.held.len()
+            vm.preparing = true
+            let cleaned = try vm.apply(vm.stack.len(), pos)
+            vm.preparing = preparing
+            vm.accept_held(told, cleaned is .Err(x) && x.id < STOPPING)
+            vm.flush()
+            let left = vm.join_jobs(begun, if cleaned is .Err(e) { .Some(e) } else { .None })
+            if left is .Some(e) && cleaned is .Ok(_) { cleaned = .Err(e) }
+            vm.open_input(input)
+            vm.cleaning = cleaning
+            vm.deadline = outer
+            // A signal that came meanwhile still ends the invocation.
+            if !cleaning && vm.stage_held {
+                let _ = vm.watch.listen_out(-1, -1, 0)
+                if vm.watch.stop != 0 && now_ns() >= end { vm.report(vm.err("FINALIZE_TIMEOUT", "cleanup exhausted its finalization deadline", pos)) }
+                vm.heed_stop()?
+            }
+            if now_ns() >= end { vm.stuck = true }
+            if cleaned is .Ok(_) && now_ns() >= end { cleaned = .Err(vm.err("FINALIZE_TIMEOUT", "cleanup exhausted its finalization deadline", pos)) }
+            if cleaned is .Err(x) {
+                let e = if now_ns() >= end { vm.err("FINALIZE_TIMEOUT", "cleanup exhausted its finalization deadline", pos) } else { x }
+                let .Err(first) = r else { fail e }
+                if e.id < STOPPING && first.id < STOPPING {
+                    let i = e.id.to_u64()
+                    let at = vm.errs.all[i].pos
+                    vm.errs.all[first.id.to_u64()].related.push(("${vm.errs.all[i].code}: ${vm.errs.all[i].message}", at, vm.end_of(at)))
+                }
+                fail first
+            }
+            vm.exit_code = code
+            r?
+        }
+        .ListOf => {
+            let out: Vec<Val> = []
+            for k in 0..argc { out.push(vm.stack[mark + k]) }
+            vm.h.list(move out)
+        }
+        .IsNil | .IsBool | .IsInt | .IsFloat | .IsNumber | .IsString | .IsBytes | .IsList | .IsRecord | .IsCallable | .IsPath | .IsSymbol | .IsPattern | .IsProcess | .IsEmpty | .IsBlank => {
+            vm.want(op, mark, 1, pos)?
+            Val.Bool(vm.is_kind(op, vm.stack[mark]))
+        }
+        .IsSuccess => {
+            vm.want(op, mark, 1, pos)?
+            let v = vm.stack[mark]
+            let status = vm.h.field(v, "status")
+            let signal = vm.h.field(v, "signal")
+            if !(status is .Some(.Int(_))) || !(signal is .Some(.Int(_))) { fail vm.expects("success?", 1, "process result", v, pos) }
+            Val.Bool(status is .Some(.Int(0)) && signal is .Some(.Int(0)))
+        }
+        .Digest => {
+            vm.want(op, mark, 2, pos)?
+            let name = vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()].clone()
+            let hex = match vm.stack[mark + 1] {
+                .Str(id) => digest_hex(name, vm.h.strs[id.to_u64()]),
+                .Bytes(id) => digest_hex(name, vm.h.blobs[id.to_u64()]),
+                _ => { fail vm.expects("digest", 2, "string or bytes", vm.stack[mark + 1], pos) }
+            }
+            if hex.is_empty() { fail vm.err("EXPR_INVALID", "`digest` digest algorithm must be sha1, sha256, or sha512", pos) }
+            vm.h.str(move hex)
+        }
+        .EvalText => {
+            vm.want(op, mark, 1, pos)?
+            let text = vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()].clone()
+            let scope = vm.lent_scope()
+            vm.eval_text(text, scope.0, scope.1, pos)?
+        }
+        .Add | .Sub | .Mul | .Div | .Mod | .Eq | .Ne | .Lt | .Gt | .Gte | .Lte => {
+            vm.want(op, mark, 2, pos)?
+            let code = match op {
+                .Add => ADD,
+                .Sub => SUB,
+                .Mul => MUL,
+                .Div => DIV,
+                .Mod => MOD,
+                .Eq => EQ,
+                .Ne => NE,
+                .Lt => LT,
+                .Gt => GT,
+                .Lte => LE,
+                _ => GE,
+            }
+            vm.binary(code, vm.stack[mark], vm.stack[mark + 1], pos)?
+        }
+        .Map | .Filter | .FilterOut => {
+            vm.want(op, mark, 2, pos)?
+            vm.traverse(op, mark, pos)?
+        }
+        .Flatmap => {
+            vm.want(op, mark, 2, pos)?
+            let xs = vm.arg_list(op, mark, 1, pos)?
+            let f = vm.stack[mark]
+            let out: Vec<Val> = []
+            for k in 0..vm.h.lists[xs].len() {
+                match vm.callback(f, vm.h.lists[xs][k], Val.Int(k.to_i64()), 1, pos)? {
+                    .List(id) => { for x in vm.h.lists[id.to_u64()] { out.push(x) } }
+                    v => { fail vm.err("EXPR_INVALID", "`flatmap` callback must return list; got ${vm.h.kind(v)}", pos) }
+                }
+            }
+            vm.h.list(move out)
+        }
+        .In => {
+            vm.want(op, mark, 2, pos)?
+            let xs = vm.arg_list(op, mark, 1, pos)?
+            let hit = false
+            for k in 0..vm.h.lists[xs].len() {
+                let .Some(same) = vm.h.equal(vm.stack[mark], vm.h.lists[xs][k]) else { fail vm.incomparable("in?", vm.stack[mark], vm.stack[mark + 1], pos) }
+                if same { hit = true }
+            }
+            if !hit { for k in 0..vm.h.lists[xs].len() { vm.need_alike("in?", vm.stack[mark], vm.h.lists[xs][k], pos)? } }
+            Val.Bool(hit)
+        }
+        .Reduce => {
+            if argc != 2 && argc != 3 { vm.want(op, mark, 3, pos)? }
+            let xs = vm.arg_list(op, mark, argc - 1, pos)?
+            let f = vm.stack[mark]
+            let k: u64 = 0
+            let acc = Val.Nil
+            if argc == 3 { acc = vm.stack[mark + 1] } else if vm.h.lists[xs].len() > 0 {
+                acc = vm.h.lists[xs][0]
+                k = 1
+            }
+            let wide = false
+            if f is .Func(id) { wide = vm.code.protos[vm.h.funcs[id.to_u64()].proto.to_u64()].params.len() > 2 }
+            while k < vm.h.lists[xs].len() {
+                vm.stack.push(f)
+                let at = vm.stack.len()
+                vm.stack.push(acc)
+                vm.stack.push(vm.h.lists[xs][k])
+                if wide { vm.stack.push(Val.Int(k.to_i64())) }
+                acc = vm.apply(at, pos)?
+                k += 1
+            }
+            acc
+        }
+        .Collect => {
+            if argc != 1 && argc != 2 { vm.want(op, mark, 1, pos)? }
+            let limit: i64 = if argc == 2 { vm.arg_int(op, mark, 0, pos)? } else { -1 }
+            let v = vm.stack[mark + argc - 1]
+            if !(v is .Stream(_)) { fail vm.expects("collect!", argc, "stream", v, pos) }
+            vm.materialize(v, limit, pos)?
+        }
+        .Indexed => {
+            vm.want(op, mark, 1, pos)?
+            let xs = vm.arg_list(op, mark, 0, pos)?
+            let out: Vec<Val> = []
+            for k in 0..vm.h.lists[xs].len() {
+                let pair: Vec<Val> = [Val.Int(k.to_i64()), vm.h.lists[xs][k]]
+                out.push(vm.h.list(move pair))
+            }
+            vm.h.list(move out)
+        }
+        .Concat => {
+            let out: Vec<Val> = []
+            for k in 0..argc {
+                match vm.stack[mark + k] {
+                    .List(id) => { for x in vm.h.lists[id.to_u64()] { out.push(x) } }
+                    v => out.push(v),
+                }
+            }
+            vm.h.list(move out)
+        }
+        .Slice => vm.slice(mark, argc, pos)?,
+        .Sorted => {
+            vm.want(op, mark, 1, pos)?
+            let xs = vm.arg_list(op, mark, 0, pos)?
+            let out: Vec<Val> = Vec.with_capacity(vm.h.lists[xs].len())
+            for x in vm.h.lists[xs] { out.push(x) }
+            if !same_kind(out) { fail vm.err("EXPR_INVALID", "`sorted` argument 1 must contain comparable values of the same kind (nil, bool, int, float, or string)", pos) }
+            out.sort_by { a, b => {
+                let c = vm.compare(a, b) ?? 0
+                if c < 0 { Ordering.Less } else if c > 0 { Ordering.Greater } else { Ordering.Equal }
+            } }
+            vm.h.list(move out)
+        }
+        .Unique => {
+            vm.want(op, mark, 1, pos)?
+            let xs = vm.arg_list(op, mark, 0, pos)?
+            if !same_kind(vm.h.lists[xs]) { fail vm.err("EXPR_INVALID", "`unique` argument 1 must contain comparable values of the same kind (nil, bool, int, float, or string)", pos) }
+            let seen: Map<str, bool> = Map.new()
+            let out: Vec<Val> = []
+            for k in 0..vm.h.lists[xs].len() {
+                let x = vm.h.lists[xs][k]
+                let key = std.bytes.Bytes.new()
+                if !vm.h.push_source(mut key, x) { fail vm.expects("unique", 1, "list of scalars", x, pos) }
+                let text = (try key.to_str()).ok() ?? ""
+                if seen.contains(text) { continue }
+                seen.insert(text, true)
+                out.push(x)
+            }
+            vm.h.list(move out)
+        }
+        .Join => {
+            vm.want(op, mark, 2, pos)?
+            let sep = vm.arg_text(op, mark, 0, pos)?
+            let xs = vm.arg_list(op, mark, 1, pos)?
+            let buf = std.bytes.Bytes.new()
+            for k in 0..vm.h.lists[xs].len() {
+                if k > 0 { buf.push_str(vm.h.strs[sep.to_u64()]) }
+                let x = vm.h.lists[xs][k]
+                if !(x is .Str(_) || x is .Path(_)) { fail vm.err("EXPR_INVALID", "`join` argument 2 item ${k + 1} expects string; got ${vm.h.kind(x)}", vm.operand_pos(pos, 1)) }
+                let _ = vm.h.push_scalar(mut buf, x)
+            }
+            vm.h.str((try buf.into_str()).ok() ?? "")
+        }
+        .Split => {
+            vm.want(op, mark, 2, pos)?
+            if !(vm.stack[mark] is .Str(_)) { fail vm.expects("split", 1, "non-empty string", vm.stack[mark], pos) }
+            let sep = vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()].clone()
+            let id = vm.arg_text(op, mark, 1, pos)?.to_u64()
+            if sep.is_empty() { fail vm.expects("split", 1, "non-empty string", vm.stack[mark], pos) }
+            // Pieces are collected first: allocating a string may move `strs`.
+            let pieces: Vec<str> = []
+            {
+                let b: [u8] = vm.h.strs[id]
+                let s: [u8] = sep
+                let k: u64 = 0
+                while true {
+                    let at = text_find(b, s, k)
+                    pieces.push((try std.bytes.to_str(b[k..at])).ok() ?? "")
+                    if at >= b.len { break }
+                    k = at + s.len
+                }
+            }
+            let out: Vec<Val> = Vec.with_capacity(pieces.len())
+            vm.h.strs.reserve(pieces.len())
+            pieces.reverse()
+            while pieces.try_pop() is .Some(piece) { out.push(vm.h.str(move piece)) }
+            vm.h.list(move out)
+        }
+        .Strip => {
+            vm.want(op, mark, 1, pos)?
+            let s = vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()].trim()
+            vm.h.str(move s)
+        }
+        .Line => {
+            vm.want(op, mark, 1, pos)?
+            let id = vm.arg_text(op, mark, 0, pos)?.to_u64()
+            let b: [u8] = vm.h.strs[id]
+            let end = if b.len > 0 && b[b.len - 1] == '\n' { b.len - 1 } else { b.len }
+            let s = (try std.bytes.to_str(b[..end])).ok() ?? ""
+            vm.h.str(move s)
+        }
+        .Includes | .Starts | .Ends => {
+            vm.want(op, mark, 2, pos)?
+            let a = vm.arg_text(op, mark, 0, pos)?.to_u64()
+            let b = vm.arg_text(op, mark, 1, pos)?.to_u64()
+            Val.Bool(match op {
+                .Includes => vm.h.strs[b].contains(vm.h.strs[a]),
+                .Starts => vm.h.strs[b].starts_with(vm.h.strs[a]),
+                _ => vm.h.strs[b].ends_with(vm.h.strs[a]),
+            })
+        }
+        .Subst => vm.subst(mark, argc, pos)?,
+        .IsMatch | .Capture => {
+            vm.want(op, mark, 2, pos)?
+            let .Pat(id) = vm.stack[mark] else { fail vm.expects(op.name(), 1, "match pattern", vm.stack[mark], pos) }
+            let pat = vm.h.strs[id.to_u64()].clone()
+            if is_template(pat) { fail vm.expects(op.name(), 1, "match pattern", vm.stack[mark], pos) }
+            let text = vm.arg_path(op, mark, 1, pos)?
+            let m = vm.match_or_fail(pat, text, pos)?
+            if op == Lib.IsMatch { return Val.Bool(m.is_some()) }
+            if m is .Some(hit) { vm.capture_record(captures_of(pat, text, hit)) } else { Val.Nil }
+        }
+        .RegexMatch => {
+            vm.want(op, mark, 2, pos)?
+            let .Pat(id) = vm.stack[mark] else { fail vm.expects("regex-match", 1, "pattern", vm.stack[mark], pos) }
+            let pat = vm.h.strs[id.to_u64()].clone()
+            if !pattern_shape(pat).regex { fail vm.err("EXPR_INVALID", "`regex-match` requires a regular-expression matcher", pos) }
+            let text = vm.arg_path(op, mark, 1, pos)?
+            let .Some(m) = vm.match_or_fail(pat, text, pos)? else { return Val.Nil }
+            let caps = captures_of(pat, text, m)
+            let all: Vec<Val> = []
+            for c in caps { all.push(vm.h.str(c.1.clone())) }
+            let r = Rec.new()
+            r.put(vm.h.name("text"), vm.h.str(move text))
+            r.put(vm.h.name("captures"), vm.h.list(move all))
+            r.put(vm.h.name("named"), vm.capture_record(caps))
+            vm.h.rec(move r)
+        }
+        .RegexGroup => {
+            vm.want(op, mark, 2, pos)?
+            let key = if vm.stack[mark] is .Int(_) { "captures" } else { "named" }
+            let found = vm.h.field(vm.stack[mark + 1], key)
+            match vm.stack[mark] {
+                .Int(k) => {
+                    let .Some(.List(id)) = found else { fail vm.expects("regex-group", 2, "regex match", vm.stack[mark + 1], pos) }
+                    let n = vm.h.lists[id.to_u64()].len().to_i64()
+                    if k < 0 || k >= n { Val.Nil } else { vm.h.lists[id.to_u64()][k.to_u64()] }
+                }
+                .Str(id) => {
+                    let .Some(r) = found else { fail vm.expects("regex-group", 2, "regex match", vm.stack[mark + 1], pos) }
+                    let name = vm.h.strs[id.to_u64()].clone()
+                    vm.h.field(r, name) ?? Val.Nil
+                }
+                v => { fail vm.expects("regex-group", 1, "integer or string", v, pos) }
+            }
+        }
+        .Resub => {
+            vm.want(op, mark, 3, pos)?
+            let .Pat(_) = vm.stack[mark] else { fail vm.expects("resub", 1, "pattern", vm.stack[mark], pos) }
+            let .List(id) = vm.stack[mark + 2] else { return vm.subst_one(mark, vm.stack[mark + 2], true, pos)? }
+            let out: Vec<Val> = []
+            for k in 0..vm.h.lists[id.to_u64()].len() { out.push(vm.subst_one(mark, vm.h.lists[id.to_u64()][k], true, pos)?) }
+            vm.h.list(move out)
+        }
+        .ParseUsage | .RenderUsage | .MergeUsage | .ParseMan | .ManRedirect | .ParseFish => vm.usage_op(op, mark, pos)?,
+        .SubToken => {
+            vm.want(op, mark, 3, pos)?
+            let from = vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()].clone()
+            let to = vm.h.strs[vm.arg_text(op, mark, 1, pos)?.to_u64()].clone()
+            let text = vm.h.strs[vm.arg_text(op, mark, 2, pos)?.to_u64()].clone()
+            if from.is_empty() { fail vm.expects("sub-token", 1, "non-empty string", vm.stack[mark], pos) }
+            vm.h.str(replace_tokens(text, from, to))
+        }
+        .PipeRun => { fail vm.err("EXPR_INVALID", if argc == 0 { "special form is not a callable value: pipe!" } else { "pipe! stages must be run! applications" }, pos) }
+        .ParseArgs => {
+            vm.want(op, mark, 2, pos)?
+            vm.parse_args(vm.stack[mark], vm.stack[mark + 1], pos)?
+        }
+        .Await => {
+            if argc == 0 { fail vm.err("EXPR_INVALID", "special form is not a callable value: await", pos) }
+            vm.want(op, mark, 1, pos)?
+            let .Job(j) = vm.stack[mark] else { fail vm.err("EXPR_INVALID", "await requires a process handle", pos) }
+            let k = j.to_u64()
+            let e = vm.finish_job(k)
+            vm.fault = .None
+            if vm.jobs[k].cancelled { fail vm.cancelled_job(pos) }
+            if e.status != 0 { fail vm.exit_error(e, pos) }
+            vm.stages.clear()
+            if vm.jobs[k].made >= 0 { return vm.job_text(k, pos)? }
+            vm.result_record(e, .None, .None)
+        }
+        .Bind => {
+            vm.want(op, mark, 2, pos)?
+            let .Pat(id) = vm.stack[mark] else { fail vm.expects("bind", 1, "path template", vm.stack[mark], pos) }
+            let .Rec(r) = vm.stack[mark + 1] else { fail vm.expects("bind", 2, "capture record", vm.stack[mark + 1], pos) }
+            let template = vm.h.strs[id.to_u64()].clone()
+            let caps: Vec<(str, str)> = []
+            for k in 0..vm.h.recs[r.to_u64()].keys.len() {
+                let name = vm.h.names[vm.h.recs[r.to_u64()].keys[k].to_u64()].clone()
+                let v = vm.h.recs[r.to_u64()].vals[k]
+                caps.push((name, vm.text_of(v, pos)?))
+            }
+            let s = vm.fill(template, caps, pos)?
+            vm.expanded(move s)
+        }
+        .Pattern => {
+            vm.want(op, mark, 1, pos)?
+            let id = vm.arg_text(op, mark, 0, pos)?
+            let s = vm.h.strs[id.to_u64()].clone()
+            if pattern_flaw(s) is .Some(x) {
+                let e = vm.err("PAT_INVALID", "${x.0} at byte ${x.1 + 1} of the pattern text", pos)
+                if x.2 <= s.len() { vm.point_into(e, vm.operand_pos(pos, 0), x.1, x.2) }
+                fail e
+            }
+            let shape = pattern_shape(s)
+            if !shape.error.is_empty() {
+                let regex = shape.error == "invalid regular-expression matcher"
+                let counted = regex && shape.at < s.len() && s.byte(shape.at) == '{'
+                let what = if counted { "counted repetition is not supported in a regular-expression matcher; use ?, * or +, or repeat the item" } else { shape.error }
+                let where = if shape.error == "positional reference is not valid in a path pattern" { "" } else { " at byte ${shape.at + 1} of the pattern text" }
+                let e = vm.err("PAT_INVALID", "$what$where", pos)
+                if regex { vm.point_into(e, vm.operand_pos(pos, 0), shape.at, shape.at + 1) }
+                fail e
+            }
+            Val.Pat(vm.h.text(move s))
+        }
+        .PathOf => {
+            vm.want(op, mark, 1, pos)?
+            let s = vm.text_of(vm.stack[mark], pos)?
+            Val.Path(vm.h.text(move s))
+        }
+        .Upper | .Lower => {
+            vm.want(op, mark, 1, pos)?
+            let id = vm.arg_text(op, mark, 0, pos)?.to_u64()
+            let s = if op == Lib.Upper { std.text.upper(vm.h.strs[id]) } else { std.text.lower(vm.h.strs[id]) }
+            vm.h.str(move s)
+        }
+        .Black | .Red | .Green | .Yellow | .Blue | .Magenta | .Cyan | .White | .Bold | .Dim => {
+            vm.want(op, mark, 1, pos)?
+            let codes: (i64, i64) = match op {
+                .Black => (30, 39),
+                .Red => (31, 39),
+                .Green => (32, 39),
+                .Yellow => (33, 39),
+                .Blue => (34, 39),
+                .Magenta => (35, 39),
+                .Cyan => (36, 39),
+                .White => (37, 39),
+                .Bold => (1, 22),
+                _ => (2, 22),
+            }
+            let s = "\u{1b}[${codes.0}m${vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()]}\u{1b}[${codes.1}m"
+            vm.h.str(move s)
+        }
+        .Basename => {
+            vm.want(op, mark, 1, pos)?
+            vm.h.str(basename(vm.arg_name(op, mark, 0, pos)?))
+        }
+        .Dirname => {
+            vm.want(op, mark, 1, pos)?
+            let dir = normalize(dirname(vm.arg_name(op, mark, 0, pos)?))
+            // A directory that is a path stays recognizable as one.
+            if vm.stack[mark] is .Path(_) {
+                if dir == "~" || dir == ".." { dir.push("/") } else if dir == "." { dir = "./" } else if !dir.starts_with("/") && !dir.starts_with("../") && !dir.starts_with("~/") { dir = "./$dir" }
+            }
+            vm.like(vm.stack[mark], dir)
+        }
+        .Splitext | .Ext => {
+            vm.want(op, mark, 1, pos)?
+            let s = vm.arg_name(op, mark, 0, pos)?
+            let b = basename(s)
+            let cut = s.len()
+            if std.bytes.rfind_byte(std.bytes.of_str(b), '.') is .Some(k) && k > 0 { cut = s.len() - b.len() + k }
+            let ext = s[cut..].clone()
+            if op == Lib.Ext { return vm.h.str(move ext) }
+            let root = vm.like(vm.stack[mark], s[..cut].clone())
+            let pair: Vec<Val> = [root, vm.h.str(move ext)]
+            vm.h.list(move pair)
+        }
+        .Joinpath => {
+            let buf = std.bytes.Bytes.new()
+            let anchored = false
+            for k in 0..argc {
+                let s = vm.arg_name(op, mark, k, pos)?
+                if s.is_empty() { continue }
+                if buf.is_empty() { anchored = s == "." || s.starts_with("./") } else { buf.push_byte('/') }
+                buf.push_str(s)
+            }
+            let s = normalize((try buf.to_str()).ok() ?? "")
+            if anchored && !s.starts_with("..") { s = if s == "." { "./" } else { "./$s" } }
+            for k in 0..argc { if vm.stack[mark + k] is .Path(_) { return vm.like(vm.stack[mark + k], move s) } }
+            vm.h.str(move s)
+        }
+        .Relpath => {
+            vm.want(op, mark, 2, pos)?
+            let base = normalize(absolute(vm.dir, vm.arg_name(op, mark, 0, pos)?))
+            let to = normalize(absolute(vm.dir, vm.arg_name(op, mark, 1, pos)?))
+            vm.like(vm.stack[mark + 1], relative(base, to))
+        }
+        .Abspath => {
+            vm.want(op, mark, 1, pos)?
+            let s = normalize(absolute(vm.dir, vm.arg_name(op, mark, 0, pos)?))
+            vm.like(vm.stack[mark], move s)
+        }
+        .Read => {
+            vm.want(op, mark, 1, pos)?
+            let path = vm.arg_file(op, mark, 0, pos)?
+            vm.need_read(path, op.name(), pos)?
+            vm.note_read(path)?
+            if vm.dry && vm.deferred(path) {
+                // The rest is still checked, with nothing in its place.
+                vm.guessed = true
+                return vm.h.blob([])
+            }
+            let .Some(b) = slurp(path) else { fail vm.no_file("cannot read file", mark, pos) }
+            vm.h.blob(b.into_vec())
+        }
+        .Text => {
+            vm.want(op, mark, 1, pos)?
+            match vm.stack[mark] {
+                .Bytes(id) => {
+                    let .Ok(s) = (try std.bytes.to_str(vm.h.blobs[id.to_u64()])) else { fail vm.err("EXPR_INVALID", "bytes are not valid UTF-8", pos) }
+                    vm.h.str(move s)
+                }
+                .Str(_) => vm.stack[mark],
+                _ => { fail vm.expects("text", 1, "string or UTF-8 bytes", vm.stack[mark], pos) }
+            }
+        }
+        .WriteFile => {
+            vm.want(op, mark, 2, pos)?
+            let path = vm.arg_file(op, mark, 0, pos)?
+            vm.need_write(path, op.name(), pos)?
+            let buf = std.bytes.Bytes.new()
+            match vm.stack[mark + 1] {
+                .Bytes(id) => buf.push_bytes(vm.h.blobs[id.to_u64()]),
+                .Str(id) => buf.push_str(vm.h.strs[id.to_u64()]),
+                _ => { fail vm.expects("write!", 2, "bytes or text-coercible value", vm.stack[mark + 1], pos) }
+            }
+            if vm.serving || vm.started { fail vm.err("EXPR_INVALID", "services cannot publish file outputs", pos) }
+            if vm.dry { return Val.Nil }
+            let full = normalize(absolute(vm.dir, path))
+            if vm.reports() && !vm.forked { vm.effects.push(vm.effect_fields("write", buf.view_of(), pos)) }
+            vm.note_write(path)
+            vm.note('W', normalize(absolute(vm.dir, path)))
+            if !vm.cleaning && (vm.trace.own.contains(full) || (vm.trace.on && vm.trace.link >= 0 && !vm.forked)) {
+                // A failed recipe publishes nothing.
+                vm.staged.push((full, move buf))
+                return Val.Nil
+            }
+            vm.prepare_memory(path)
+            if !write_atomic(path, buf.view_of()) { fail vm.err("FS_ERR", "cannot write file", pos) }
+            Val.Nil
+        }
+        .Exists => {
+            vm.want(op, mark, 1, pos)?
+            let path = vm.arg_file(op, mark, 0, pos)?
+            vm.need_read(path, op.name(), pos)?
+            let there = exists(path)
+            // An inspection answers for the files as they are.
+            if !there && vm.trace.look && vm.trace.link < 0 { vm.note('r', normalize(absolute(vm.dir, path))) } else {
+                vm.note_read(path)?
+                there = exists(path)
+            }
+            Val.Bool(there)
+        }
+        .Stat | .Lstat => {
+            vm.want(op, mark, 1, pos)?
+            let path = vm.arg_file(op, mark, 0, pos)?
+            vm.need_read(path, op.name(), pos)?
+            vm.watch_for('m', path, normalize(absolute(vm.dir, path)))
+            vm.note('m', normalize(absolute(vm.dir, path)))
+            vm.note_read(path)?
+            let .Some(m) = (if op == Lib.Lstat { link_meta(path) } else { meta(path) }) else { fail vm.no_file("cannot stat file", mark, pos) }
+            let r = Rec.new()
+            r.put(vm.h.name("name"), vm.h.str(vm.arg_path(op, mark, 0, pos)?))
+            r.put(vm.h.name("size"), Val.Int(m.size.to_i64()))
+            r.put(vm.h.name("mode"), Val.Int((m.mode & 4095).to_i64()))
+            r.put(vm.h.name("dir"), Val.Bool(m.is_dir()))
+            if op == Lib.Lstat {
+                r.put(vm.h.name("link"), Val.Bool(m.is_link()))
+                r.put(vm.h.name("regular"), Val.Bool(m.is_file()))
+            }
+            vm.h.rec(move r)
+        }
+        .Wildcard | .Files | .Dirs => vm.discover(op, mark, argc, pos)?,
+        .Out | .ErrOut => {
+            let buf = std.bytes.Bytes.new()
+            for k in 0..argc {
+                match vm.stack[mark + k] {
+                    .Nil => buf.push_str("nil"),
+                    .List(_) | .Rec(_) => {
+                        let text = std.bytes.Bytes.new()
+                        vm.h.nils = true
+                        let good = vm.h.push_json(mut text, vm.stack[mark + k])
+                        vm.h.nils = false
+                        if !good { fail vm.expects(op.name(), k + 1, PRINTED, vm.stack[mark + k], pos) }
+                        buf.push_bytes(text.view_of())
+                    }
+                    .Func(_) | .Op(_) => { fail vm.expects(op.name(), k + 1, PRINTED, vm.stack[mark + k], pos) }
+                    v => { if !vm.h.push_interp(mut buf, v) { fail vm.expects(op.name(), k + 1, PRINTED, v, pos) } }
+                }
+            }
+            if vm.dry {} else if vm.preparing { vm.held.push((op == Lib.ErrOut, buf.clone(), pos)) } else {
+                vm.printing(op == Lib.ErrOut, buf.view_of(), pos)
+                if op == Lib.Out || vm.err_fd == MEMORY { vm.emit(buf.view_of()) } else {
+                    vm.flush()
+                    let _ = vm.send(vm.err_fd, buf.view_of())
+                }
+                vm.printed()
+            }
+            vm.h.str(std.text.from_utf8_lossy(buf.view_of()))
+        }
+        .Now => Val.Int(wall_ns()),
+        .Monotonic => Val.Int(now_ns().to_i64()),
+        .Fail => {
+            vm.want(op, mark, 1, pos)?
+            let s = vm.text_of(vm.stack[mark], pos)?
+            fail vm.err("USER_ERROR", move s, pos)
+        }
+        .Run | .RunCapture | .Sh => vm.run_values(op, mark, argc, pos)?,
+        .ParseJson => {
+            vm.want(op, mark, 1, pos)?
+            let text = match vm.stack[mark] {
+                .Str(id) => vm.h.strs[id.to_u64()].clone(),
+                .Bytes(id) => std.text.from_utf8_lossy(vm.h.blobs[id.to_u64()]),
+                v => { fail vm.expects("parse-json", 1, "string", v, pos) }
+            }
+            let at: u64 = 0
+            let v = vm.json_value(text, mut at, pos)?
+            json_space(std.bytes.of_str(text), mut at)
+            if at != text.len() { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+            v
+        }
+        .Render => vm.render_source(mark, argc, pos)?,
+        .TemplateCat => {
+            let out = std.bytes.Bytes.new()
+            for k in mark..mark + argc {
+                let v = vm.stack[k]
+                if v is .Pat(_) || !vm.h.push_scalar(mut out, v) { fail vm.err("EXPR_INVALID", "cannot render ${vm.h.kind(v)} as text; use an explicit conversion", pos) }
+            }
+            vm.h.str(out.to_str() ?? std.text.from_utf8_lossy(out))
+        }
+        .IncludeText => {
+            let last = mark + argc - 1
+            let path = match vm.stack[last] {
+                .Str(id) | .Path(id) => vm.h.strs[id.to_u64()].clone(),
+                _ => { fail vm.expects("render", argc, "path, string or bytes", vm.stack[last], pos) }
+            }
+            let from = vm.code.sources[vm.source_of(pos)].name.clone()
+            if !path.starts_with("/") && !from.starts_with("<") { path = normalize("${dirname(from)}/$path") }
+            if !path.starts_with("/") && !path.starts_with(".") { path = "./$path" }
+            vm.stack[last] = Val.Path(vm.h.text(move path))
+            vm.render_source(mark, argc, pos)?
+        }
+        .Env => {
+            vm.want(op, mark, 1, pos)?
+            let name = vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()].clone()
+            vm.need_env(name, false, pos)?
+            if vm.env_get(name) is .Some(s) { vm.h.str(move s) } else { Val.Nil }
+        }
+        .IsResource => {
+            vm.want(op, mark, 1, pos)?
+            Val.Bool(is_resource(vm.h, vm.stack[mark]))
+        }
+        .Readlink => {
+            vm.want(op, mark, 1, pos)?
+            let path = vm.arg_file(op, mark, 0, pos)?
+            vm.need_read(path, op.name(), pos)?
+            vm.watch_for('m', path, normalize(absolute(vm.dir, path)))
+            vm.note('m', normalize(absolute(vm.dir, path)))
+            vm.note_read(path)?
+            let to = read_link(path)
+            if to.is_empty() { fail vm.no_file("cannot read symbolic link", mark, pos) }
+            vm.h.str(move to)
+        }
+        .Publish => {
+            vm.want(op, mark, 2, pos)?
+            if vm.serving || vm.started { fail vm.err("EXPR_INVALID", "services cannot publish file outputs", pos) }
+            if is_resource(vm.h, vm.stack[mark]) || is_resource(vm.h, vm.stack[mark + 1]) { fail vm.err("FS_UNSUPPORTED", "publication supports local files only", pos) }
+            let from = vm.arg_path(op, mark, 0, pos)?
+            let to = vm.arg_path(op, mark, 1, pos)?
+            vm.need_read(from, op.name(), pos)?
+            vm.need_write(to, op.name(), pos)?
+            if vm.dry { return Val.Nil }
+            // A link never replaces what is there, whoever else publishes.
+            let source = absolute(vm.dir, from)
+            let what = "FS_ERR"
+            if link_meta(source) is .Some(m) && m.is_file() {
+                what = match (try std.os.link(source, absolute(vm.dir, to))) {
+                    .Ok(_) => "",
+                    .Err(e) => if e.code == std.os.EEXIST { "FS_EXISTS" } else if e.code == std.os.EXDEV || e.code == std.os.ENOTSUP { "FS_UNSUPPORTED" } else { "FS_ERR" },
+                }
+            }
+            if !what.is_empty() { fail vm.err(what, "cannot publish staged file", pos) }
+            if (try std.os.unlink(source)) is .Err(_) { fail vm.err("FS_PUBLISHED", "cannot publish staged file", pos) }
+            vm.note_write(to)
+            vm.note('W', normalize(absolute(vm.dir, to)))
+            let r = Rec.new()
+            r.put(vm.h.name("published"), Val.Bool(true))
+            r.put(vm.h.name("stagedRemoved"), Val.Bool(true))
+            vm.h.rec(move r)
+        }
+        .ShellTemplate => {
+            // Literal parts alternate with shell-quoted values.
+            vm.want(op, mark, 2, pos)?
+            let parts = vm.arg_list(op, mark, 0, pos)?
+            let values = vm.arg_list(op, mark, 1, pos)?
+            if vm.h.lists[parts].len() != vm.h.lists[values].len() + 1 { fail vm.err("EXPR_INVALID", "`shell-template!` expects one more literal part than values", pos) }
+            let text = ""
+            for k in 0..vm.h.lists[parts].len() {
+                text.push(vm.text_of(vm.h.lists[parts][k], pos)?)
+                if k < vm.h.lists[values].len() { text.push("'${vm.text_of(vm.h.lists[values][k], pos)?.replace("'", "'\\''")}'") }
+            }
+            vm.stack.truncate(mark)
+            vm.stack.push(vm.h.str(move text))
+            vm.run_values(Lib.Sh, mark, 1, pos)?
+        }
+        .ResourceOf => {
+            vm.want(op, mark, 1, pos)?
+            let s = vm.text_of(vm.stack[mark], pos)?
+            match canonical_uri(s) {
+                .Ok(uri) => Val.Path(vm.h.text(uri.clone())),
+                .Err(what) => { fail vm.err("RES_INVALID", what.clone(), pos) }
+            }
+        }
+        .Tool => {
+            vm.want(op, mark, 1, pos)?
+            let v = vm.stack[mark]
+            if !(v is .Str(_) || v is .Path(_) || v is .Sym(_)) { fail vm.expects("tool", 1, "nonempty executable designation", v, pos) }
+            let name = vm.text_of(v, pos)?
+            if name.is_empty() { fail vm.expects("tool", 1, "nonempty executable designation without NUL", v, pos) }
+            let .Some(p) = vm.executable(name) else { fail vm.err("TOOL_MISSING", "cannot resolve executable: $name", pos) }
+            vm.h.str(p)
+        }
+        .SourceDir => {
+            vm.want(op, mark, 0, pos)?
+            Val.Path(vm.h.text(dirname(vm.code.sources[vm.source_of(pos)].name)))
+        }
+    }
+}
+
+/// The directory above the first matcher of a pattern.
+fn glob_root(pat: str) -> str {
+    let b: [u8] = pat
+    let k: u64 = 0
+    let cut: u64 = 0
+    while k < b.len && b[k] != '*' && b[k] != '?' && b[k] != '[' && b[k] != '{' {
+        if b[k] == '/' { cut = k + 1 }
+        k += if b[k] == '\\' { 2 } else { 1 }
+    }
+    if cut == 0 { return "." }
+    if cut == 1 { return "/" }
+    unescape(std.bytes.to_str(b[..cut - 1]) ?? ".")
+}
+
+fn Vm.is_kind(vm: Vm, op: Lib, v: Val) -> bool {
+    match op {
+        .IsNil => v is .Nil,
+        .IsBool => v is .Bool(_),
+        .IsInt => v is .Int(_),
+        .IsFloat => v is .Float(_),
+        .IsNumber => v is .Int(_) || v is .Float(_),
+        .IsString => v is .Str(_),
+        .IsBytes => v is .Bytes(_),
+        .IsList => v is .List(_),
+        .IsRecord => v is .Rec(_),
+        .IsCallable => v is .Func(_) || v is .Op(_),
+        .IsPath => v is .Path(_),
+        .IsSymbol => v is .Sym(_),
+        .IsPattern => v is .Pat(_),
+        .IsProcess => v is .Job(_),
+        .IsBlank => match v {
+            .Nil => true,
+            .Str(id) => vm.h.strs[id.to_u64()].is_empty(),
+            _ => false,
+        },
+        _ => match v {
+            .Str(id) => vm.h.strs[id.to_u64()].is_empty(),
+            .List(id) => vm.h.lists[id.to_u64()].is_empty(),
+            .Rec(id) => vm.h.recs[id.to_u64()].keys.is_empty(),
+            .Bytes(id) => vm.h.blobs[id.to_u64()].is_empty(),
+            _ => false,
+        },
+    }
+}
+
+/// Text of the same kind (path or string) as `model`.
+fn Vm.like(mut vm: Vm, model: Val, move s: str) -> Val { if model is .Path(_) { Val.Path(vm.h.text(move s)) } else { vm.h.str(move s) } }
+
+fn Vm.copy_rec(vm: Vm, r: u64) -> Rec {
+    let out = Rec.new()
+    for j in 0..vm.h.recs[r].keys.len() {
+        out.keys.push(vm.h.recs[r].keys[j])
+        out.vals.push(vm.h.recs[r].vals[j])
+    }
+    out
+}
+
+fn Vm.nth(mut vm: Vm, k: i64, v: Val, op: Lib, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    match v {
+        .List(id) => {
+            let n = vm.h.lists[id.to_u64()].len().to_i64()
+            let at = if k < 0 { k + n } else { k }
+            if at < 0 || at >= n { Val.Nil } else { vm.h.lists[id.to_u64()][at.to_u64()] }
+        }
+        .Str(id) => {
+            let n = chars(vm.h.strs[id.to_u64()]).to_i64()
+            let at = if k < 0 { k + n } else { k }
+            if at < 0 || at >= n { return Val.Nil }
+            let b: [u8] = vm.h.strs[id.to_u64()]
+            let from = char_offset(b, at.to_u64())
+            let s = (try std.bytes.to_str(b[from..char_offset(b, at.to_u64() + 1)])).ok() ?? ""
+            vm.h.str(move s)
+        }
+        .Stream(_) => {
+            let list = vm.materialize(v, if k >= 0 { k + 1 } else { -1 }, pos)?
+            vm.nth(k, list, op, pos)?
+        }
+        _ => { fail vm.expects(op.name(), 1, "list or string", v, pos) }
+    }
+}
+
+/// `map`, `filter` and `filter-out` over lists and records.
+fn Vm.traverse(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let f = vm.stack[mark]
+    let callable = f is .Func(_) || f is .Op(_)
+    if op == Lib.Map && !callable { fail vm.expects("map", 1, "callable", f, pos) }
+    if vm.stack[mark + 1] is .Rec(id) {
+        let r = id.to_u64()
+        let out = Rec.new()
+        for k in 0..vm.h.recs[r].keys.len() {
+            let key = vm.h.recs[r].keys[k]
+            let x = vm.h.recs[r].vals[k]
+            let name = vm.h.str(vm.h.names[key.to_u64()].clone())
+            if op == Lib.Map { out.put(key, vm.callback(f, x, name, 1, pos)?) } else if vm.selects(f, callable, op == Lib.Filter, x, name, pos)? == (op == Lib.Filter) { out.put(key, x) }
+        }
+        return vm.h.rec(move out)
+    }
+    let xs = vm.arg_list(op, mark, 1, pos)?
+    let count = vm.h.lists[xs].len()
+    let out: Vec<Val> = []
+    if op == Lib.Map { out.reserve(count) }
+    for k in 0..count {
+        let x = vm.h.lists[xs][k]
+        if op == Lib.Map { out.push(vm.callback(f, x, Val.Int(k.to_i64()), 1, pos)?) } else if vm.selects(f, callable, op == Lib.Filter, x, Val.Int(k.to_i64()), pos)? == (op == Lib.Filter) { out.push(x) }
+    }
+    vm.h.list(move out)
+}
+
+/// Fails where a comparison would quietly take a path and its text for
+/// different things.
+fn Vm.need_alike(mut vm: Vm, op: str, a: Val, b: Val, pos: u32) fails { Err } {
+    if !vm.h.mixes(a, b, 0) { return }
+    let e = vm.err("EXPR_INVALID", "`$op` cannot compare a path with a string", pos)
+    vm.errs.all[e.id.to_u64()].tips.push("Compare two paths (./name) or convert the path to text with (str path), which keeps its ./ prefix.")
+    fail e
+}
+
+fn Vm.incomparable(mut vm: Vm, op: str, a: Val, b: Val, pos: u32) -> Err {
+    vm.err("EXPR_INVALID", "`$op` cannot compare equality of ${vm.h.kind(a)} and ${vm.h.kind(b)}; expects nil, bool, number, string, symbol, bytes, path, or recursively comparable lists/records (unique keys, nesting below 256)", pos)
+}
+
+/// Whether a path in one value meets a string in the other. No path is empty,
+/// so asking for that has an answer.
+fn Heap.mixes(h: Heap, a: Val, b: Val, depth: u64) -> bool {
+    if depth > 256 { return false }
+    match a {
+        .Path(_) => b is .Str(s) && !h.strs[s.to_u64()].is_empty(),
+        .Str(s) => b is .Path(_) && !h.strs[s.to_u64()].is_empty(),
+        .List(x) => {
+            let .List(y) = b else { return false }
+            if h.lists[x.to_u64()].len() != h.lists[y.to_u64()].len() { return false }
+            for k in 0..h.lists[x.to_u64()].len() { if h.mixes(h.lists[x.to_u64()][k], h.lists[y.to_u64()][k], depth + 1) { return true } }
+            false
+        }
+        .Rec(x) => {
+            let .Rec(y) = b else { return false }
+            for k in 0..h.recs[x.to_u64()].keys.len() {
+                for j in 0..h.recs[y.to_u64()].keys.len() {
+                    if h.recs[x.to_u64()].keys[k] == h.recs[y.to_u64()].keys[j] && h.mixes(h.recs[x.to_u64()].vals[k], h.recs[y.to_u64()].vals[j], depth + 1) { return true }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn Vm.selects(mut vm: Vm, f: Val, callable: bool, keep: bool, x: Val, key: Val, pos: u32) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if callable { return vm.callback(f, x, key, 1, pos)?.truthy() }
+    if !vm.h.comparable(f) { fail vm.expects("filter", 1, "equality-comparable value", f, pos) }
+    let op = if keep { "filter" } else { "filter-out" }
+    let same: Option<bool> = .None
+    if vm.h.comparable(x) { same = vm.h.equal(f, x) }
+    let .Some(same) = same else { fail vm.incomparable(op, x, f, pos) }
+    same
+}
+
+fn Vm.slice(mut vm: Vm, mark: u64, argc: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let op = Lib.Slice
+    if argc != 2 && argc != 3 { vm.want(op, mark, 3, pos)? }
+    let v = vm.materialize(vm.stack[mark + argc - 1], -1, pos)?
+    let n: i64 = match v {
+        .List(id) => vm.h.lists[id.to_u64()].len().to_i64(),
+        .Str(id) => chars(vm.h.strs[id.to_u64()]).to_i64(),
+        _ => { fail vm.expects("slice", argc, "list or string", v, pos) }
+    }
+    let from = vm.arg_int(op, mark, 0, pos)?
+    let to = if argc == 3 { vm.arg_int(op, mark, 1, pos)? } else { n }
+    if from < 0 { from += n }
+    if to < 0 { to += n }
+    if from < 0 || from > to || to > n { fail vm.err("EXPR_INVALID", "`slice` slice bounds must satisfy 0 <= start <= end <= length after resolving negative indices", pos) }
+    match v {
+        .List(id) => {
+            let out: Vec<Val> = []
+            for k in from.to_u64()..to.to_u64() { out.push(vm.h.lists[id.to_u64()][k]) }
+            vm.h.list(move out)
+        }
+        .Str(id) => {
+            let b: [u8] = vm.h.strs[id.to_u64()]
+            let s = (try std.bytes.to_str(b[char_offset(b, from.to_u64())..char_offset(b, to.to_u64())])).ok() ?? ""
+            vm.h.str(move s)
+        }
+        _ => Val.Nil,
+    }
+}
+
+const SUBST_SHAPE: str = "`subst` expects FROM TO TEXT strings, or MATCH-PATTERN EXPANSION [TEXT]"
+
+/// Literal replacement, or `MATCH EXPANSION SUBJECT` with captures.
+fn Vm.subst(mut vm: Vm, mark: u64, argc: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.want(Lib.Subst, mark, 3, pos)?
+    let subject = vm.stack[mark + 2]
+    let .Pat(id) = vm.stack[mark] else {
+        let to = if vm.is_expansion(vm.stack[mark + 1]) { vm.expand(mark + 1, [], pos)? } else { vm.stack[mark + 1] }
+        let .Str(a) = vm.stack[mark] else { fail vm.err("EXPR_INVALID", SUBST_SHAPE.clone(), pos) }
+        let .Str(b) = to else { fail vm.err("EXPR_INVALID", SUBST_SHAPE.clone(), pos) }
+        let .Str(c) = subject else { fail vm.err("EXPR_INVALID", SUBST_SHAPE.clone(), pos) }
+        if vm.h.strs[a.to_u64()].is_empty() { return subject }
+        return vm.h.str(replace_text(vm.h.strs[c.to_u64()], vm.h.strs[a.to_u64()], vm.h.strs[b.to_u64()]))
+    }
+    if is_template(vm.h.strs[id.to_u64()]) { fail vm.err("PAT_INVALID", "substitution requires a matching pattern", pos) }
+    let list = subject
+    if subject is .Pat(_) {
+        // A pattern subject is discovered first.
+        let at = vm.stack.len()
+        vm.stack.push(subject)
+        list = vm.discover(Lib.Wildcard, at, 1, pos)?
+        vm.stack[mark + 2] = list
+        vm.stack.truncate(at)
+    }
+    if list is .Nil { return Val.Nil }
+    let .List(xs) = list else { return vm.subst_one(mark, list, false, pos)? }
+    let out = vm.h.list([])
+    vm.stack.push(out)
+    for k in 0..vm.h.lists[xs.to_u64()].len() {
+        let v = vm.subst_one(mark, vm.h.lists[xs.to_u64()][k], false, pos)?
+        if out is .List(o) { vm.h.lists[o.to_u64()].push(v) }
+    }
+    out
+}
+
+fn Vm.is_expansion(vm: Vm, v: Val) -> bool {
+    let .Func(id) = v else { return false }
+    vm.h.names[vm.code.protos[vm.h.funcs[id.to_u64()].proto.to_u64()].name.to_u64()] == "$$expansion"
+}
+
+/// Runs the deferred expansion at `stack[at]` with captures as arguments.
+fn Vm.expand(mut vm: Vm, at: u64, caps: Vec<(str, str)>, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let .Func(id) = vm.stack[at] else { return vm.stack[at] }
+    let p = vm.h.funcs[id.to_u64()].proto.to_u64()
+    vm.stack.push(vm.stack[at])
+    let mark = vm.stack.len()
+    for k in 0..vm.code.protos[p].params.len() {
+        let name = vm.h.names[vm.code.protos[p].params[k].to_u64()].clone()
+        let v = Val.Nil
+        for c in caps { if c.0 == name { v = vm.h.str(c.1.clone()) } }
+        vm.stack.push(v)
+    }
+    vm.apply(mark, pos)?
+}
+
+fn Vm.match_or_fail(mut vm: Vm, pat: str, text: str, pos: u32) -> Option<Match> fails { Err } {
+    let (m, over) = match_within(pat, text, false)
+    if over { fail vm.err("PAT_LIMIT", "regular-expression match exceeded its step budget", pos) }
+    m
+}
+
+fn Vm.subst_one(mut vm: Vm, mark: u64, x: Val, strict: bool, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if !(x is .Str(_) || x is .Path(_)) {
+        fail vm.err("EXPR_INVALID", "`${if strict { "resub" } else { "subst" }}` replace subject expects a string, path, path pattern, list of strings or paths, or nil; got ${vm.h.kind(x)}", pos)
+    }
+    let text = vm.text_of(x, pos)?
+    let .Pat(id) = vm.stack[mark] else { return x }
+    let pat = vm.h.strs[id.to_u64()].clone()
+    let .Some(m) = vm.match_or_fail(pat, text, pos)? else { return if strict { Val.Nil } else { x } }
+    let caps = captures_of(pat, text, m)
+    let v = if vm.is_expansion(vm.stack[mark + 1]) { vm.expand(mark + 1, caps, pos)? } else { vm.stack[mark + 1] }
+    match v {
+        .Pat(t) => {
+            let template = vm.h.strs[t.to_u64()].clone()
+            let s = vm.fill(template, caps, pos)?
+            vm.expanded(move s)
+        }
+        .Str(_) | .Path(_) => v,
+        .Int(_) | .Float(_) | .Bool(_) => {
+            let s = vm.text_of(v, pos)?
+            vm.h.str(move s)
+        }
+        _ => { fail vm.err("PAT_INVALID", "expansion must be a string, number, bool, or expansion pattern", pos) }
+    }
+}
+
+/// An expanded template is a path when it is rooted, else a string.
+fn Vm.expanded(mut vm: Vm, move s: str) -> Val {
+    if s.starts_with("./") || s.starts_with("../") || s.starts_with("/") || s.contains("://") { Val.Path(vm.h.text(move s)) } else { vm.h.str(move s) }
+}
+
+fn token_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c >= 128 }
+
+/// Replaces occurrences of `from` that are whole identifiers.
+fn replace_tokens(s: str, from: str, to: str) -> str {
+    let b: [u8] = s
+    let f: [u8] = from
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < b.len {
+        let at = text_find(b, f, k)
+        out.push_bytes(b[k..at])
+        if at >= b.len { break }
+        k = at + f.len
+        let whole = (at == 0 || !token_byte(b[at - 1])) && (k >= b.len || !token_byte(b[k]))
+        if whole { out.push_str(to) } else { out.push_bytes(f) }
+    }
+    out.to_str() ?? ""
+}
+
+fn captures_of(pat: str, text: str, m: Match) -> Vec<(str, str)> {
+    let pb: [u8] = pat
+    let tb: [u8] = text
+    let out: Vec<(str, str)> = []
+    for k in 0..m.names.len() {
+        out.push((std.bytes.to_str(pb[m.names[k].from..m.names[k].to]) ?? "", std.text.from_utf8_lossy(tb[m.spans[k].from..m.spans[k].to])))
+    }
+    out
+}
+
+/// Named captures as a record.
+fn Vm.capture_record(mut vm: Vm, caps: Vec<(str, str)>) -> Val {
+    let r = Rec.new()
+    for c in caps { if !c.0.is_empty() { r.put(vm.h.name(c.0), vm.h.str(c.1.clone())) } }
+    vm.h.rec(move r)
+}
+
+/// Fills the groups of a template: by name, by `_N`, or, for an anonymous
+/// matcher of a rule output, by order.
+pub fn Vm.fill(mut vm: Vm, template: str, caps: Vec<(str, str)>, pos: u32) -> str fails { Err } {
+    let b: [u8] = template
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    let order: u64 = 0
+    while k < b.len {
+        if b[k] == '\\' && k + 1 < b.len {
+            out.push_byte(b[k + 1])
+            k += 2
+            continue
+        }
+        if b[k] != '{' {
+            out.push_byte(b[k])
+            k += 1
+            continue
+        }
+        let close = group_close(b, k)
+        let end = k + 1
+        while end < close && name_char(b[end]) { end += 1 }
+        let name = std.bytes.to_str(b[k + 1..end]) ?? ""
+        let found: Option<u64> = .None
+        if name.is_empty() { found = .Some(order) } else if positional(name) is .Some(n) { found = .Some(n) } else {
+            for j in 0..caps.len() { if caps[j].0 == name { found = .Some(j) } }
+        }
+        order += 1
+        let at = found ?? caps.len()
+        if at >= caps.len() { fail vm.err("PAT_INVALID", "pattern reference is missing: $name", pos) }
+        out.push_str(caps[at].1)
+        k = close + 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether every element is a scalar of one ordered kind.
+fn same_kind(xs: Vec<Val>) -> bool {
+    for x in xs {
+        let good = match x {
+            .Nil => xs[0] is .Nil,
+            .Bool(_) => xs[0] is .Bool(_),
+            .Int(_) => xs[0] is .Int(_),
+            .Float(_) => xs[0] is .Float(_),
+            .Str(_) => xs[0] is .Str(_),
+            _ => false,
+        }
+        if !good { return false }
+    }
+    true
+}
+
+/// `wildcard`, `files` and `dirs`: sorted, duplicate-free paths.
+fn Vm.discover(mut vm: Vm, op: Lib, mark: u64, argc: u64, pos: u32) -> Val needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let found: Vec<str> = []
+    // Bits of entry kinds: file 1, dir 2, symlink 4.
+    let with: u32 = if op == Lib.Files { 1 } else if op == Lib.Dirs { 2 } else { 0 }
+    let without: u32 = 0
+    // Flags may stand anywhere among the operands.
+    let given: Vec<u64> = []
+    for k in 0..argc {
+        let flag = match vm.stack[mark + k] {
+            .Sym(s) => vm.h.names[s.to_u64()].clone(),
+            .Str(s) => vm.h.strs[s.to_u64()].clone(),
+            _ => "",
+        }
+        if !flag.starts_with("+") && !flag.starts_with("-") {
+            given.push(k)
+            continue
+        }
+        if op != Lib.Wildcard { fail vm.err("EXPR_INVALID", "`${op.name()}` kind shorthand does not accept kind flags; use wildcard", pos) }
+        let bit: u32 = match flag[1..].clone() {
+            "files" => 1,
+            "dir" => 2,
+            "symlinks" => 4,
+            _ => { fail vm.err("EXPR_INVALID", "`wildcard` unknown wildcard kind flag: $flag", pos) }
+        }
+        if flag.starts_with("+") { with = with | bit } else { without = without | bit }
+        if with & without != 0 { fail vm.err("EXPR_INVALID", "`wildcard` opposite wildcard kind flags are invalid", pos) }
+    }
+    if given.is_empty() {
+        if op == Lib.Wildcard { fail vm.err("EXPR_INVALID", "`wildcard` wildcard requires at least one pattern", pos) }
+        fail vm.err("EXPR_INVALID", "`${op.name()}` expects at least 1 argument; got 0", pos)
+    }
+    for k in given {
+        match vm.stack[mark + k] {
+            .Pat(id) => {
+                let pat = vm.h.strs[id.to_u64()].clone()
+                if is_template(pat) { fail vm.expects(op.name(), k + 1, "path pattern or list of paths", vm.stack[mark + k], pos) }
+                let named = pat.clone()
+                pat = vm.host_pattern(pat)
+                // After `cd`, paths are no longer relative to the start.
+                let moved = !pat.starts_with("/") && !vm.caps.start.is_empty() && vm.dir != vm.caps.start
+                if moved { pat = normalize("${escape_glob(vm.dir)}/$pat") }
+                vm.need_read(glob_root(pat), op.name(), pos)?
+                if endless("${glob_root(pat)}/-") { fail vm.err("FS_ERR", "cannot read directory: ${glob_root(pat)}", pos) }
+                let first = found.len()
+                if vm.planning { vm.searched.push((named.clone(), pat.clone(), pos, k + 1)) }
+                vm.expand_glob(pat, true, mut found)
+                if pat.starts_with("/") && !moved { for j in first..found.len() { if found[j].starts_with("${vm.dir}/") { found[j] = "./${relative_to(vm.dir, found[j])}" } } }
+                if is_uri(named) { for j in first..found.len() { found[j] = vm.resource_name(named, found[j]) } }
+                if with | without != 0 {
+                    vm.watch_for('G', pat, pat)
+                    vm.note('G', pat)
+                }
+            }
+            .List(id) => {
+                for j in 0..vm.h.lists[id.to_u64()].len() {
+                    let .Path(p) = vm.h.lists[id.to_u64()][j] else { fail vm.expects(op.name(), k + 1, "flat list of paths", vm.stack[mark + k], pos) }
+                    found.push(vm.h.strs[p.to_u64()].clone())
+                    let file = vm.host_file(vm.h.strs[p.to_u64()])
+                    vm.need_read(file, op.name(), pos)?
+                    if endless(file) { fail vm.err("FS_ERR", "cannot stat file", pos) }
+                }
+            }
+            v => { fail vm.expects(op.name(), k + 1, "path pattern or list of paths", v, pos) }
+        }
+    }
+    found.sort_by { a, b => std.text.cmp(a, b) }
+    found.dedup()
+    let out: Vec<Val> = []
+    for s in found {
+        if with | without != 0 {
+            let bit = entry_kind(vm.host_file(s))
+            if bit == 0 { continue }
+            if (with != 0 && bit & with == 0) || bit & without != 0 { continue }
+        }
+        out.push(Val.Path(vm.h.text(s.clone())))
+    }
+    vm.h.list(move out)
+}
+
+/// Entry kind bits: file 1, dir 2, symlink 4, other 8, or 0 when missing.
+fn entry_kind(path: str) -> u32 needs { std.os.Libc } {
+    let .Some(m) = link_meta(path) else { return 0 }
+    if m.is_link() { 4 } else if m.is_dir() { 2 } else if m.is_file() { 1 } else { 8 }
+}
+
+/// Whether symbolic links on the way to `path` never end.
+fn endless(path: str) -> bool needs { std.os.Libc } { (try std.os.lstat_bytes(path)) is .Err(e) && e.code == std.os.ELOOP }
+
+fn relative(base: str, to: str) -> str {
+    if base == to { return "." }
+    let a = split_path(base)
+    let b = split_path(to)
+    let k: u64 = 0
+    while k < a.len() && k < b.len() && a[k] == b[k] { k += 1 }
+    let out = ""
+    for _ in k..a.len() { out.push(if out.is_empty() { ".." } else { "/.." }) }
+    for j in k..b.len() {
+        if !out.is_empty() { out.push("/") }
+        out.push(b[j])
+    }
+    out
+}
+
+fn split_path(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let k: u64 = 0
+    while k < b.len {
+        let e = std.bytes.find_byte(b, k, b.len, '/')
+        if e > k { out.push((try std.bytes.to_str(b[k..e])).ok() ?? "") }
+        k = e + 1
+    }
+    out
+}
+
+pub fn digest_hex(name: str, data: [u8]) -> str {
+    match name {
+        "sha256" => std.text.to_hex(std.crypto.sha256(data).to_vec()),
+        "sha512" => std.text.to_hex(std.crypto.sha512(data).to_vec()),
+        "sha1" => std.text.to_hex(std.crypto.sha1(data).to_vec()),
+        _ => "",
+    }
+}
+
+/// Writes through a temporary file and a rename, creating parent directories.
+pub fn write_atomic(path: str, bytes: [u8]) -> bool needs { Posix, std.os.Libc } {
+    let _ = try std.os.mkdir_all(dirname(path))
+    let mode: u32 = if meta(path) is .Some(m) { m.mode & 511 } else { 420 }
+    let staged = "$path.kame-${own_pid()}"
+    let .Ok(fd) = (try std.os.Libc.open(staged, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode)) else { return false }
+    let ok = write_fd(fd, bytes)
+    let file = std.os.from_raw(fd)
+    std.os.close_quiet(move file)
+    if ok && (try std.os.rename(staged, path)) is .Ok(_) { return true }
+    std.os.unlink_quiet(staged)
+    false
+}
+
+// ---------------------------------------------------------------------------
+// JSON input
+
+fn json_space(b: [u8], mut at: u64) { while at < b.len && (is_blank(b[at]) || b[at] == '\n' || b[at] == '\r') { at += 1 } }
+
+fn Vm.json_value(mut vm: Vm, text: str, mut at: u64, pos: u32) -> Val fails { Err } {
+    let b: [u8] = text
+    json_space(b, mut at)
+    if at >= b.len { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+    match b[at] {
+        '"' => vm.h.str(vm.json_text(text, mut at, pos)?),
+        '[' => {
+            at += 1
+            let out: Vec<Val> = []
+            json_space(b, mut at)
+            while at < b.len && b[at] != ']' {
+                out.push(vm.json_value(text, mut at, pos)?)
+                json_space(b, mut at)
+                if at < b.len && b[at] == ',' {
+                    at += 1
+                    json_space(b, mut at)
+                    if at < b.len && b[at] == ']' { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+                } else if at >= b.len || b[at] != ']' { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+            }
+            if at >= b.len { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+            at += 1
+            vm.h.list(move out)
+        }
+        '{' => {
+            at += 1
+            let r = Rec.new()
+            json_space(b, mut at)
+            while at < b.len && b[at] != '}' {
+                if b[at] != '"' { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+                let key = vm.json_text(text, mut at, pos)?
+                json_space(b, mut at)
+                if at >= b.len || b[at] != ':' { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+                at += 1
+                let v = vm.json_value(text, mut at, pos)?
+                // Repeated keys stay visible to whoever needs them to be unique.
+                r.keys.push(vm.h.name(key))
+                r.vals.push(v)
+                json_space(b, mut at)
+                if at < b.len && b[at] == ',' {
+                    at += 1
+                    json_space(b, mut at)
+                    if at < b.len && b[at] == '}' { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+                } else if at >= b.len || b[at] != '}' { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+            }
+            if at >= b.len { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+            at += 1
+            vm.h.rec(move r)
+        }
+        _ => {
+            let from = at
+            while at < b.len && (std.text.is_ascii_alnum(b[at]) || b[at] == '-' || b[at] == '+' || b[at] == '.') { at += 1 }
+            let word = (try std.bytes.to_str(b[from..at])).ok() ?? ""
+            match word {
+                "null" => { return Val.Nil }
+                "true" => { return Val.Bool(true) }
+                "false" => { return Val.Bool(false) }
+                _ => {}
+            }
+            if json_number(word) {
+                if parse_int(word) is .Some(n) { return Val.Int(n) }
+                if (try std.num.parse_f64(word)) is .Ok(x) && x - x == 0.0 { return Val.Float(x) }
+            }
+            fail vm.err("JSON_INVALID", "malformed JSON input", pos)
+        }
+    }
+}
+
+/// Whether `b` is spelled like a JSON number.
+fn json_number(b: [u8]) -> bool {
+    let at: u64 = if b.len > 0 && b[0] == '-' { 1 } else { 0 }
+    let from = at
+    while at < b.len && std.text.is_ascii_digit(b[at]) { at += 1 }
+    if at == from || at > from + 1 && b[from] == '0' { return false }
+    if at < b.len && b[at] == '.' {
+        at += 1
+        from = at
+        while at < b.len && std.text.is_ascii_digit(b[at]) { at += 1 }
+        if at == from { return false }
+    }
+    if at < b.len && (b[at] == 'e' || b[at] == 'E') {
+        at += 1
+        if at < b.len && (b[at] == '+' || b[at] == '-') { at += 1 }
+        from = at
+        while at < b.len && std.text.is_ascii_digit(b[at]) { at += 1 }
+        if at == from { return false }
+    }
+    at == b.len
+}
+
+/// Four hexadecimal digits at `at`.
+fn hex4(b: [u8], at: u64) -> Option<u32> {
+    if at + 4 > b.len { return .None }
+    let v: u32 = 0
+    for k in at..at + 4 {
+        let c = b[k]
+        let d: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
+
+fn Vm.json_text(mut vm: Vm, text: str, mut at: u64, pos: u32) -> str fails { Err } {
+    let b: [u8] = text
+    at += 1
+    let out = std.bytes.Bytes.new()
+    while at < b.len && b[at] != '"' {
+        if b[at] < ' ' { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+        if b[at] != '\\' {
+            out.push_byte(b[at])
+            at += 1
+            continue
+        }
+        if at + 1 >= b.len { break }
+        let c = b[at + 1]
+        at += 2
+        match c {
+            'n' => out.push_byte('\n'),
+            't' => out.push_byte('\t'),
+            'r' => out.push_byte('\r'),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'u' => {
+                let v = hex4(b, at) ?? 55296
+                at += 4
+                if v >= 55296 && v < 57344 {
+                    let low: u32 = if v < 56320 && at + 1 < b.len && b[at] == '\\' && b[at + 1] == 'u' { hex4(b, at + 2) ?? 0 } else { 0 }
+                    if low < 56320 || low >= 57344 { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+                    v = 65536 + (v - 55296) * 1024 + (low - 56320)
+                    at += 6
+                }
+                let _ = out.push_scalar(v)
+            }
+            '"' | '\\' | '/' => out.push_byte(c),
+            _ => fail vm.err("JSON_INVALID", "malformed JSON input", pos),
+        }
+    }
+    if at >= b.len { fail vm.err("JSON_INVALID", "malformed JSON input", pos) }
+    at += 1
+    (try out.to_str()).ok() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Processes from expressions
+
+/// Points `e` at byte `at` of the plain string literal at `pos`.
+fn Vm.point_into(mut vm: Vm, e: Err, pos: u32, at: u64, to: u64) {
+    let s = vm.source_of(pos)
+    let text = vm.code.sources[s].text.view_of()
+    let from = (pos - vm.code.sources[s].base).to_u64()
+    if from >= text.len || (text[from] != '"' && text[from] != '\'') { return }
+    let k = from + 1
+    let left = to
+    while left > 0 && k < text.len {
+        if text[k] == '\\' && text[from] == '"' { return }
+        k += 1
+        left -= 1
+    }
+    vm.errs.all[e.id.to_u64()].pos = vm.code.sources[s].base + (from + 1 + at).to_u32()
+    vm.errs.all[e.id.to_u64()].past = vm.code.sources[s].base + k.to_u32()
+}
+
+/// Where operand `k` of the call at `pos` is.
+fn Vm.operand_pos(vm: Vm, pos: u32, k: u64) -> u32 {
+    let .Some(n) = vm.call_at(pos) else { return pos }
+    if k < vm.code.count(n.b) { vm.code.nodes[vm.code.item(n.b, k).to_u64()].pos } else { pos }
+}
+
+fn Vm.argument_text(mut vm: Vm, v: Val, pos: u32) -> str fails { Err } {
+    if v is .List(_) || v is .Rec(_) || v is .Nil { fail vm.err("EXPR_INVALID", "command argument requires a scalar without NUL bytes", pos) }
+    vm.text_of(v, pos)?
+}
+
+/// `run! OPTION* PROGRAM ARG*`, `capture! POLICY OPTION* PROGRAM ARG*` and
+/// `sh! TEXT`.
+fn Vm.run_values(mut vm: Vm, op: Lib, mark: u64, argc: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let argv: Vec<str> = []
+    let p = vm.prepared()
+    let from: u64 = 0
+    let want_out = op == Lib.Sh
+    let want_err = op == Lib.Sh
+    let limits: (u64, u64) = (vm.capture_limit, vm.capture_limit)
+    let later = false
+    let keys: Vec<str> = []
+    if argc == 0 && op != Lib.Sh { fail vm.err("EXPR_INVALID", "special form is not a callable value: ${op.name()}", pos) }
+    if op == Lib.Sh {
+        argv.push("/bin/sh")
+        argv.push("-c")
+        if argc > 0 && vm.stack[mark] is .Rec(id) {
+            if !vm.h.recs[id.to_u64()].keys.is_empty() { fail vm.err("EXPR_INVALID", "`sh!` options are not supported; omit OPTIONS or use an empty record", pos) }
+            from = 1
+        }
+    }
+    if op == Lib.RunCapture {
+        if !(vm.stack[mark] is .Rec(_)) { fail vm.err("EXPR_INVALID", "capture policy requires a record", pos) }
+        let .Rec(id) = vm.stack[mark] else { return Val.Nil }
+        from = 1
+        for k in 0..vm.h.recs[id.to_u64()].keys.len() {
+            let name = vm.h.names[vm.h.recs[id.to_u64()].keys[k].to_u64()].clone()
+            let v = vm.h.recs[id.to_u64()].vals[k]
+            match name {
+                "stdout" | "stderr" => {
+                    let .Bool(b) = v else { fail vm.err("EXPR_INVALID", "capture stream selection requires a bool", pos) }
+                    if name == "stdout" { want_out = b } else { want_err = b }
+                }
+                "stdoutLimit" | "stderrLimit" => {
+                    let .Int(n) = v else { fail vm.err("EXPR_INVALID", "capture limits require positive finite byte counts", pos) }
+                    if n <= 0 { fail vm.err("EXPR_INVALID", "capture limits require positive finite byte counts", pos) }
+                    if name == "stdoutLimit" { limits.0 = n.to_u64() } else { limits.1 = n.to_u64() }
+                }
+                _ => { fail vm.err("EXPR_INVALID", "unknown capture policy field", pos) }
+            }
+        }
+        if !want_out && !want_err { fail vm.err("EXPR_INVALID", "capture policy must select at least one stream", pos) }
+    }
+    while op != Lib.Sh && from + 1 < argc {
+        let .Sym(s) = vm.stack[mark + from] else { break }
+        let v = vm.stack[mark + from + 1]
+        let key = vm.h.names[s.to_u64()].clone()
+        let scalar = v is .Str(_) || v is .Path(_) || v is .Sym(_)
+        if keys.contains(key) { fail vm.err("EXPR_INVALID", "duplicate process setup key", vm.operand_pos(pos, from)) }
+        keys.push(key.clone())
+        match key {
+            "async" if op == Lib.RunCapture => { fail vm.err("EXPR_INVALID", "invalid process setup key", vm.operand_pos(pos, from)) }
+            "cwd" => {
+                if !scalar { fail vm.err("EXPR_INVALID", "stage setup requires one scalar without NUL bytes", vm.operand_pos(pos, from)) }
+                p.setup.used = true
+                p.setup.dir = vm.text_of(v, pos)?
+            }
+            "env" => {
+                p.setup.used = true
+                vm.env_pairs(v, "stage", mut p.setup.vars, pos)?
+            }
+            "timeout" => {
+                p.setup.timeout = number(v) ?? 0.0
+                if !(p.setup.timeout > 0.0) || !p.setup.timeout.is_finite() { fail vm.err("EXPR_INVALID", "stage timeout requires positive finite seconds", vm.operand_pos(pos, from)) }
+            }
+            "accept-exit" => { p.setup.accept = vm.accept_list(v, vm.operand_pos(pos, from))? }
+            "async" => {
+                let .Bool(b) = v else { fail vm.err("EXPR_INVALID", "async setup requires a boolean", vm.operand_pos(pos, from)) }
+                later = b
+            }
+            _ => {
+                let b: [u8] = key
+                let valid = b.len > 0 && !std.text.is_ascii_digit(b[0])
+                for c in b { if !std.text.is_ascii_alnum(c) && c != '_' { valid = false } }
+                if !valid { fail vm.err("EXPR_INVALID", "invalid process setup key", vm.operand_pos(pos, from)) }
+                if !scalar { fail vm.err("EXPR_INVALID", "stage setup requires one scalar without NUL bytes", vm.operand_pos(pos, from)) }
+                p.setup.used = true
+                p.setup.vars.push((key, .Some(vm.text_of(v, pos)?)))
+            }
+        }
+        from += 2
+    }
+    if from < argc && vm.stack[mark + from] is .List(_) && op != Lib.Sh { fail vm.err("EXPR_INVALID", "executable requires one nonempty string or path without NUL", vm.operand_pos(pos, from)) }
+    for k in from..argc {
+        if vm.stack[mark + k] is .List(id) {
+            // A flat list contributes one argument per element.
+            for j in 0..vm.h.lists[id.to_u64()].len() { argv.push(vm.argument_text(vm.h.lists[id.to_u64()][j], vm.operand_pos(pos, k))?) }
+            continue
+        }
+        argv.push(vm.argument_text(vm.stack[mark + k], vm.operand_pos(pos, k))?)
+    }
+    if argv.is_empty() || argv[0].is_empty() { fail vm.err("EXPR_INVALID", "executable requires one nonempty string or path without NUL", vm.operand_pos(pos, from)) }
+    vm.need_run(argv[0], pos)?
+    vm.note_env(p.setup.vars)
+    if vm.dry { fail Err { id: DEFERRED } }
+    if later {
+        let output = vm.dup_output()
+        p.io.output = output
+        let pid = vm.spawn(argv, p.io, p.setup, pos)?
+        vm.jobs.push(Job { pid, done: false, exit: Exit { status: 0, signal: 0, raw: 0 }, pos, link: -1, cause: .None, made: -1, gauge: Gauge.none(), owner: vm.desk.now })
+        return Val.Job((vm.jobs.len() - 1).to_u32())
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let shown: Option<Shown> = if vm.who.is_empty() { .None } else { .Some(vm.command_started(argv)) }
+    // What is captured does not consume the input of the script.
+    let input: Option<(i32, std.bytes.Bytes, u64)> = if op == Lib.RunCapture { .Some(vm.close_input()) } else { .None }
+    if input is .Some(_) { p.io.input = vm.in_fd }
+    let r = try vm.spawn_wait(argv, p, want_out || vm.out_fd == MEMORY, want_err, limits, mut out, mut err, pos)
+    if input is .Some(held) { vm.open_input(held) }
+    if shown is .Some(s) { vm.command_ended(s) }
+    let e = r?
+    if !want_out { vm.emit(out.view_of()) }
+    if op == Lib.Sh && !err.is_empty() {
+        vm.flush()
+        let _ = write_fd(if vm.err_fd == MEMORY { 2 } else { vm.err_fd }, err.view_of())
+    }
+    vm.fault = .None
+    e = vm.settle(e, p.setup, pos)
+    if vm.fault is .Some(f) {
+        vm.fault = .None
+        fail f
+    }
+    if op == Lib.Sh {
+        let r = Rec.new()
+        r.put(vm.h.name("status"), Val.Int(e.status))
+        r.put(vm.h.name("stdout"), vm.h.blob(out.into_vec()))
+        r.put(vm.h.name("stderr"), vm.h.blob(err.into_vec()))
+        r.put(vm.h.name("signal"), Val.Int(e.signal))
+        r.put(vm.h.name("effectiveStatus"), Val.Int(e.status))
+        r.put(vm.h.name("effectiveSignal"), Val.Int(e.signal))
+        return vm.h.rec(move r)
+    }
+    if e.status != 0 { fail vm.exit_error(e, pos) }
+    vm.stages.clear()
+    let stdout: Option<std.bytes.Bytes> = if want_out { .Some(out) } else { .None }
+    let stderr: Option<std.bytes.Bytes> = if want_err { .Some(err) } else { .None }
+    vm.result_record(e, stdout, stderr)
+}
+
+/// Where asynchronous output goes: never into an in-memory capture.
+fn Vm.dup_output(vm: Vm) -> i32 { if vm.out_fd == MEMORY { 2 } else { vm.out_fd } }
+
+/// Runs a program on the current streams.
+fn Vm.spawn_plain(mut vm: Vm, argv: Vec<str>, pos: u32) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if vm.replay is .Some(done) {
+        vm.replay = .None
+        return done
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let most: u64 = 1099511627776
+    let e = vm.spawn_wait(argv, vm.prepared(), vm.out_fd == MEMORY, false, (most, most), mut out, mut err, pos)?
+    vm.emit(out.view_of())
+    e
+}
+
+/// Runs a program, collecting the selected streams within their limits.
+fn Vm.spawn_wait(mut vm: Vm, argv: Vec<str>, p: Prepared, want_out: bool, want_err: bool, limits: (u64, u64), mut out: std.bytes.Bytes, mut err: std.bytes.Bytes, pos: u32) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let io = p.io
+    let fds: [i32; 2] = [-1, -1]
+    if want_out {
+        let pair = vm.pipe(pos)?
+        io.output = pair.write
+        fds[0] = pair.read
+    }
+    if want_err {
+        let pair = vm.pipe(pos)?
+        io.error = pair.write
+        fds[1] = pair.read
+    }
+    if io.error == MEMORY { io.error = 2 }
+    let r = try vm.spawn(argv, io, p.setup, pos)
+    if want_out { let _ = Posix.close(io.output) }
+    if want_err { let _ = Posix.close(io.error) }
+    let over = false
+    let began = now_ns()
+    if r is .Ok(pid) {
+        let end = vm.limit_of(p.setup.timeout)
+        while (fds[0] >= 0 || fds[1] >= 0) && !over {
+            let wait: i32 = -1
+            if end > 0 {
+                let now = now_ns()
+                if now >= end { break }
+                wait = std.num.min((end - now) / 1000000 + 1, 1000).to_i32()
+            }
+            // A signal asks the program to end; what it wrote is still read.
+            if vm.stage_held && !vm.cleaning {
+                if wait < 0 || wait > 50 { wait = 50 }
+                let _ = vm.watch.listen_out(-1, -1, 0)
+                if vm.watch.stop != 0 {
+                    kill_tree(pid, 15)
+                    break
+                }
+            }
+            let batch = std.os.poll_batch(-1, 1)
+            for k in 0..2 { batch.items[k] = std.os.PollFd { fd: fds[k], events: 1, revents: 0 } }
+            let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), wait)
+            for k in 0..2 {
+                if fds[k] < 0 || batch.items[k].revents == 0 { continue }
+                let got = if k == 0 { read_fd(fds[0], mut out, 65536) } else { read_fd(fds[1], mut err, 65536) }
+                if got == 0 {
+                    let _ = Posix.close(fds[k])
+                    fds[k] = -1
+                }
+            }
+            over = out.len() > limits.0 || err.len() > limits.1
+        }
+        if over { kill_tree(pid, 15) }
+    }
+    for k in 0..2 { if fds[k] >= 0 { let _ = Posix.close(fds[k]) } }
+    let pid = r?
+    if vm.stage_held && vm.watch.stop != 0 && !vm.cleaning {
+        let _ = vm.wait_for(pid, 0.0)
+        vm.heed_stop()?
+    }
+    let e = vm.wait_for(pid, if p.setup.timeout > 0.0 { std.num.max(p.setup.timeout - (now_ns() - began).to_f64() / 1000000000.0, 0.000001) } else { 0.0 })
+    if over { fail vm.err("CAPTURE_LIMIT", "captured stream exceeded its byte limit", pos) }
+    e
+}
+
+fn Vm.stage_record(mut vm: Vm, e: Exit) -> Val {
+    let s = Rec.new()
+    s.put(vm.h.name("status"), Val.Int(if e.raw != 0 { e.raw } else { e.status }))
+    s.put(vm.h.name("signal"), Val.Int(e.signal))
+    s.put(vm.h.name("outcome"), Val.Int(0))
+    s.put(vm.h.name("effectiveStatus"), Val.Int(e.status))
+    vm.h.rec(move s)
+}
+
+/// Runs `(pipe! (run! …) …)` as one graph.
+pub fn Vm.pipe_values(mut vm: Vm, n: Node) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let e = vm.pipeline(n)?
+    if e.status != 0 {
+        let cause = vm.fault ?? vm.exit_error(e, vm.fault_at)
+        if vm.errs.all[cause.id.to_u64()].pos == vm.fault_at { vm.errs.all[cause.id.to_u64()].whole = true }
+        vm.fault = .None
+        fail cause
+    }
+    vm.result_record(e, .None, .None)
+}
+
+fn Vm.result_record(mut vm: Vm, e: Exit, out: Option<std.bytes.Bytes>, err: Option<std.bytes.Bytes>) -> Val {
+    let raw = if e.raw != 0 { e.raw } else { e.status }
+    let stage = Rec.new()
+    stage.put(vm.h.name("status"), Val.Int(raw))
+    stage.put(vm.h.name("signal"), Val.Int(e.signal))
+    stage.put(vm.h.name("outcome"), Val.Int(0))
+    stage.put(vm.h.name("effectiveStatus"), Val.Int(e.status))
+    let one = vm.h.rec(move stage)
+    let all: Vec<Val> = [one]
+    if vm.stages.len() > 1 {
+        all.clear()
+        for x in std.mem.take(mut vm.stages) { all.push(vm.stage_record(x)) }
+    }
+    let r = Rec.new()
+    r.put(vm.h.name("status"), Val.Int(raw))
+    r.put(vm.h.name("signal"), Val.Int(e.signal))
+    r.put(vm.h.name("stages"), vm.h.list(move all))
+    r.put(vm.h.name("stdoutCaptured"), Val.Bool(out.is_some()))
+    r.put(vm.h.name("stderrCaptured"), Val.Bool(err.is_some()))
+    r.put(vm.h.name("effectiveStatus"), Val.Int(e.status))
+    r.put(vm.h.name("effectiveSignal"), Val.Int(e.signal))
+    if out is .Some(b) { r.put(vm.h.name("stdout"), vm.h.blob(b.view_of().to_vec())) }
+    if err is .Some(b) { r.put(vm.h.name("stderr"), vm.h.blob(b.view_of().to_vec())) }
+    vm.h.rec(move r)
+}
+
+/// Whether a dry-run cannot know a file: something would generate it first.
+fn Vm.deferred(mut vm: Vm, path: str) -> bool needs { std.os.Libc } {
+    let full = normalize(absolute(vm.dir, path))
+    if exists(full) { return false }
+    (try vm.choose(full, true)).ok() is .Some(.Some(_))
+}

@@ -41,13 +41,12 @@ else
 	test-fail "second run: runs=$(runs "$project")"
 fi
 
-test-step "the host cache record persists under the project cache root"
-# Forwarded timing records share this directory and are always 12 bytes.
-record_count="$(find "$project/.kame/cache/host" -type f ! -size 12c 2>/dev/null | wc -l)"
+test-step "the task record persists under the project cache root"
+record_count="$(find "$project/.kame/cache/tasks" -type f 2>/dev/null | wc -l)"
 if [ "$record_count" = 1 ]; then
-	test-ok "one host cache record was written"
+	test-ok "one task record was written"
 else
-	test-fail "host cache records: $record_count"
+	test-fail "task records: $record_count"
 fi
 
 test-step "the wasm cache matches native"
@@ -67,7 +66,7 @@ else
 fi
 
 test-step "deleting the record forces a rerun"
-find "$project/.kame/cache/host" -type f ! -size 12c -delete
+find "$project/.kame/cache/tasks" -type f -delete
 (cd "$project" && node "$wasm_wrapper" replay) >/dev/null 2>&1
 if [ "$(runs "$project")" = 2 ]; then
 	test-ok "a missing cache record reruns the recipe"
@@ -76,7 +75,7 @@ else
 fi
 
 test-step "cache publication replaces record symlinks without following them"
-record="$(find "$project/.kame/cache/host" -type f ! -size 12c -print -quit)"
+record="$(find "$project/.kame/cache/tasks" -type f -print -quit)"
 printf marker >"$project/marker"
 rm -f "$record"
 ln -s "$project/marker" "$record"

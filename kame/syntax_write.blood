@@ -1,0 +1,1030 @@
+// Canonical text of the full-fidelity tree.
+namespace kame.syntax
+
+const WIDTH: u64 = 80
+
+fn text_columns(s: str, column: u64) -> u64 { columns(std.bytes.of_str(s), column) }
+
+/// Text columns of the last line written so far.
+fn last_column(b: std.bytes.Bytes) -> u64 {
+    let v = b.view_of()
+    let k = v.len
+    while k > 0 && v[k - 1] != '\n' { k -= 1 }
+    columns(v[k..], 0)
+}
+
+fn push_times(mut b: std.bytes.Bytes, s: str, n: u64) { for _ in 0..n { b.push_str(s) } }
+
+fn new_line(mut b: std.bytes.Bytes, indent: str, level: u64) {
+    b.push_byte('\n')
+    push_times(mut b, indent, level)
+}
+
+fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// Expression text laid out from `column`, inside `indent`.
+pub fn Px.format_at(p: Px, e: u32, column: u64, indent: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    p.lay(mut b, e, column, indent, 0)
+    p.restore(e, b.into_str_lossy())
+}
+
+/// Expression text on one line, unless a literal or comment needs more.
+pub fn Px.compact(p: Px, e: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    p.put(mut b, e)
+    p.restore(e, b.into_str_lossy())
+}
+
+fn Px.fits(p: Px, e: u32, column: u64, tail: u64) -> bool {
+    let s = p.compact(e)
+    !s.contains("\n") && text_columns(s, column) + tail <= WIDTH
+}
+
+// ---------------------------------------------------------------------------
+// One-line forms
+
+fn Px.put_params(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let params = p.x[e.to_u64()].params
+    if params.is_empty() { b.push_str("()") }
+    for k in 0..params.len() {
+        if k > 0 { b.push_byte(' ') }
+        b.push_str(params[k].name)
+        if params[k].rest { b.push_str("...") }
+    }
+}
+
+fn put_escaped(mut b: std.bytes.Bytes, s: str) {
+    for k in 0..s.len() {
+        let c = s.byte(k)
+        match c {
+            '"' => { b.push_str("\\\"") }
+            '\\' => { b.push_str("\\\\") }
+            '\n' => { b.push_str("\\n") }
+            '\r' => { b.push_str("\\r") }
+            '\t' => { b.push_str("\\t") }
+            _ => {
+                if c == '$' && k + 1 < s.len() && s.byte(k + 1) == '{' { b.push_byte('\\') }
+                b.push_byte(c)
+            }
+        }
+    }
+}
+
+fn put_key(mut b: std.bytes.Bytes, text: str, spelling: str) {
+    b.push_byte('"')
+    if spelling.is_empty() { put_escaped(mut b, text) } else { b.push_str(spelling) }
+    b.push_byte('"')
+}
+
+fn Px.put_string(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let i = e.to_u64()
+    if p.x[i].raw || p.x[i].verbatim {
+        let quote = if p.x[i].raw { "'" } else { "\"" }
+        let n = if p.x[i].raw { 1 } else { std.num.max(p.x[i].quotes, 3) }
+        push_times(mut b, quote, n)
+        for x in p.x[i].parts { b.push_str(x.text) }
+        push_times(mut b, quote, n)
+        return
+    }
+    b.push_byte('"')
+    if p.x[i].pattern.is_some() && p.x[i].parts.is_empty() { put_escaped(mut b, p.x[i].text) }
+    for x in p.x[i].parts {
+        if x.node != NO { p.put_expansion(mut b, x) } else if !x.spelling.is_empty() { b.push_str(x.spelling) } else { put_escaped(mut b, x.text) }
+    }
+    b.push_byte('"')
+}
+
+fn Px.put_expansion(p: Px, mut b: std.bytes.Bytes, x: Part) {
+    if x.form == "{" || x.form == "$${" {
+        b.push_str(x.form)
+        p.put(mut b, x.node)
+        b.push_byte('}')
+        return
+    }
+    b.push_byte('@')
+    p.put(mut b, x.node)
+}
+
+fn Px.put_reference(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let i = e.to_u64()
+    let based = p.x[i].kind == K.Ref && !p.x[i].items.is_empty()
+    if based { p.put(mut b, p.x[i].items[0]) }
+    for k in 0..p.x[i].refs.len() {
+        if k > 0 || based { b.push_byte('.') }
+        let quoted = p.x[i].refs[k].quoted
+        let text = p.x[i].refs[k].text.clone()
+        if !quoted {
+            b.push_str(text)
+            continue
+        }
+        if k == 0 && !based {
+            let cut: u64 = 0
+            while cut < text.len() && text.byte(cut) != '/' { cut += 1 }
+            b.push_str(text[..cut])
+            b.push_byte('/')
+            text = if cut < text.len() { text[cut + 1..].clone() } else { "" }
+        }
+        put_key(mut b, text, p.x[i].refs[k].spelling)
+    }
+}
+
+fn Px.put_field_key(p: Px, mut b: std.bytes.Bytes, f: Fld) { if f.quoted { put_key(mut b, f.key, f.spelling) } else { b.push_str(f.key) } }
+
+fn Px.put_word(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let i = e.to_u64()
+    if p.x[i].chunks is .Some(chunks) {
+        let k: u64 = 0
+        for x in p.x[i].parts {
+            if formats(x) {
+                b.push_str(chunks[k])
+                k += 1
+                p.put(mut b, x.node)
+            }
+        }
+        b.push_str(chunks[k])
+        return
+    }
+    // Only record and list setup values have no authored word around them.
+    for x in p.x[i].parts { if x.node != NO { p.put(mut b, x.node) } else { b.push_str(x.text) } }
+}
+
+fn Px.put_action(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let s = p.x[e.to_u64()].prefix
+    if s.is_empty() { b.push_str("$(") } else { b.push_str(s) }
+}
+
+fn Px.put_mux_head(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let i = e.to_u64()
+    b.push_str(p.x[i].text)
+    if p.x[i].text == "tee" && p.x[i].flag { b.push_str(" :append") }
+    for k in p.x[i].items {
+        b.push_byte(' ')
+        p.put(mut b, k)
+    }
+}
+
+// Whether stage `k` continues the previous operator instead of a pipe.
+fn Px.joins(p: Px, e: u32, k: u64) -> bool {
+    let items = p.x[e.to_u64()].items
+    if k == 0 { return false }
+    if p.kind(items[k]) == K.Writer { return true }
+    p.kind(items[k - 1]) == K.Mux && implicit_stage(p.x[items[k - 1].to_u64()].text)
+}
+
+fn Px.late_alias(p: Px, e: u32) -> bool { p.kind(e) == K.Redirect && p.x[e.to_u64()].text == "2>&1" && p.x[e.to_u64()].flag }
+
+// `2>&1` authored after `>&channel` follows that channel.
+fn Px.put_alias(p: Px, mut b: std.bytes.Bytes, e: u32, k: u64) {
+    let items = p.x[e.to_u64()].items
+    if k == 0 || p.kind(items[k]) != K.Writer || p.kind(items[k - 1]) != K.Stage { return }
+    for w in p.x[items[k - 1].to_u64()].items { if p.late_alias(w) { b.push_str(" 2>&1") } }
+}
+
+fn Px.reads_input(p: Px, graph: u32) -> bool {
+    let i = graph.to_u64()
+    !p.x[i].items.is_empty() && p.kind(p.x[i].items[0]) == K.Input
+}
+
+fn Px.put_process(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let i = e.to_u64()
+    for k in 0..p.x[i].items.len() {
+        let item = p.x[i].items[k]
+        if p.kind(item) == K.Input { continue }
+        if p.kind(item) == K.Mux {
+            let m = item.to_u64()
+            b.push_str(" |(")
+            p.put_mux_head(mut b, item)
+            if p.x[m].text == "filter" && !p.x[m].body.is_empty() {
+                if !p.reads_input(p.x[m].body[0]) { b.push_str(" | ") }
+                p.put_process(mut b, p.x[m].body[0])
+            }
+            b.push_byte(')')
+            continue
+        }
+        if k > 0 { b.push_str(if p.joins(e, k) { " " } else { " | " }) }
+        p.put(mut b, item)
+        p.put_alias(mut b, e, k)
+    }
+    if p.x[i].accept { b.push_str(" ?") }
+    if !p.x[i].body.is_empty() {
+        b.push_str(" ? ")
+        p.put_process(mut b, p.x[i].body[0])
+    }
+    p.put_exit(mut b, e)
+}
+
+fn Px.put_exit(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let i = e.to_u64()
+    if p.x[i].async_ { b.push_str(" &") }
+    if p.x[i].exit == "next" { b.push_str(" >&") }
+    if p.x[i].exit == "otherwise" { b.push_str(" >@") }
+}
+
+fn Px.put_command_list(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let i = e.to_u64()
+    if p.x[i].captured { p.put_action(mut b, e) }
+    for k in 0..p.x[i].items.len() {
+        if k > 0 {
+            b.push_byte(' ')
+            b.push_str(p.x[i].ops[k - 1].text)
+            b.push_byte(if p.x[i].ops[k - 1].after_newline { '\n' } else { ' ' })
+        }
+        p.put_process(mut b, p.x[i].items[k])
+    }
+    if p.x[i].captured { b.push_byte(')') }
+}
+
+// A value after `exit`, where a name needs its `$`.
+fn Px.put_kash_value(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let i = e.to_u64()
+    match p.x[i].kind {
+        .Name | .Ref | .EnvRef => {
+            let head = if p.x[i].refs.is_empty() { p.x[i].text.clone() } else { p.x[i].refs[0].text.clone() }
+            b.push_byte('$')
+            if head.contains("/") {
+                b.push_byte('{')
+                p.put(mut b, e)
+                b.push_byte('}')
+                return
+            }
+        }
+        _ => {}
+    }
+    p.put(mut b, e)
+}
+
+fn Px.put_joined(p: Px, mut b: std.bytes.Bytes, items: Vec<u32>, between: str) {
+    for k in 0..items.len() {
+        if k > 0 { b.push_str(between) }
+        p.put(mut b, items[k])
+    }
+}
+
+fn Px.put_set_target(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    let i = e.to_u64()
+    b.push_str(p.x[i].text)
+    if p.x[i].items.len() == 2 {
+        b.push_str("$${")
+        p.put(mut b, p.x[i].items[1])
+        b.push_byte('}')
+    }
+}
+
+/// Writes `e` without layout.
+pub fn Px.put(p: Px, mut b: std.bytes.Bytes, e: u32) {
+    if e == NO { return }
+    let i = e.to_u64()
+    let has = !p.x[i].items.is_empty()
+    match p.x[i].kind {
+        .RuleVal | .Int | .Float | .Name | .Hole => { b.push_str(p.x[i].text) }
+        .Match => {
+            let v = b.view_of()
+            let from = v.len
+            while from > 0 && v[from - 1] != '\n' { from -= 1 }
+            let to = from
+            while to < v.len && blank(v[to]) { to += 1 }
+            let column = columns(v[from..], 0)
+            let indent = columns(v[from..to], 0)
+            p.put_match(mut b, e, column, indent)
+        }
+        .Break => { b.push_str("break") }
+        .Continue => { b.push_str("continue") }
+        .Spread => {
+            b.push_str("...")
+            if has { p.put(mut b, p.x[i].items[0]) }
+        }
+        .Return => {
+            b.push_str("return")
+            if has {
+                b.push_byte(' ')
+                p.put(mut b, p.x[i].items[0])
+            }
+        }
+        .Exit => {
+            b.push_str("exit")
+            if has {
+                b.push_byte(' ')
+                p.put_kash_value(mut b, p.x[i].items[0])
+            }
+        }
+        .Yield => {
+            b.push_str("yield ")
+            p.put(mut b, p.x[i].items[0])
+        }
+        .Set => {
+            b.push_str("set ")
+            p.put_set_target(mut b, e)
+            b.push_str(" = ")
+            p.put(mut b, p.x[i].items[0])
+        }
+        .Let => {
+            b.push_str("let ")
+            b.push_str(p.x[i].text)
+            b.push_str(" = ")
+            p.put(mut b, p.x[i].items[0])
+        }
+        .VPipe => { p.put_joined(mut b, p.x[i].items, " |> ") }
+        .Recovery => { p.put_joined(mut b, p.x[i].items, " ?? ") }
+        .Defer => {
+            b.push_str("defer ")
+            p.put(mut b, p.x[i].items[0])
+        }
+        .CmdList => { p.put_command_list(mut b, e) }
+        .Capture => {
+            p.put_action(mut b, e)
+            p.put_process(mut b, e)
+            b.push_byte(')')
+        }
+        .Graph | .Test => { p.put_process(mut b, e) }
+        .Stage => {
+            let first = true
+            for k in p.x[i].items {
+                if p.late_alias(k) { continue }
+                if !first { b.push_byte(' ') }
+                first = false
+                p.put(mut b, k)
+            }
+        }
+        .Stream => {
+            b.push_str("stream ")
+            b.push_str(p.x[i].text)
+        }
+        .Reader => {
+            b.push_byte('&')
+            b.push_str(p.x[i].text)
+        }
+        .Writer => {
+            b.push_str(">&")
+            b.push_str(p.x[i].text)
+        }
+        .Operand => {
+            if p.x[i].body.is_empty() {
+                b.push_str("<&")
+                b.push_str(p.x[i].text)
+            } else {
+                b.push_str("<(")
+                p.put_process(mut b, p.x[i].body[0])
+                b.push_byte(')')
+            }
+        }
+        .CmdGroup => {
+            b.push_byte('(')
+            for k in 0..p.x[i].items.len() {
+                if k > 0 { b.push_str(", ") }
+                p.put_process(mut b, p.x[i].items[k])
+            }
+            b.push_byte(')')
+        }
+        .Redirect => {
+            b.push_str(p.x[i].text)
+            if p.x[i].text != "2>&1" {
+                b.push_byte(' ')
+                p.put_word(mut b, p.x[i].items[0])
+            }
+        }
+        .Setup => {
+            b.push_str(p.x[i].text)
+            b.push_str(": ")
+            p.put_word(mut b, p.x[i].items[0])
+        }
+        .Word => { p.put_word(mut b, e) }
+        .Bool => { b.push_str(if p.x[i].flag { "true" } else { "false" }) }
+        .Nil => { b.push_str("nil") }
+        .Symbol => {
+            b.push_byte(':')
+            b.push_str(p.x[i].text)
+        }
+        .Section => {
+            b.push_byte('(')
+            p.put(mut b, p.x[i].body[0])
+            b.push_byte(')')
+        }
+        .Path => {
+            if p.x[i].parts.is_empty() { b.push_str(p.x[i].text) }
+            for x in p.x[i].parts { if x.node == NO { b.push_str(x.text) } else { p.put_expansion(mut b, x) } }
+        }
+        .Ref | .EnvRef => { p.put_reference(mut b, e) }
+        .String => { p.put_string(mut b, e) }
+        .List => {
+            b.push_byte('[')
+            p.put_joined(mut b, p.x[i].items, ", ")
+            b.push_byte(']')
+        }
+        .Group => {
+            b.push_byte('(')
+            p.put_joined(mut b, p.x[i].items, " ")
+            if p.x[i].items.len() == 1 && p.kind(p.x[i].items[0]) == K.RuleVal && p.x[p.x[i].items[0].to_u64()].text.contains("\n") { b.push_byte('\n') }
+            b.push_byte(')')
+        }
+        .Cond => {
+            let n = p.x[i].items.len()
+            for k in 0..n {
+                b.push_str(if k == 0 { "if " } else if k == n - 1 && k % 2 == 0 { " else " } else if k % 2 == 0 { " elif " } else { " then " })
+                p.put(mut b, p.x[i].items[k])
+            }
+        }
+        .App => {
+            if !p.x[i].infix.is_empty() {
+                p.put(mut b, p.x[i].items[1])
+                b.push_byte(' ')
+                b.push_str(p.x[i].infix)
+                b.push_byte(' ')
+                p.put(mut b, p.x[i].items[2])
+            } else if p.x[i].juxta {
+                p.put_joined(mut b, p.x[i].items, " ")
+                if p.x[i].items.len() == 1 { b.push_str(" ()") }
+            } else {
+                b.push_byte('(')
+                p.put_joined(mut b, p.x[i].items, " ")
+                b.push_byte(')')
+            }
+        }
+        .Record => {
+            b.push_byte('{')
+            for k in 0..p.x[i].fields.len() {
+                if k > 0 { b.push_str(", ") }
+                let f = p.x[i].fields[k].clone()
+                if f.spread { b.push_str("...") } else {
+                    p.put_field_key(mut b, f)
+                    if f.shorthand { continue }
+                    b.push_str(": ")
+                }
+                p.put(mut b, f.value)
+            }
+            b.push_byte('}')
+        }
+        .Lambda => {
+            p.put_params(mut b, e)
+            b.push_str(" => ")
+            if !p.x[i].body.is_empty() { p.put(mut b, p.x[i].body[0]) }
+        }
+        .If | .Branch | .Defn | .Comment | .KMatch | .Mux | .Input | .For | .While | .Func | .With | .Records | .Arm | .VBlock => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout over several lines
+
+fn Px.lay_delimited(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, tail: u64, collection: bool) {
+    let flat = e == NO || p.kind(e) != K.App || !p.x[e.to_u64()].juxta || p.x[e.to_u64()].items.len() <= 1
+    if flat || p.fits(e, column, tail) { return p.lay(mut b, e, column, indent, tail) }
+    let items = p.x[e.to_u64()].items
+    p.lay(mut b, items[0], column, indent, 0)
+    let next = indent / 8 + 1
+    for k in 1..items.len() {
+        if collection { b.push_str(" \\") }
+        new_line(mut b, "\t", next)
+        p.lay(mut b, items[k], next * 8, next * 8, if k + 1 == items.len() { tail } else { 0 })
+    }
+}
+
+fn lines_fit(parts: Vec<str>, from: u64, tail: u64) -> bool {
+    let column = from
+    for k in 0..parts.len() {
+        if k > 0 { column += 1 }
+        let first = true
+        for line in parts[k].split("\n") {
+            if !first { column = 0 }
+            first = false
+            column = text_columns(line, column)
+            if column > WIDTH { return false }
+        }
+    }
+    column + tail <= WIDTH
+}
+
+// One line for each grouped argument when they all fit; otherwise authored
+// delimiters expand from right to left.
+fn Px.lay_call(p: Px, mut b: std.bytes.Bytes, e: u32, from: u64, indent: u64, tail: u64) {
+    let items = p.x[e.to_u64()].items
+    let n = items.len()
+    if n == 1 {
+        p.lay(mut b, items[0], from, indent, tail + 3)
+        b.push_str(" ()")
+        return
+    }
+    let next = (indent / 8 + 1) * 8
+    if n > 2 && p.fits(items[0], from, 2) {
+        let whole = true
+        for k in 1..n {
+            if p.kind(items[k]) != K.Group || !p.fits(items[k], next, if k + 1 == n { tail } else { 2 }) {
+                whole = false
+                break
+            }
+        }
+        if whole { return p.lay_delimited(mut b, e, from, indent, tail, true) }
+    }
+    let flat: Vec<str> = []
+    let at: Vec<u64> = []
+    let start = from
+    for k in items {
+        at.push(start)
+        let s = p.compact(k)
+        start = text_columns(s, start) + 1
+        flat.push(s)
+    }
+    let parts = flat.clone()
+    let grown: Vec<bool> = [false for _ in 0..n]
+    for back in 0..n {
+        let k = n - 1 - back
+        let shape = p.kind(items[k])
+        if shape == K.Spread { shape = p.kind(p.x[items[k].to_u64()].items[0]) }
+        match shape { .Group | .Section | .List | .Record | .Capture => {}, _ => { continue } }
+        if !flat[k].contains("\n") && lines_fit(parts, from, tail) { continue }
+        let part = std.bytes.Bytes.new()
+        p.lay(mut part, items[k], at[k], indent, less(WIDTH + 1, text_columns(flat[k], at[k])))
+        parts[k] = part.into_str_lossy()
+        grown[k] = true
+    }
+    let column = from
+    for k in 0..n {
+        if k > 0 {
+            b.push_byte(' ')
+            column += 1
+        }
+        let mark = b.len()
+        if grown[k] && column != at[k] { p.lay(mut b, items[k], column, indent, less(WIDTH + 1, text_columns(flat[k], column))) } else { b.push_str(parts[k]) }
+        column = columns(b.view_of()[mark..], column)
+    }
+}
+
+fn Px.nested_graph(p: Px, e: u32) -> bool {
+    for k in p.x[e.to_u64()].items { if p.kind(k) == K.CmdGroup || (p.kind(k) == K.Mux && p.x[k.to_u64()].text == "filter") { return true } }
+    false
+}
+
+fn Px.lay_chain(p: Px, mut b: std.bytes.Bytes, e: u32, level: u64, next: u64, column: u64, indent: u64, tail: u64) {
+    let op = p.x[e.to_u64()].infix.clone()
+    if precedence(op) != level {
+        if op.is_empty() { p.lay(mut b, e, column, indent, tail) } else { p.put(mut b, e) }
+        return
+    }
+    p.lay_chain(mut b, p.x[e.to_u64()].items[1], level, next, column, indent, 0)
+    new_line(mut b, "\t", next)
+    b.push_str(op)
+    b.push_byte(' ')
+    p.lay_chain(mut b, p.x[e.to_u64()].items[2], level, next, next * 8 + op.len() + 1, next * 8, tail)
+}
+
+/// Writes `e` from `column`, breaking it when it would pass the width.
+pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, tail: u64) {
+    if e == NO { return }
+    let i = e.to_u64()
+    let kind = p.x[i].kind
+    let level = indent / 8
+    if kind == K.RuleVal {
+        let first = true
+        for line in p.format_rule(p.x[i].rule, "\t", true).split("\n") {
+            if !first {
+                b.push_byte('\n')
+                if !line.is_empty() {
+                    push_times(mut b, "\t", level)
+                    push_times(mut b, " ", indent % 8)
+                }
+            }
+            first = false
+            b.push_str(line)
+        }
+        return
+    }
+    if kind == K.Match && !p.x[i].body.is_empty() { return p.put_match(mut b, e, column, indent) }
+    let fits = p.fits(e, column, tail)
+    if kind == K.Capture && (p.nested_graph(e) || !fits) {
+        p.put_action(mut b, e)
+        new_line(mut b, "\t", level + 1)
+        p.put_graph(mut b, e, "\t", level + 1)
+        new_line(mut b, "\t", level)
+        b.push_byte(')')
+        return
+    }
+    if fits { return p.put(mut b, e) }
+    if !p.x[i].infix.is_empty() { return p.lay_chain(mut b, e, precedence(p.x[i].infix), level + 1, column, indent, tail) }
+    let next = level + 1
+    match kind {
+        .VPipe => {
+            let n = p.x[i].items.len()
+            p.lay(mut b, p.x[i].items[0], column, indent, 0)
+            for k in 1..n {
+                new_line(mut b, "\t", next)
+                b.push_str("|> ")
+                p.lay(mut b, p.x[i].items[k], next * 8 + 3, next * 8, if k + 1 == n { tail } else { 0 })
+            }
+        }
+        .Section | .Group => {
+            let child = if kind == K.Section { p.x[i].body[0] } else { p.x[i].items[0] }
+            b.push_byte('(')
+            if p.kind(child) == K.Cond && p.x[child.to_u64()].items.len() >= 3 {
+                p.lay_branches(mut b, child, next)
+                new_line(mut b, "\t", level)
+                b.push_byte(')')
+                return
+            }
+            if p.kind(child) == K.Lambda && !p.x[child.to_u64()].body.is_empty() {
+                p.put_params(mut b, child)
+                b.push_str(" =>")
+                child = p.x[child.to_u64()].body[0]
+            }
+            new_line(mut b, "\t", next)
+            p.lay_delimited(mut b, child, next * 8, next * 8, 0, false)
+            new_line(mut b, "\t", level)
+            b.push_byte(')')
+        }
+        .List => {
+            b.push_byte('[')
+            for k in p.x[i].items {
+                new_line(mut b, "\t", next)
+                p.lay_delimited(mut b, k, next * 8, next * 8, 0, true)
+            }
+            new_line(mut b, "\t", level)
+            b.push_byte(']')
+        }
+        .Spread => {
+            b.push_str("...")
+            p.lay(mut b, p.x[i].items[0], column + 3, indent + 3, tail)
+        }
+        .Record => {
+            b.push_byte('{')
+            for f in p.x[i].fields {
+                new_line(mut b, "\t", next)
+                if f.spread {
+                    b.push_str("...")
+                    p.lay_delimited(mut b, f.value, next * 8 + 3, next * 8, 1, true)
+                } else if f.shorthand { p.put_field_key(mut b, f) } else {
+                    let mark = b.len()
+                    p.put_field_key(mut b, f)
+                    b.push_byte(':')
+                    if p.fits(f.value, columns(b.view_of()[mark..], next * 8) + 1, 1) {
+                        b.push_byte(' ')
+                        p.put(mut b, f.value)
+                    } else {
+                        new_line(mut b, "\t", next + 1)
+                        p.lay_delimited(mut b, f.value, (next + 1) * 8, (next + 1) * 8, 1, true)
+                    }
+                }
+                b.push_byte(',')
+            }
+            new_line(mut b, "\t", level)
+            b.push_byte('}')
+        }
+        .App => { if p.x[i].juxta { p.lay_call(mut b, e, column, indent, tail) } else { p.put(mut b, e) } }
+        _ => { p.put(mut b, e) }
+    }
+}
+
+fn Px.lay_branches(p: Px, mut b: std.bytes.Bytes, e: u32, level: u64) {
+    let items = p.x[e.to_u64()].items
+    let k: u64 = 0
+    while k + 1 < items.len() {
+        new_line(mut b, "\t", level)
+        let word = if k == 0 { "if " } else { "elif " }
+        b.push_str(word)
+        p.lay_delimited(mut b, items[k], level * 8 + word.len(), level * 8, 5, false)
+        b.push_str(" then")
+        new_line(mut b, "\t", level + 1)
+        p.lay_delimited(mut b, items[k + 1], (level + 1) * 8, (level + 1) * 8, 0, false)
+        k += 2
+    }
+    new_line(mut b, "\t", level)
+    b.push_str("else")
+    new_line(mut b, "\t", level + 1)
+    p.lay_delimited(mut b, items[items.len() - 1], (level + 1) * 8, (level + 1) * 8, 0, false)
+}
+
+// Arms align their arrows in runs that fit the width.
+fn Px.put_match(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64) {
+    let i = e.to_u64()
+    b.push_str("match")
+    if p.x[i].body.is_empty() { return }
+    b.push_byte(' ')
+    p.lay(mut b, p.x[i].body[0], column + 6, indent, 0)
+    let next = indent / 8 + 1
+    let arms = p.x[i].items
+    let heads = [if p.x[a.to_u64()].items.is_empty() { "else" } else { p.compact(p.x[a.to_u64()].items[0]) } for a in arms]
+    let first: u64 = 0
+    while first < arms.len() {
+        let width: u64 = 0
+        let results: u64 = 0
+        let end = first
+        while end < arms.len() && !p.x[arms[end].to_u64()].body.is_empty() && !heads[end].contains("\n") {
+            let wide = std.num.max(width, text_columns(heads[end], 0))
+            let result = p.compact(p.x[arms[end].to_u64()].body[0])
+            let long = std.num.max(results, text_columns(result, 0))
+            if result.contains("\n") || next * 8 + wide + 4 + long > WIDTH { break }
+            width = wide
+            results = long
+            end += 1
+        }
+        if end == first {
+            new_line(mut b, "\t", next)
+            b.push_str(heads[first])
+            b.push_str(" =>")
+            if !p.x[arms[first].to_u64()].body.is_empty() {
+                new_line(mut b, "\t", next + 1)
+                p.lay(mut b, p.x[arms[first].to_u64()].body[0], (next + 1) * 8, (next + 1) * 8, 0)
+            }
+            first += 1
+            continue
+        }
+        for k in first..end {
+            new_line(mut b, "\t", next)
+            b.push_str(heads[k])
+            push_times(mut b, " ", width - text_columns(heads[k], 0))
+            b.push_str(" => ")
+            p.put(mut b, p.x[arms[k].to_u64()].body[0])
+        }
+        first = end
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kash statements
+
+pub fn control(k: K) -> bool { match k { .If | .KMatch | .For | .While | .With | .Records => true, _ => false } }
+
+pub fn Px.format_control(p: Px, e: u32, indent: str) -> str {
+    let b = std.bytes.Bytes.new()
+    p.put_control(mut b, e, indent, 0)
+    b.into_str_lossy()
+}
+
+pub fn Px.format_statement(p: Px, e: u32, indent: str) -> str {
+    let b = std.bytes.Bytes.new()
+    p.put_statement(mut b, e, indent, 0)
+    b.into_str_lossy()
+}
+
+fn Px.put_statement(p: Px, mut b: std.bytes.Bytes, e: u32, indent: str, level: u64) {
+    let i = e.to_u64()
+    let kind = p.x[i].kind
+    if (kind == K.Let || kind == K.Set) && indent == "\t" {
+        if kind == K.Let {
+            b.push_str("let ")
+            b.push_str(p.x[i].text)
+        } else {
+            b.push_str("set ")
+            p.put_set_target(mut b, e)
+        }
+        return p.put_binding(mut b, p.x[i].items[0], indent, level)
+    }
+    if kind != K.Graph || !p.nested_graph(e) { p.put(mut b, e) } else { p.put_graph(mut b, e, indent, level) }
+}
+
+fn Px.put_binding(p: Px, mut b: std.bytes.Bytes, value: u32, indent: str, level: u64) {
+    b.push_str(" =")
+    if indent != "\t" {
+        b.push_byte(' ')
+        return p.put(mut b, value)
+    }
+    let column = last_column(b) + 1
+    let depth = level
+    if p.kind(value) != K.Match && !p.fits(value, column, 0) {
+        depth += 1
+        new_line(mut b, indent, depth)
+        column = depth * 8
+    } else { b.push_byte(' ') }
+    b.push_str(p.format_at(value, column, depth * 8))
+}
+
+fn Px.put_graph(p: Px, mut b: std.bytes.Bytes, e: u32, indent: str, level: u64) {
+    let i = e.to_u64()
+    for k in 0..p.x[i].items.len() {
+        let item = p.x[i].items[k]
+        let m = item.to_u64()
+        match p.x[m].kind {
+            .Input => { continue }
+            .Mux => {
+                if k != 1 || p.kind(p.x[i].items[0]) != K.Input { b.push_byte(' ') }
+                b.push_str("|(")
+                p.put_mux_head(mut b, item)
+                if p.x[m].text == "filter" && !p.x[m].body.is_empty() {
+                    if !p.reads_input(p.x[m].body[0]) { b.push_str(" |") }
+                    new_line(mut b, indent, level + 1)
+                    p.put_graph(mut b, p.x[m].body[0], indent, level + 1)
+                    new_line(mut b, indent, level)
+                }
+                b.push_byte(')')
+                continue
+            }
+            _ => {}
+        }
+        if k > 0 { b.push_str(if p.joins(e, k) { " " } else { " | " }) }
+        if p.x[m].kind == K.CmdGroup {
+            b.push_byte('(')
+            for j in 0..p.x[m].items.len() {
+                if j > 0 { b.push_byte(',') }
+                new_line(mut b, indent, level + 1)
+                p.put_statement(mut b, p.x[m].items[j], indent, level + 1)
+            }
+            new_line(mut b, indent, level)
+            b.push_byte(')')
+        } else { p.put(mut b, item) }
+        p.put_alias(mut b, e, k)
+    }
+    if p.x[i].accept { b.push_str(" ?") }
+    if !p.x[i].body.is_empty() {
+        b.push_str(" ? ")
+        p.put_statement(mut b, p.x[i].body[0], indent, level)
+    }
+    p.put_exit(mut b, e)
+}
+
+fn Px.put_control(p: Px, mut b: std.bytes.Bytes, e: u32, indent: str, level: u64) {
+    let i = e.to_u64()
+    match p.x[i].kind {
+        .With => {
+            push_times(mut b, indent, level)
+            b.push_str("with")
+            for k in p.x[i].items {
+                b.push_byte(' ')
+                p.put(mut b, k)
+            }
+            return p.put_body(mut b, p.x[i].body, indent, level + 1)
+        }
+        .VBlock => {
+            if !p.x[i].text.is_empty() {
+                b.push_byte(' ')
+                b.push_str(p.x[i].text)
+            }
+            return p.put_body(mut b, p.x[i].body, indent, level + 1)
+        }
+        .Func => {
+            push_times(mut b, indent, level)
+            b.push_str("def ")
+            b.push_str(p.x[i].text)
+            b.push_byte(' ')
+            p.put_params(mut b, e)
+            return p.put_body(mut b, p.x[i].body, indent, level + 1)
+        }
+        .KMatch => { return p.put_kash_match(mut b, e, indent, level) }
+        _ => {}
+    }
+    for k in 0..p.x[i].items.len() {
+        let branch = p.x[i].items[k].to_u64()
+        if k > 0 { b.push_byte('\n') }
+        push_times(mut b, indent, level)
+        b.push_str(p.x[branch].text)
+        if !p.x[branch].items.is_empty() {
+            b.push_byte(' ')
+            p.put(mut b, p.x[branch].items[0])
+        }
+        if p.x[i].kind == K.Records {
+            b.push_byte(' ')
+            b.push_str(p.x[i].frame)
+        }
+        p.put_body(mut b, p.x[branch].body, indent, level + 1)
+    }
+}
+
+fn Px.put_comment(p: Px, mut b: std.bytes.Bytes, c: u32, indent: str) {
+    new_line(mut b, indent, p.x[c.to_u64()].indent)
+    b.push_str(p.x[c.to_u64()].text)
+}
+
+fn Px.put_kash_match(p: Px, mut b: std.bytes.Bytes, e: u32, indent: str, level: u64) {
+    let i = e.to_u64()
+    push_times(mut b, indent, level)
+    b.push_str("match ")
+    p.put(mut b, p.x[i].body[0])
+    let next: u64 = 1
+    for arm in p.x[i].items {
+        let a = arm.to_u64()
+        while next < p.x[i].body.len() && p.start_of(p.x[i].body[next]) < p.x[a].span.start {
+            p.put_comment(mut b, p.x[i].body[next], indent)
+            next += 1
+        }
+        new_line(mut b, indent, level + 1)
+        if p.x[a].items.is_empty() { b.push_str("else") } else { p.put(mut b, p.x[a].items[0]) }
+        b.push_str(" =>")
+        if p.x[a].flag {
+            b.push_byte(' ')
+            p.put(mut b, p.x[a].body[0])
+        } else { p.put_body(mut b, p.x[a].body, indent, level + 2) }
+    }
+    while next < p.x[i].body.len() {
+        p.put_comment(mut b, p.x[i].body[next], indent)
+        next += 1
+    }
+}
+
+fn Px.put_body(p: Px, mut b: std.bytes.Bytes, body: Vec<u32>, indent: str, level: u64) {
+    for s in body {
+        let i = s.to_u64()
+        let kind = p.x[i].kind
+        if kind == K.Comment {
+            p.put_comment(mut b, s, indent)
+            continue
+        }
+        b.push_byte('\n')
+        if control(kind) {
+            p.put_control(mut b, s, indent, level)
+            continue
+        }
+        if kind == K.Defn && p.kind(p.x[i].items[0]) == K.Func {
+            p.put_control(mut b, p.x[i].items[0], indent, level)
+            continue
+        }
+        push_times(mut b, indent, level)
+        if kind == K.Defn {
+            if p.x[i].flag || p.x[i].explicit { b.push_str("def ") }
+            b.push_str(p.x[i].text)
+            if p.x[i].flag {
+                b.push_byte(' ')
+                p.put_params(mut b, s)
+            }
+            p.put_binding(mut b, p.x[i].items[0], indent, level)
+        } else { p.put_statement(mut b, s, indent, level) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comments
+
+// Next significant byte, passing the comments in `spans` from `known` on.
+fn next_byte(s: str, from: u64, spans: Vec<Sp>, mut known: u64) -> u64 {
+    let k = from
+    let bytes = std.bytes.of_str(s)
+    while k < s.len() {
+        if known < spans.len() && k == spans[known].start {
+            k = spans[known].end
+            known += 1
+        } else if white(bytes[k]) { k += 1 } else {
+            let after = continuation(bytes, k, s.len())
+            if after == k { break }
+            k = after
+        }
+    }
+    k
+}
+
+// Puts comments and blank lines back at the bytes they stood between.
+fn Px.restore(p: Px, e: u32, move formatted: str) -> str {
+    if e == NO { return formatted }
+    let .Some(c) = p.x[e.to_u64()].trivia else { return formatted }
+    let none: Vec<Sp> = []
+    let zero: u64 = 0
+    let known: u64 = 0
+    let authored: Vec<u64> = []
+    let canonical: Vec<u64> = []
+    let i = next_byte(c.text, 0, c.spans, mut known)
+    let j = next_byte(formatted, 0, none, mut zero)
+    while i < c.text.len() || j < formatted.len() {
+        if i < c.text.len() && j < formatted.len() && c.text.byte(i) == formatted.byte(j) {
+            authored.push(i)
+            canonical.push(j)
+            i = next_byte(c.text, i + 1, c.spans, mut known)
+            j = next_byte(formatted, j + 1, none, mut zero)
+        } else if i < c.text.len() && c.text.byte(i) == ',' { i = next_byte(c.text, i + 1, c.spans, mut known) } else if j < formatted.len() && formatted.byte(j) == ',' {
+            j = next_byte(formatted, j + 1, none, mut zero)
+        } else { return dedent(c.text, c.indent) }
+    }
+    let out = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let k: u64 = 0
+    let anchor: u64 = 0
+    while k < c.spans.len() {
+        while anchor < authored.len() && authored[anchor] < c.spans[k].start { anchor += 1 }
+        if anchor == 0 || anchor == authored.len() { return c.text.clone() }
+        while k < c.spans.len() && c.spans[k].end <= authored[anchor] { k += 1 }
+        let left = canonical[anchor - 1] + 1
+        let right = canonical[anchor]
+        out.push_str(formatted[start..left])
+        put_gap(mut out, c.text[authored[anchor - 1] + 1..authored[anchor]].clone(), formatted[left..right].clone(), c.indent, formatted.byte(right))
+        start = right
+    }
+    out.push_str(formatted[start..])
+    out.into_str_lossy()
+}
+
+fn put_gap(mut out: std.bytes.Bytes, authored: str, formatted: str, structural: str, next: u8) {
+    if formatted.contains(",") { out.push_byte(',') }
+    let broken = formatted.contains("\n")
+    let cut = formatted.len()
+    while cut > 0 && formatted.byte(cut - 1) != '\n' { cut -= 1 }
+    let indent = if broken { formatted[cut..].clone() } else { "" }
+    let lines = [l.clone() for l in authored.split("\n")]
+    for k in 0..lines.len() {
+        let line = lines[k].clone()
+        if k > 0 { out.push_byte('\n') }
+        let n: u64 = 0
+        while n < line.len() && blank(line.byte(n)) { n += 1 }
+        let leading = line[..n].clone()
+        if k > 0 && !structural.is_empty() && leading.starts_with(structural) { leading = leading[structural.len()..].clone() }
+        let mark: u64 = 0
+        while mark < line.len() && line.byte(mark) != '#' { mark += 1 }
+        if mark < line.len() {
+            if k == 0 { out.push_byte(' ') } else if broken {
+                out.push_str(indent)
+                if one_of(")]}", next) { out.push_byte('\t') }
+            } else { out.push_str(leading) }
+            out.push_str(trim_end(line[mark..].clone()))
+        } else if k + 1 == lines.len() { out.push_str(if broken { indent } else { leading }) }
+    }
+}
+
+/// `s` without trailing blanks and carriage returns.
+pub fn trim_end(s: str) -> str {
+    let n = s.len()
+    while n > 0 && (blank(s.byte(n - 1)) || s.byte(n - 1) == '\r') { n -= 1 }
+    s[..n].clone()
+}

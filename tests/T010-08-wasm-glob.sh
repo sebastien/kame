@@ -11,7 +11,7 @@ test-start "T010-08 wasm glob service"
 cd "$CLI_ROOT"
 
 test-step "build artifacts"
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
@@ -96,36 +96,6 @@ for backend in native wasm; do
 		test-fail "$backend command glob ordering: $value"
 	fi
 done
-
-test-step "custom callbacks keep kind 6 and may return ordinary candidates"
-if KAME_RUNNER="$wasm_runner" node --input-type=module - <<'NODE'; then test-ok "command glob callback compatibility"; else test-fail "command glob callback compatibility"; fi
-import assert from 'node:assert/strict';
-import { pathToFileURL } from 'node:url';
-const { Kame } = await import(pathToFileURL(process.env.KAME_RUNNER));
-const kame = await Kame.create();
-try {
-  const program = await kame.compile('');
-  const modes = [];
-  const options = {
-    grants: [{ capability: 'read' }, { capability: 'run' }],
-    async hostRequest(request) {
-      if (request.kind === 6) {
-        modes.push(request.commandGlob);
-        return { type: 'json', value: ['./.hidden', './visible'] };
-      }
-      if (request.kind === 18) return { type: 'text', value: request.payload };
-      assert.equal(request.kind, 13);
-      assert.deepEqual(JSON.parse(request.payload), ['/bin/printf', '%s', './visible']);
-      return { type: 'failure', code: 'EXEC_CANCELLED', message: 'argv observed' };
-    },
-  };
-  assert.equal(await program.evaluate('(wildcard ./*)', options), '[./.hidden, ./visible]');
-  await assert.rejects(program.evaluate('$(/bin/printf "%s" ./*)', options), /argv observed/);
-  assert.deepEqual(modes, [undefined, true]);
-} finally {
-  await kame.dispose();
-}
-NODE
 
 test-step "wildcard needs a read grant"
 set +e

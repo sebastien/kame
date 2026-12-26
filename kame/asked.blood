@@ -1,0 +1,416 @@
+// Completion of this program's own arguments: the last argument is the word
+// being completed. The reply has one "text<TAB>help" line per candidate, and
+// then a Cobra directive. Listing targets evaluates declarations only.
+namespace kame
+
+const REPLY_FILES: i64 = 0
+const REPLY_ERROR: i64 = 1
+const REPLY_ONLY: i64 = 4
+const REPLY_FOLDERS: i64 = 16
+
+/// Arguments sorted into operands, options that select a source, and the
+/// option that still waits for its value.
+struct Asked { operands: Vec<str> = [], pending: str = "", after: bool = false, dir: str = "", inputs: Vec<str> = [], options: Vec<str> = [] }
+
+/// How many words a source of the interpreter takes.
+fn source_width(a: str) -> u64 {
+    match a {
+        "-c" | "-lc" | "-ic" | "--command" | "-f" | "--file" => 2,
+        "-" => 1,
+        _ => if a.starts_with("--file=") || a.starts_with("--command=") || !a.starts_with("-") && !a.contains("=") { 1 } else { 0 },
+    }
+}
+
+fn is_shell(args: Vec<str>) -> bool { args.len() >= 2 && args[0] == "do" && args[1] == "shell" }
+
+/// The value of `--name=value`, if any, and its name.
+fn split_option(w: str) -> (str, Option<str>) {
+    if w.starts_with("--") && w.contains("=") {
+        let k = w.find("=") ?? 0
+        return (w[..k].clone(), .Some(w[k + 1..].clone()))
+    }
+    (w.clone(), .None)
+}
+
+/// Drops the options for output, and tells whether they are valid.
+fn presented(words: Vec<str>) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let fine = true
+    let selected = ""
+    let k: u64 = 0
+    while k < words.len() {
+        let a = words[k].clone()
+        if is_shell(out) && source_width(a) != 0 || a == "--" { break }
+        k += 1
+        if is_shell(out) && a == "-l" { a = "--login" }
+        let (name, value) = split_option(a)
+        let v = value.clone()
+        if a == "--json" {
+            name = "--output"
+            v = .Some("json")
+        }
+        if name != "-o" && name != "--output" && name != "--color" && name != "--diagnostic-format" {
+            out.push(a.clone())
+            if (takes_value(a) || a == "-l" || a == "--lang" || a == "--entry" || a == "--depth" || a == "--comment") && k < words.len() {
+                out.push(words[k].clone())
+                k += 1
+            }
+            continue
+        }
+        if v.is_none() {
+            if k == words.len() { return (out, false) }
+            v = .Some(words[k].clone())
+            k += 1
+        }
+        let text = v ?? ""
+        match name {
+            "--color" => { if text != "auto" && text != "always" && text != "never" { fine = false } }
+            "--diagnostic-format" => { if text != "human" && text != "plain" { fine = false } }
+            _ => {
+                if text != "ansi" && text != "text" && text != "json" || !selected.is_empty() && selected != text { fine = false }
+                selected = text
+            }
+        }
+    }
+    while k < words.len() {
+        out.push(words[k].clone())
+        k += 1
+    }
+    (out, fine)
+}
+
+fn waits_for_value(a: str) -> bool { takes_value(a) || a == "-o" || a == "--output" || a == "--color" || a == "--diagnostic-format" || a == "-l" || a == "--lang" || a == "--entry" || a == "--depth" || a == "--comment" }
+
+fn assigns_name(w: str) -> bool {
+    let k = w.find("=") ?? 0
+    let name = if k > 4 && w.starts_with("env/") { w[4..k].clone() } else { w[..k].clone() }
+    let n: u64 = 0
+    for c in std.bytes.of_str(name) {
+        if !letter(c) && (n == 0 || !(c >= '0' && c <= '9' || c == '-')) { return false }
+        n += 1
+    }
+    n > 0
+}
+
+fn Asked.of(words: Vec<str>, shell: bool) -> Asked {
+    let s = Asked {}
+    let k: u64 = 0
+    while k < words.len() {
+        let w = words[k].clone()
+        let start = k
+        k += 1
+        if s.after {
+            s.operands.push(w)
+            continue
+        }
+        if w == "--" {
+            s.after = true
+            continue
+        }
+        if shell && s.operands.len() >= 2 {
+            if w == "-l" { continue }
+            let width = source_width(w)
+            if width != 0 {
+                if start + width > words.len() { s.pending = w } else { s.after = true }
+                return s
+            }
+        }
+        if w == "-" || !w.starts_with("-") {
+            if assigns_name(w) { s.options.push(w.clone()) }
+            s.operands.push(w)
+            continue
+        }
+        let (name, attached) = split_option(w)
+        let value = attached.clone() ?? ""
+        if attached.is_none() && waits_for_value(name) {
+            if k == words.len() {
+                s.pending = name.clone()
+                return s
+            }
+            value = words[k].clone()
+            k += 1
+        }
+        match name {
+            "-f" | "--file" | "-c" | "--command" => { for j in start..k { s.inputs.push(words[j].clone()) } }
+            "-C" | "--directory" | "--define" | "--set" | "--tool" | "--env" | "--allow-read" | "--allow-write" | "--allow-run" | "--allow-env" | "--no-default-grants" => {
+                if name == "-C" || name == "--directory" { s.dir = value.clone() }
+                for j in start..k { s.options.push(words[j].clone()) }
+            }
+            _ => {}
+        }
+    }
+    s
+}
+
+struct Reply { rows: Vec<(str, str)> = [], code: i64 }
+
+/// Answers a completion request for the arguments of this program.
+fn answer_completion(args: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let r = asked_words(args[..args.len() - 1].to_vec(), args[args.len() - 1])
+    r.rows.sort_by({ a, b => std.text.cmp(a.0, b.0) })
+    let out = std.bytes.Bytes.new()
+    let last = ""
+    for x in r.rows {
+        if x.0.is_empty() || x.0 == last { continue }
+        last = x.0.clone()
+        out.push_str(if x.1.is_empty() { "${x.0}\n" } else { "${x.0}\t${x.1}\n" })
+    }
+    out.push_str(":${r.code}\n")
+    let _ = write_fd(1, out.view_of())
+}
+
+fn asked_words(words: Vec<str>, prefix: str) -> Reply needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let (args, fine) = presented(words)
+    let shell = is_shell(args)
+    let s = Asked.of(words, shell)
+    if shell && s.after { return Reply { code: REPLY_FILES } }
+    if !s.pending.is_empty() {
+        if s.pending == "--entry" && fine { return asked_entries(args[..args.len() - 1].to_vec(), s, prefix) }
+        return asked_values(s.pending, "", prefix, args)
+    }
+    if !fine { return Reply { code: REPLY_ERROR } }
+    if !s.after {
+        let (name, value) = split_option(prefix)
+        if value is .Some(v) {
+            if name == "--entry" {
+                let r = asked_entries(args, s, v)
+                for k in 0..r.rows.len() { r.rows[k] = ("--entry=${r.rows[k].0}", r.rows[k].1.clone()) }
+                return r
+            }
+            return asked_values(name, "$name=", v, args)
+        }
+        if prefix.starts_with("-") && prefix != "--" {
+            let r = Reply { code: REPLY_ONLY }
+            for f in own_flags(args).split("|") {
+                let (names, about) = told(f)
+                for n in names.split(",") { if n.starts_with(prefix) { r.rows.push((n.clone(), about.clone())) } }
+            }
+            return r
+        }
+    }
+    asked_operands(args, s, prefix)
+}
+
+fn asked_values(option: str, prefix: str, typed: str, args: Vec<str>) -> Reply {
+    let choices = match option {
+        "-o" | "--output" => "ansi text json",
+        "--color" => "auto always never",
+        "--diagnostic-format" => "human plain",
+        "-l" | "--lang" => if args.len() >= 2 && args[0] == "do" && args[1] == "shell" { "" } else if args.len() >= 2 && args[0] == "do" && (args[1] == "fmt" || args[1] == "parse") { "expr template km kash" } else { "expr km kash" },
+        "--indent" => "tabs spaces",
+        "--comment" => "auto plain none html c hash dash semi percent powershell batch",
+        _ => "",
+    }
+    if choices.is_empty() {
+        return Reply { code: match option {
+            "-f" | "--file" | "--shell" | "--keep" | "--release" => REPLY_FILES,
+            "-C" | "--directory" => REPLY_FOLDERS,
+            _ => REPLY_ONLY,
+        } }
+    }
+    let r = Reply { code: REPLY_ONLY }
+    for c in choices.split(" ") { if c.starts_with(typed) { r.rows.push(("$prefix$c", "")) } }
+    r
+}
+
+fn asked_entries(args: Vec<str>, s: Asked, prefix: str) -> Reply needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let own = args.clone()
+    let kash = false
+    if !args.is_empty() && args[0] == "do" {
+        if args.len() < 2 || args[1] != "run" && args[1] != "kash" { return Reply { code: REPLY_ONLY } }
+        kash = args[1] == "kash"
+        own = args[2..].to_vec()
+    }
+    run_targets(own, kash, s, prefix, REPLY_ONLY)
+}
+
+/// The language that a file name means, or "".
+fn named_language(name: str) -> str { if kash_path(name) { "kash" } else if source_suffix(name) || name == "Makefile.km" { "km" } else { "" } }
+
+/// Whether the arguments run sources, rather than build targets.
+fn selects_run(args: Vec<str>) -> bool {
+    let lang = false
+    let k: u64 = 0
+    for a in args { if a == "--" { break } else if a == "--watch" || a.starts_with("--watch=") { return false } }
+    while k < args.len() {
+        let a = args[k].clone()
+        k += 1
+        if a == "--" { return false }
+        if a == "-f" || a == "--file" || a == "-c" || a == "--command" || a == "-" || a.starts_with("--file=") || a.starts_with("--command=") { return true }
+        if a == "-l" || a == "--lang" || a.starts_with("--lang=") {
+            lang = true
+            if !a.starts_with("--lang=") { k += 1 }
+            continue
+        }
+        if waits_for_value(a) {
+            k += 1
+            continue
+        }
+        if a.starts_with("-") || a.contains("=") { continue }
+        return lang || !named_language(a).is_empty()
+    }
+    false
+}
+
+/// The entries of the last source, when that is a Kame program.
+fn run_targets(args: Vec<str>, kash: bool, s: Asked, prefix: str, none: i64) -> Reply needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let lang = if kash { "kash" } else { "" }
+    let input: (str, str, str) = ("", "", "")
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k].clone()
+        k += 1
+        if a == "--" { break }
+        let (name, attached) = split_option(a)
+        let value = attached.clone() ?? ""
+        if attached.is_none() && a.starts_with("-") && waits_for_value(a) {
+            if k == args.len() { return Reply { code: none } }
+            value = args[k].clone()
+            k += 1
+        }
+        match name {
+            "--watch" | "--cancel" => { return Reply { code: none } }
+            "-l" | "--lang" => { lang = value }
+            "-f" | "--file" => { input = ("-f", value.clone(), if lang.is_empty() { named_language(value) } else { lang.clone() }) }
+            "-c" | "--command" => { input = ("-c", value, if lang.is_empty() { "km" } else { lang.clone() }) }
+            _ => { if !a.starts_with("-") && !assigns_name(a) && (!lang.is_empty() || !named_language(a).is_empty()) { input = ("-f", a.clone(), if lang.is_empty() { named_language(a) } else { lang.clone() }) } }
+        }
+    }
+    if input.2 != "km" { return Reply { code: none } }
+    let own = s.options.clone()
+    own.push(input.0.clone())
+    own.push(input.1.clone())
+    listed_targets(own, prefix, none)
+}
+
+fn asked_targets(s: Asked, prefix: str, none: i64) -> Reply needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let own = s.options.clone()
+    for i in s.inputs { own.push(i.clone()) }
+    listed_targets(own, prefix, none)
+}
+
+/// The targets of a program, listed by a process of its own whose messages
+/// nobody sees.
+fn listed_targets(options: Vec<str>, prefix: str, none: i64) -> Reply needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let argv: Vec<str> = ["kame", "do", "list", "--json"]
+    let k: u64 = 0
+    while k < options.len() {
+        let a = options[k].clone()
+        k += 1
+        if a.starts_with("env/") { continue }
+        if a == "--env" {
+            k += 1
+            continue
+        }
+        if a.starts_with("--env=") { continue }
+        if !a.starts_with("-") && a.contains("=") { argv.push("--define") }
+        argv.push(a.clone())
+        if waits_for_value(a) && k < options.len() {
+            argv.push(options[k].clone())
+            k += 1
+        }
+    }
+    let out = memory_file()
+    if out < 0 { return Reply { code: REPLY_ERROR } }
+    let pid = (try Posix.fork()).ok() ?? -1
+    if pid == 0 {
+        let null = (try std.os.Libc.open("/dev/null", O_WRONLY | O_CLOEXEC, 0)).ok() ?? -1
+        let _ = try Posix.dup2(out, 1)
+        let _ = try Posix.dup2(null, 2)
+        let w = Watch.new()
+        let r = kame_main(argv, 1, mut w)
+        quit(r.0.to_i32())
+    }
+    let done: Option<Exit> = if pid < 0 { Option.None } else { reap(pid, true) }
+    let text = all_of(out)
+    let good = if done is .Some(e) { e.status == 0 } else { false }
+    if !good { return Reply { code: REPLY_ERROR } }
+    let r = Reply { code: REPLY_ONLY }
+    for n in json_words(text) {
+        let shown = if n.starts_with("./") && !prefix.starts_with("./") { n[2..].clone() } else { n.clone() }
+        if shown.starts_with(prefix) && !shown.contains("{") && !shown.contains("}") && !shown.contains("*") && !shown.contains("?") { r.rows.push((shown, "")) }
+    }
+    if r.rows.is_empty() { r.code = none }
+    r
+}
+
+fn asked_commands(prefix: str) -> Reply {
+    let r = Reply { code: REPLY_ONLY }
+    for c in commands() { if c.name.starts_with(prefix) { r.rows.push((c.name.clone(), c.summary.clone())) } }
+    r
+}
+
+fn asked_operands(args: Vec<str>, s: Asked, prefix: str) -> Reply needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let only = Reply { code: REPLY_ONLY }
+    if args.is_empty() || args[0] != "do" {
+        if selects_run(args) {
+            if s.after { return only }
+            return run_targets(args, false, s, prefix, REPLY_FILES)
+        }
+        let r = asked_targets(s, prefix, REPLY_FILES)
+        if args.is_empty() && "do".starts_with(prefix) {
+            r.rows.push(("do", "run an explicit command"))
+            r.code = REPLY_ONLY
+        }
+        return r
+    }
+    if args.len() == 1 { return asked_commands(prefix) }
+    let command = args[1].clone()
+    if command.starts_with("-") || s.operands.len() < 2 { return only }
+    let rest: Vec<str> = []
+    for k in 2..s.operands.len() { if !assigns_name(s.operands[k]) { rest.push(s.operands[k].clone()) } }
+    match command {
+        "run" => if s.after { only } else { run_targets(args[2..].to_vec(), false, s, prefix, REPLY_FILES) },
+        "kash" => if s.after { only } else { Reply { code: REPLY_FILES } },
+        "shell" | "parse" | "fmt" | "render" | "clean" => Reply { code: REPLY_FILES },
+        "list" => if rest.is_empty() { asked_targets(s, prefix, REPLY_ONLY) } else { only },
+        "plan" => asked_targets(s, prefix, REPLY_ONLY),
+        "cat" | "inputs" | "outputs" | "span" => if rest.is_empty() { asked_targets(s, prefix, REPLY_FILES) } else { only },
+        "tools" => {
+            if rest.is_empty() {
+                if "check".starts_with(prefix) { only.rows.push(("check", "check tools required by targets")) }
+                return only
+            }
+            if rest[0] == "check" { asked_targets(s, prefix, REPLY_ONLY) } else { only }
+        }
+        "cache" => {
+            if rest.is_empty() { for w in ["list", "clean"] { if w.starts_with(prefix) { only.rows.push((w.clone(), "")) } } }
+            only
+        }
+        "help" => if rest.is_empty() { asked_commands(prefix) } else { only },
+        _ => only,
+    }
+}
+
+const F_SHOWN: str = "-h,--help show help|-V,--version show version|-o,--output output mode|--json alias for --output json|--color color mode|--diagnostic-format diagnostic format"
+const F_FILES: str = "|-f,--file select or append a source file|-c,--command append inline source|-C,--directory set the working directory"
+const F_VALUES: str = "|--define override a declared value|--set override with typed Kame data|--tool select a declared executable"
+const F_EXECUTION: str = "|-j,--jobs maximum concurrent nodes|--force bypass freshness|--verbose detailed events|--shell recipe shell|--env replace an environment entry|--timeout timeout in milliseconds|--retry retry failed commands|--log-limit retained recipe bytes|--capture-limit captured stdout limit"
+const F_DRY: str = "|-n,--dry-run plan without effects"
+const F_WATCH: str = "|--watch rebuild after changes|--cancel cancel active work on change"
+const F_SHELL: str = "|-l,--login load the Kash login profile|-i,--interactive read Kash entries after the source"
+const F_RUN: str = "|-l,--lang source language|--entry select the preceding source entry|--print-result display the final value|-i,--interactive read Kash entries after sources|--login load the Kash login profile"
+const F_GRANTS: str = "|--allow-read grant read access|--allow-write grant write access|--allow-run grant process execution|--allow-env grant environment reads|--no-default-grants require explicit grants"
+
+/// The options that a command line accepts, as "names help" separated by bars.
+fn own_flags(args: Vec<str>) -> str {
+    if args.is_empty() || args[0] != "do" { return "$F_SHOWN$F_FILES$F_VALUES$F_EXECUTION$F_DRY$F_WATCH$F_RUN$F_GRANTS" }
+    if args.len() == 1 { return F_SHOWN }
+    let source = "$F_SHOWN$F_FILES$F_VALUES"
+    match args[1] {
+        "run" | "kash" => "$source$F_EXECUTION$F_DRY$F_RUN$F_GRANTS",
+        "shell" => "$source$F_EXECUTION$F_DRY$F_SHELL$F_GRANTS",
+        "list" | "tools" => "$source$F_GRANTS",
+        "cat" => "$source$F_EXECUTION$F_GRANTS",
+        "pick" => "$source$F_EXECUTION$F_DRY$F_WATCH$F_GRANTS|--picker picker executable",
+        "plan" => "$source|--depth dependency depth|--affected follow consumers downstream|--verbose show empty and unknown producers$F_GRANTS",
+        "span" => "$source|--depth dependency depth|--expand expand stages$F_GRANTS",
+        "inputs" | "outputs" => "$source|--depth dependency depth$F_GRANTS",
+        "fmt" => "$F_SHOWN$F_FILES|-l,--lang source language|-i,--in-place replace files atomically|-n,--check list differences without writing|--indent indentation style|--indent-width spaces per indent level|--comment comment style",
+        "parse" => "$F_SHOWN$F_FILES|-l,--lang source language|--check validate without emitting an AST",
+        "render" => "$F_SHOWN$F_FILES|--define override a template payload value|--comment comment style|--check check template syntax$F_GRANTS",
+        "clean" => "$F_SHOWN|-C,--directory set the working directory|-n,--dry-run preview removal|--keep protect outputs|--release retire ownership without deletion",
+        "cache" => "$F_SHOWN|-C,--directory set the working directory|-n,--dry-run preview cache clean",
+        _ => F_SHOWN,
+    }
+}

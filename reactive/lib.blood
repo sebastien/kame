@@ -1,0 +1,1088 @@
+// Reactive streaming engine: a portable, single-owner state machine.
+//
+// The engine owns graph state (nodes, edges, revisions, generations,
+// subscriptions and materializers) but never threads or host work. An owner
+// implements `Driver`: `open` creates the source of a fresh generation, `poll`
+// advances it (emitting protocol atoms, discovering dependencies, submitting
+// host work) and `close` releases it exactly once. `Engine.run` steps the graph
+// until it is idle or blocked on the host.
+//
+// `V` is the published value type (`Clone`; cheap handles are ideal) and `S`
+// the per-node source state. Lists are built by the driver (`make_list`), so
+// values may live in a heap the driver owns.
+namespace reactive
+
+/// Stable diagnostic attached to failed nodes.
+pub struct Diagnostic {
+    pub code: str
+    pub message: str
+}
+
+pub fn Diagnostic.new(code: str, message: str) -> Diagnostic {
+    Diagnostic { code: code.clone(), message: message.clone() }
+}
+
+/// Owner of producers, values and host work.
+pub trait Driver<V, S> {
+    /// Creates the source of a node's new generation.
+    fn open(mut d: Self, key: str, node: u32) -> S
+    /// Advances a source. Host work and dependencies return `Poll.Waiting`.
+    fn poll(mut d: Self, mut e: Engine<V, S>, job: Job, mut source: S) -> Poll
+    /// Releases a source; called exactly once per opened or nested source.
+    fn close(mut d: Self, move source: S)
+    /// Builds an immutable list value from materialized chunks.
+    fn make_list(mut d: Self, move items: Vec<V>) -> V
+    /// Whether a refreshed node still has the value its dependents consumed.
+    fn same(d: Self, node: u32, before: V, after: V) -> bool
+}
+
+/// One stream protocol atom (spec 012). `Nested` is `Engine.nest`.
+pub enum Atom<V> {
+    Value(V)
+    Chunk(V)
+    EndBatch
+    StartCollection
+    EndCollection
+    EndStream
+    Failed(Diagnostic)
+}
+
+/// Result of one poll of a node's top source.
+@derive(Copy, Eq)
+pub enum Poll {
+    /// Consumed protocol atoms; requeue behind other ready work.
+    Progress
+    /// Blocked on a dependency or submitted host work.
+    Waiting
+    /// The source finished (EndStream is implied).
+    Completed
+    /// The source failed; the node fails with its diagnostic.
+    Failed
+}
+
+@derive(Copy, Eq)
+pub enum State { Idle, Waiting, Ready, Running, Complete, Failed, Cancelled }
+
+/// Outcome of a dependency request.
+@derive(Copy, Eq)
+pub enum Dep { Ready, Pending, Failed, Cycle }
+
+/// A ready invocation offered to the owner.
+@derive(Copy, Eq)
+pub struct Job {
+    pub node: u32
+    pub generation: u64
+    pub attempt: u64
+}
+
+/// Host completion for submitted work. `payload` transfers to the node.
+pub struct Completion<V> {
+    pub job: Job
+    pub request: u64
+    pub payload: V
+}
+
+/// Host-side requests emitted by the engine for the owner to service.
+@derive(Copy, Eq)
+pub enum HostRequest {
+    Cancel { node: u32, request: u64 }
+    Suspend { node: u32, request: u64 }
+    Resume { node: u32, request: u64 }
+}
+
+/// Subscriber-visible updates.
+pub enum Event<V> {
+    Value { revision: u64, value: V }
+    Dependency { node: u32 }
+    Invalidated
+    Completed
+    Failed(Diagnostic)
+    Cancelled
+}
+
+/// Pending value updates kept per subscription before coalescing.
+pub const QUEUE_CAPACITY: u64 = 8
+
+// `seen` is the dependency revision this generation consumed (0: none yet).
+@derive(Copy)
+priv struct Edge { node: u32, order_only: bool, dynamic: bool, seen: u64 }
+
+priv struct Node<V> {
+    key: str
+    state: State = State.Idle
+    revision: u64 = 0
+    value: Option<V> = Option.None
+    current: bool = false
+    // Something upstream runs again; the value holds until that is settled.
+    suspect: bool = false
+    // What dependents consumed, while a refreshed node runs again.
+    before: Option<V> = Option.None
+    edges: Vec<Edge> = []
+    // Interest kept from the replaced generation until edges are rediscovered.
+    held: Vec<u32> = []
+    rdeps: Vec<u32> = []
+    subs: Vec<u32> = []
+    generation: u64 = 0
+    attempt: u64 = 0
+    interest: u64 = 0
+    suspended: u64 = 0
+    height: u64 = 0
+    diagnostic: Option<Diagnostic> = Option.None
+    defined: bool = false
+    opened: bool = false
+    queued: bool = false
+    round: u64 = 0
+    request: Option<u64> = Option.None
+    host_suspended: bool = false
+    completion: Option<V> = Option.None
+    batch: Vec<V> = []
+    batch_open: bool = false
+    nested: Vec<Vec<V>> = []
+    ended: bool = false
+    order_only_reason: bool = false
+    // The edge that last kept this node waiting: the first to check again.
+    waits_on: u64 = 0
+}
+
+@derive(Copy)
+priv struct Root { node: u32, live: bool, suspended: bool }
+
+priv struct Pending<V> { seq: u64, event: Event<V> }
+
+priv struct Sub<V> {
+    node: u32
+    live: bool
+    values: Vec<Pending<V>> = []
+    events: Vec<Pending<V>> = []
+    terminal: Option<Event<V>> = Option.None
+}
+
+@derive(Copy)
+priv struct Ready { round: u64, node: u32 }
+
+pub struct Engine<V, S> {
+    priv keys: Map<str, u32>
+    priv nodes: Vec<Node<V>>
+    // Edge positions of wide nodes by (from, to); see `edge_at`.
+    priv links: Map<u64, u64>
+    priv sources: Vec<Vec<S>>
+    priv roots: Vec<Root>
+    priv subs: Vec<Sub<V>>
+    // Binary min-heap on (round, key).
+    priv ready: Vec<Ready>
+    priv round: u64
+    priv host: Vec<HostRequest>
+    priv completions: Vec<Completion<V>>
+    priv disposed: Vec<S>
+    priv seq: u64
+    /// A producer hears of a failed dependency at once, and not only when all
+    /// it asked for has settled.
+    pub eager: bool = false
+}
+
+pub fn Engine.new<V, S>() -> Engine<V, S> {
+    Engine {
+        keys: Map.new(), nodes: [], links: Map.new(), sources: [], roots: [], subs: [], ready: [], round: 0,
+        host: [], completions: [], disposed: [], seq: 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nodes
+
+/// Interns a canonical resource key (`kind:name`).
+pub fn Engine.node<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, key: str) -> u32 {
+    if e.keys.lookup_str(key) is .Some(id) { return id }
+    let id = e.nodes.len().to_u32()
+    e.keys.insert(key.clone(), id)
+    e.nodes.push(Node { key: key.clone() })
+    e.sources.push([])
+    id
+}
+
+/// Marks a node as having a producer. Redefinition invalidates it.
+pub fn Engine.define<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, key: str) -> u32 {
+    let id = e.node(key)
+    if e.nodes[id.to_u64()].defined { e.invalidate(id) } else {
+        e.nodes[id.to_u64()].defined = true
+        if e.nodes[id.to_u64()].state == State.Failed { e.invalidate(id) }
+    }
+    id
+}
+
+pub fn Engine.lookup<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, key: str) -> Option<u32> { e.keys.lookup_str(key) }
+pub fn Engine.key<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> str { e.nodes[id.to_u64()].key.clone() }
+pub fn Engine.len<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>) -> u64 { e.nodes.len() }
+pub fn Engine.state<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> State { e.nodes[id.to_u64()].state }
+pub fn Engine.revision<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> u64 { e.nodes[id.to_u64()].revision }
+pub fn Engine.generation<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> u64 { e.nodes[id.to_u64()].generation }
+/// Zero for leaves, else one plus the greatest prerequisite height.
+pub fn Engine.height<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> u64 { e.nodes[id.to_u64()].height }
+pub fn Engine.interest<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> u64 { e.nodes[id.to_u64()].interest }
+
+/// Whether the last invalidation arrived only through order-only edges.
+pub fn Engine.order_only_invalidation<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> bool {
+    e.nodes[id.to_u64()].order_only_reason
+}
+
+/// The current value; stale values are never returned.
+pub fn Engine.value<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> Option<V> {
+    if e.nodes[id.to_u64()].current && !e.nodes[id.to_u64()].suspect { e.nodes[id.to_u64()].value.clone() } else { .None }
+}
+
+pub fn Engine.diagnostic<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> Option<Diagnostic> {
+    e.nodes[id.to_u64()].diagnostic.clone()
+}
+
+/// Dependency ids in discovery order.
+pub fn Engine.deps<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> Vec<u32> {
+    [x.node for x in e.nodes[id.to_u64()].edges]
+}
+
+/// Visits every value the engine retains (GC roots for handle values).
+pub fn Engine.for_each_value<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, f: V -> ()) {
+    for n in e.nodes {
+        if n.value is .Some(v) { f(v) }
+        if n.completion is .Some(v) { f(v) }
+        for v in n.batch { f(v) }
+        for b in n.nested { for v in b { f(v) } }
+    }
+    for s in e.subs {
+        for p in s.values { if p.event is .Value { value, .. } { f(value) } }
+    }
+    for c in e.completions { f(c.payload) }
+}
+
+// ---------------------------------------------------------------------------
+// Demand
+
+/// Requests a node as a root and returns the root handle.
+pub fn Engine.request<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) -> u64 {
+    e.roots.push(Root { node: id, live: true, suspended: false })
+    e.demand(id, false)
+    e.roots.len() - 1
+}
+
+/// Releases a root; work nothing else demands is cancelled.
+pub fn Engine.release<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, root: u64) {
+    let r = e.roots[root]
+    if !r.live { return }
+    e.roots[root].live = false
+    e.undemand(r.node, r.suspended)
+}
+
+/// Pauses a root without abandoning completed or partial work.
+pub fn Engine.suspend<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, root: u64) {
+    let r = e.roots[root]
+    if !r.live || r.suspended { return }
+    e.roots[root].suspended = true
+    e.shift_suspension(r.node, true)
+}
+
+pub fn Engine.resume<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, root: u64) {
+    let r = e.roots[root]
+    if !r.live || !r.suspended { return }
+    e.roots[root].suspended = false
+    e.shift_suspension(r.node, false)
+}
+
+/// Every live interest in the node is suspended.
+pub fn Engine.is_suspended<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> bool {
+    let i = id.to_u64()
+    e.nodes[i].interest > 0 && e.nodes[i].suspended == e.nodes[i].interest
+}
+
+// Invariant: a demanded node gives one unit of interest to each edge and held
+// dependency, and that unit is suspended exactly while the node is suspended.
+priv fn Engine.children<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> Vec<u32> {
+    let out = e.deps(id)
+    for d in e.nodes[id.to_u64()].held { out.push(d) }
+    out
+}
+
+priv fn Engine.demand<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, suspended: bool) {
+    let i = id.to_u64()
+    let was = e.is_suspended(id)
+    let fresh = e.nodes[i].interest == 0
+    e.nodes[i].interest += 1
+    if suspended { e.nodes[i].suspended += 1 }
+    if fresh {
+        for d in e.children(id) { e.demand(d, suspended) }
+        let st = e.nodes[i].state
+        if st == State.Idle || st == State.Cancelled { e.schedule(id) }
+    } else { e.suspension_changed(id, was) }
+}
+
+priv fn Engine.undemand<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, suspended: bool) {
+    let i = id.to_u64()
+    let was = e.is_suspended(id)
+    e.nodes[i].interest -= 1
+    if suspended { e.nodes[i].suspended -= 1 }
+    if e.nodes[i].interest > 0 {
+        e.suspension_changed(id, was)
+        return
+    }
+    let children = e.children(id)
+    e.nodes[i].held.clear()
+    let st = e.nodes[i].state
+    if st == State.Running || st == State.Waiting || st == State.Ready { e.stop(id, State.Cancelled) }
+    for d in children { e.undemand(d, was) }
+}
+
+priv fn Engine.shift_suspension<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, up: bool) {
+    let was = e.is_suspended(id)
+    if up { e.nodes[id.to_u64()].suspended += 1 } else { e.nodes[id.to_u64()].suspended -= 1 }
+    e.suspension_changed(id, was)
+}
+
+priv fn Engine.suspension_changed<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, was: bool) {
+    let now = e.is_suspended(id)
+    if was == now { return }
+    let i = id.to_u64()
+    if e.nodes[i].request is .Some(request) {
+        let r = request
+        if e.nodes[i].host_suspended != now {
+            e.nodes[i].host_suspended = now
+            e.host.push(if now { HostRequest.Suspend { node: id, request: r } } else { HostRequest.Resume { node: id, request: r } })
+        }
+    }
+    for d in e.children(id) { e.shift_suspension(d, now) }
+    if !now && e.nodes[i].state == State.Ready { e.enqueue(id) }
+}
+
+// ---------------------------------------------------------------------------
+// Edges
+
+priv fn Engine.reaches<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, from: u32, target: u32) -> bool {
+    if from == target { return true }
+    // An edge only descends in height, so shallower nodes cannot reach it.
+    let floor = e.nodes[target.to_u64()].height
+    let seen: Set<u32> = Set.new()
+    let stack: Vec<u32> = [from]
+    while stack.try_pop() is .Some(n) {
+        if n == target { return true }
+        if e.nodes[n.to_u64()].height > floor && seen.insert(n) {
+            for x in e.nodes[n.to_u64()].edges { stack.push(x.node) }
+        }
+    }
+    false
+}
+
+/// Declares a static prerequisite; it gates the node's first poll.
+pub fn Engine.add_static<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, from: u32, to: u32, order_only: bool) -> Dep {
+    e.connect(from, to, order_only, false)
+}
+
+// Nodes with more edges than this find them through `links`.
+const WIDE: u64 = 16
+
+priv fn link_key(from: u32, to: u32) -> u64 { from.to_u64() * 4294967296 + to.to_u64() }
+
+/// Position of the edge to `to`, without scanning wide nodes.
+priv fn Engine.edge_at<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, from: u32, to: u32) -> Option<u64> {
+    let f = from.to_u64()
+    let n = e.nodes[f].edges.len()
+    if n > WIDE { return e.links.lookup(link_key(from, to)) }
+    for k in 0..n { if e.nodes[f].edges[k].node == to { return .Some(k) } }
+    .None
+}
+
+priv fn Engine.push_edge<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, from: u32, x: Edge) {
+    let f = from.to_u64()
+    e.nodes[f].edges.push(x)
+    let n = e.nodes[f].edges.len()
+    if n <= WIDE { return }
+    let first = if n == WIDE + 1 { 0 } else { n - 1 }
+    for k in first..n { e.links.insert(link_key(from, e.nodes[f].edges[k].node), k) }
+}
+
+priv fn Engine.connect<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, from: u32, to: u32, order_only: bool, dynamic: bool) -> Dep {
+    let f = from.to_u64()
+    let known = e.edge_at(from, to)
+    let k = known ?? e.nodes[f].edges.len()
+    if known.is_some() {
+        if !order_only { e.nodes[f].edges[k].order_only = false }
+    } else {
+        if e.reaches(to, from) { return Dep.Cycle }
+        e.push_edge(from, Edge { node: to, order_only, dynamic, seen: 0 })
+        e.nodes[to.to_u64()].rdeps.push(from)
+        if e.nodes[f].held.find_index({ x => x == to }) is .Some(h) {
+            e.nodes[f].held.swap_remove(h) ?? 0
+        } else if e.nodes[f].interest > 0 {
+            e.demand(to, e.is_suspended(from))
+        }
+        e.raise_height(from, e.nodes[to.to_u64()].height + 1)
+    }
+    let status = e.status(to)
+    if dynamic && status == Dep.Ready { e.nodes[f].edges[k].seen = e.nodes[to.to_u64()].revision }
+    status
+}
+
+priv fn Engine.status<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> Dep {
+    let i = id.to_u64()
+    if e.nodes[i].suspect { return Dep.Pending }
+    if e.nodes[i].state == State.Failed { return Dep.Failed }
+    if e.nodes[i].current || e.nodes[i].state == State.Complete { return Dep.Ready }
+    Dep.Pending
+}
+
+priv fn Engine.repair_height<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    let stack: Vec<u32> = [id]
+    while stack.try_pop() is .Some(n) {
+        let h: u64 = 0
+        for x in e.nodes[n.to_u64()].edges { h = std.num.max(h, e.nodes[x.node.to_u64()].height + 1) }
+        if h != e.nodes[n.to_u64()].height {
+            e.nodes[n.to_u64()].height = h
+            for r in e.nodes[n.to_u64()].rdeps { stack.push(r) }
+        }
+    }
+}
+
+// A new edge can only raise its owner, so no other edge needs a look.
+priv fn Engine.raise_height<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, least: u64) {
+    let stack: Vec<(u32, u64)> = [(id, least)]
+    while stack.try_pop() is .Some(x) {
+        let n = x.0.to_u64()
+        if e.nodes[n].height >= x.1 { continue }
+        e.nodes[n].height = x.1
+        for r in e.nodes[n].rdeps { stack.push((r, x.1 + 1)) }
+    }
+}
+
+// Drops generation-owned edges. Their interest moves to `held`.
+priv fn Engine.drop_dynamic<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    let i = id.to_u64()
+    let demanded = e.nodes[i].interest > 0
+    let edges = e.nodes[i].edges.clone()
+    e.nodes[i].edges.clear()
+    e.nodes[i].waits_on = 0
+    if edges.len() > WIDE { for x in edges { let _ = e.links.remove(link_key(id, x.node)) } }
+    for x in edges {
+        if !x.dynamic {
+            e.push_edge(id, Edge { seen: 0, ..x })
+            continue
+        }
+        let t = x.node.to_u64()
+        if e.nodes[t].rdeps.find_index({ r => r == id }) is .Some(k) { e.nodes[t].rdeps.swap_remove(k) ?? 0 }
+        if demanded { e.nodes[i].held.push(x.node) }
+    }
+    e.repair_height(id)
+}
+
+priv fn Engine.release_holds<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    if e.nodes[id.to_u64()].held.is_empty() { return }
+    let held = e.nodes[id.to_u64()].held.clone()
+    e.nodes[id.to_u64()].held.clear()
+    let s = e.is_suspended(id)
+    for d in held { e.undemand(d, s) }
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling
+
+// Starts, or re-evaluates the readiness of, a node with demand.
+priv fn Engine.schedule<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    let i = id.to_u64()
+    if !e.nodes[i].defined {
+        let name = e.nodes[i].key.clone()
+        e.fail_node(id, Diagnostic { code: "TGT_MISSING", message: "no producer for $name" })
+        return
+    }
+    let blocked = false
+    for x in e.nodes[i].edges.clone() {
+        let st = e.status(x.node)
+        if st == Dep.Failed && !x.dynamic {
+            let name = e.nodes[x.node.to_u64()].key.clone()
+            e.fail_node(id, Diagnostic { code: "DEP_FAILED", message: "prerequisite $name failed" })
+            return
+        }
+        if st == Dep.Pending { blocked = true }
+    }
+    if blocked { e.nodes[i].state = State.Waiting } else {
+        e.nodes[i].state = State.Ready
+        e.enqueue(id)
+    }
+}
+
+priv fn Engine.before<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, a: Ready, b: Ready) -> bool {
+    if a.round != b.round { return a.round < b.round }
+    e.nodes[a.node.to_u64()].key < e.nodes[b.node.to_u64()].key
+}
+
+priv fn Engine.enqueue<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    let i = id.to_u64()
+    if e.nodes[i].queued { return }
+    e.nodes[i].queued = true
+    // A node that already ran in this round goes behind other ready work.
+    let round = std.num.max(e.round, e.nodes[i].round)
+    e.ready.push(Ready { round, node: id })
+    let k = e.ready.len() - 1
+    while k > 0 {
+        let p = (k - 1) / 2
+        if !e.before(e.ready[k], e.ready[p]) { break }
+        e.ready.swap(k, p)
+        k = p
+    }
+}
+
+priv fn Engine.dequeue<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>) -> Option<Ready> {
+    let n = e.ready.len()
+    if n == 0 { return .None }
+    e.ready.swap(0, n - 1)
+    let top = e.ready.try_pop()
+    let k: u64 = 0
+    while true {
+        let c = k * 2 + 1
+        if c >= e.ready.len() { break }
+        if c + 1 < e.ready.len() && e.before(e.ready[c + 1], e.ready[c]) { c += 1 }
+        if !e.before(e.ready[c], e.ready[k]) { break }
+        e.ready.swap(c, k)
+        k = c
+    }
+    top
+}
+
+/// Next ready invocation, rotating in resource-key order. `.None` means the
+/// graph is idle, suspended or blocked on the host.
+pub fn Engine.next_job<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>) -> Option<Job> {
+    e.accept_completions()
+    while e.dequeue() is .Some(r) {
+        let i = r.node.to_u64()
+        e.nodes[i].queued = false
+        if e.nodes[i].state != State.Ready || e.is_suspended(r.node) { continue }
+        e.round = std.num.max(e.round, r.round)
+        e.nodes[i].round = e.round + 1
+        e.nodes[i].state = State.Running
+        e.nodes[i].attempt += 1
+        // This poll can observe every settled dependency value.
+        let k: u64 = 0
+        while k < e.nodes[i].edges.len() {
+            if e.nodes[i].edges[k].seen == 0 {
+                let d = e.nodes[i].edges[k].node.to_u64()
+                if e.nodes[d].current && !e.nodes[d].suspect { e.nodes[i].edges[k].seen = e.nodes[d].revision }
+            }
+            k += 1
+        }
+        return .Some(Job { node: r.node, generation: e.nodes[i].generation, attempt: e.nodes[i].attempt })
+    }
+    .None
+}
+
+/// Whether the job still names the active invocation.
+pub fn Engine.is_current<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, job: Job) -> bool {
+    let i = job.node.to_u64()
+    e.nodes[i].generation == job.generation && e.nodes[i].attempt == job.attempt && e.nodes[i].state == State.Running
+}
+
+/// Whether something still asks for the generation that `job` belongs to, so
+/// that host work for it is worth starting or finishing.
+pub fn Engine.is_wanted<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, job: Job) -> bool {
+    let i = job.node.to_u64()
+    e.nodes[i].generation == job.generation && e.nodes[i].interest > 0 && e.nodes[i].state != State.Failed
+}
+
+/// Runs ready work until the graph is idle or waits for the host. Returns the
+/// number of polls.
+pub fn Engine.run<V: std.Clone + std.Storable, S: std.Storable, D: Driver<V, S>>(mut e: Engine<V, S>, mut d: D) -> u64 {
+    let steps: u64 = 0
+    while e.next_job() is .Some(job) {
+        e.step(mut d, job)
+        steps += 1
+    }
+    e.close_disposed(mut d)
+    steps
+}
+
+/// Polls one offered job once.
+pub fn Engine.step<V: std.Clone + std.Storable, S: std.Storable, D: Driver<V, S>>(mut e: Engine<V, S>, mut d: D, job: Job) {
+    let i = job.node.to_u64()
+    if !e.nodes[i].opened {
+        e.nodes[i].opened = true
+        let key = e.nodes[i].key.clone()
+        e.sources[i].push(d.open(key, job.node))
+    }
+    let .Some(source) = e.sources[i].try_pop() else { return }
+    let base = e.sources[i].len()
+    e.nodes[i].ended = false
+    let poll = d.poll(mut e, job, mut source)
+    if !e.is_current(job) {
+        d.close(move source)
+        e.close_disposed(mut d)
+        return
+    }
+    if poll == Poll.Failed {
+        d.close(move source)
+        e.fail_node(job.node, Diagnostic { code: "HOST_FAILURE", message: "producer failed" })
+        e.close_disposed(mut d)
+        return
+    }
+    if e.nodes[i].ended || poll == Poll.Completed {
+        d.close(move source)
+        if e.nodes[i].ended && !e.commit_batch(mut d, job.node) {
+            e.close_disposed(mut d)
+            return
+        }
+    } else {
+        // Sources nested during the poll stay above the one that nested them.
+        e.sources[i].insert(base, move source) ?? ()
+    }
+    if e.sources[i].is_empty() {
+        if e.commit_batch(mut d, job.node) {
+            let before = std.mem.take(mut e.nodes[i].before)
+            e.complete(job.node)
+            if before is .Some(old) {
+                let same = if e.nodes[i].value is .Some(now) { d.same(job.node, old, now) } else { false }
+                e.resolve(job.node, same)
+            }
+        }
+    } else if poll == Poll.Waiting && e.nodes[i].request.is_some() {
+        e.nodes[i].state = State.Waiting
+        if e.is_suspended(job.node) { e.suspend_host(job.node) }
+    } else if poll == Poll.Waiting {
+        e.wake(job.node)
+    } else {
+        e.nodes[i].state = State.Ready
+        e.enqueue(job.node)
+    }
+    e.close_disposed(mut d)
+}
+
+priv fn Engine.suspend_host<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    let i = id.to_u64()
+    if e.nodes[i].request is .Some(request) {
+        let r = request
+        if !e.nodes[i].host_suspended {
+            e.nodes[i].host_suspended = true
+            e.host.push(.Suspend { node: id, request: r })
+        }
+    }
+}
+
+priv fn Engine.close_disposed<V: std.Clone + std.Storable, S: std.Storable, D: Driver<V, S>>(mut e: Engine<V, S>, mut d: D) {
+    while e.disposed.try_pop() is .Some(s) { d.close(move s) }
+}
+
+// Moves a waiting producer to ready once no requested dependency is pending.
+priv fn Engine.wake<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    let i = id.to_u64()
+    if e.nodes[i].opened {
+        // Dependencies mostly settle in order, so resuming at the last pending
+        // edge makes the wake-ups of a wide node linear overall.
+        let n = e.nodes[i].edges.len()
+        let blocked = false
+        let k = e.nodes[i].waits_on
+        for _ in 0..n {
+            if k >= n { k = 0 }
+            if e.status(e.nodes[i].edges[k].node) == Dep.Pending {
+                blocked = true
+                break
+            }
+            k += 1
+        }
+        e.nodes[i].waits_on = k
+        if blocked { e.nodes[i].state = State.Waiting } else {
+            e.nodes[i].state = State.Ready
+            e.enqueue(id)
+        }
+    } else { e.schedule(id) }
+}
+
+// ---------------------------------------------------------------------------
+// Producer operations
+
+/// Emits one protocol atom. False means the job is stale or the atom broke the
+/// protocol (the node has then failed with `EXPR_INVALID`).
+pub fn Engine.emit<V: std.Clone + std.Storable, S: std.Storable, D: Driver<V, S>>(mut e: Engine<V, S>, mut d: D, job: Job, move atom: Atom<V>) -> bool {
+    if !e.is_current(job) { return false }
+    let id = job.node
+    let i = id.to_u64()
+    match move atom {
+        .Value(v) => { return e.publish(job, move v) }
+        .Chunk(v) => { e.append(id, move v) }
+        .StartCollection => {
+            e.nodes[i].batch_open = true
+            e.nodes[i].nested.push([])
+        }
+        .EndCollection => {
+            let .Some(items) = e.nodes[i].nested.try_pop() else {
+                return e.protocol_error(id, "collection end without a start")
+            }
+            let list = d.make_list(move items)
+            e.append(id, move list)
+        }
+        .EndBatch => {
+            if !e.nodes[i].nested.is_empty() { return e.protocol_error(id, "batch ended inside a collection") }
+            e.nodes[i].batch_open = true
+            return e.commit_batch(mut d, id)
+        }
+        .EndStream => { e.nodes[i].ended = true }
+        .Failed(diag) => {
+            e.fail_node(id, move diag)
+            return false
+        }
+    }
+    true
+}
+
+/// Publishes one immutable value with the node's next revision.
+pub fn Engine.publish<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, job: Job, move v: V) -> bool {
+    if !e.is_current(job) { return false }
+    if e.nodes[job.node.to_u64()].batch_open { return e.protocol_error(job.node, "atom emitted inside an open batch") }
+    e.publish_value(job.node, move v)
+    true
+}
+
+/// Transfers an inner source; its end resumes the source that nested it.
+pub fn Engine.nest<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, job: Job, move inner: S) {
+    if e.is_current(job) { e.sources[job.node.to_u64()].push(move inner) } else { e.disposed.push(move inner) }
+}
+
+/// Fails the running invocation.
+pub fn Engine.fail<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, job: Job, move d: Diagnostic) {
+    if e.is_current(job) { e.fail_node(job.node, move d) }
+}
+
+/// Requests a dynamic dependency. `Pending` means return `Poll.Waiting`;
+/// `Cycle` has already failed the node with `DEP_CYCLE`.
+pub fn Engine.depend<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, job: Job, to: u32, order_only: bool) -> Dep {
+    if !e.is_current(job) { return Dep.Failed }
+    let status = e.connect(job.node, to, order_only, true)
+    if status == Dep.Cycle {
+        let a = e.key(job.node)
+        let b = e.key(to)
+        e.fail_node(job.node, Diagnostic { code: "DEP_CYCLE", message: "dependency cycle: $a -> $b" })
+    } else { e.tell(job.node, .Dependency { node: to }) }
+    status
+}
+
+/// Records submitted host work; the producer then returns `Poll.Waiting`.
+pub fn Engine.submit<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, job: Job, request: u64) {
+    if e.is_current(job) { e.nodes[job.node.to_u64()].request = .Some(request) }
+}
+
+/// Takes the host payload delivered to this invocation.
+pub fn Engine.take_completion<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, job: Job) -> Option<V> {
+    if !e.is_current(job) { return .None }
+    std.mem.take(mut e.nodes[job.node.to_u64()].completion)
+}
+
+/// Queues a host completion. Stale generations and attempts are discarded.
+pub fn Engine.complete_host<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, move c: Completion<V>) { e.completions.push(move c) }
+
+priv fn Engine.accept_completions<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>) {
+    if e.completions.is_empty() { return }
+    for c in move std.mem.take(mut e.completions) {
+        let i = c.job.node.to_u64()
+        if e.nodes[i].request != .Some(c.request) || e.nodes[i].generation != c.job.generation
+            || e.nodes[i].attempt != c.job.attempt || e.nodes[i].state != State.Waiting { continue }
+        let node = c.job.node
+        e.nodes[i].request = .None
+        e.nodes[i].host_suspended = false
+        e.nodes[i].completion = .Some(c.payload)
+        e.nodes[i].state = State.Ready
+        e.enqueue(node)
+    }
+}
+
+/// Cancellation and suspension requests for submitted host work, in order.
+pub fn Engine.take_host_requests<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>) -> Vec<HostRequest> { std.mem.take(mut e.host) }
+
+// ---------------------------------------------------------------------------
+// Materialization and publication
+
+priv fn Engine.append<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, move v: V) {
+    let i = id.to_u64()
+    e.nodes[i].batch_open = true
+    let depth = e.nodes[i].nested.len()
+    if depth == 0 { e.nodes[i].batch.push(move v) } else { e.nodes[i].nested[depth - 1].push(move v) }
+}
+
+priv fn Engine.protocol_error<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, message: str) -> bool {
+    e.fail_node(id, Diagnostic.new("EXPR_INVALID", message))
+    false
+}
+
+// Publishes the open batch, if any, as one list. The builder is reset before
+// delivery, so subscribers can never alias its storage.
+priv fn Engine.commit_batch<V: std.Clone + std.Storable, S: std.Storable, D: Driver<V, S>>(mut e: Engine<V, S>, mut d: D, id: u32) -> bool {
+    let i = id.to_u64()
+    if !e.nodes[i].nested.is_empty() { return e.protocol_error(id, "stream ended inside a collection") }
+    if e.nodes[i].batch_open {
+        let items = std.mem.take(mut e.nodes[i].batch)
+        e.nodes[i].batch_open = false
+        let list = d.make_list(move items)
+        e.publish_value(id, move list)
+    }
+    true
+}
+
+priv fn Engine.publish_value<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, move v: V) {
+    let i = id.to_u64()
+    e.nodes[i].revision += 1
+    let revision = e.nodes[i].revision
+    for k in e.nodes[i].subs.clone() {
+        e.seq += 1
+        let p: Pending<V> = Pending { seq: e.seq, event: .Value { revision, value: v.clone() } }
+        push_coalesced(mut e.subs[k.to_u64()].values, move p)
+    }
+    e.nodes[i].value = .Some(move v)
+    e.nodes[i].current = true
+    // Consumers of an earlier revision restart once with the newest value;
+    // consumers still waiting for a first value wake up.
+    for r in e.nodes[i].rdeps.clone() {
+        let seen: u64 = if e.edge_at(r, id) is .Some(k) { e.nodes[r.to_u64()].edges[k].seen } else { 0 }
+        // A suspect waits for the final value of what runs again.
+        if e.nodes[r.to_u64()].suspect && e.nodes[i].before.is_some() { continue }
+        if seen != 0 && seen < revision { e.invalidate(r) } else { e.nudge(r) }
+    }
+}
+
+priv fn Engine.nudge<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    let i = id.to_u64()
+    if e.nodes[i].state == State.Waiting && e.nodes[i].request.is_none() { e.wake(id) }
+}
+
+priv fn push_coalesced<V: std.Clone + std.Storable>(mut queue: Vec<Pending<V>>, move p: Pending<V>) {
+    if queue.len() >= QUEUE_CAPACITY { queue.truncate(1) }
+    queue.push(move p)
+}
+
+priv fn Engine.tell<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, move event: Event<V>) {
+    for k in e.nodes[id.to_u64()].subs.clone() {
+        e.seq += 1
+        let p: Pending<V> = Pending { seq: e.seq, event: event.clone() }
+        push_coalesced(mut e.subs[k.to_u64()].events, move p)
+    }
+}
+
+priv fn Engine.settle<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, move terminal: Event<V>) {
+    for k in e.nodes[id.to_u64()].subs.clone() { e.subs[k.to_u64()].terminal = .Some(terminal.clone()) }
+    for r in e.nodes[id.to_u64()].rdeps.clone() { e.nudge(r) }
+}
+
+priv fn Engine.complete<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    e.nodes[id.to_u64()].state = State.Complete
+    e.release_holds(id)
+    e.settle(id, .Completed)
+}
+
+priv fn Engine.fail_node<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, move d: Diagnostic) {
+    e.discard_work(id)
+    e.nodes[id.to_u64()].state = State.Failed
+    e.nodes[id.to_u64()].diagnostic = .Some(d.clone())
+    e.nodes[id.to_u64()].current = false
+    e.nodes[id.to_u64()].before = .None
+    e.release_holds(id)
+    e.settle(id, .Failed(move d))
+    if e.eager {
+        for r in e.nodes[id.to_u64()].rdeps.clone() {
+            let x = r.to_u64()
+            if e.nodes[x].state != State.Waiting || e.nodes[x].request.is_some() || !e.nodes[x].opened || e.nodes[x].suspect { continue }
+            e.nodes[x].state = State.Ready
+            e.enqueue(r)
+        }
+    }
+    e.resolve(id, false)
+}
+
+// ---------------------------------------------------------------------------
+// Invalidation and cancellation
+
+// Abandons generation-local work: sources, builders and host requests.
+priv fn Engine.discard_work<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    let i = id.to_u64()
+    if e.nodes[i].request is .Some(request) {
+        let r = request
+        // Suspended work resumes first so that it can observe termination.
+        if e.nodes[i].host_suspended { e.host.push(.Resume { node: id, request: r }) }
+        e.host.push(.Cancel { node: id, request: r })
+    }
+    e.nodes[i].request = .None
+    e.nodes[i].host_suspended = false
+    e.nodes[i].completion = .None
+    e.nodes[i].batch.clear()
+    e.nodes[i].batch_open = false
+    e.nodes[i].nested.clear()
+    // Inner sources unwind before the sources that nested them.
+    e.sources[i].reverse()
+    while e.sources[i].try_pop() is .Some(s) { e.disposed.push(move s) }
+}
+
+priv fn Engine.stop<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, state: State) {
+    let i = id.to_u64()
+    e.discard_work(id)
+    e.nodes[i].generation += 1
+    e.nodes[i].opened = false
+    e.nodes[i].current = false
+    e.nodes[i].suspect = false
+    e.nodes[i].before = .None
+    e.nodes[i].diagnostic = .None
+    e.drop_dynamic(id)
+    e.nodes[i].state = state
+    if state == State.Cancelled {
+        for k in e.nodes[i].subs.clone() { e.subs[k.to_u64()].terminal = .Some(.Cancelled) }
+    } else {
+        for k in e.nodes[i].subs.clone() { e.subs[k.to_u64()].terminal = .None }
+        e.tell(id, .Invalidated)
+    }
+}
+
+/// Marks a node and its transitive dependents stale, once each, and restarts
+/// those still demanded.
+pub fn Engine.invalidate<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    // Collect the affected set, and whether a normal edge path reaches it,
+    // before generation-owned edges disappear.
+    let order: Vec<u32> = [id]
+    let normal: Map<u32, bool> = Map.new()
+    normal.insert(id, true)
+    let k: u64 = 0
+    while k < order.len() {
+        let n = order[k]
+        k += 1
+        let through = normal.lookup(n) ?? false
+        for r in e.nodes[n.to_u64()].rdeps {
+            let ordered = if e.edge_at(r, n) is .Some(k) { e.nodes[r.to_u64()].edges[k].order_only } else { false }
+            let reach = through && !ordered
+            let before = normal.lookup(r)
+            if before is .None || (reach && before == .Some(false)) {
+                normal.insert(r, reach)
+                order.push(r)
+            }
+        }
+    }
+    let affected: Set<u32> = Set.new()
+    for n in order {
+        if !affected.insert(n) { continue }
+        e.nodes[n.to_u64()].order_only_reason = !(normal.lookup(n) ?? true)
+        e.stop(n, State.Idle)
+    }
+    for n in affected.items() {
+        if e.nodes[n.to_u64()].interest > 0 && e.nodes[n.to_u64()].state == State.Idle { e.schedule(n) }
+    }
+}
+
+/// Runs a node again and keeps its dependents, whose values stay in place but
+/// out of reach until this node settles. They restart only if it changed.
+pub fn Engine.refresh<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) {
+    let i = id.to_u64()
+    let again = e.nodes[i].before.is_some()
+    if !again && !(e.nodes[i].state == State.Complete && e.nodes[i].current && e.nodes[i].interest > 0) {
+        e.invalidate(id)
+        return
+    }
+    // Dependents that have no value to keep restart as usual.
+    let order: Vec<u32> = [id]
+    let seen: Set<u32> = Set.new()
+    let broken: Vec<u32> = []
+    let k: u64 = 0
+    while k < order.len() {
+        let n = order[k]
+        k += 1
+        for r in e.nodes[n.to_u64()].rdeps {
+            if !seen.insert(r) { continue }
+            order.push(r)
+            let x = r.to_u64()
+            if e.nodes[x].before.is_none() && e.nodes[x].state == State.Complete && e.nodes[x].current { e.nodes[x].suspect = true } else { broken.push(r) }
+        }
+    }
+    e.restart(id, false)
+    for r in broken {
+        if e.nodes[r.to_u64()].before.is_some() { e.restart(r, false) } else if !e.nodes[r.to_u64()].suspect { e.invalidate(r) }
+    }
+}
+
+/// The value is kept, but something it was made from is running again.
+pub fn Engine.is_suspect<V: std.Clone + std.Storable, S: std.Storable>(e: Engine<V, S>, id: u32) -> bool { e.nodes[id.to_u64()].suspect }
+
+// Starts a node over on its own, remembering what its dependents consumed.
+priv fn Engine.restart<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, ordered: bool) {
+    let i = id.to_u64()
+    let kept: Option<V> = if e.nodes[i].before.is_some() { std.mem.take(mut e.nodes[i].before) } else { e.nodes[i].value.clone() }
+    e.nodes[i].order_only_reason = ordered
+    e.stop(id, State.Idle)
+    e.nodes[i].before = kept
+    if e.nodes[i].interest > 0 { e.schedule(id) }
+}
+
+// Decides about the suspects above a settled node: they restart when it
+// changed, and are cleared once nothing below them is unsettled.
+priv fn Engine.resolve<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32, same: bool) {
+    let revision = e.nodes[id.to_u64()].revision
+    let clear: Vec<u32> = []
+    for r in e.nodes[id.to_u64()].rdeps.clone() {
+        let x = r.to_u64()
+        if !e.nodes[x].suspect { continue }
+        let .Some(k) = e.edge_at(r, id) else { continue }
+        if same {
+            if e.nodes[x].edges[k].seen != 0 { e.nodes[x].edges[k].seen = revision }
+            clear.push(r)
+        } else { e.restart(r, e.nodes[x].edges[k].order_only) }
+    }
+    while clear.try_pop() is .Some(n) {
+        let i = n.to_u64()
+        if !e.nodes[i].suspect { continue }
+        let unsettled = false
+        for x in e.nodes[i].edges { if e.status(x.node) == Dep.Pending || e.nodes[x.node.to_u64()].before.is_some() { unsettled = true } }
+        if unsettled { continue }
+        e.nodes[i].suspect = false
+        for r in e.nodes[i].rdeps.clone() { if e.nodes[r.to_u64()].suspect { clear.push(r) } else { e.nudge(r) } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subscriptions
+
+/// Subscribes to a node: its current value, if any, then later updates.
+pub fn Engine.subscribe<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, id: u32) -> u64 {
+    let i = id.to_u64()
+    let k = e.subs.len()
+    e.subs.push(Sub { node: id, live: true })
+    e.nodes[i].subs.push(k.to_u32())
+    if e.value(id) is .Some(v) {
+        e.seq += 1
+        e.subs[k].values.push(Pending { seq: e.seq, event: .Value { revision: e.nodes[i].revision, value: v.clone() } })
+    }
+    let st = e.nodes[i].state
+    if st == State.Complete { e.subs[k].terminal = .Some(.Completed) }
+    if st == State.Failed && e.diagnostic(id) is .Some(d) { e.subs[k].terminal = .Some(.Failed(d.clone())) }
+    e.demand(id, false)
+    k
+}
+
+pub fn Engine.unsubscribe<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, sub: u64) {
+    if !e.subs[sub].live { return }
+    let id = e.subs[sub].node
+    e.subs[sub] = Sub { node: id, live: false }
+    let s = sub.to_u32()
+    let i = id.to_u64()
+    if e.nodes[i].subs.find_index({ x => x == s }) is .Some(at) { e.nodes[i].subs.remove(at) ?? 0 }
+    e.undemand(id, false)
+}
+
+/// Pops the next update in publication order; a terminal update comes last.
+pub fn Engine.next_event<V: std.Clone + std.Storable, S: std.Storable>(mut e: Engine<V, S>, sub: u64) -> Option<Event<V>> {
+    let values = e.subs[sub].values.len()
+    let events = e.subs[sub].events.len()
+    if values + events == 0 { return std.mem.take(mut e.subs[sub].terminal) }
+    let value_first = events == 0 || (values > 0 && e.subs[sub].values[0].seq < e.subs[sub].events[0].seq)
+    let popped = if value_first { e.subs[sub].values.try_remove(0) } else { e.subs[sub].events.try_remove(0) }
+    let .Some(p) = popped else { return .None }
+    .Some(p.event)
+}
+
+/// Cancels host work, closes every source once and drops the graph.
+pub fn Engine.teardown<V: std.Clone + std.Storable, S: std.Storable, D: Driver<V, S>>(mut e: Engine<V, S>, mut d: D) {
+    let k: u64 = 0
+    while k < e.nodes.len() {
+        e.discard_work(k.to_u32())
+        k += 1
+    }
+    e.close_disposed(mut d)
+    e.nodes.clear()
+    e.sources.clear()
+    e.keys.clear()
+    e.roots.clear()
+    e.subs.clear()
+    e.ready.clear()
+    e.completions.clear()
+}

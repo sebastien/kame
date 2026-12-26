@@ -158,38 +158,19 @@ to validate an input is not evidence of changed bytes and must not be presented
 as a confirmed change. Existing debounce, reaping, source-reload and recovery
 obligations remain unchanged.
 
-## WASM host boundary
+## Sessions and hosts
 
-The module owns roots and dependency invalidation; it performs no filesystem
-watching or clock reads. In a watch session, retained service process ownership
-and event correlation are keyed to the session and stable service identity
-rather than a discarded program generation, so a replacement generation can
-adopt a running service without issuing another start request. Closing the watch
-session releases adopted services. Additive ABI calls accept a JSON array of
-target names, copy a nonmutating snapshot of busy state, root results and
-observed resources, and invalidate a validated JSON array of file/glob keys.
-Invalid batches have no partial effects. Queries preserve buffer-size/copy
-semantics and the static
-allocation-failure boundary. A settled file resource reports whether its cached
-observation was missing, allowing hosts to catch a file created before its first
-scan. The JS host owns notifications, fallback polling, source loading and signals.
-Automatic OS subscriptions are CLI-only; the JavaScript embedding API retains
-explicit `invalidate(resources)` for custom hosts. The Python wrapper inherits
-the selected CLI host's notification behavior.
+Retained service processes belong to the session and to a stable service identity,
+not to one generation of the program, so a replacement can adopt a running service
+without starting it again. Closing the session releases adopted services.
 
-Ordinary WASM invalidation reclaims detached external file and glob producers
-from previous evaluations even if the host never requests a snapshot. Idle
-JavaScript iterator polls do not serialize a snapshot; the initial batch and
-subsequent event batches include the current snapshot.
+On Linux the system reports changes; elsewhere, and on Node for Windows, watching
+polls. A file created before its first scan is still noticed. The Python client
+inherits the behavior of the CLI that it starts.
 
-A file invalidation record with `observedOnly: true` instead records a host's
-fingerprinted change during active production without invalidating or cancelling
-the running graph. This preserves evidence of transient edits until completion
-validation; the host still queues an ordinary invalidation for the next cycle.
-The optional field must be boolean and obeys whole-batch validation. Watch
-snapshots include `changedInputs`, a list of confirmed changed file keys from the
-completed cycle, so completion validation can request recovery even without a
-filesystem notification.
+A change that arrives while a recipe runs does not cancel it. It is kept as
+evidence until completion is validated, and queued for the next cycle. Completion
+validation can request recovery even without a filesystem notification.
 
 ## Acceptance
 

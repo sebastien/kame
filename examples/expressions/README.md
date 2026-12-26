@@ -5,7 +5,7 @@ declaring build rules?
 
 These `.km` programs contain only definitions. Start here even if you have never
 used Make or a shell. All commands below run from this directory; `kame` means
-the CLI on your PATH (or the absolute path to `build/kame.debug`).
+the CLI on your PATH (or the absolute path to `dist/kame`).
 
 ## 1. From an expression to a program
 

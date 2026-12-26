@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T048-11 Kash loop reuse"
 cli_build
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"

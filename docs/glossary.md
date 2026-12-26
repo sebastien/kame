@@ -206,9 +206,7 @@ object or payload. A **lifetime** bounds validity, including borrowed source dat
 Kame distinguishes instance, program, engine, and run/message lifetimes; these
 logical owners can share an allocator. Boundary crossings require explicit
 cloning or transfer. An **arena** is an allocation strategy, commonly releasing
-storage together on reset, not a synonym for ownership. WASM instances use a
-fixed backing buffer managed by a coalescing **reclaiming heap**, which can free
-individual blocks while the compiled program remains alive.
+storage together on reset, not a synonym for ownership.
 
 ### Producer
 

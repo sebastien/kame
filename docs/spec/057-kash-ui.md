@@ -222,10 +222,9 @@ that the request was never presented.
 
 ### Embedding hosts
 
-WASM hosts receive an interaction as request kind 47. Its payload is the request
-object and its completion is the answer object, under the ordinary completion,
-cancellation and generation rules. JavaScript embeddings service it through
-`hostRequest` with a `json` completion. The default Node host completes it with
+An embedding host receives an interaction as a request whose payload is the
+request object and whose completion is the answer object, under the ordinary
+cancellation and generation rules. A host without a backend completes it with
 `{"declined": "unavailable"}`.
 
 ### Terminal backend
@@ -354,4 +353,4 @@ statement like any other failure, and `??` does not recover them.
 | Adapters | Direct execution without arguments, in the session directory and environment, with the rest of the list as `KASH_UI`; one request line in and one answer line out; nonzero status and extra output rejected; stderr discarded; process groups reaped on cancellation and interrupt; under a pseudo-terminal, Ctrl-C reporting 130 without a diagnostic and Ctrl-Z stopping the job. |
 | Terminal backend | Under a pseudo-terminal: redirected stdout and captures; declines without a terminal and while a process holds it; mode restoration; typed-ahead input never answering; escaped control characters; wide characters and truncation; keys, grids, groups and multiple selection; Ctrl-Z and resume; `TERM=dumb`; `NO_COLOR`; if emitted, OSC 7501 report and clear without payload text. |
 | Editor pickers | Under a pseudo-terminal: each command; history scope, eligibility and insertion without execution; escaped paths, hidden names, the symlink rule and snapshot bounds; cancellation and one-step undo. Adapters get neither history nor unsubmitted editor text. |
-| Embedding | Kind 47 round trips through a `hostRequest` callback; the default Node host declining; cancellation and late completions. |
+| Embedding | Round trips through a host callback; a host without a backend declining; cancellation and late completions. |

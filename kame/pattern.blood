@@ -1,0 +1,722 @@
+// Path and text patterns: `*`, `**`, `?`, classes and `{name:matcher}`
+// groups, matched by backtracking over the pattern text.
+namespace kame
+
+@derive(Copy)
+pub struct Span { pub from: u64, pub to: u64 }
+
+/// Capture spans by group order. Named groups that repeat must agree.
+pub struct Match { pub spans: Vec<Span>, pub names: Vec<Span> }
+
+/// `loose` serves file discovery: `./` is optional and `**/` may match nothing.
+struct Matcher { pat: Vec<u8>, text: Vec<u8>, out: Match, steps: u64, spent: u64, loose: bool, regexes: Vec<(u64, Vec<RegexOp>)> }
+
+pub fn match_pattern(pat: str, text: str, loose: bool) -> Option<Match> { match_within(pat, text, loose).0 }
+
+/// Regex steps one match may take. Each end a regex could have counts as a
+/// match of its own, so that implementations give up at about the same length.
+const REGEX_STEPS: u64 = 1000000
+
+/// Also tells whether the match took too many regex steps to know.
+pub fn match_within(pat: str, text: str, loose: bool) -> (Option<Match>, bool) {
+    let pb: [u8] = pat
+    let tb: [u8] = text
+    let skip_p: u64 = 0
+    let skip_t: u64 = 0
+    if loose {
+        // `./a` and `a` name the same location.
+        while std.bytes.starts_with(pb[skip_p..], "./") { skip_p += 2 }
+        while std.bytes.starts_with(tb[skip_t..], "./") { skip_t += 2 }
+    }
+    let m = Matcher { pat: pb[skip_p..].to_vec(), text: tb[skip_t..].to_vec(), out: Match { spans: [], names: [] }, steps: 0, spent: 0, loose, regexes: [] }
+    let stops: Vec<Stop> = []
+    if !m.go(0, 0, mut stops) || m.spent > REGEX_STEPS { return (.None, m.spent > REGEX_STEPS) }
+    // Report spans relative to the caller's text.
+    let spans: Vec<Span> = [Span { from: s.from + skip_t, to: s.to + skip_t } for s in m.out.spans]
+    let names: Vec<Span> = [Span { from: s.from + skip_p, to: s.to + skip_p } for s in m.out.names]
+    (.Some(Match { spans, names }), false)
+}
+
+@derive(Copy)
+struct Stop { at: u64, open: u64, name: Span, slot: u64 }
+
+fn group_close(b: [u8], open: u64) -> u64 {
+    let depth: u64 = 0
+    let k = open
+    while k < b.len {
+        if b[k] == '\\' { k += 1 } else if b[k] == '{' { depth += 1 } else if b[k] == '}' {
+            depth -= 1
+            if depth == 0 { return k }
+        }
+        k += 1
+    }
+    b.len
+}
+
+/// Records a finished capture and continues after its `}`; a repeated name
+/// must match the same text.
+fn Matcher.leave(mut m: Matcher, s: Stop, t: u64, mut stops: Vec<Stop>) -> bool {
+    if t == s.open { return false }
+    for k in 0..m.out.names.len() {
+        if k != s.slot && s.name.to > s.name.from && std.bytes.eq(m.pat[m.out.names[k].from..m.out.names[k].to], m.pat[s.name.from..s.name.to]) {
+            let o = m.out.spans[k]
+            if !std.bytes.eq(m.text[o.from..o.to], m.text[s.open..t]) { return false }
+        }
+    }
+    let old = m.out.spans[s.slot]
+    m.out.spans[s.slot] = Span { from: s.open, to: t }
+    if m.go(s.at + 1, t, mut stops) { return true }
+    m.out.spans[s.slot] = old
+    false
+}
+
+/// Anchored leftmost-shortest search; `*`, `**` and captures are non-empty.
+fn Matcher.go(mut m: Matcher, p0: u64, t0: u64, mut stops: Vec<Stop>) -> bool {
+    let p = p0
+    let t = t0
+    m.steps += 1
+    if m.steps > 1000000 || m.spent > REGEX_STEPS { return false }
+    while true {
+        if stops.len() > 0 && p == stops[stops.len() - 1].at {
+            let s = stops[stops.len() - 1]
+            stops.truncate(stops.len() - 1)
+            if m.leave(s, t, mut stops) { return true }
+            stops.push(s)
+            return false
+        }
+        if p >= m.pat.len() { return t == m.text.len() }
+        let c = m.pat[p]
+        if c == '{' {
+            let close = group_close(m.pat, p)
+            if close >= m.pat.len() { return false }
+            let end = p + 1
+            while end < close && name_char(m.pat[end]) { end += 1 }
+            let named = end == close || m.pat[end] == ':'
+            let name = Span { from: p + 1, to: if named { end } else { p + 1 } }
+            let slot = m.out.spans.len()
+            m.out.spans.push(Span { from: 0, to: 0 })
+            m.out.names.push(name)
+            let stop = Stop { at: close, open: t, name, slot }
+            let start = if !named { p + 1 } else if end == close { close } else { end + 1 }
+            let ok = false
+            if start == close {
+                // `{name}` is `{name:*}`.
+                let k = t
+                while !ok && k < m.text.len() && m.text[k] != '/' {
+                    k += 1
+                    ok = m.leave(stop, k, mut stops)
+                }
+            } else if m.pat[start] == '~' {
+                let (ends, all) = m.regex_ends(start + 1, close, t)
+                let before = m.spent
+                for e in ends {
+                    m.spent = before + e.1
+                    if m.spent > REGEX_STEPS { break }
+                    ok = m.leave(stop, e.0, mut stops)
+                    if ok { break }
+                    before = m.spent - e.1
+                }
+                if !ok && m.spent <= REGEX_STEPS { m.spent = before + all }
+            } else {
+                stops.push(stop)
+                ok = m.go(start, t, mut stops)
+                if !ok { let _ = stops.try_pop() }
+            }
+            if !ok {
+                m.out.spans.truncate(slot)
+                m.out.names.truncate(slot)
+            }
+            return ok
+        }
+        if c == '*' {
+            let deep = p + 1 < m.pat.len() && m.pat[p + 1] == '*'
+            let next = if deep { p + 2 } else { p + 1 }
+            if m.loose {
+                let from = if deep && next < m.pat.len() && m.pat[next] == '/' { next + 1 } else { next }
+                if m.go(from, t, mut stops) { return true }
+            }
+            let k = t
+            while k < m.text.len() && (deep || m.text[k] != '/') {
+                k += 1
+                if m.go(next, k, mut stops) { return true }
+            }
+            return false
+        }
+        if t >= m.text.len() { return false }
+        if c == '?' {
+            if m.text[t] == '/' { return false }
+            p += 1
+            t += 1
+            while t < m.text.len() && m.text[t] >= 128 && m.text[t] < 192 { t += 1 }
+            continue
+        }
+        if c == '[' {
+            let end = class_end(m.pat, p)
+            if end == 0 || m.text[t] == '/' || !in_class(m.pat, p, end, m.text[t]) { return false }
+            p = end
+            t += 1
+            continue
+        }
+        if c == '\\' && p + 1 < m.pat.len() {
+            p += 1
+            c = m.pat[p]
+        }
+        if m.text[t] != c { return false }
+        p += 1
+        t += 1
+    }
+    false
+}
+
+/// Offset past the `]` of the class opened at `at`, or 0 when it is malformed.
+fn class_end(b: [u8], at: u64) -> u64 {
+    let k = at + 1
+    if k < b.len && b[k] == '!' { k += 1 }
+    let from = k
+    while k < b.len && b[k] != ']' { k += if b[k] == '\\' { 2 } else { 1 } }
+    if k >= b.len || k == from { 0 } else { k + 1 }
+}
+
+fn in_class(b: [u8], at: u64, end: u64, c: u8) -> bool {
+    let k = at + 1
+    let not = b[k] == '!'
+    if not { k += 1 }
+    let hit = false
+    while k < end - 1 {
+        if b[k] == '\\' { k += 1 }
+        let lo = b[k]
+        let hi = lo
+        if k + 2 < end - 1 && b[k + 1] == '-' {
+            k += 2
+            if b[k] == '\\' { k += 1 }
+            hi = b[k]
+        }
+        if c >= lo && c <= hi { hit = true }
+        k += 1
+    }
+    hit != not
+}
+
+// ---------------------------------------------------------------------------
+// Portable regular expressions: byte NFA programs
+
+@derive(Copy)
+enum RegexOp { Byte(u8), Any, Class(Span), Split(i64, i64), Jump(i64) }
+
+struct Regex { src: Vec<u8>, at: u64, end: u64, bad: Option<u64> }
+
+/// Compiles `src[at..end]`; `bad` is the offset of invalid syntax.
+/// Jumps are relative so that quantified fragments can move.
+fn compile_regex(src: [u8], at: u64, end: u64) -> (Vec<RegexOp>, Option<u64>) {
+    let r = Regex { src: src.to_vec(), at, end, bad: .None }
+    let code = r.alternatives()
+    if r.bad.is_none() && r.at < end { r.bad = .Some(r.at) }
+    (code, r.bad)
+}
+
+fn Regex.alternatives(mut r: Regex) -> Vec<RegexOp> {
+    let left = r.sequence()
+    while r.bad.is_none() && r.at < r.end && r.src[r.at] == '|' {
+        r.at += 1
+        let right = r.sequence()
+        let out: Vec<RegexOp> = [RegexOp.Split(1, left.len().to_i64() + 2)]
+        out.append_copy(left)
+        out.push(RegexOp.Jump(right.len().to_i64() + 1))
+        out.append_copy(right)
+        left = out
+    }
+    left
+}
+
+fn Regex.sequence(mut r: Regex) -> Vec<RegexOp> {
+    let out: Vec<RegexOp> = []
+    let from = r.at
+    while r.bad.is_none() && r.at < r.end && r.src[r.at] != '|' && r.src[r.at] != ')' {
+        let one = r.single()
+        if r.bad.is_none() && r.at < r.end {
+            let q = r.src[r.at]
+            if q == '?' || q == '*' || q == '+' {
+                r.at += 1
+                let n = one.len().to_i64()
+                let made: Vec<RegexOp> = []
+                if q != '+' { made.push(RegexOp.Split(1, if q == '*' { n + 2 } else { n + 1 })) }
+                made.append_copy(one)
+                if q == '*' { made.push(RegexOp.Jump(-n - 1)) }
+                if q == '+' { made.push(RegexOp.Split(-n, 1)) }
+                one = made
+                if r.at < r.end && (r.src[r.at] == '?' || r.src[r.at] == '*' || r.src[r.at] == '+') { r.bad = .Some(r.at) }
+            }
+        }
+        out.append_copy(one)
+    }
+    if r.bad.is_none() && r.at == from { r.bad = .Some(r.at) }
+    out
+}
+
+fn Regex.single(mut r: Regex) -> Vec<RegexOp> {
+    let c = r.src[r.at]
+    let at = r.at
+    r.at += 1
+    match c {
+        '.' => [RegexOp.Any],
+        '[' => {
+            let end = class_end(r.src, at)
+            if end == 0 || end > r.end {
+                r.bad = .Some(at)
+                return []
+            }
+            r.at = end
+            [RegexOp.Class(Span { from: at, to: end })]
+        }
+        '(' => {
+            let inner = r.alternatives()
+            if r.bad.is_some() { return [] }
+            if r.at >= r.end || r.src[r.at] != ')' {
+                r.bad = .Some(at)
+                return []
+            }
+            r.at += 1
+            inner
+        }
+        '?' | '*' | '+' | ')' | '{' | '}' => {
+            r.bad = .Some(at)
+            []
+        }
+        '\\' => {
+            let escaped = r.at < r.end
+            if !escaped || ((r.src[r.at] == 'p' || r.src[r.at] == 'P') && r.at + 1 < r.end && r.src[r.at + 1] == '{') {
+                r.bad = .Some(at)
+                return []
+            }
+            r.at += 1
+            [RegexOp.Byte(r.src[r.at - 1])]
+        }
+        _ => [RegexOp.Byte(c)],
+    }
+}
+
+/// Every end of a non-empty regex match starting at `t`, shortest first, with
+/// the steps it takes to try all ends up to it; and the steps of all ends.
+fn Matcher.regex_ends(mut m: Matcher, from: u64, to: u64, t: u64) -> (Vec<(u64, u64)>, u64) {
+    let which: Option<u64> = .None
+    for k in 0..m.regexes.len() { if m.regexes[k].0 == from { which = .Some(k) } }
+    if which.is_none() {
+        let made = compile_regex(m.pat, from, to)
+        if made.1.is_some() { return ([], 0) }
+        m.regexes.push((from, made.0))
+        which = .Some(m.regexes.len() - 1)
+    }
+    let i = which ?? 0
+    let ends: Vec<(u64, u64)> = []
+    // Steps of the longest text so far, and of every text up to it.
+    let one: u64 = 0
+    let all: u64 = 0
+    let size = m.regexes[i].1.len()
+    let now: Vec<u64> = []
+    let marks: Vec<u64> = [0 for _ in 0..size + 1]
+    let stamp: u64 = 1
+    one += m.close_over(i, 0, stamp, mut marks, mut now)
+    let k = t
+    while !now.is_empty() && k < m.text.len() {
+        let c = m.text[k]
+        k += 1
+        stamp += 1
+        let next: Vec<u64> = []
+        for s in now {
+            one += 1
+            if s >= size { continue }
+            let hit = match m.regexes[i].1[s] {
+                .Byte(b) => b == c,
+                .Any => c != '/',
+                .Class(span) => in_class(m.pat, span.from, span.to, c),
+                _ => false,
+            }
+            if hit { one += m.close_over(i, s + 1, stamp, mut marks, mut next) }
+        }
+        now = next
+        all += one
+        if marks[size] == stamp { ends.push((k, all)) }
+        if m.spent + all > REGEX_STEPS { break }
+    }
+    (ends, all)
+}
+
+/// Adds the states reachable from `s` without consuming a byte; returns how
+/// many states that took.
+fn Matcher.close_over(m: Matcher, i: u64, s: u64, stamp: u64, mut marks: Vec<u64>, mut out: Vec<u64>) -> u64 {
+    if marks[s] == stamp { return 0 }
+    marks[s] = stamp
+    if s < m.regexes[i].1.len() {
+        match m.regexes[i].1[s] {
+            .Split(a, b) => {
+                let n = m.close_over(i, (s.to_i64() + a).to_u64(), stamp, mut marks, mut out)
+                return 1 + n + m.close_over(i, (s.to_i64() + b).to_u64(), stamp, mut marks, mut out)
+            }
+            .Jump(a) => { return m.close_over(i, (s.to_i64() + a).to_u64(), stamp, mut marks, mut out) }
+            _ => {}
+        }
+    }
+    out.push(s)
+    1
+}
+
+fn positional(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len < 2 || b[0] != '_' || (b.len > 2 && b[1] == '0') { return .None }
+    for k in 1..b.len { if !std.text.is_ascii_digit(b[k]) { return .None } }
+    let n: Option<u64> = try std.num.parse_u64(s[1..])
+    n
+}
+
+/// What pattern text denotes: matchers, references, or a syntax error.
+pub struct Shape { pub matchers: bool, pub references: bool, pub regex: bool, pub error: str, pub at: u64 }
+
+/// What is wrong with a pattern: the reason and the bytes at fault.
+fn pattern_flaw(text: str) -> Option<(str, u64, u64)> {
+    let b: [u8] = text
+    let k: u64 = 0
+    while k < b.len {
+        let c = b[k]
+        if c == '\\' {
+            if k + 1 == b.len { return .Some(("unfinished pattern escape", k, k + 1)) }
+            k += 2
+            continue
+        }
+        if c == '[' {
+            let end = k + 1
+            while end < b.len && b[end] != ']' { end += if b[end] == '\\' && end + 1 < b.len { 2 } else { 1 } }
+            if end >= b.len { return .Some(("unclosed path glob class", k, b.len)) }
+            if !kame.syntax.valid_class(b[k + 1..end]) { return .Some(("invalid glob character class", k, end + 1)) }
+            k = end
+        }
+        if c != '{' {
+            k += 1
+            continue
+        }
+        let open = k
+        k += 1
+        if k < b.len && b[k] == '*' {
+            let end = if k + 1 < b.len && b[k + 1] == '*' { k + 2 } else { k + 1 }
+            if end >= b.len || b[end] != '}' { return .Some(("invalid anonymous matcher", open, end + 1)) }
+            k = end + 1
+            continue
+        }
+        let named = k
+        if k < b.len && b[k] != '~' {
+            while k < b.len && b[k] < 128 && name_char(b[k]) { k += 1 }
+            if k == named { return .Some(("empty pattern group", open, k + 1)) }
+            if k >= b.len || (b[k] != '}' && b[k] != ':') { return .Some(("unclosed pattern group", open, k + 1)) }
+            if b[k] == '}' {
+                if std.text.is_ascii_digit(b[named]) || b[named] == '-' { return .Some(("invalid reference name", named, k)) }
+                k += 1
+                continue
+            }
+            k += 1
+        } else if k >= b.len { return .Some(("empty pattern group", open, k + 1)) }
+        let from = k
+        while k < b.len && b[k] != '}' { k += if b[k] == '\\' { 2 } else { 1 } }
+        if from < b.len && b[from] == '~' {
+            if k >= b.len { return .Some(("unclosed regular-expression matcher", open, b.len)) }
+            if kame.syntax.regex_error(b.to_vec(), from + 1, k) is .Some(at) {
+                return .Some((if b[at] == '{' { "counted repetition is not supported in a regular-expression matcher; use ?, * or +, or repeat the item" } else { "invalid regular-expression matcher" }, at, at + 1))
+            }
+        } else {
+            if k == b.len + 1 { return .Some(("unfinished pattern escape", b.len - 1, b.len)) }
+            if k >= b.len { return .Some(("unclosed pattern group", open, b.len)) }
+            if !kame.syntax.valid_glob(b[from..k]) { return .Some(("invalid capture pattern", from, k)) }
+        }
+        k += 1
+    }
+    .None
+}
+
+pub fn pattern_shape(text: str) -> Shape {
+    let b: [u8] = text
+    let out = Shape { matchers: false, references: false, regex: false, error: "", at: 0 }
+    let numbered: Option<u64> = .None
+    let k: u64 = 0
+    while k < b.len {
+        let c = b[k]
+        if c == '\\' {
+            k += 2
+            continue
+        }
+        if c == '*' || c == '?' { out.matchers = true }
+        if c == '[' {
+            let end = class_end(b, k)
+            if end == 0 { return Shape { error: "malformed character class", at: k, ..out } }
+            out.matchers = true
+            k = end
+            continue
+        }
+        if c == '{' {
+            let close = group_close(b, k)
+            if k + 1 >= b.len || close == k + 1 { return Shape { error: "empty pattern group", at: k, ..out } }
+            if close >= b.len { return Shape { error: "unclosed pattern group", at: k, ..out } }
+            let end = k + 1
+            while end < close && name_char(b[end]) { end += 1 }
+            if end == close {
+                out.references = true
+                if positional(std.bytes.to_str(b[k + 1..end]) ?? "").is_some() { numbered = .Some(k) }
+            } else {
+                out.matchers = true
+                let from = if b[end] == ':' { end + 1 } else { k + 1 }
+                if from >= close { return Shape { error: "empty pattern group", at: k, ..out } }
+                if b[from] == '~' {
+                    out.regex = true
+                    if compile_regex(b, from + 1, close).1 is .Some(at) { return Shape { error: "invalid regular-expression matcher", at, ..out } }
+                }
+            }
+            k = close + 1
+            continue
+        }
+        k += 1
+    }
+    if out.matchers { if numbered is .Some(at) { return Shape { error: "positional reference is not valid in a path pattern", at, ..out } } }
+    out
+}
+
+/// One step of a pattern: a byte, a class, one character, or a run.
+@derive(Copy)
+enum Glyph { Byte(u8), Class(u64, u64), One, Run, Deep, Gap }
+
+/// The steps of a pattern, or nothing when it holds a regular expression.
+fn steps_of(b: [u8], from: u64, to: u64, loose: bool, mut out: Vec<Glyph>) -> bool {
+    let k = from
+    while k < to {
+        let c = b[k]
+        if c == '{' {
+            let close = group_close(b, k)
+            if close >= to { return false }
+            let end = k + 1
+            while end < close && name_char(b[end]) { end += 1 }
+            let start = if end == close { close } else if b[end] == ':' { end + 1 } else { k + 1 }
+            if start < close && b[start] == '~' { return false }
+            if start == close { out.push(Glyph.Run) } else if !steps_of(b, start, close, loose, mut out) { return false }
+            k = close + 1
+            continue
+        }
+        if c == '*' {
+            let deep = k + 1 < to && b[k + 1] == '*'
+            k += if deep { 2 } else { 1 }
+            // Searching lets a run be empty, and `**/` with its slash.
+            if deep && loose && k < to && b[k] == '/' {
+                out.push(Glyph.Gap)
+                k += 1
+            } else { out.push(if deep { Glyph.Deep } else { Glyph.Run }) }
+            continue
+        }
+        if c == '?' { out.push(Glyph.One) } else if c == '[' && class_end(b, k) > 0 {
+            let end = class_end(b, k)
+            out.push(Glyph.Class(k, end))
+            k = end
+            continue
+        } else {
+            if c == '\\' && k + 1 < to { k += 1 }
+            out.push(Glyph.Byte(b[k]))
+        }
+        k += 1
+    }
+    true
+}
+
+fn Glyph.takes(s: Glyph, b: [u8], c: u8) -> bool {
+    match s {
+        .Byte(x) => x == c,
+        .Class(at, end) => c != '/' && in_class(b, at, end, c),
+        .One | .Run => c != '/',
+        .Deep | .Gap => true,
+    }
+}
+
+/// Whether some path matches both the search `a` and the output pattern `b`;
+/// nothing when regular expressions leave it open.
+pub fn patterns_meet(a: str, b: str) -> Option<bool> {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let xs: Vec<Glyph> = []
+    let ys: Vec<Glyph> = []
+    if !steps_of(ab, 0, ab.len, true, mut xs) || !steps_of(bb, 0, bb.len, false, mut ys) { return .None }
+    // A state is a place in each pattern and whether the run there has begun.
+    let wide = ys.len() + 1
+    let seen: Vec<bool> = [false for _ in 0..(xs.len() + 1) * wide * 2]
+    let todo: Vec<(u64, u64, bool)> = [(0, 0, false)]
+    while todo.try_pop() is .Some(s) {
+        let key = (s.0 * wide + s.1) * 2 + (if s.2 { 1 } else { 0 })
+        if seen[key] { continue }
+        seen[key] = true
+        let x_run = s.0 < xs.len() && (xs[s.0] is .Run || xs[s.0] is .Deep || xs[s.0] is .Gap)
+        let y_run = s.1 < ys.len() && (ys[s.1] is .Run || ys[s.1] is .Deep)
+        if x_run { todo.push((s.0 + 1, s.1, s.2)) }
+        if y_run && s.2 { todo.push((s.0, s.1 + 1, false)) }
+        if s.0 == xs.len() && s.1 == ys.len() { return .Some(true) }
+        if s.0 == xs.len() || s.1 == ys.len() { continue }
+        let x = xs[s.0]
+        let y = ys[s.1]
+        for c in 1..256 {
+            let c = c.to_u8()
+            if !x.takes(ab, c) || !y.takes(bb, c) { continue }
+            // A gap ends with its slash.
+            let nx = if !x_run || (x is .Gap && c == '/') { s.0 + 1 } else { s.0 }
+            todo.push((nx, if y_run { s.1 } else { s.1 + 1 }, y_run))
+            if x is .Gap && c == '/' { todo.push((s.0, if y_run { s.1 } else { s.1 + 1 }, y_run)) }
+        }
+    }
+    .Some(false)
+}
+
+pub fn is_template(text: str) -> bool {
+    let s = pattern_shape(text)
+    s.references && !s.matchers
+}
+
+/// Whether a pattern contains anything beyond literal text.
+pub fn has_glob(s: str) -> bool {
+    let b: [u8] = s
+    let k: u64 = 0
+    while k < b.len {
+        match b[k] {
+            '\\' => { k += 1 }
+            '*' | '?' | '[' | '{' => { return true }
+            _ => {}
+        }
+        k += 1
+    }
+    false
+}
+
+/// The number of literal bytes: larger is more specific.
+pub fn literal_weight(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    let k: u64 = 0
+    while k < b.len {
+        if b[k] == '{' { k = group_close(b, k) } else if b[k] != '*' && b[k] != '?' { n += 1 }
+        k += 1
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// File discovery
+
+/// Expands a glob to sorted paths. With `all`, wildcards also match hidden
+/// names and `**` also selects directories.
+pub fn glob(pat: str, dir: str, all: bool, mut out: Vec<str>) needs { Posix, std.os.Libc } {
+    let b: [u8] = pat
+    // The literal directory prefix bounds the walk.
+    let cut: u64 = 0
+    let k: u64 = 0
+    while k < b.len {
+        let c = b[k]
+        if c == '\\' {
+            k += 2
+            continue
+        }
+        if c == '*' || c == '?' || c == '[' || c == '{' { break }
+        if c == '/' { cut = k + 1 }
+        k += 1
+    }
+    let prefix = unescape(std.bytes.to_str(b[..cut]) ?? "")
+    let components: Vec<str> = []
+    let from = cut
+    let depth: u64 = 0
+    for j in cut..b.len {
+        if b[j] == '{' { depth += 1 }
+        if b[j] == '}' { depth -= 1 }
+        if b[j] == '/' && depth == 0 {
+            components.push(std.bytes.to_str(b[from..j]) ?? "")
+            from = j + 1
+        }
+    }
+    components.push(std.bytes.to_str(b[from..]) ?? "")
+    walk(prefix, dir, components, 0, pat, all, mut out)
+    out.sort_by { x, y => std.text.cmp(x, y) }
+    out.dedup()
+}
+
+/// Quotes what a pattern would interpret.
+fn escape_glob(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        if c == '\\' || c == '*' || c == '?' || c == '[' || c == '{' || c == '}' { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Expands the pattern of a command below `prefix`: hidden names need a dot in
+/// the pattern, and `**` stands for any number of visible directories.
+fn search(prefix: str, dir: str, rest: str, mut out: Vec<str>) needs { Posix, std.os.Libc } {
+    let cut = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    let c = rest[..cut].clone()
+    let last = cut >= rest.len()
+    let more = if last { "" } else { rest[cut + 1..].clone() }
+    if !has_glob(c) {
+        let path = "$prefix${unescape(c)}"
+        if last {
+            if link_meta(absolute(dir, path)).is_some() { out.push(path) }
+        } else if is_dir(absolute(dir, path)) { search("$path/", dir, more, mut out) }
+        return
+    }
+    if c == "**" && !last { search(prefix, dir, more, mut out) }
+    let .Some(entries) = list_folder(absolute(dir, prefix)) else { return }
+    for e in entries {
+        if e.name.starts_with(".") && !(c.starts_with(".") || c.starts_with("\\.")) { continue }
+        let path = "$prefix${e.name}"
+        let folder = e.kind is .Dir
+        if c == "**" {
+            if last { out.push(path.clone()) }
+            if folder { search("$path/", dir, rest, mut out) }
+            continue
+        }
+        if match_pattern(c, e.name, true).is_none() { continue }
+        if last { out.push(path) } else if folder || (e.kind is .Symlink && is_dir(absolute(dir, path))) { search("$path/", dir, more, mut out) }
+    }
+}
+
+pub fn unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < b.len {
+        if b[k] == '\\' && k + 1 < b.len { k += 1 }
+        out.push_byte(b[k])
+        k += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn absolute(dir: str, path: str) -> str {
+    if dir.is_empty() || path.starts_with("/") { return if path.is_empty() { "." } else { path.clone() } }
+    if path.is_empty() { return dir.clone() }
+    "$dir/$path"
+}
+
+fn walk(prefix: str, dir: str, components: Vec<str>, at: u64, whole: str, all: bool, mut out: Vec<str>) needs { Posix, std.os.Libc } {
+    let c = components[at]
+    let last = at + 1 == components.len()
+    if !has_glob(c) {
+        let path = "$prefix${unescape(c)}"
+        if last {
+            if c.is_empty() || link_meta(absolute(dir, path)).is_some() { out.push(path) }
+        } else { walk("$path/", dir, components, at + 1, whole, all, mut out) }
+        return
+    }
+    let deep = c.contains("**")
+    let .Some(entries) = list_folder(absolute(dir, prefix)) else { return }
+    for e in entries {
+        if !all && e.name.starts_with(".") && !c.starts_with(".") { continue }
+        let path = "$prefix${e.name}"
+        let folder = e.kind is .Dir || (e.kind is .Symlink && is_dir(absolute(dir, path)))
+        if deep {
+            if folder && !(e.kind is .Symlink) && e.name != ".kame" { walk("$path/", dir, components, at, whole, all, mut out) }
+            if (all || !folder) && match_pattern(whole, path, true).is_some() { out.push(path) }
+            continue
+        }
+        if last {
+            if match_pattern(c, e.name, true).is_some() { out.push(path) }
+        } else if folder && match_pattern(c, e.name, true).is_some() { walk("$path/", dir, components, at + 1, whole, all, mut out) }
+    }
+}

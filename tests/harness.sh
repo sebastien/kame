@@ -187,7 +187,7 @@ if [ "$JOBS" -gt 1 ] && [ "${#TESTS[@]}" -gt 0 ]; then
 	TESTS+=("${exclusive[@]}")
 	# Prebuild shared artifacts before concurrent standalone tests can race to build them.
 	if [ "$parallel_count" -gt 0 ] && [ -z "${KAME_TEST_PREBUILT:-}" ]; then
-		binary="$(realpath -m --relative-to="$BASE/.." "${CLI_BIN:-$BASE/../build/kame.debug}")"
+		binary="$(realpath -m --relative-to="$BASE/.." "${CLI_BIN:-$BASE/../dist/kame}")"
 		run_setup make -C "$BASE/.." "$binary" dist-wasm 8>&-
 	fi
 fi

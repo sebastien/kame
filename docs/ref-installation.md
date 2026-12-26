@@ -1,7 +1,7 @@
 # Installation and backends
 
-Kame runs as a native Go CLI on Linux and macOS or as a JavaScript CLI backed
-by WebAssembly. A Windows launcher bundle includes the JavaScript and WASM
+Kame runs as a native CLI on Linux, or anywhere with Node.js as a JavaScript CLI
+backed by WebAssembly. A Windows bundle includes the JavaScript and WASM
 runtime files. For a source build, use the
 [contributor guide](ref-contributing.md).
 
@@ -9,9 +9,9 @@ runtime files. For a source build, use the
 
 | Form | Requirements and use |
 | --- | --- |
-| Source-built `dist/kame` | Go toolchain at build time. The native binary runs without Node. |
-| Released native binary | Linux or macOS, on x86-64 or ARM64. Rename the downloaded binary to `kame`. |
-| Released `kame-windows-x64.zip` | Windows x64 and Node.js 18+. Keep all extracted files together and run `kame.exe`. |
+| Source-built `dist/kame` | [Blood](https://blood-lang.org/) at build time. The native binary runs without Node. |
+| Released native binary | Linux, on x86-64 or ARM64. Rename the downloaded binary to `kame`. |
+| Released `kame-windows-x64.zip` | Windows x64 and Node.js 18+. Keep all extracted files together and run `kame.cmd`. |
 | Released `kame.js` + `kame.wasm` | Node.js 18+; keep both files adjacent and rename `kame.js` to `kame.mjs`, or set `"type": "module"` in their directory's `package.json`. |
 | npm package | Node.js 18+ and npm; packages the WASM pair. |
 
@@ -20,21 +20,21 @@ platform-specific coverage.
 
 ### Automatic cleanup support
 
-Ownership-aware `do clean` is implemented by the native POSIX host, with Linux
-acceptance coverage. It requires descriptor-relative filesystem operations and
-project locking.
+`do clean` works natively and on Node, and both keep one record of what they
+built. On Linux it reaches files through open folders, so nobody can redirect it
+by replacing a folder on the way. Node has no such calls on Windows and macOS:
+there it checks a folder and then uses its path, which leaves a short moment for
+such a replacement. Do not clean a project there that others can write to.
+Outputs that a Go version of Kame built are unknown to this one and stay.
 
-The Node/WASM CLI (including npm) rejects `do clean`, including its `--dry-run`,
-`--keep` and `--release` forms, with exit status 1; files and ownership records
-remain intact. An authored `clean` is an ordinary task on either backend, never
-an implicit target or fallback for `do clean`. Cache eviction through
-`do cache clean` is separate.
+An authored `clean` is an ordinary task, never an implicit target or fallback for
+`do clean`. Cache eviction through `do cache clean` is separate.
 
 ## Verify a release before running it
 
 Choose an existing tag from [GitHub Releases](https://github.com/sebastien/kame/releases).
 `VERSION` in a checkout and locally staged assets do not establish publication.
-The release contains four native binaries, the Windows bundle, the standalone
+The release contains two native binaries, the Windows bundle, the standalone
 WASM pair, `VERSION`, `PROVENANCE.json`, `SHA256SUMS`, and `SHA256SUMS.sig`.
 
 Obtain the release operator's Ed25519 **public** key in PEM format and verify its
@@ -54,8 +54,7 @@ public_key=${KAME_RELEASE_PUBLIC_KEY:?Set an absolute trusted PEM key path}
 base="https://github.com/sebastien/kame/releases/download/v$version"
 mkdir kame-download
 cd kame-download
-for asset in kame-linux-x86_64 kame-linux-arm64 \
-  kame-darwin-x86_64 kame-darwin-arm64 kame-windows-x64.zip \
+for asset in kame-linux-x86_64 kame-linux-arm64 kame-windows-x64.zip \
   kame.js kame.wasm VERSION PROVENANCE.json SHA256SUMS SHA256SUMS.sig; do
   curl -fL "$base/$asset" -o "$asset"
 done

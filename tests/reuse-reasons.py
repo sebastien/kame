@@ -92,7 +92,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert not reasons(run(configured, config_args))
 
     # A child snapshot is aggregate evidence, not evidence about particular names.
-    explain = 'SHELL = "/bin/sh"\nrule ./explained : ./input\n\tcp input explained\n'
+    explain = 'SHELL = "/bin/sh"\nENV_INPUTS = ["REASON_TEST"]\nrule ./explained : ./input\n\tcp input explained\n'
     first = reasons(run(explain, ['--json', './explained']))
     assert any(e['reason'] in ('record-missing', 'proof-unverifiable') for e in first), first
     stamp = (project / 'explained').stat().st_mtime_ns
@@ -132,8 +132,7 @@ with tempfile.TemporaryDirectory() as temporary:
     selected = reasons(run(cached_reason, ['--json', 'reason-cached']))
     assert [e['reason'] for e in selected] == ['record-missing'], selected
     assert not reasons(run(cached_reason, ['--json', 'reason-cached']))
-    cache_bucket = 'tasks' if backend == 'native' else 'host'
-    records = [record for record in (project / '.kame/cache' / cache_bucket).iterdir() if record.is_file()]
+    records = [record for record in (project / '.kame/cache/tasks').iterdir() if record.is_file()]
     assert records
     for record in records:
         record.write_bytes(b'corrupt')

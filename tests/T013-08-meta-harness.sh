@@ -10,7 +10,7 @@ test-start "T013-08 harness scheduling and results"
 repo="$TEST_PATH/runner"
 mkdir -p "$repo/tests"
 cp "$CLI_ROOT/tests/harness.sh" "$CLI_ROOT/tests/lib-testing.sh" "$repo/tests/"
-printf 'build/kame.debug dist-wasm:\n\t@:\n' >"$repo/Makefile"
+printf 'dist/kame dist-wasm:\n\t@:\n' >"$repo/Makefile"
 
 cat >"$repo/tests/a.sh" <<'SH'
 touch pool-active

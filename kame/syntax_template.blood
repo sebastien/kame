@@ -1,0 +1,1100 @@
+// Template documents, substitution strings and target patterns.
+namespace kame.syntax
+
+/// One part of an unquoted template: 0 literal, 1 expression, 2 reference, 3 tool.
+pub struct TPart { pub form: u8, pub span: Sp, pub text: str = "", pub node: u32 = NO }
+pub struct Tpl { pub span: Sp, pub parts: Vec<TPart> }
+
+pub struct GPart { pub capture: bool, pub text: str = "", pub name: str = "", pub pattern: str = "", pub regex: bool = false, pub span: Sp }
+/// A target with captures; spans are relative to its text of `size` bytes.
+pub struct Goal { pub size: u64, pub parts: Vec<GPart> }
+
+fn tool_byte(b: u8) -> bool { name_next(b) || b == '.' }
+
+/// Reads an unquoted template whose interpolations start with `marker`.
+pub fn Px.template(mut p: Px, start: u64, end: u64, marker: u8) -> (Tpl, Vec<Dg>) {
+    let indent = p.structural.clone()
+    let old = p.enter(start, end, indent, false)
+    let out: Vec<TPart> = []
+    let lit = std.bytes.Bytes.new()
+    let from = start
+    while p.pos < end {
+        let b = p.s[p.pos]
+        if marker == '$' && b == '\\' && p.pos + 1 < end {
+            lit.push_byte(b)
+            lit.push_byte(p.s[p.pos + 1])
+            p.pos += 2
+            continue
+        }
+        if b != marker {
+            lit.push_byte(b)
+            p.pos += 1
+            continue
+        }
+        if p.has(p.pos + 1, "{x/") {
+            let k = p.pos + 4
+            while tool_byte(p.at(k)) { k += 1 }
+            if k > p.pos + 4 && p.at(k) == '}' {
+                flush_literal(mut out, mut lit, from, p.pos)
+                out.push(TPart { form: 3, text: p.slice(p.pos + 4, k), span: Sp { start: p.pos, end: k + 1 } })
+                p.pos = k + 1
+                from = p.pos
+                continue
+            }
+        }
+        if marker == '@' && p.at(p.pos + 1) == '@' {
+            lit.push_byte('@')
+            p.pos += 2
+            continue
+        }
+        if p.at(p.pos + 1) == '{' {
+            let open = p.pos
+            let r = p.expansion(open)
+            if !r.1 {
+                p.error(open, open + 2, "unclosed template interpolation; expected '}'")
+                lit.push_byte(marker)
+                p.pos += 1
+                continue
+            }
+            flush_literal(mut out, mut lit, from, open)
+            let got = move r.0
+            for d in move got.diags { p.diags.push(d) }
+            p.pos = got.end
+            let span = Sp { start: open, end: got.end }
+            if got.node == NO { out.push(TPart { form: 0, text: p.slice(open, got.end), span }) } else { out.push(TPart { form: 2, node: got.node, span }) }
+            from = p.pos
+            continue
+        }
+        lit.push_byte(marker)
+        p.pos += 1
+    }
+    flush_literal(mut out, mut lit, from, p.pos)
+    let got = p.leave(move old, NO)
+    (Tpl { span: Sp { start, end }, parts: out }, move got.diags)
+}
+
+fn flush_literal(mut out: Vec<TPart>, mut lit: std.bytes.Bytes, start: u64, end: u64) {
+    if lit.is_empty() { return }
+    out.push(TPart { form: 0, text: std.text.from_utf8_lossy(lit.view_of()), span: Sp { start, end } })
+    lit.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Targets
+
+/// Parses captures; `escapes` decodes authored backslashes.
+pub fn goal(text: str, escapes: bool) -> (Goal, Vec<Dg>) {
+    let s = std.bytes.of_str(text)
+    let n = s.len()
+    let parts: Vec<GPart> = []
+    let diags: Vec<Dg> = []
+    let start: u64 = 0
+    let pos: u64 = 0
+    while pos < n {
+        if escapes && s[pos] == '\\' && pos + 1 < n {
+            pos += 2
+            continue
+        }
+        if s[pos] != '{' {
+            pos += 1
+            continue
+        }
+        if start < pos { parts.push(GPart { capture: false, text: goal_text(s, start, pos, escapes), span: Sp { start, end: pos } }) }
+        let open = pos
+        pos += 1
+        let name = ""
+        if pos < n && s[pos] == '*' {
+            let end = pos + 1
+            if end < n && s[end] == '*' { end += 1 }
+            if end == n || s[end] != '}' {
+                diags.push(goal_error(open, end, "invalid anonymous capture group"))
+                start = open
+                pos = end
+                break
+            }
+            parts.push(GPart { capture: true, pattern: text[pos..end].clone(), span: Sp { start: open, end: end + 1 } })
+            pos = end + 1
+            start = pos
+            continue
+        }
+        let pattern = "*"
+        if pos >= n || s[pos] != '~' {
+            let from = pos
+            while pos < n && name_next(s[pos]) { pos += 1 }
+            name = text[from..pos].clone()
+            if name.is_empty() || !name_start(name.byte(0)) { diags.push(goal_error(open, pos, "invalid capture name")) }
+            if pos < n && s[pos] == ':' {
+                pos += 1
+                if pos >= n || s[pos] != '~' {
+                    let at = pos
+                    while pos < n && s[pos] != '}' { pos += 1 }
+                    pattern = text[at..pos].clone()
+                    if !valid_glob(s[at..pos]) { diags.push(goal_error(at, pos, "invalid capture pattern")) }
+                }
+            }
+        }
+        if pos < n && s[pos] == '~' && (pos == open + 1 || s[pos - 1] == ':') {
+            let from = pos + 1
+            pos = from
+            while pos < n && s[pos] != '}' { pos = if s[pos] == '\\' { std.num.min(pos + 2, n) } else { pos + 1 } }
+            if pos == n {
+                diags.push(goal_error(open, pos, "unclosed regular-expression capture group"))
+                start = open
+                break
+            }
+            let r = pattern_text(text[open..pos + 1].clone(), open)
+            if !r.1.is_empty() { for d in move r.1 { diags.push(d) } } else if r.0.matchers != 1 || r.0.references != 0 {
+                diags.push(goal_error(open, pos + 1, "invalid regular-expression capture group"))
+            } else { parts.push(GPart { capture: true, name, pattern: text[from..pos].clone(), regex: true, span: Sp { start: open, end: pos + 1 } }) }
+            pos += 1
+            start = pos
+            continue
+        }
+        if pos == n || s[pos] != '}' {
+            diags.push(goal_error(open, pos, "unclosed capture group"))
+            start = open
+            break
+        }
+        pos += 1
+        parts.push(GPart { capture: true, name, pattern, span: Sp { start: open, end: pos } })
+        start = pos
+    }
+    if start < n { parts.push(GPart { capture: false, text: goal_text(s, start, n, escapes), span: Sp { start, end: n } }) }
+    (Goal { size: n, parts }, move diags)
+}
+
+fn goal_error(start: u64, end: u64, message: str) -> Dg { Dg { code: "PARSE_ERR", warning: false, message: message.clone(), span: Sp { start, end } } }
+
+fn goal_text(s: [u8], from: u64, to: u64, escapes: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    let k = from
+    while k < to {
+        if escapes && s[k] == '\\' && k + 1 < to { k += 1 }
+        b.push_byte(s[k])
+        k += 1
+    }
+    b.into_str_lossy()
+}
+
+/// The target of quoted text: matched decoded, with authored positions.
+pub fn quoted_goal(authored: str, decoded: str) -> (Goal, Vec<Dg>) {
+    let r = goal(decoded, false)
+    let out = r.0
+    let diags = r.1
+    let at: Vec<u64> = []
+    let k: u64 = 1
+    let last = authored.len() - 1
+    while k < last {
+        at.push(k - 1)
+        k += if authored.byte(k) == '\\' && k + 1 < last { 2 } else { 1 }
+    }
+    at.push(authored.len() - 2)
+        for j in 0..out.parts.len() {
+        let s = out.parts[j].span
+        out.parts[j].span = Sp { start: at[std.num.min(s.start, at.len() - 1)], end: at[std.num.min(s.end, at.len() - 1)] }
+    }
+    for j in 0..diags.len() {
+        let s = diags[j].span
+        diags[j].span = Sp { start: at[std.num.min(s.start, at.len() - 1)], end: at[std.num.min(s.end, at.len() - 1)] }
+    }
+    out.size = authored.len() - 2
+    (out, diags)
+}
+
+// ---------------------------------------------------------------------------
+// Documents
+
+@derive(Copy, Eq)
+pub enum D { None, If, Elif, Else, For, With, Let, Include, Raw, End, Escape, Error, Match, Case }
+
+pub struct Dir { pub kind: D, pub args: Vec<u32> = [], pub span: Sp, pub escape: u64 = 0, pub left: bool = false, pub right: bool = false }
+
+pub struct Doc {
+    pub style: str
+    pub indent: str
+    pub diags: Vec<Dg>
+    /// The directive found by the last scan, and its range.
+    pub found: Dir
+    pub from: u64
+    pub to: u64
+}
+
+@derive(Copy)
+struct Ln { start: u64, content: u64, end: u64 }
+
+struct Block { items: Vec<u32>, next: u64, term: Dir, term_end: u64, trim_right: bool }
+@derive(Copy)
+struct Piece { node: u32, next: u64, trim_right: bool }
+
+fn Doc.new(style: str, indent: str) -> Doc {
+    Doc { style: style.clone(), indent: indent.clone(), diags: [], found: no_dir(), from: 0, to: 0 }
+}
+fn no_dir() -> Dir { Dir { kind: D.None, span: Sp { start: 0, end: 0 } } }
+
+fn Px.doc_error(p: Px, mut d: Doc, code: str, at: Sp, message: str) {
+    let end = std.num.min(at.end, p.n)
+    d.diags.push(Dg { code: code.clone(), warning: false, message: message.clone(), span: Sp { start: std.num.min(at.start, end), end } })
+}
+
+fn Px.line_at(p: Px, pos: u64, end: u64) -> Ln {
+    let k = pos
+    while k < end && p.s[k] != '\n' && p.s[k] != '\r' { k += 1 }
+    let content = k
+    if k < end && p.s[k] == '\r' { k += 1 }
+    if k < end && p.s[k] == '\n' { k += 1 }
+    Ln { start: pos, content, end: k }
+}
+
+fn Px.trim(p: Px, start: u64, end: u64) -> Sp {
+    let a = start
+    let b = end
+    while a < b && blank(p.s[a]) { a += 1 }
+    while b > a && blank(p.s[b - 1]) { b -= 1 }
+    Sp { start: a, end: b }
+}
+
+fn Px.within(p: Px, k: u64, end: u64, w: str) -> bool { k + w.len() <= end && p.has(k, w) }
+
+fn Px.find(p: Px, start: u64, end: u64, w: str) -> Option<u64> {
+    let k = start
+    while k + w.len() <= end {
+        if p.has(k, w) { return .Some(k) }
+        k += 1
+    }
+    .None
+}
+
+fn delimiters(style: str) -> (str, str) {
+    match style { "html" => ("<!--", "-->"), "c" => ("/*", "*/"), "powershell" => ("<#", "#>"), _ => ("", "") }
+}
+
+fn directive_kind(w: str) -> D {
+    match w {
+        "if" => D.If, "elif" => D.Elif, "else" => D.Else, "for" => D.For, "with" => D.With, "let" => D.Let, "include" => D.Include,
+        "raw" => D.Raw, "end" => D.End, "match" => D.Match, "case" => D.Case, _ => D.None,
+    }
+}
+fn directive_name(k: D) -> str {
+    match k {
+        .If => "if", .Elif => "elif", .Else => "else", .For => "for", .With => "with", .Let => "let", .Include => "include", .Raw => "raw",
+        .End => "end", .Match => "match", .Case => "case", .None | .Escape | .Error => "",
+    }
+}
+
+// Kind, position after the word, and whether it trims to the left.
+fn Px.directive_word(p: Px, start: u64, end: u64) -> (D, u64, bool) {
+    if start >= end || p.s[start] != '@' { return (D.None, start, false) }
+    let from = start + 1
+    let left = from < end && p.s[from] == '-'
+    if left { from += 1 }
+    let k = from
+    while k < end && std.text.is_ascii_alpha(p.s[k]) { k += 1 }
+    if k < end && !blank(p.s[k]) && p.s[k] != '-' { return (D.None, k, left) }
+    (directive_kind(p.slice(from, k)), k, left)
+}
+
+fn Px.operands(p: Px, after: u64, end: u64) -> (Sp, bool) {
+    let right = end > after && p.s[end - 1] == '-' && blank(p.s[end - 2])
+    (p.trim(after, if right { end - 1 } else { end }), right)
+}
+
+fn Px.make(mut p: Px, kind: K, span: Sp) -> u32 {
+    p.x.push(X { kind, span })
+    (p.x.len() - 1).to_u32()
+}
+fn Px.make_name(mut p: Px, text: str, span: Sp) -> u32 {
+    let e = p.make(K.Name, span)
+    p.x[e.to_u64()].text = text.clone()
+    e
+}
+fn Px.make_text(mut p: Px, text: str, span: Sp) -> u32 {
+    let e = p.make(K.String, span)
+    if !text.is_empty() { p.x[e.to_u64()].parts = [Part { text: text.clone(), span }] }
+    e
+}
+fn Px.make_call(mut p: Px, name: str, span: Sp, args: Vec<u32>) -> u32 {
+    let items: Vec<u32> = [p.make_name(name, span)]
+    for a in args { items.push(a) }
+    let e = p.make(K.App, span)
+    p.x[e.to_u64()].items = items
+    e
+}
+fn Px.join_items(mut p: Px, items: Vec<u32>, span: Sp) -> u32 { p.make_call("template-cat", span, items) }
+
+fn Px.trimmed(mut p: Px, e: u32, start: bool) -> u32 {
+    let span = p.x[e.to_u64()].span
+    p.make_call(if start { "template-trim-start" } else { "template-trim-end" }, span, [e])
+}
+
+fn Px.trim_tail(mut p: Px, move items: Vec<u32>, from: Option<u64>) -> Vec<u32> {
+    let .Some(at) = from else { return items }
+    if at >= items.len() { return items }
+    let span = Sp { start: p.start_of(items[at]), end: p.end_of(items[items.len() - 1]) }
+    let tail = [items[k] for k in at..items.len()]
+    let joined = p.join_items(tail, span)
+    items.truncate(at)
+    items.push(p.trimmed(joined, true))
+    items
+}
+
+fn Px.directive_expression(mut p: Px, r: Sp) -> u32 {
+    if r.start == r.end { return NO }
+    let got = p.range(r.start, r.end, "", false)
+    if got.diags.is_empty() { got.node } else { NO }
+}
+
+fn Px.for_operands(mut p: Px, r: Sp) -> (Vec<u32>, bool) {
+    let params = p.make(K.List, Sp { start: r.start, end: r.start })
+    let seen: Set<str> = Set.new()
+    let rested = false
+    let pos = r.start
+    while pos < r.end {
+        let start = pos
+        while pos < r.end && !blank(p.s[pos]) { pos += 1 }
+        let word = p.slice(start, pos)
+        if word == "in" { break }
+        let rest = word.ends_with("...")
+        let name = if rest { word[..word.len() - 3].clone() } else { word }
+        if !binding_name(name) || rested || !seen.insert(name.clone()) { return ([], false) }
+        let arg = p.make_name(name, Sp { start, end: start + name.len() })
+        p.x[arg.to_u64()].flag = rest
+        rested = rest
+        p.child(params, arg)
+        p.close(params, pos)
+        pos = p.trim(pos, r.end).start
+    }
+    let list = p.trim(pos, r.end)
+    if p.x[params.to_u64()].items.is_empty() || list.start == list.end { return ([], false) }
+    let got = p.template_loop(list.start, list.end)
+    if got.node == NO || !got.diags.is_empty() { return ([], false) }
+    let args: Vec<u32> = [params, got.node]
+    let tail = p.trim(got.end, r.end)
+    if tail.start == tail.end { return (args, true) }
+    if !p.within(tail.start, tail.end, "sep") || tail.start + 3 == tail.end || !blank(p.s[tail.start + 3]) { return (args, false) }
+    let sep = p.directive_expression(p.trim(tail.start + 3, tail.end))
+    args.push(sep)
+    (args, sep != NO)
+}
+
+fn Px.include_operands(mut p: Px, r: Sp) -> (Vec<u32>, bool) {
+    if r.start == r.end { return ([], false) }
+    let got = p.postfix_range(r.start, r.end)
+    if got.node == NO || !got.diags.is_empty() || (got.end < r.end && !blank(p.s[got.end])) { return ([], false) }
+    match p.kind(got.node) { .Path | .String | .Name | .Ref | .EnvRef | .Group | .App => {}, _ => { return ([], false) } }
+    let tail = p.trim(got.end, r.end)
+    if tail.start == tail.end { return ([got.node], true) }
+    let payload = p.directive_expression(tail)
+    ([got.node, payload], payload != NO)
+}
+
+// Reads the directive in `start..end`, reported at `span`.
+fn Px.directive(mut p: Px, mut d: Doc, start: u64, end: u64, span: Sp) -> Dir {
+    if p.within(start, end, "@@") { return Dir { kind: D.Escape, span, escape: start } }
+    let head = p.directive_word(start, end)
+    if head.0 == D.None { return no_dir() }
+    let ops = p.operands(head.1, end)
+    let r = ops.0
+    let args: Vec<u32> = []
+    let ok = false
+    let code = "TPL_PARSE"
+    let message = "malformed template directive"
+    if head.1 == end || blank(p.s[head.1]) {
+        match head.0 {
+            .Else | .Raw => { ok = r.start == r.end }
+            .End => {
+                let label = p.slice(r.start, r.end)
+                match label {
+                    "" => { ok = true }
+                    "if" | "for" | "with" | "match" | "raw" => {
+                        args = [p.make_name(label, r)]
+                        ok = true
+                    }
+                    _ => {}
+                }
+            }
+            .Let => {
+                message = "expected @let NAME = EXPR"
+                if p.find(r.start, r.end, "=") is .Some(equal) {
+                    let name = p.trim(r.start, equal)
+                    if binding_name(p.slice(name.start, name.end)) {
+                        let v = p.directive_expression(p.trim(equal + 1, r.end))
+                        args = [p.make_name(p.slice(name.start, name.end), name), v]
+                        ok = v != NO
+                    }
+                }
+            }
+            .For => {
+                message = "expected @for NAME… in EXPR with unique names, any rest parameter last, and an optional sep EXPR"
+                let got = p.for_operands(r)
+                args = got.0
+                ok = got.1
+            }
+            .Include => {
+                message = "expected @include PATH followed by an optional payload expression"
+                let got = p.include_operands(r)
+                args = got.0
+                ok = got.1
+            }
+            .Case => {
+                if r.start != r.end {
+                    let whole = p.n
+                    p.n = r.end
+                    let got = p.match_pattern(r.start)
+                    p.n = whole
+                    ok = got.node != NO && got.diags.is_empty() && got.end == r.end
+                    args = [got.node]
+                    if !got.diags.is_empty() && got.diags[0].code == "PAT_INVALID" {
+                        code = "PAT_INVALID"
+                        message = got.diags[0].message.clone()
+                    }
+                }
+            }
+            _ => {
+                let v = p.directive_expression(r)
+                args = [v]
+                ok = v != NO
+            }
+        }
+    }
+    if !ok {
+        p.doc_error(mut d, code, span, message)
+        return Dir { kind: D.Error, span }
+    }
+    Dir { kind: head.0, args, span, left: head.2, right: ops.1 }
+}
+
+// The directive text of a whole comment line.
+fn Px.comment_body(p: Px, d: Doc, start: u64, end: u64) -> Sp {
+    let line = p.trim(start, end)
+    let none = Sp { start: 0, end: 0 }
+    if d.style == "plain" { return line }
+    let marks = delimiters(d.style)
+    if !marks.0.is_empty() && p.within(line.start, line.end, marks.0) {
+        if p.find(line.start + marks.0.len(), line.end, marks.1) is .Some(close) { if close + marks.1.len() == line.end { return p.trim(line.start + marks.0.len(), close) } }
+        return none
+    }
+    if d.style == "batch" {
+        let from = if p.within(line.start, line.end, "::") { line.start + 2 } else if line.end - line.start >= 4 && std.text.ascii_lower_str(p.slice(line.start, line.start + 3)) == "rem" && blank(p.s[line.start + 3]) {
+            line.start + 4
+        } else { return none }
+        return p.trim(from, line.end)
+    }
+    let prefix = match d.style { "c" => "//", "hash" | "powershell" => "#", "dash" => "--", "semi" => ";", "percent" => "%", _ => "" }
+    if prefix.is_empty() || !p.within(line.start, line.end, prefix) { return none }
+    p.trim(line.start + prefix.len(), line.end)
+}
+
+fn Px.line_directive(mut p: Px, mut d: Doc, start: u64, end: u64) -> Dir {
+    let body = p.comment_body(d, start, end)
+    p.directive(mut d, body.start, body.end, Sp { start, end })
+}
+
+fn Px.inline_value(mut p: Px, start: u64, end: u64) -> (Got, bool) {
+    let whole = p.n
+    p.n = end
+    let r = p.expansion(start)
+    p.n = whole
+    r
+}
+
+// Extends a line through interpolations over several lines, and finds the
+// first directive in a block comment outside them.
+fn Px.scan_line(mut p: Px, mut d: Doc, mut line: Ln, limit: u64) -> bool {
+    let marks = delimiters(d.style)
+    let k = line.start
+    while k < line.content {
+        let end = line.content
+        if p.within(k, end, "@@") {
+            k += 2
+            continue
+        }
+        if p.within(k, end, "@{") {
+            let r = p.inline_value(k, end)
+            let next = r.0.end
+            let closed = r.1
+            if !closed && end < limit {
+                let whole = p.n
+                p.n = limit
+                let far = p.probe_end(k)
+                p.n = whole
+                next = far.0
+                closed = far.1
+            }
+            if !closed { return false }
+            if next > end {
+                let tail = p.line_at(next, limit)
+                line.content = tail.content
+                line.end = tail.end
+            }
+            k = next
+            continue
+        }
+        if marks.0.is_empty() || !p.within(k, end, marks.0) {
+            k += 1
+            continue
+        }
+        let .Some(close) = p.find(k + marks.0.len(), end, marks.1) else { return false }
+        let inner = p.trim(k + marks.0.len(), close)
+        match p.directive_word(inner.start, inner.end).0 {
+            .If | .Elif | .Else | .For | .With | .Raw | .End | .Match | .Case => {
+                d.from = k
+                d.to = close + marks.1.len()
+                let span = Sp { start: d.from, end: d.to }
+                d.found = p.directive(mut d, inner.start, inner.end, span)
+                return true
+            }
+            _ => {}
+        }
+        k = close + marks.1.len()
+    }
+    false
+}
+
+fn Px.literal_start(p: Px, d: Doc, start: u64, end: u64) -> u64 { if p.within(start, end, d.indent) { start + d.indent.len() } else { start } }
+
+fn Px.raw_text(p: Px, d: Doc, from: u64, to: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let k = from
+    while k < to {
+        let line = p.line_at(k, to)
+        b.push_bytes(p.s[p.literal_start(d, k, line.content)..line.end])
+        k = line.end
+    }
+    b.into_str_lossy()
+}
+
+// Body text up to `content`, plus its line ending, as literals and values.
+fn Px.inline_parts(mut p: Px, mut d: Doc, start: u64, content: u64, end: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let from = start
+    let k = start
+    while k < content {
+        let next = if k + 1 < content { p.s[k + 1] } else { 0 }
+        if p.s[k] != '@' || (next != '@' && next != '{') {
+            k += 1
+            continue
+        }
+        if k > from { out.push(p.make_text(p.slice(from, k), Sp { start: from, end: k })) }
+        if next == '@' {
+            out.push(p.make_text("@", Sp { start: k, end: k + 2 }))
+            k += 2
+            from = k
+            continue
+        }
+        let r = p.inline_value(k, content)
+        if !r.1 {
+            p.doc_error(mut d, "PARSE_ERR", Sp { start: k, end: k + 2 }, "unclosed template interpolation; expected '}'")
+            out.push(p.make_text("@", Sp { start: k, end: k + 1 }))
+            k += 1
+            from = k
+            continue
+        }
+        let got = move r.0
+        for x in move got.diags { d.diags.push(x) }
+        if got.node == NO { out.push(p.make_text(p.slice(k, got.end), Sp { start: k, end: got.end })) } else { out.push(got.node) }
+        k = got.end
+        from = k
+    }
+    if content > from { out.push(p.make_text(p.slice(from, content), Sp { start: from, end: content })) }
+    if end > content { out.push(p.make_text(p.slice(content, end), Sp { start: content, end })) }
+    out
+}
+
+fn Px.parse_block(mut p: Px, mut d: Doc, pos: u64, end: u64) -> Block {
+    let items: Vec<u32> = []
+    let cur = pos
+    let trim_at: Option<u64> = .None
+    while cur < end {
+        let line = p.line_at(cur, end)
+        let start = line.start
+        let dir = p.line_directive(mut d, start, line.content)
+        if dir.kind == D.None {
+            if p.scan_line(mut d, mut line, end) {
+                let from = d.from
+                for k in p.inline_parts(mut d, cur, from, from) { items.push(k) }
+                start = from
+                line.content = d.to
+                line.end = d.to
+                dir = std.mem.replace(mut d.found, no_dir())
+            }
+        }
+        if dir.kind == D.None || dir.kind == D.Error {
+            start = p.literal_start(d, start, line.content)
+            for k in p.inline_parts(mut d, start, line.content, line.end) { items.push(k) }
+            cur = line.end
+            continue
+        }
+        if dir.kind == D.Escape {
+            start = p.literal_start(d, start, dir.escape)
+            let text = "${p.slice(start, dir.escape)}${p.slice(dir.escape + 1, line.end)}"
+            items.push(p.make_text(text, Sp { start, end: line.end }))
+            cur = line.end
+            continue
+        }
+        if dir.left && !items.is_empty() {
+            items = p.trim_tail(move items, trim_at)
+            trim_at = .None
+            let span = Sp { start: p.start_of(items[0]), end: p.end_of(items[items.len() - 1]) }
+            let joined = p.join_items(items, span)
+            items = [p.trimmed(joined, false)]
+        }
+        match dir.kind {
+            .Elif | .Else | .End | .Case => {
+                let pending = trim_at is .Some(at) && at == items.len()
+                items = p.trim_tail(move items, trim_at)
+                let right = dir.right
+                return Block { items, next: start, term: dir, term_end: line.end, trim_right: pending || right }
+            }
+            .Let => {
+                let rest = p.parse_block(mut d, line.end, end)
+                let body = p.join_items(rest.items, Sp { start: line.end, end: rest.next })
+                if dir.right { body = p.trimmed(body, true) }
+                let bind = p.make(K.List, dir.span)
+                p.x[bind.to_u64()].items = dir.args
+                let call = p.make_call("let", dir.span, [bind, body])
+                p.close(call, rest.next)
+                items.push(call)
+                rest.items = items
+                return rest
+            }
+            _ => {}
+        }
+        let piece = match dir.kind {
+            .Include => {
+                let args = [dir.args[k] for k in 1..dir.args.len()]
+                args.push(dir.args[0])
+                Piece { node: p.make_call("template-include", dir.span, args), next: line.end, trim_right: dir.right }
+            }
+            .If => p.parse_if(mut d, dir, line.end, end),
+            .For => p.parse_for(mut d, dir, line.end, end),
+            .With => p.parse_with(mut d, dir, line.end, end),
+            .Raw => p.parse_raw(mut d, dir, line.end, end),
+            _ => p.parse_match(mut d, dir, line.end, end),
+        }
+        items.push(piece.node)
+        cur = piece.next
+        if piece.trim_right {
+            items = p.trim_tail(move items, trim_at)
+            trim_at = .Some(items.len())
+        }
+    }
+    let pending = trim_at is .Some(at) && at == items.len()
+    items = p.trim_tail(move items, trim_at)
+    Block { items, next: end, term: no_dir(), term_end: end, trim_right: pending }
+}
+
+fn Px.end_label(p: Px, mut d: Doc, term: Dir, name: str) {
+    if term.args.is_empty() || p.x[term.args[0].to_u64()].text == name { return }
+    p.doc_error(mut d, "TPL_BLOCK", term.span, "template block end label does not match opening directive")
+}
+
+fn Px.parse_if(mut p: Px, mut d: Doc, head: Dir, pos: u64, end: u64) -> Piece {
+    let b = p.parse_block(mut d, pos, end)
+    let app = p.make_call("if", head.span, [head.args[0], p.join_items(b.items, Sp { start: pos, end: b.next })])
+    while b.term.kind == D.Elif {
+        let from = b.term_end
+        let trims = b.term.right
+        let cond = b.term.args[0]
+        b = p.parse_block(mut d, from, end)
+        let body = p.join_items(b.items, Sp { start: from, end: b.next })
+        if trims { body = p.trimmed(body, true) }
+        p.child(app, cond)
+        p.child(app, body)
+        p.close(app, b.next)
+    }
+    if b.term.kind == D.Else {
+        let from = b.term_end
+        let trims = b.term.right
+        b = p.parse_block(mut d, from, end)
+        let body = p.join_items(b.items, Sp { start: from, end: b.next })
+        if trims { body = p.trimmed(body, true) }
+        p.child(app, body)
+        p.close(app, b.next)
+    }
+    if b.term.kind != D.End {
+        p.doc_error(mut d, "TPL_BLOCK", head.span, "unterminated @if block")
+        return Piece { node: app, next: b.next, trim_right: false }
+    }
+    p.end_label(mut d, b.term, "if")
+    p.close(app, b.term_end)
+    if head.right { app = p.trimmed(app, true) }
+    Piece { node: app, next: b.term_end, trim_right: b.term.right }
+}
+
+fn Px.parse_for(mut p: Px, mut d: Doc, head: Dir, pos: u64, end: u64) -> Piece {
+    let b = p.parse_block(mut d, pos, end)
+    let body = p.join_items(b.items, Sp { start: pos, end: b.next })
+    let next = b.next
+    if b.term.kind == D.End {
+        p.end_label(mut d, b.term, "for")
+        next = b.term_end
+    } else { p.doc_error(mut d, "TPL_BLOCK", head.span, "unterminated @for block") }
+    let params: Vec<Prm> = []
+    for a in p.x[head.args[0].to_u64()].items {
+        let s = p.x[a.to_u64()].span
+        let rest = p.x[a.to_u64()].flag
+        params.push(Prm { name: p.x[a.to_u64()].text.clone(), span: Sp { start: s.start, end: if rest { s.end + 3 } else { s.end } }, rest })
+    }
+    let plain = params.len() == 1 && !params[0].rest
+    let callback = p.make(K.Lambda, head.span)
+    p.x[callback.to_u64()].params = params
+    p.x[callback.to_u64()].body = [body]
+    if !plain {
+        let item = "@template-item"
+        let apply = p.make_call("template-apply", head.span, [callback, p.make_name(item, head.span)])
+        callback = p.make(K.Lambda, head.span)
+        p.x[callback.to_u64()].params = [Prm { name: item, span: head.span }]
+        p.x[callback.to_u64()].body = [apply]
+    }
+    let mapped = p.make_call("template-map", head.span, [callback, head.args[1]])
+    let sep = if head.args.len() == 3 { head.args[2] } else { p.make_text("", head.span) }
+    let joined = p.make_call("join", Sp { start: head.span.start, end: next }, [sep, mapped])
+    if head.right { joined = p.trimmed(joined, true) }
+    Piece { node: joined, next, trim_right: b.term.right }
+}
+
+fn Px.parse_with(mut p: Px, mut d: Doc, head: Dir, pos: u64, end: u64) -> Piece {
+    let b = p.parse_block(mut d, pos, end)
+    let body = p.join_items(b.items, Sp { start: pos, end: b.next })
+    let next = b.next
+    if b.term.kind == D.End {
+        p.end_label(mut d, b.term, "with")
+        next = b.term_end
+    } else { p.doc_error(mut d, "TPL_BLOCK", head.span, "unterminated @with block") }
+    let app = p.make_call("with", head.span, [head.args[0], body])
+    p.close(app, next)
+    if head.right { app = p.trimmed(app, true) }
+    Piece { node: app, next, trim_right: b.term.right }
+}
+
+fn Px.clause(mut p: Px, mut d: Doc, app: u32, pattern: u32, from: u64, end: u64, trims: bool) -> Block {
+    let b = p.parse_block(mut d, from, end)
+    let body = p.join_items(b.items, Sp { start: from, end: b.next })
+    if trims { body = p.trimmed(body, true) }
+    let c = p.make(K.List, Sp { start: p.start_of(pattern), end: b.next })
+    p.x[c.to_u64()].items = [pattern, body]
+    p.child(app, c)
+    b
+}
+
+fn Px.parse_match(mut p: Px, mut d: Doc, head: Dir, pos: u64, end: u64) -> Piece {
+    let app = p.make_call("match", head.span, [head.args[0]])
+    let b = p.parse_block(mut d, pos, end)
+    if b.term.kind != D.Case || b.next != pos {
+        p.doc_error(mut d, "TPL_BLOCK", head.span, "@match must begin with @case")
+        return Piece { node: app, next: b.next, trim_right: false }
+    }
+    while b.term.kind == D.Case { b = p.clause(mut d, app, b.term.args[0], b.term_end, end, head.right || b.term.right) }
+    if b.term.kind == D.Else {
+        let at = b.term.span
+        let marker = p.make(K.Branch, at)
+        p.x[marker.to_u64()].text = "else"
+        let from = b.term_end
+        let trims = b.term.right
+        b = p.parse_block(mut d, from, end)
+        if b.term.kind != D.End {
+            p.doc_error(mut d, "TPL_BLOCK", at, "unterminated or invalid @match fallback")
+            return Piece { node: app, next: b.next, trim_right: false }
+        }
+        let body = p.join_items(b.items, Sp { start: from, end: b.next })
+        if head.right || trims { body = p.trimmed(body, true) }
+        let c = p.make(K.List, Sp { start: at.start, end: b.next })
+        p.x[c.to_u64()].items = [marker, body]
+        p.child(app, c)
+    } else if b.term.kind != D.End {
+        p.doc_error(mut d, "TPL_BLOCK", head.span, "unterminated @match block")
+        return Piece { node: app, next: b.next, trim_right: false }
+    }
+    p.end_label(mut d, b.term, "match")
+    p.close(app, b.term_end)
+    if head.right { app = p.trimmed(app, true) }
+    Piece { node: app, next: b.term_end, trim_right: b.term.right }
+}
+
+fn Px.only_blank(p: Px, from: u64, to: u64) -> bool {
+    for k in from..to { if !white(p.s[k]) { return false } }
+    true
+}
+
+fn Px.parse_raw(mut p: Px, mut d: Doc, head: Dir, pos: u64, end: u64) -> Piece {
+    let cur = pos
+    while cur < end {
+        let line = p.line_at(cur, end)
+        if p.raw_end(mut d, cur, line.content) {
+            let from = d.from
+            let to = d.to
+            let e = p.make_text(p.raw_text(d, pos, from), Sp { start: pos, end: from })
+            if d.found.left { e = p.trimmed(e, false) }
+            if head.right { e = p.trimmed(e, true) }
+            let next = if p.only_blank(line.start, from) && p.only_blank(to, line.content) { line.end } else { to }
+            return Piece { node: e, next, trim_right: d.found.right }
+        }
+        cur = line.end
+    }
+    p.doc_error(mut d, "TPL_PARSE", head.span, "unterminated @raw block")
+    let e = p.make_text(p.raw_text(d, pos, end), Sp { start: pos, end })
+    if head.right { e = p.trimmed(e, true) }
+    Piece { node: e, next: end, trim_right: false }
+}
+
+fn Px.ends_raw(p: Px, r: Sp) -> bool {
+    let w = p.directive_word(r.start, r.end)
+    if w.0 != D.End || (w.1 < r.end && !blank(p.s[w.1])) { return false }
+    let args = p.operands(w.1, r.end).0
+    let label = p.slice(args.start, args.end)
+    label.is_empty() || label == "raw"
+}
+
+fn Px.raw_end(mut p: Px, mut d: Doc, start: u64, end: u64) -> bool {
+    let body = p.comment_body(d, start, end)
+    if p.ends_raw(body) {
+        d.from = start
+        d.to = end
+        d.found = p.directive(mut d, body.start, body.end, Sp { start, end })
+        return true
+    }
+    let marks = delimiters(d.style)
+    if marks.0.is_empty() { return false }
+    let k = start
+    while k < end {
+        if !p.within(k, end, marks.0) {
+            k += 1
+            continue
+        }
+        let .Some(close) = p.find(k + marks.0.len(), end, marks.1) else { return false }
+        let inner = p.trim(k + marks.0.len(), close)
+        let to = close + marks.1.len()
+        if p.ends_raw(inner) {
+            d.from = k
+            d.to = to
+            d.found = p.directive(mut d, inner.start, inner.end, Sp { start: k, end: to })
+            return true
+        }
+        k = to
+    }
+    false
+}
+
+/// Parses a document; the root evaluates to its rendered text.
+pub fn Px.document(mut p: Px, start: u64, end: u64, style: str, indent: str) -> (u32, Vec<Dg>) {
+    let d = Doc.new(style, indent)
+    let b = p.parse_block(mut d, start, end)
+    if b.term.kind != D.None { p.doc_error(mut d, "TPL_BLOCK", b.term.span, "stray template directive") }
+    let root = p.join_items(b.items, Sp { start, end })
+    (root, std.mem.take(mut d.diags))
+}
+
+/// Whether plain text has a directive or an interpolation over several lines.
+pub fn Px.needs_document(mut p: Px, start: u64, end: u64) -> bool {
+    let d = Doc.new("plain", "")
+    let pos = start
+    while pos < end {
+        let line = p.line_at(pos, end)
+        if p.line_directive(mut d, pos, line.content).kind != D.None { return true }
+        let before = line.end
+        let _ = p.scan_line(mut d, mut line, end)
+        if line.end > before { return true }
+        pos = line.end
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Comment styles
+
+pub fn style_name(s: str) -> str {
+    let w = std.text.ascii_lower_str(s)
+    match w { "html" | "c" | "hash" | "dash" | "semi" | "percent" | "powershell" | "batch" | "auto" | "plain" | "none" => w, _ => "" }
+}
+
+fn style_of_file(path: str) -> str {
+    let k = path.len()
+    while k > 0 && path.byte(k - 1) != '.' && path.byte(k - 1) != '/' { k -= 1 }
+    if k == 0 || path.byte(k - 1) != '.' { return "" }
+    let ext = std.text.ascii_lower_str(path[k..].clone())
+    match ext {
+        "kmt" => "plain"
+        "html" | "htm" | "xml" | "svg" | "vue" | "md" | "markdown" => "html"
+        "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "go" | "rs" | "css" | "scss" | "less" | "php" | "swift" | "kt" => "c"
+        "sh" | "bash" | "zsh" | "yaml" | "yml" | "py" | "rb" | "toml" | "ini" | "conf" | "properties" | "pl" | "r" => "hash"
+        "sql" | "lua" | "hs" | "elm" | "ada" => "dash"
+        "lisp" | "clj" | "cljs" | "el" | "scm" | "asm" => "semi"
+        "tex" | "erl" | "hrl" | "m" => "percent"
+        "ps1" | "psm1" | "psd1" => "powershell"
+        "bat" | "cmd" => "batch"
+        _ => ""
+    }
+}
+
+fn Px.directive_at(p: Px, start: u64, end: u64) -> bool {
+    let r = p.trim(start, end)
+    r.start < end && p.directive_word(r.start, end).0 != D.None
+}
+
+fn Px.line_style(p: Px, start: u64, end: u64) -> str {
+    let r = p.trim(start, end)
+    for style in ["html", "c", "powershell"] {
+        let marks = delimiters(style)
+        if r.end - r.start >= marks.0.len() + marks.1.len() && p.has(r.start, marks.0) && p.has(r.end - marks.1.len(), marks.1) {
+            let inner = p.trim(r.start + marks.0.len(), r.end - marks.1.len())
+            if p.directive_word(inner.start, inner.end).0 != D.None { return style.clone() }
+        }
+    }
+    for pair in [("//", "c"), ("#", "hash"), ("--", "dash"), (";", "semi"), ("%", "percent"), ("::", "batch")] {
+        if p.within(r.start, r.end, pair.0) && p.directive_at(r.start + pair.0.len(), r.end) { return pair.1.clone() }
+    }
+    if r.end - r.start >= 4 && std.text.ascii_lower_str(p.slice(r.start, r.start + 3)) == "rem" && blank(p.s[r.start + 3]) && p.directive_at(r.start + 3, r.end) { return "batch" }
+    ""
+}
+
+/// Style from the file extension, else the only one its directives use; empty
+/// when they disagree.
+pub fn Px.auto_style(p: Px, path: str) -> str {
+    let known = style_of_file(path)
+    if !known.is_empty() { return known }
+    let found = ""
+    let cur: u64 = 0
+    while cur < p.n {
+        let line = p.line_at(cur, p.n)
+        let s = p.line_style(line.start, line.content)
+        if !s.is_empty() {
+            if !found.is_empty() && found != s { return "" }
+            found = s
+        }
+        cur = line.end
+    }
+    if found.is_empty() { "plain" } else { found }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting: only directives and interpolations change.
+
+fn Px.directive_text(p: Px, dir: Dir, mut blocks: Vec<D>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte('@')
+    if dir.left { b.push_byte('-') }
+    b.push_str(directive_name(dir.kind))
+    match dir.kind {
+        .End => {
+            if !dir.args.is_empty() {
+                b.push_byte(' ')
+                b.push_str(p.compact(dir.args[0]))
+            } else if !blocks.is_empty() {
+                b.push_byte(' ')
+                b.push_str(directive_name(blocks[blocks.len() - 1]))
+            }
+        }
+        .For => {
+            for a in p.x[dir.args[0].to_u64()].items {
+                b.push_byte(' ')
+                b.push_str(p.x[a.to_u64()].text)
+                if p.x[a.to_u64()].flag { b.push_str("...") }
+            }
+            b.push_str(" in ")
+            b.push_str(p.compact(dir.args[1]))
+            if dir.args.len() == 3 {
+                b.push_str(" sep ")
+                b.push_str(p.compact(dir.args[2]))
+            }
+        }
+        _ => {
+            for k in 0..dir.args.len() {
+                b.push_str(if dir.kind == D.Let && k == 1 { " = " } else { " " })
+                b.push_str(p.compact(dir.args[k]))
+            }
+        }
+    }
+    if dir.right { b.push_str(" -") }
+    match dir.kind {
+        .If | .For | .With | .Match | .Raw => { blocks.push(dir.kind) }
+        .End => { if !blocks.is_empty() { blocks.truncate(blocks.len() - 1) } }
+        _ => {}
+    }
+    b.into_str_lossy()
+}
+
+fn in_comment(style: str, text: str) -> str {
+    match style {
+        "html" => "<!-- $text -->", "c" => "/* $text */", "powershell" => "<# $text #>", "hash" => "# $text", "dash" => "-- $text",
+        "semi" => "; $text", "percent" => "% $text", "batch" => "REM $text", _ => text.clone(),
+    }
+}
+
+fn Px.format_inline(mut p: Px, mut out: std.bytes.Bytes, start: u64, end: u64) {
+    let from = start
+    let k = start
+    while k + 1 < end {
+        if p.s[k] != '@' || (p.s[k + 1] != '@' && p.s[k + 1] != '{') {
+            k += 1
+            continue
+        }
+        if p.s[k + 1] == '@' {
+            k += 2
+            continue
+        }
+        let r = p.inline_value(k, end)
+        if r.1 && r.0.node != NO && r.0.diags.is_empty() {
+            out.push_bytes(p.s[from..k])
+            let text = p.compact(r.0.node)
+            out.push_str(if text.contains("\n") { "@{\n" } else { "@{" })
+            out.push_str(text)
+            out.push_byte('}')
+            k = r.0.end
+            from = k
+        } else { k += 1 }
+    }
+    out.push_bytes(p.s[from..end])
+}
+
+/// Canonical text of a document that parses in `style`.
+pub fn Px.format_document(mut p: Px, style: str) -> str {
+    let d = Doc.new(style, "")
+    let out = std.bytes.Bytes.new()
+    let blocks: Vec<D> = []
+    let cur: u64 = 0
+    while cur < p.n {
+        let line = p.line_at(cur, p.n)
+        if !blocks.is_empty() && blocks[blocks.len() - 1] == D.Raw {
+            if !p.raw_end(mut d, cur, line.content) {
+                out.push_bytes(p.s[cur..line.end])
+                cur = line.end
+                continue
+            }
+            let whole = d.from == cur && d.to == line.content
+            let at = if whole { p.trim(d.from, d.to) } else { Sp { start: d.from, end: d.to } }
+            out.push_bytes(p.s[cur..at.start])
+            out.push_str(in_comment(style, p.directive_text(d.found, mut blocks)))
+            cur = at.end
+            if whole {
+                out.push_bytes(p.s[cur..line.end])
+                cur = line.end
+            }
+            continue
+        }
+        let dir = p.line_directive(mut d, line.start, line.content)
+        if dir.kind == D.Escape {
+            out.push_bytes(p.s[cur..line.end])
+            cur = line.end
+            continue
+        }
+        if dir.kind != D.None && dir.kind != D.Error {
+            let at = p.trim(line.start, line.content)
+            out.push_bytes(p.s[cur..at.start])
+            out.push_str(in_comment(style, p.directive_text(dir, mut blocks)))
+            out.push_bytes(p.s[at.end..line.end])
+            cur = line.end
+            continue
+        }
+        if p.scan_line(mut d, mut line, p.n) {
+            let from = d.from
+            p.format_inline(mut out, cur, from)
+            out.push_str(in_comment(style, p.directive_text(d.found, mut blocks)))
+            cur = d.to
+            continue
+        }
+        p.format_inline(mut out, cur, line.content)
+        out.push_bytes(p.s[line.content..line.end])
+        cur = line.end
+    }
+    out.into_str_lossy()
+}

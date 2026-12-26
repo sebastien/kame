@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T048-09 Kash stdin record loops"
 cli_build
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
@@ -120,10 +120,9 @@ async function waits() {
       } finally { closeSync(fd); }
     }
   }
-  // Node cannot safely poll arbitrary sockets with its public FD API. It must
-  // reject one before consuming, rather than start a blocking thread-pool read.
-  const unsupported = spawnSync(process.execPath, [process.env.WASM_RUNNER, 'do', 'run', '-l', 'kash', '-c', 'for line from :stdin :lines\n\tprintf forbidden'], { input: 'socket input\n', encoding: 'utf8', timeout: 6000 });
-  assert.equal(unsupported.status, 1); assert.equal(unsupported.stdout, ''); assert.match(unsupported.stderr, /FEATURE_UNSUP/); checks++;
+  // spawnSync gives its input through a socket.
+  const socket = spawnSync(process.execPath, [process.env.WASM_RUNNER, 'do', 'run', '-l', 'kash', '-c', 'for line from :stdin :lines\n\tprintf "<$line>"'], { input: 'socket input\n', encoding: 'utf8', timeout: 6000 });
+  assert.equal(socket.status, 0, socket.stderr); assert.equal(socket.stdout, '<socket input>'); checks++;
   console.log(`${checks} native/Node stdin-record checks passed`);
 }
 waits().catch((error) => { console.error(error); process.exitCode = 1; });

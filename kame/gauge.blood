@@ -1,0 +1,749 @@
+// Telemetry of process graphs.
+//
+// A captured or reported pipeline is laid out as nodes and edges before it
+// starts. Its processes share one memory file in which each writes only its
+// own rows: node outcomes, edge counters, program names and the typed results
+// of function stages. The owner reads the rows while the graph runs, for
+// progress events, and once more when it has ended.
+namespace kame
+
+@derive(Copy)
+struct Link { from: u32, to: u32, arg: u32 }
+
+/// The layout of one graph and what this process has measured.
+pub struct Gauge {
+    fd: i32
+    kinds: Vec<str>
+    /// The program node a row belongs to: `id * 2`, or `id * 2 + 1` for the
+    /// merge that follows a fan-out. Adapters have none.
+    keys: Vec<u32>
+    framed: Vec<bool>
+    calls: Vec<bool>
+    links: Vec<Link>
+    collect: bool
+    /// The row of this process, or -1.
+    own: i32
+    /// The descriptor whose writes are counted, and as which output.
+    to: i32
+    main: u64
+    /// Counters of the edges this process measures.
+    counts: Vec<[u64; 5]>
+    /// The last record of an output has no newline yet.
+    partial: Vec<bool>
+    /// Progress events want wait states.
+    live: bool
+    sampled: u64
+}
+
+fn Gauge.none() -> Gauge { Gauge { fd: -1, kinds: [], keys: [], framed: [], calls: [], links: [], collect: false, own: -1, to: -1, main: 0, counts: [], partial: [], live: false, sampled: 0 } }
+
+const ROW: u64 = 40
+const EDGE: u64 = 48
+const PROGRAM: u64 = 256
+
+const S_RUNNING: u64 = 1
+const S_INPUT: u64 = 2
+const S_OUTPUT: u64 = 3
+const S_COMPLETED: u64 = 4
+const S_FAILED: u64 = 5
+const S_CANCELLED: u64 = 6
+
+const STATES: [str; 8] = ["unknown", "running", "waiting-input", "waiting-output", "completed", "failed", "cancelled", "timed-out"]
+
+// ---------------------------------------------------------------------------
+// Layout
+
+struct Ports { ins: Vec<u32>, outs: Vec<u32> }
+
+fn Gauge.node(mut g: Gauge, kind: str, key: u32, framed: bool, call: bool) -> u32 {
+    g.kinds.push(kind.clone())
+    g.keys.push(key)
+    g.framed.push(framed)
+    g.calls.push(call)
+    (g.kinds.len() - 1).to_u32()
+}
+
+fn Gauge.link(mut g: Gauge, from: u32, to: u32) { g.links.push(Link { from, to, arg: 0 }) }
+
+/// Joins the open outputs of a graph into one merge node.
+fn Gauge.joined(mut g: Gauge, mut outs: Vec<u32>, key: u32) -> u32 {
+    let framed = !outs.is_empty()
+    for x in outs { if !g.framed[x.to_u64()] { framed = false } }
+    let m = g.node("merge", key, framed, false)
+    for x in outs { g.link(x, m) }
+    outs.clear()
+    outs.push(m)
+    m
+}
+
+fn Vm.lay_out(vm: Vm, id: u32, mut g: Gauge) -> Ports {
+    let n = vm.code.nodes[id.to_u64()]
+    let none: Ports = Ports { ins: [], outs: [] }
+    if n.op == Op.Pipe { return vm.lay_pipe(n, mut g) }
+    if n.op != Op.Conn {
+        let native = n.op == Op.Cmd && n.b != NONE && vm.code.nodes[n.b.to_u64()].op == Op.Qual
+        let live = false
+        if n.op == Op.Cmd {
+            for k in 0..vm.code.count(n.a) / 3 { if vm.code.item(n.a, k * 3) == ITEM_PROC { live = true } }
+        }
+        let i = g.node("process", id * 2, false, !live && !vm.external(id) && !native && (n.op != Op.Cmd || n.b != NONE))
+        if live {
+            for k in 0..vm.code.count(n.a) / 3 {
+                if vm.code.item(n.a, k * 3) != ITEM_PROC { continue }
+                let p = vm.lay_out(vm.code.item(n.a, k * 3 + 1), mut g)
+                for x in p.outs { g.links.push(Link { from: x, to: i, arg: k.to_u32() + 1 }) }
+            }
+        }
+        return Ports { ins: [i], outs: [i] }
+    }
+    match n.flag & 15 {
+        0 => {
+            for k in 0..vm.code.count(n.a) {
+                let p = vm.lay_out(vm.code.item(n.a, k), mut g)
+                for x in p.ins { none.ins.push(x) }
+                for x in p.outs { none.outs.push(x) }
+            }
+            none
+        }
+        10 => vm.lay_out(n.a, mut g),
+        11 => {
+            let i = g.node("process", id * 2, false, true)
+            Ports { ins: [i], outs: [i] }
+        }
+        8 => {
+            let i = g.node("reader", id * 2, false, false)
+            Ports { ins: [], outs: [i] }
+        }
+        9 => {
+            let i = g.node("copy", id * 2, false, false)
+            Ports { ins: [i], outs: [i] }
+        }
+        _ => {
+            let one = vm.code.nodes[id.to_u64()]
+            let i = g.node("copy", id * 2, false, one.op == Op.Cmd)
+            Ports { ins: [i], outs: [i] }
+        }
+    }
+}
+
+fn Vm.lay_pipe(vm: Vm, n: Node, mut g: Gauge) -> Ports {
+    let first: Vec<u32> = []
+    let outs: Vec<u32> = []
+    let count = vm.code.count(n.a)
+    // A merge waits for the stage that follows it.
+    let waiting = NONE
+    // Selected branches that rejoin before a later stage.
+    let joins: Vec<(u64, u32)> = []
+    for k in 0..count {
+        let id = vm.code.item(n.a, k)
+        let s = vm.code.nodes[id.to_u64()]
+        let kind = if s.op == Op.Conn { s.flag & 15 } else { 255 }
+        let operator = s.op == Op.Conn && (kind >= G_BROADCAST && kind <= G_TEE)
+        if waiting != NONE && operator {
+            let _ = g.joined(mut outs, waiting)
+            waiting = NONE
+        }
+        let back = false
+        for j in joins { if j.0 == k { back = true } }
+        if back {
+            for j in joins { if j.0 == k { outs.push(j.1) } }
+            let _ = g.joined(mut outs, NONE)
+        }
+        let framed = !outs.is_empty() && g.framed[outs[0].to_u64()]
+        match kind {
+            1 => {
+                for j in 0..vm.code.count(s.a) {
+                    let p = vm.lay_out(vm.code.item(s.a, j), mut g)
+                    if k == 0 { for x in p.ins { first.push(x) } }
+                    for x in p.outs { outs.push(x) }
+                }
+                waiting = id * 2 + 1
+            }
+            2 | 3 => {
+                let members: Vec<Ports> = []
+                for j in 0..vm.code.count(s.a) { members.push(vm.lay_out(vm.code.item(s.a, j), mut g)) }
+                let i = g.node(if kind == G_BROADCAST { "broadcast" } else { "balance" }, id * 2, framed, false)
+                for x in outs { g.link(x, i) }
+                outs.clear()
+                for p in members {
+                    for x in p.ins { g.link(i, x) }
+                    for x in p.outs { outs.push(x) }
+                }
+                if k == 0 { first.push(i) }
+                if s.b & P_MERGED != 0 { waiting = id * 2 + 1 }
+            }
+            4 => {
+                let i = g.node("filter", id * 2, framed, false)
+                for x in outs { g.link(x, i) }
+                let p = vm.lay_out(s.b, mut g)
+                for x in p.ins { g.link(i, x) }
+                if s.flag & EXITS != 0 {
+                    let target = k + 1
+                    if s.flag & EXITS == 64 { while target < count && vm.is_filter(vm.code.item(n.a, target)) { target += 1 } }
+                    for x in p.outs { joins.push((target, x)) }
+                }
+                outs = [i]
+                if k == 0 { first.push(i) }
+            }
+            5 | 7 => {
+                let i = g.node(if kind == G_TEE { "tee" } else if s.b == 1 { "encode" } else { "frame" }, id * 2, if kind == G_TEE { framed } else { s.b != 1 }, false)
+                for x in outs { g.link(x, i) }
+                outs = [i]
+                if k == 0 { first.push(i) }
+            }
+            6 => {
+                let i = g.node("each", id * 2, false, false)
+                for x in outs { g.link(x, i) }
+                outs = [i]
+                if k == 0 { first.push(i) }
+            }
+            _ => {
+                let p = vm.lay_out(id, mut g)
+                if waiting != NONE {
+                    let _ = g.joined(mut outs, waiting)
+                    waiting = NONE
+                }
+                for x in outs { for y in p.ins { g.link(x, y) } }
+                if k == 0 { for x in p.ins { first.push(x) } }
+                outs = p.outs
+            }
+        }
+    }
+    if waiting != NONE { let _ = g.joined(mut outs, waiting) }
+    if count > 0 && vm.is_filter(vm.code.item(n.a, count - 1)) {
+        let framed = !outs.is_empty() && g.framed[outs[0].to_u64()]
+        let i = g.node("copy", NONE, framed, false)
+        for x in outs { g.link(x, i) }
+        outs = [i]
+    }
+    Ports { ins: first, outs }
+}
+
+/// Programs and the terminal receive plain bytes, never framed records.
+fn Gauge.adapt(mut g: Gauge) {
+    let links = g.links.len()
+    for k in 0..links {
+        let e = g.links[k]
+        if !g.framed[e.from.to_u64()] || g.kinds[e.to.to_u64()] != "process" { continue }
+        let i = g.node("encode", NONE, false, false)
+        g.links[k].to = i
+        g.link(i, e.to)
+    }
+    let nodes = g.kinds.len()
+    for k in 0..nodes {
+        if !g.framed[k] { continue }
+        let used = false
+        for e in g.links { if e.from.to_u64() == k { used = true } }
+        if used { continue }
+        let i = g.node("encode", NONE, false, false)
+        g.link(k.to_u32(), i)
+    }
+}
+
+/// Prepares the measurement of the pipeline that is about to start.
+fn Vm.measure(mut vm: Vm, n: Node) needs { std.os.Libc, Posix } {
+    if !vm.gauging { return }
+    let g = Gauge.none()
+    let _ = vm.lay_pipe(n, mut g)
+    vm.set_gauge(move g, n)
+}
+
+/// A single command is measured when other processes feed its arguments.
+fn Vm.measure_command(mut vm: Vm, id: u32) needs { std.os.Libc, Posix } {
+    let g = Gauge.none()
+    let _ = vm.lay_out(id, mut g)
+    if g.kinds.len() > 1 { vm.set_gauge(move g, vm.code.nodes[id.to_u64()]) }
+}
+
+fn Vm.set_gauge(mut vm: Vm, move g: Gauge, n: Node) needs { std.os.Libc, Posix } {
+    vm.drop_gauge()
+    let special = false
+    for k in 0..g.kinds.len() { if g.kinds[k] != "process" || g.calls[k] { special = true } }
+    for e in g.links { if e.arg > 0 { special = true } }
+    if !special { return }
+    g.adapt()
+    g.collect = vm.collecting || n.op == Op.Pipe && n.flag & 1 != 0
+    g.fd = memory_file()
+    g.live = vm.json && !vm.who.is_empty() && !vm.hushed
+    for _ in 0..g.links.len() {
+        g.counts.push([0, 0, 0, 0, 0])
+        g.partial.push(false)
+    }
+    vm.gauge = g
+    if vm.gauge.fd < 0 { return }
+    // Every row exists, so later reads are never short.
+    let last: [u64; 1] = [0]
+    let _ = Posix.pwrite_words(vm.gauge.fd, last, 8, (vm.gauge.programs() + PROGRAM * vm.gauge.kinds.len()).to_i64())
+}
+
+fn Vm.drop_gauge(mut vm: Vm) needs { Posix } {
+    if vm.gauge.fd >= 0 { let _ = Posix.close(vm.gauge.fd) }
+    vm.gauge = Gauge.none()
+}
+
+fn Gauge.edges(g: Gauge) -> u64 { ROW * g.kinds.len() }
+fn Gauge.programs(g: Gauge) -> u64 { g.edges() + EDGE * g.links.len() }
+
+/// The program node of this process's row.
+fn Gauge.keys_of(g: Gauge) -> u32 { if g.own < 0 { NONE - 2 } else { g.keys[g.own.to_u64()] } }
+
+fn Gauge.find(g: Gauge, key: u32) -> i32 {
+    if g.fd < 0 { return -1 }
+    for k in 0..g.keys.len() { if g.keys[k] == key { return k.to_i32() } }
+    -1
+}
+
+// ---------------------------------------------------------------------------
+// Measuring, in the process of each stage
+
+/// Takes the row of a stage; what is written to stdout from now on counts.
+fn Vm.gauge_enter(mut vm: Vm, key: u32) needs { Posix } {
+    vm.gauging = false
+    if vm.gauge.fd < 0 { return }
+    vm.gauge.own = vm.gauge.find(key)
+    vm.gauge.to = -1
+    vm.gauge.main = 0
+    if vm.gauge.own < 0 { return }
+    let i = vm.gauge.own.to_u64()
+    if vm.gauge.calls[i] || (vm.gauge.kinds[i] != "process" && vm.gauge.kinds[i] != "each") { vm.gauge.to = vm.out_fd }
+    vm.gauge.wait(S_RUNNING)
+}
+
+/// Notes what this process is about to wait for.
+fn Gauge.wait(g: Gauge, state: u64) needs { Posix } {
+    if !g.live || g.own < 0 { return }
+    let row: [u64; 1] = [state]
+    let _ = Posix.pwrite_words(g.fd, row, 8, (ROW * g.own.to_u64()).to_i64())
+}
+
+/// The edge behind an output or a measured input of this process.
+fn Gauge.edge(g: Gauge, out: bool, index: u64) -> i32 {
+    let at: u64 = 0
+    for k in 0..g.links.len() {
+        let e = g.links[k]
+        if (if out { e.from } else { e.to }).to_i32() != g.own { continue }
+        if at == index {
+            if out { return k.to_i32() }
+            let i = e.from.to_u64()
+            return if !g.calls[i] && (g.kinds[i] == "process" || g.kinds[i] == "each" || g.kinds[i] == "reader") { k.to_i32() } else { -1 }
+        }
+        at += 1
+    }
+    -1
+}
+
+fn Gauge.save(g: Gauge, k: u64) needs { Posix } {
+    let c = g.counts[k]
+    let row: [u64; 6] = [1, c[0], c[1] + (if g.partial[k] { 1 } else { 0 }), c[2], c[3], c[4]]
+    let _ = Posix.pwrite_words(g.fd, row, EDGE, (g.edges() + EDGE * k).to_i64())
+}
+
+/// Counts bytes written to one output, and the records they complete.
+fn Gauge.sent(mut g: Gauge, index: u64, bytes: [u8]) needs { Posix } {
+    let e = g.edge(true, index)
+    if e < 0 { return }
+    let k = e.to_u64()
+    g.counts[k][0] += bytes.len
+    if g.framed[g.own.to_u64()] && bytes.len > 0 {
+        let at: u64 = 0
+        while at < bytes.len {
+            at = std.bytes.find_byte(bytes, at, bytes.len, '\n')
+            if at < bytes.len { g.counts[k][1] += 1 }
+            at += 1
+        }
+        g.partial[k] = bytes[bytes.len - 1] != '\n'
+    }
+    g.save(k)
+}
+
+/// Counts bytes read from one input.
+fn Gauge.got(mut g: Gauge, index: u64, bytes: u64) needs { Posix } {
+    let e = g.edge(false, index)
+    if e < 0 { return }
+    g.counts[e.to_u64()][0] += bytes
+    g.save(e.to_u64())
+}
+
+/// Records the queue of a lossy output.
+fn Gauge.queued(mut g: Gauge, index: u64, bytes: u64, items: u64, dropped: u64) needs { Posix } {
+    let e = g.edge(true, index)
+    if e < 0 { return }
+    let k = e.to_u64()
+    g.counts[k][2] += dropped
+    g.counts[k][3] = std.num.max(g.counts[k][3], bytes)
+    g.counts[k][4] = std.num.max(g.counts[k][4], items)
+    g.save(k)
+}
+
+/// Notes the program that a stage runs.
+fn Vm.gauge_program(mut vm: Vm, own: i32, head: str) needs { std.sys.ProcSys, std.sys.Clock, std.os.Libc, Posix } {
+    if own < 0 || vm.gauge.fd < 0 || vm.gauge.calls[own.to_u64()] { return }
+    let path = if head.contains("/") { head.clone() } else { vm.executable(head) ?? head.clone() }
+    let text = std.bytes.of_str(path)
+    let _ = Posix.pwrite_bytes(vm.gauge.fd, text, std.num.min(text.len(), PROGRAM - 1), (vm.gauge.programs() + PROGRAM * own.to_u64()).to_i64())
+}
+
+/// An operator is done; the outcomes of its members are their own.
+fn Vm.gauge_done(mut vm: Vm) needs { Posix } {
+    if vm.gauge.own < 0 { return }
+    let row: [u64; 5] = [S_COMPLETED, 0, 0, 0, 0]
+    let _ = Posix.pwrite_words(vm.gauge.fd, row, ROW, (ROW * vm.gauge.own.to_u64()).to_i64())
+}
+
+fn Gauge.row(g: Gauge, i: u64) -> Vec<u64> needs { Posix } {
+    let row: Vec<u64> = [0, 0, 0, 0, 0]
+    let _ = Posix.pread_words(g.fd, mut row, ROW, (ROW * i).to_i64())
+    row
+}
+
+/// Writes the outcome of a member that its owner has reaped.
+fn Vm.gauge_exit(vm: Vm, id: u32, e: Exit, killed: bool) needs { Posix } {
+    if vm.gauge.fd < 0 || id == NONE { return }
+    for role in 0..2 {
+        let own = vm.gauge.find(id * 2 + role.to_u32())
+        if own < 0 { continue }
+        let i = own.to_u64()
+        if vm.gauge.row(i)[0] >= S_COMPLETED { continue }
+        let kind = vm.gauge.kinds[i]
+        let call = vm.gauge.calls[i]
+        let row: [u64; 5] = [S_COMPLETED, 0, 0, 0, 0]
+        if call && (killed || e.signal == 13) {
+            row = [S_CANCELLED, 0, 0, 0, 2]
+        } else if killed {
+            if kind == "process" || kind == "each" { row = [S_FAILED, 137, 9, 137, 0] }
+        } else if e.status != 0 || e.raw != 0 {
+            row = [if e.status != 0 { S_FAILED } else { S_COMPLETED }, (if e.raw != 0 { e.raw } else { e.status }).to_u64(), e.signal.to_u64(), e.status.to_u64(), 0]
+        }
+        let _ = Posix.pwrite_words(vm.gauge.fd, row, ROW, (ROW * i).to_i64())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Results of function stages
+
+/// Leaves the failure or the typed value of a function stage to the owner.
+fn Vm.gauge_result(mut vm: Vm, cause: Option<Err>, value: Val) needs { Posix } {
+    if vm.gauge.own < 0 || !vm.gauge.calls[vm.gauge.own.to_u64()] { return }
+    let problem = if cause is .Some(e) { vm.error_record(e) } else { Val.Nil }
+    let b = std.bytes.Bytes.new()
+    for _ in 0..8 { b.push_byte(0) }
+    let seen: Vec<(u8, u32)> = []
+    vm.pack(mut b, mut seen, problem)
+    vm.pack(mut b, mut seen, if cause.is_some() || value is .Unset { Val.Nil } else { value })
+    let at = (vm.gauge.own.to_i64() + 1) * 4294967296
+    let size: [u64; 1] = [b.len() - 8]
+    if Posix.pwrite_bytes(vm.gauge.fd, b.view_of(), b.len(), at) == b.len().to_i64() { let _ = Posix.pwrite_words(vm.gauge.fd, size, 8, at) }
+}
+
+fn push_word(mut b: std.bytes.Bytes, n: u64) { for k in 0..8 { b.push_byte(((n >> (k * 8).to_u32()) & 255).to_u8()) } }
+
+fn pack_text(mut b: std.bytes.Bytes, s: str) {
+    push_word(mut b, s.len())
+    b.push_str(s)
+}
+
+/// Writes a value so that a process with the same program can rebuild it.
+fn Vm.pack(vm: Vm, mut b: std.bytes.Bytes, mut seen: Vec<(u8, u32)>, v: Val) {
+    // Shared and recursive values are written once.
+    let at: (u8, u32) = match v {
+        .List(x) => ('l', x),
+        .Rec(x) => ('r', x),
+        .Func(x) => ('f', x),
+        .Cell(x) => ('c', x),
+        .Stream(x) => ('g', x),
+        _ => (0, 0),
+    }
+    if at.0 != 0 {
+        for k in 0..seen.len() {
+            if seen[k].0 == at.0 && seen[k].1 == at.1 {
+                b.push_byte('&')
+                push_word(mut b, k)
+                return
+            }
+        }
+        seen.push(at)
+        b.push_byte(at.0)
+    }
+    match v {
+        .Nil => b.push_byte('n'),
+        .Bool(x) => b.push_byte(if x { 't' } else { 'u' }),
+        .Int(x) => {
+            b.push_byte('i')
+            pack_text(mut b, "$x")
+        }
+        .Float(x) => {
+            b.push_byte('d')
+            pack_text(mut b, "$x")
+        }
+        .Str(x) => {
+            b.push_byte('s')
+            pack_text(mut b, vm.h.strs[x.to_u64()])
+        }
+        .Path(x) => {
+            b.push_byte('p')
+            pack_text(mut b, vm.h.strs[x.to_u64()])
+        }
+        .Pat(x) => {
+            b.push_byte('m')
+            pack_text(mut b, vm.h.strs[x.to_u64()])
+        }
+        .Sym(x) => {
+            b.push_byte('y')
+            pack_text(mut b, vm.h.names[x.to_u64()])
+        }
+        .Bytes(x) => {
+            b.push_byte('b')
+            push_word(mut b, vm.h.blobs[x.to_u64()].len())
+            b.push_bytes(vm.h.blobs[x.to_u64()])
+        }
+        .Op(op) => {
+            b.push_byte('o')
+            pack_text(mut b, op.name())
+        }
+        .List(x) | .Stream(x) => {
+            push_word(mut b, vm.h.lists[x.to_u64()].len())
+            for k in 0..vm.h.lists[x.to_u64()].len() { vm.pack(mut b, mut seen, vm.h.lists[x.to_u64()][k]) }
+        }
+        .Rec(x) => {
+            push_word(mut b, vm.h.recs[x.to_u64()].keys.len())
+            for k in 0..vm.h.recs[x.to_u64()].keys.len() {
+                pack_text(mut b, vm.h.names[vm.h.recs[x.to_u64()].keys[k].to_u64()])
+                vm.pack(mut b, mut seen, vm.h.recs[x.to_u64()].vals[k])
+            }
+        }
+        .Func(x) => {
+            push_word(mut b, vm.h.funcs[x.to_u64()].proto.to_u64())
+            push_word(mut b, vm.h.funcs[x.to_u64()].caps.len())
+            for k in 0..vm.h.funcs[x.to_u64()].caps.len() { vm.pack(mut b, mut seen, vm.h.funcs[x.to_u64()].caps[k]) }
+        }
+        .Cell(x) => vm.pack(mut b, mut seen, vm.h.cells[x.to_u64()]),
+        // Rules and processes belong to the process that made them.
+        _ => b.push_byte('n'),
+    }
+}
+
+/// Reads back what `Vm.pack` wrote.
+struct Unpacker { data: Vec<u8>, at: u64, made: Vec<Val> }
+
+fn Unpacker.byte(mut u: Unpacker) -> u8 {
+    if u.at >= u.data.len() { return 'n' }
+    u.at += 1
+    u.data[u.at - 1]
+}
+
+fn Unpacker.word(mut u: Unpacker) -> u64 {
+    let n: u64 = 0
+    for k in 0..8 { n = n | (u.byte().to_u64() << (k * 8).to_u32()) }
+    n
+}
+
+fn Unpacker.bytes(mut u: Unpacker) -> Vec<u8> {
+    let n = u.word()
+    let to = std.num.min(u.at.wrapping_add(n), u.data.len())
+    let out: Vec<u8> = []
+    for k in u.at..to { out.push(u.data[k]) }
+    u.at = to
+    out
+}
+
+fn Unpacker.text(mut u: Unpacker) -> str { std.text.from_utf8_lossy(std.bytes.Bytes.from_vec(u.bytes())) }
+
+fn Vm.unpack(mut vm: Vm, mut u: Unpacker) -> Val {
+    match u.byte() {
+        't' => Val.Bool(true),
+        'u' => Val.Bool(false),
+        'i' => Val.Int(parse_int(u.text()) ?? 0),
+        'd' => Val.Float((try std.num.parse_f64(u.text())).ok() ?? 0.0),
+        's' => vm.h.str(u.text()),
+        'p' => Val.Path(vm.h.text(u.text())),
+        'm' => Val.Pat(vm.h.text(u.text())),
+        'y' => Val.Sym(vm.h.name(u.text())),
+        'b' => vm.h.blob(u.bytes()),
+        'o' => if lib_find(u.text()) is .Some(op) { Val.Op(op) } else { Val.Nil },
+        '&' => {
+            let k = u.word()
+            if k < u.made.len() { u.made[k] } else { Val.Nil }
+        }
+        'l' => vm.unpack_list(mut u, false),
+        'g' => vm.unpack_list(mut u, true),
+        'r' => {
+            let v = vm.h.rec(Rec.new())
+            u.made.push(v)
+            let r = Rec.new()
+            for _ in 0..u.word() {
+                let key = u.text()
+                r.put(vm.h.name(key), vm.unpack(mut u))
+            }
+            if v is .Rec(x) { vm.h.recs[x.to_u64()] = r }
+            v
+        }
+        'f' => {
+            let v = vm.h.func(u.word().to_u32(), [])
+            u.made.push(v)
+            let caps: Vec<Val> = []
+            for _ in 0..u.word() { caps.push(vm.unpack(mut u)) }
+            if v is .Func(x) { vm.h.funcs[x.to_u64()].caps = caps }
+            v
+        }
+        'c' => {
+            let v = vm.h.cell(Val.Unset)
+            u.made.push(v)
+            let held = vm.unpack(mut u)
+            if v is .Cell(x) { vm.h.cells[x.to_u64()] = held }
+            v
+        }
+        _ => Val.Nil,
+    }
+}
+
+fn Vm.unpack_list(mut vm: Vm, mut u: Unpacker, stream: bool) -> Val {
+    let v = vm.h.list([])
+    let .List(x) = v else { return Val.Nil }
+    if stream { v = Val.Stream(x) }
+    u.made.push(v)
+    let items: Vec<Val> = []
+    for _ in 0..u.word() { items.push(vm.unpack(mut u)) }
+    vm.h.lists[x.to_u64()] = items
+    v
+}
+
+/// The failure and the value that a function stage left.
+fn Vm.gauge_value(mut vm: Vm, i: u64) -> (Val, Val) needs { Posix } {
+    let at = (i.to_i64() + 1) * 4294967296
+    let size: Vec<u64> = [0]
+    if Posix.pread_words(vm.gauge.fd, mut size, 8, at) != 8 || size[0] == 0 || size[0] > 268435456 { return (Val.Nil, Val.Nil) }
+    let data: Vec<u8> = std.Vec.zeroed_u8(size[0])
+    if Posix.pread_bytes(vm.gauge.fd, mut data, size[0], at + 8) != size[0].to_i64() { return (Val.Nil, Val.Nil) }
+    let u = Unpacker { data, at: 0, made: [] }
+    let problem = vm.unpack(mut u)
+    let value = vm.unpack(mut u)
+    (problem, value)
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+/// Counters of every edge: `[measured, bytes, items, dropped, high bytes, high
+/// items]`, where 1 is a write, 2 a read and 3 a write through a queue.
+fn Gauge.read(g: Gauge) -> Vec<Vec<u64>> needs { Posix } {
+    let out: Vec<Vec<u64>> = []
+    for k in 0..g.links.len() {
+        let row: Vec<u64> = [0, 0, 0, 0, 0, 0]
+        let _ = Posix.pread_words(g.fd, mut row, EDGE, (g.edges() + EDGE * k).to_i64())
+        let i = g.links[k].from.to_u64()
+        let to = g.links[k].to.to_u64()
+        let outside = !g.calls[i] && (g.kinds[i] == "process" || g.kinds[i] == "each" || g.kinds[i] == "reader")
+        let measured = g.keys[i] != NONE && (!outside || g.keys[to] != NONE && (g.calls[to] || (g.kinds[to] != "process" && g.kinds[to] != "each")))
+        row[0] = if !measured { 0 } else if outside { 2 } else if row[4] > 0 { 3 } else { 1 }
+        out.push(row)
+    }
+    // Adapters pass on what they receive.
+    for _ in 0..2 {
+        for k in 0..g.links.len() {
+            let i = g.links[k].from.to_u64()
+            if g.keys[i] != NONE { continue }
+            let known = true
+            let bytes: u64 = 0
+            let items: u64 = 0
+            for j in 0..g.links.len() {
+                if g.links[j].to.to_u64() != i { continue }
+                if out[j][0] == 0 { known = false }
+                bytes += out[j][1]
+                items += out[j][2]
+            }
+            if known { out[k] = [1, bytes, if g.framed[i] { items } else { 0 }, 0, 0, 0] }
+        }
+    }
+    out
+}
+
+fn Gauge.program(g: Gauge, i: u64) -> str needs { Posix } {
+    let raw: Vec<u8> = std.Vec.zeroed_u8(PROGRAM)
+    let _ = Posix.pread_bytes(g.fd, mut raw, PROGRAM, (g.programs() + PROGRAM * i).to_i64())
+    let n = std.bytes.find_byte(raw, 0, raw.len(), 0)
+    std.bytes.to_str(raw[..n]) ?? ""
+}
+
+/// The stage records and the graph record of a finished pipeline.
+fn Vm.gauge_records(mut vm: Vm) -> (Vec<Val>, Val) needs { Posix } {
+    let g = std.mem.replace(mut vm.gauge, Gauge.none())
+    vm.gauge = g.clone()
+    let stages: Vec<Val> = []
+    let nodes: Vec<Val> = []
+    for i in 0..g.kinds.len() {
+        let row = g.row(i)
+        if g.keys[i] == NONE { row = [S_COMPLETED, 0, 0, 0, 0] }
+        let state = if row[0] >= S_COMPLETED { STATES[row[0]] } else { "completed" }
+        let s = Rec.new()
+        s.put(vm.h.name("status"), Val.Int(row[1].to_i64()))
+        s.put(vm.h.name("signal"), Val.Int(row[2].to_i64()))
+        s.put(vm.h.name("outcome"), Val.Int(row[4].to_i64()))
+        s.put(vm.h.name("effectiveStatus"), Val.Int(row[3].to_i64()))
+        if g.calls[i] {
+            let left = vm.gauge_value(i)
+            s.put(vm.h.name("state"), Val.Sym(vm.h.name(state)))
+            s.put(vm.h.name("error"), if row[0] == S_FAILED { left.0 } else { Val.Nil })
+            s.put(vm.h.name("value"), if row[0] == S_COMPLETED { left.1 } else { Val.Nil })
+        }
+        stages.push(vm.h.rec(move s))
+        let r = Rec.new()
+        r.put(vm.h.name("id"), Val.Int(i.to_i64()))
+        r.put(vm.h.name("kind"), vm.h.str(g.kinds[i].clone()))
+        r.put(vm.h.name("program"), vm.h.str(g.program(i)))
+        r.put(vm.h.name("state"), vm.h.str(state.clone()))
+        r.put(vm.h.name("status"), Val.Int(row[1].to_i64()))
+        r.put(vm.h.name("signal"), Val.Int(row[2].to_i64()))
+        r.put(vm.h.name("outcome"), Val.Int(row[4].to_i64()))
+        nodes.push(vm.h.rec(move r))
+    }
+    let rows = g.read()
+    let edges: Vec<Val> = []
+    for k in 0..rows.len() {
+        let e = g.links[k]
+        let c = rows[k]
+        let framed = g.framed[e.from.to_u64()]
+        let r = Rec.new()
+        r.put(vm.h.name("from"), Val.Int(e.from.to_i64()))
+        r.put(vm.h.name("to"), Val.Int(e.to.to_i64()))
+        r.put(vm.h.name("argumentItem"), Val.Int(e.arg.to_i64()))
+        r.put(vm.h.name("kind"), vm.h.str(if framed { "lines" } else { "bytes" }))
+        r.put(vm.h.name("measurement"), vm.h.str(if c[0] == 0 { "unavailable" } else if c[0] == 2 { "read" } else { "completed-write" }))
+        r.put(vm.h.name("bytes"), if c[0] == 0 { Val.Nil } else { Val.Int(c[1].to_i64()) })
+        r.put(vm.h.name("items"), if c[0] == 0 || !framed { Val.Nil } else { Val.Int(c[2].to_i64()) })
+        r.put(vm.h.name("droppedItems"), if c[0] == 0 || !framed { Val.Nil } else { Val.Int(c[3].to_i64()) })
+        r.put(vm.h.name("queueHighWaterBytes"), if c[0] == 3 { Val.Int(c[4].to_i64()) } else { Val.Nil })
+        r.put(vm.h.name("queueHighWaterItems"), if c[0] == 3 { Val.Int(c[5].to_i64()) } else { Val.Nil })
+        r.put(vm.h.name("saturated"), Val.Bool(false))
+        edges.push(vm.h.rec(move r))
+    }
+    let r = Rec.new()
+    r.put(vm.h.name("nodes"), vm.h.list(move nodes))
+    r.put(vm.h.name("edges"), vm.h.list(move edges))
+    r.put(vm.h.name("terminal"), Val.Bool(true))
+    r.put(vm.h.name("failure"), vm.h.str(if g.collect { "collect" } else { "fail-fast" }))
+    (stages, vm.h.rec(move r))
+}
+
+/// Publishes the progress of a running graph, at most ten times a second.
+fn Vm.sample(mut vm: Vm) needs { std.os.Libc, Posix, std.sys.Clock } {
+    if !vm.gauge.live || vm.gauge.own >= 0 || vm.shown_id == 0 { return }
+    let now = now_ns()
+    if now < vm.gauge.sampled + 100000000 { return }
+    vm.gauge.sampled = now
+    let nodes: Vec<str> = []
+    for i in 0..vm.gauge.kinds.len() {
+        let state = vm.gauge.row(i)[0]
+        if state == 0 || vm.gauge.keys[i] == NONE { state = S_RUNNING }
+        nodes.push("{\"id\":$i,\"kind\":\"${vm.gauge.kinds[i]}\",\"program\":${json_text(vm.gauge.program(i))},\"state\":\"${STATES[state]}\"}")
+    }
+    let rows = vm.gauge.read()
+    let edges: Vec<str> = []
+    for k in 0..rows.len() {
+        let e = vm.gauge.links[k]
+        let c = rows[k]
+        let framed = vm.gauge.framed[e.from.to_u64()] && c[0] != 0
+        let queue = c[0] == 3
+        edges.push("{\"argvIndex\":${e.arg},\"bytes\":${if c[0] == 0 { "null" } else { "${c[1]}" }},\"droppedItems\":${if framed { "${c[3]}" } else { "null" }},\"from\":${e.from},\"id\":$k,\"items\":${if framed { "${c[2]}" } else { "null" }},\"kind\":\"${if vm.gauge.framed[e.from.to_u64()] { "lines" } else { "bytes" }}\",\"measurement\":\"${if c[0] == 0 { "unavailable" } else if c[0] == 2 { "read" } else { "completed-write" }}\",\"queueHighWaterBytes\":${if queue { "${c[4]}" } else { "null" }},\"queueHighWaterItems\":${if queue { "${c[5]}" } else { "null" }},\"saturated\":false,\"to\":${e.to}}")
+    }
+    vm.event("process-snapshot", "${vm.who},\"request\":${vm.shown_id},\"graph\":{\"edges\":[${joined(edges, ",")}],\"failure\":\"${if vm.gauge.collect { "collect" } else { "fail-fast" }}\",\"nodes\":[${joined(nodes, ",")}],\"terminal\":false}")
+}

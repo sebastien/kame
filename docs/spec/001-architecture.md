@@ -12,8 +12,7 @@ The implementation must not make the engine depend on build files, shells,
 or a particular host platform.
 
 The expression, template and rule languages are independently usable. The engine
-is lazy, incremental and stream-aware, with host requests for native and
-Go WASI execution. Source/API compatibility with legacy
+is lazy, incremental and stream-aware, natively and on Node. Source/API compatibility with legacy
 TypeScript packages, JavaScript promises/thenables, unbounded stream history,
 C-style calls, arrow lambdas and JavaScript object syntax are not language goals.
 
@@ -22,43 +21,21 @@ C-style calls, arrow lambdas and JavaScript object syntax are not language goals
 The package boundaries are:
 
 ```text
-src/go/kame/core/             values, graph, scheduler, updates
-src/go/kame/cli/              portable invocation parsing and command policy
-src/go/kame/diagnostic/       stable codes, severity, diagnostic model
-src/go/kame/lang/expr/        expression AST, parser, formatter
-src/go/kame/lang/template/    template AST, parser, matcher, renderer, formatter
-src/go/kame/lang/rule/        rule-block AST, parser, formatter
-src/go/kame/lang/definition/  definition AST, parser, formatter
-src/go/kame/lang/script/      script composition
-src/go/kame/lang/eval/        scopes, operations, evaluator
-src/go/kame/lang/source/      source text and display positions
-src/go/kame/lang/fixture/     shared fixture validation helpers
-src/go/kame/lang/ast/         portable AST inspection and JSON encoding
-src/go/kame/lang/format/      shared source canonicalization
-src/go/kame/operations/       standard operations
-src/go/kame/plugins/          external operation registration and dispatch
-src/go/kame/ownership/        historical output records and native cleanup
-src/go/kame/program/          planning, resources, execution
-src/go/kame/host/             portable request contracts
-src/go/kame/host/posix/       native filesystem and process execution
-src/go/kame/host/wasm/        WASI host request/completion ABI
-src/go/kame/cmd/kame/         CLI executable
+reactive/                        nodes, scheduling, invalidation, streams, subscriptions
+kame/parse, kash, resolve, code  source to a flat node arena; names become slots
+kame/vm, heap, lib, ops          evaluation, values, standard operations
+kame/pattern, template           matching and rendering
+kame/cmd, graph, args            commands, pipelines, channels
+kame/decl, build, watch          declarations, freshness, execution, watching
+kame/services, locks, ledger     services, locks between processes, output ownership
+kame/syntax*, format             the full syntax tree, formatting, AST inspection
+kame/caps, os, platform          permissions and system calls
+kame/run, main                   CLI executable
+wasm/                            Node host of the WebAssembly build
 ```
 
-The module root is `src/go/kame` (module `kame`). `docs/` and `tests/` remain
-at the repository root. `examples/engine/` is a separate module
-(`github.com/sebastien/kame/examples/engine`) that consumes `kame` through a
-local `replace` directive. Its module path is outside the `kame` import prefix,
-so it can only use packages available to an external caller.
-
-Kash process grammar lives in `lang/expr` because it and expressions are mutually
-recursive. `lang/script` composes Kash statements and control flow; `lang/eval`
-evaluates them and submits process requests. There is no separate `lang/kash`
-package.
-
-`expr.Parse` parses standalone expressions without rule declarations. The
-full value grammar is selected explicitly by `rule.ParseExpression` and by
-script parsing; importing `lang/rule` does not change another parser call.
+`workspace.blood` lists the packages. `reactive` knows nothing about Kame and has
+no host of its own: a `Driver` opens, polls and closes sources for it.
 
 Packages named `utils` or `tools` require at least two concrete consumers.
 
@@ -67,14 +44,10 @@ Packages named `utils` or `tools` require at least two concrete consumers.
 Allowed dependencies flow downward:
 
 ```text
-cmd -> cli + program
-host/wasm -> cli + program + plugins
-program -> language + operations + core
-program -> host contract
-cmd -> ownership -> native filesystem support
-host/posix -> Go standard library and platform system calls
-language -> core values where evaluation requires them
-core -> diagnostic + internal runtime helpers + portable Go standard library
+kame (command line) -> build, evaluation, language
+build -> reactive engine + evaluation + system calls
+evaluation -> language + system calls
+wasm host -> system calls of the module only
 ```
 
 The host never owns graph policy. The engine never invokes POSIX directly.
@@ -84,20 +57,9 @@ not introduce an interface package containing speculative abstractions.
 
 ## Portable Boundary
 
-Portable packages must build for `GOOS=wasip1 GOARCH=wasm` without cgo. They
-must not perform native filesystem, network, or process work directly.
-
-Host interaction is represented as requests and completions. Examples include
-reading a file, expanding a glob, running a process, reading a clock, and
-persisting a cache record. Native code may service a request immediately;
-WebAssembly may return it to JavaScript and receive a completion later.
-
-## Extension Boundary
-
-Operations and host jobs can use Go callbacks with private state. Callback
-state never crosses serialization or plugin boundaries. Public language values
-remain tagged values; plugins and external hosts exchange explicit requests
-and completions.
+The same sources build natively and for `wasm32-unknown-unknown`. The module
+calls the C functions it would call on Unix, and `wasm/host.mjs` answers them
+with Node. What differs between systems is in `kame/platform.blood`.
 
 ## Ownership
 
@@ -111,7 +73,8 @@ Kame uses four logical lifetimes:
 4. Run/message lifetime for call scopes, plans, command expansion, host requests,
    completions, and streamed events.
 
-Go manages ordinary object memory. Logical ownership still determines who may
+Values live in typed pools that are collected between statements. Logical
+ownership still determines who may
 retain or mutate state and who must release resources. Program ASTs are immutable
 and program-owned.
 Top-level lexical functions reference program-owned AST and scope data. Call
@@ -128,8 +91,6 @@ then tears down subscriptions and engine nodes, the program, and finally the ins
 Destroying a program with live nodes outside this sequence is `PHASE_INVALID`.
 
 Copy borrowed mutable buffers before retaining them past their valid lifetime.
-Raw buffers exposed through the WASM ABI follow the explicit ownership and
-release rules in `010-wasm.md`.
 
 ## Glossary
 
@@ -153,7 +114,7 @@ User-facing failures use a structured diagnostic value containing:
 - Optional notes and suggestions.
 - Optional target and evaluation frames.
 
-Internal Go errors do not replace the diagnostic contract. Translate them to
+Internal errors do not replace the diagnostic contract. Translate them to
 structured diagnostics when reporting user-facing failures.
 
 `011-diagnostics.md` is the authoritative diagnostic model, renderer contract,
@@ -184,8 +145,6 @@ its own specification; no host adapter owns graph policy.
 
 ## Acceptance Tests
 
-- The Go WASI reactor builds without cgo, and its linked import table passes
-  the checks in `010-wasm.md`.
 - Engine teardown releases nodes, subscriptions, and queued events and
   invalidates outstanding handles.
 - A queued event remains valid after the function that created it returns.

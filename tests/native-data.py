@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 import signal
 import struct
@@ -70,13 +71,17 @@ def check_digest_store(binary, command, environment):
 
 		build(command, True, disabled=True)
 		assert not record.exists()
+		# Both hosts share the build records too; only the digests are tested here.
+		shutil.rmtree(project / '.kame')
 		build([binary], True)
 		assert record.read_bytes() == expected
 		native_record = record.stat()
-		build(command, False)
+		shutil.rmtree(project / '.kame')
+		build(command, True)
 		assert record.stat().st_ino == native_record.st_ino
 		record.write_bytes(b'truncated')
-		build(command, False)
+		shutil.rmtree(project / '.kame')
+		build(command, True)
 		assert record.read_bytes() == expected
 		data = b'y' + data[1:]
 		source.write_bytes(data)

@@ -11,7 +11,7 @@ cd "$CLI_ROOT"
 
 test-step "build native and wasm CLIs"
 if [ -n "${KAME_WASM:-}" ]; then
-	wasm_cli="$CLI_ROOT/src/js/kame.js"
+	wasm_cli="$CLI_ROOT/dist/kame.js"
 else
 	make dist-wasm >/dev/null
 	wasm_cli="$CLI_ROOT/dist/kame.js"

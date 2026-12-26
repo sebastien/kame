@@ -60,7 +60,7 @@ use `#` or `##` headings. Write, omitting empty sections:
 - one short paragraph with the release's main themes;
 - `### Highlights`: new features and notable improvements;
 - `### Behaviour changes`: anything that can break or change existing Kame
-  programs, Kash scripts, Go embedding or CLI usage, with what to do;
+  programs, Kash scripts, Python client or CLI usage, with what to do;
 - `### Fixes`: user-visible bug fixes;
 - `### Performance`: measurable speed or memory improvements.
 

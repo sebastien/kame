@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" )")/lib-bootstrap.sh"
 test-start "T049-01 typed process inspection"
 cli_build
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
   make -C "$CLI_ROOT" dist-wasm >/dev/null
   wasm_runner="$CLI_ROOT/dist/kame.js"
@@ -94,55 +94,6 @@ for (const runner of runners) {
   const status = await new Promise((resolve,reject) => { child.once('error',reject); child.once('close',resolve); }); clearTimeout(timer);
   assert.equal(status,130,err); assert.equal(out,'READYD'); checks++;
 }
-const {Kame} = await import(process.env.WASM_RUNNER);
-const kame = await Kame.create();
-let watch;
-try {
-  const executable = join(work, 'optional-watch-tool');
-  const program = await kame.compile(`available = (tool ${q(executable)} ?? nil)\n`, {language:'km'});
-  watch = await program.watch('available', {signal:AbortSignal.timeout(10000)});
-  const settle = async () => {
-    for (let step = 0; step < 1000; step++) {
-      const state = watch.module.drainWatch(watch.watch);
-      if (state === 1) watch.module.serviceWatchRequest(watch.watch);
-      if (watch.watch.pending.size) await Promise.all([...watch.watch.pending]);
-      if (watch.watch.hostError) throw watch.watch.hostError;
-      const snapshot = watch.snapshot();
-      if (!snapshot.busy) { assert.equal(snapshot.roots[0].diagnosticJSON, undefined); return snapshot.roots[0]; }
-    }
-    assert.fail('optional tool watch did not settle');
-  };
-  const absent = await settle(); assert.equal(absent.value, 'nil');
-  watch.invalidate([{kind:'tool',name:executable}]);
-  const unchanged = await settle(); assert.equal(unchanged.value, 'nil'); assert.equal(unchanged.revision, absent.revision); checks++;
-  writeFileSync(executable, '#!/bin/sh\nexit 0\n'); chmodSync(executable, 0o755);
-  watch.invalidate([{kind:'tool',name:executable}]);
-  assert.equal((await settle()).value, q(executable)); checks++;
-  unlinkSync(executable); watch.invalidate([{kind:'tool',name:executable}]);
-  assert.equal((await settle()).value, 'nil'); checks++;
-  const prototype = Object.getPrototypeOf(program.module), dispatch = prototype.dispatch;
-  try {
-    // A computed name bypasses literal-tool preloading and exercises host lookup.
-    const probe = await kame.compile('probe = (tool (str "missing-" "operational-probe") ?? nil)\n');
-    for (const code of ['CAP_DENIED', 'HOST_FAIL']) {
-      prototype.dispatch = function(instance,request,kind,...rest) {
-        if (kind === 18) return this.completeFailure(instance,request,code,'lookup operation failed');
-        return dispatch.call(this,instance,request,kind,...rest);
-      };
-      await assert.rejects(probe.build('probe'), error => error.code === code); checks++;
-    }
-    const marker = join(work,'unsupported-capture-marker');
-    prototype.dispatch = async function(instance,request,kind,payload,...rest) {
-      if (![13,14,15,32,33,34,35,36,37,38].includes(kind) || !JSON.parse(payload).capture) return dispatch.call(this,instance,request,kind,payload,...rest);
-      const exports = this.exports;
-      this.exports = {...exports, kame_wasm_complete_capture:undefined};
-      try { return await dispatch.call(this,instance,request,kind,payload,...rest); } finally { this.exports = exports; }
-    };
-    const captured = await kame.compile(`captured = (capture! {stdout: true} "touch" ${q(marker)})\n`);
-    await assert.rejects(captured.build('captured', {grants:[{capability:'run',names:[]}]}), error => error.code === 'FEATURE_UNSUP');
-    assert.equal(existsSync(marker),false); checks++;
-  } finally { prototype.dispatch = dispatch; }
-} finally { await watch?.close(); await kame.dispose(); }
 console.log(`${checks} native/Node process-inspection checks passed`);
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

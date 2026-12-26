@@ -27,3 +27,10 @@ This project's agent is `kame/agent:Developer` (observation log
 
 Rules:
 - DO NOT touch README.md unless asked to
+
+## Code
+
+This is a Blood workspace (`workspace.blood` lists member packages).
+Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
+Run `blood check` and `blood test --release` after edits (both auto-sync disk; development builds do not link).
+See [docs/ref-contributing.md](docs/ref-contributing.md) for the layout and the CLI suites.

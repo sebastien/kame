@@ -1,0 +1,836 @@
+// Interruption and watching.
+//
+// Signals that end an invocation are read from a descriptor while a build
+// runs, so it can stop its recipes and services before it ends. A watching
+// invocation keeps its state here across cycles: the resources its sources
+// used, the directories it listens to, and the services that keep running.
+namespace kame
+
+/// Declaration work read this resource: a change loads the program again.
+struct SeenSource { path: str, shown: str, kind: u8, stamp: str, id: str }
+
+/// A service that survives a reload of the program.
+struct Kept { key: str, print: str, child: Child, service: ServiceConfig }
+
+pub struct Watch {
+    /// Quiet milliseconds before a rebuild, or -1 when not watching.
+    pub quiet: i64
+    pub cancel: bool
+    pub cycle: i64
+    json: bool
+    text: bool
+    color: bool
+    began: u64
+    /// The signal that ended the invocation, or 0.
+    pub stop: i64
+    signals: i32
+    /// An interactive session also hears of its children and of Ctrl-Z.
+    desk: bool = false
+    resized: bool = false
+    child: bool = false
+    halt: bool = false
+    /// A second signal came while the first was being obeyed.
+    again: bool = false
+    notify: i32
+    /// Something changed in a directory since the last scan.
+    dirty: bool
+    /// When that was heard, in milliseconds.
+    heard: u64 = 0
+    polling: bool
+    seen: Vec<SeenSource>
+    /// Directories listened to, with their identity.
+    places: Map<str, u64>
+    scanned: u64
+    took: u64
+    kept: Vec<Kept>
+    /// Locks of the services that keep running.
+    locks: Vec<Held> = []
+    pub screen: Screen = Screen {}
+    /// Pipe of an evaluation process to the invocation, or -1.
+    link: i32
+    /// Resources of the running rule are observed by the build.
+    mute: bool
+    /// Nobody reads what `listen_out` was told about.
+    closed: bool = false
+    /// The cycle was given up because of a change.
+    cancelled: bool
+    settled: bool
+    announced: bool
+    /// Targets completed and failed in the last cycle.
+    last: (u64, u64)
+    /// Collects the rows of `do pick` instead of choosing one.
+    pub picking: bool = false
+    /// When the time of the invocation is up (ns), or 0.
+    pub until: u64 = 0
+    pub rows: str = ""
+}
+
+pub fn Watch.new() -> Watch {
+    Watch {
+        quiet: -1, cancel: false, cycle: 0, json: false, text: false, color: false, began: 0, stop: 0, signals: -1, notify: -1, dirty: false, polling: false,
+        seen: [], places: Map.new(), kept: [], link: -1, mute: false, cancelled: false, settled: false, announced: false, scanned: 0, took: 0, last: (0, 0),
+    }
+}
+
+pub fn Watch.on(w: Watch) -> bool { w.quiet >= 0 }
+
+const SCAN_MS: u64 = 10000
+const RIPE_MS: u64 = 10
+
+// ---------------------------------------------------------------------------
+// Signals
+
+fn usual_signals() -> Vec<u64> {
+    let set: Vec<u64> = []
+    for k in 0..16 { set.push(if k == 0 { 16386 } else { 0 }) }
+    set
+}
+
+fn Watch.signal_set(w: Watch) -> Vec<u64> {
+    let set = usual_signals()
+    if w.desk { set[0] = set[0] | DESK_SIGNALS }
+    set
+}
+
+/// Takes note of a signal.
+fn Watch.hear(mut w: Watch, sig: i64) {
+    if w.desk {
+        if sig == std.os.SIGCHLD.to_i64() {
+            w.child = true
+            return
+        }
+        if sig == SIGTSTP.to_i64() {
+            w.halt = true
+            return
+        }
+        if sig == 28 {
+            w.resized = true
+            return
+        }
+        if sig == SIGTTIN.to_i64() || sig == SIGTTOU.to_i64() { return }
+    }
+    if w.stop != 0 { w.again = true }
+    w.stop = sig
+}
+
+const SIGTSTP: i32 = if std.os.target() is .MacOs { 18 } else { 20 }
+const SIGTTIN: i32 = 21
+const SIGTTOU: i32 = 22
+/// SIGHUP, SIGCHLD, SIGTSTP, SIGTTIN, SIGTTOU and SIGWINCH.
+const DESK_SIGNALS: u64 = 134217728 | if std.os.target() is .MacOs { 3801089 } else { 3735553 }
+
+/// Holds SIGINT and SIGTERM back, to be read by `Watch.listen`.
+fn Watch.guard(mut w: Watch) needs { Posix } {
+    let set = w.signal_set()
+    hold_signals(true, set)
+    if w.signals < 0 { w.signals = signal_door(set) }
+}
+
+/// Gives the signals back their usual effect. A watching invocation keeps
+/// them, so it always ends in order.
+fn Watch.unguard(mut w: Watch) needs { Posix } { if !w.on() { w.let_go() } }
+
+fn Watch.let_go(mut w: Watch) needs { Posix } {
+    if w.signals < 0 { return }
+    let set = w.signal_set()
+    set[0] = set[0] | 4096
+    hold_signals(false, set)
+    if w.signals != ASKED { let _ = Posix.close(w.signals) }
+    w.signals = -1
+}
+
+/// Lets a stage finish its cleanup when its pipeline is cancelled: signals
+/// that would end it, and writes nobody reads, are noticed instead.
+fn Vm.hold_stage(mut vm: Vm) needs { Posix } {
+    if vm.stage_held || vm.forked && !vm.in_stage { return }
+    vm.stage_held = true
+    vm.watch.guard()
+    if !vm.in_stage { return }
+    let set = usual_signals()
+    set[0] = 4096
+    hold_signals(true, set)
+}
+
+/// Waits for `fd` (or only looks, when negative) and stops a cancelled stage.
+fn Vm.heed(mut vm: Vm, fd: i32) needs { std.sys.Env, std.sys.ProcSys, std.os.Libc, Posix, std.sys.Clock } fails { Err } {
+    if vm.cleaning { return }
+    if fd < 0 {
+        // Loops look now and then.
+        vm.beats += 1
+        if vm.beats % 64 != 0 && !vm.dropped() { return }
+    }
+    if vm.watch.stop == 0 && !vm.dropped() {
+        if fd < 0 {
+            let _ = vm.watch.listen_out(-1, if vm.stage_held { vm.graph_out } else { -1 }, 0)
+            if vm.watch.closed { vm.io_error = true }
+            if vm.watch.halt && vm.desk.on { vm.tend([]) }
+        }
+        while fd >= 0 && vm.watch.stop == 0 && !vm.dropped() {
+            let wait: i32 = -1
+            if vm.deadline > 0 {
+                let now = now_ns()
+                if now >= vm.deadline { fail vm.err("RECIPE_TIMEOUT", "recipe timed out", vm.fault_at) }
+                wait = std.num.min((vm.deadline - now) / 1000000 + 1, 1000).to_i32()
+            }
+            if vm.watch.listen_out(fd, if vm.stage_held { vm.graph_out } else { -1 }, wait) { return }
+            if vm.watch.closed { vm.io_error = true }
+        }
+    }
+    if vm.watch.stop == 0 && !vm.dropped() { return }
+    vm.interrupted()?
+}
+
+/// Starts nothing more once a signal asked the invocation to end.
+fn Vm.heed_stop(mut vm: Vm) fails { Err } { if vm.watch.stop != 0 && !vm.cleaning { vm.interrupted()? } }
+
+/// Whether nobody reads what a stage writes any more.
+fn Vm.dropped(vm: Vm) -> bool { vm.io_error && vm.in_stage }
+
+fn Vm.interrupted(mut vm: Vm) fails { Err } {
+    vm.exit_code = if vm.watch.stop > 0 && !vm.in_stage { 128 + vm.watch.stop } else { 143 }
+    fail Err { id: EXITING }
+}
+
+/// Waits up to `timeout` ms for `fds`, a signal or a change; true per ready one.
+fn Watch.listen(mut w: Watch, fds: Vec<i32>, timeout: i32) -> Vec<bool> needs { std.sys.Clock, std.os.Libc, Posix } {
+    let batch: Vec<u64> = []
+    for fd in fds { batch.push(poll_entry(fd)) }
+    let own = batch.len()
+    batch.push(poll_entry(if w.signals == ASKED { -1 } else { w.signals }))
+    batch.push(poll_entry(w.notify))
+    let count = batch.len()
+    let n = w.wait_ready(mut batch, count, timeout)
+    let out: Vec<bool> = []
+    for k in 0..own { out.push(n > 0 && batch[k] >> 48 != 0) }
+    if n > 0 && batch[own] >> 48 != 0 {
+        let b = std.bytes.Bytes.new()
+        if read_fd(w.signals, mut b, 128) > 0 { w.hear(b.view_of()[0].to_i64()) }
+    }
+    if n > 0 && batch[own + 1] >> 48 != 0 {
+        let b = std.bytes.Bytes.new()
+        let _ = read_fd(w.notify, mut b, 65536)
+        w.dirty = true
+        w.heard = now_ms()
+    }
+    out
+}
+
+/// Waits until `fd` is ready, a signal arrives, or the readers of `out` left.
+fn Watch.listen_out(mut w: Watch, fd: i32, out: i32, timeout: i32) -> bool needs { std.os.Libc, Posix } {
+    let batch: Vec<u64> = [poll_entry(fd), poll_entry(if w.signals == ASKED { -1 } else { w.signals }), if out < 0 { 4294967295 } else { out.to_u64() }]
+    let n = w.wait_ready(mut batch, 3, timeout)
+    if n <= 0 { return false }
+    if batch[1] >> 48 != 0 {
+        let b = std.bytes.Bytes.new()
+        if read_fd(w.signals, mut b, 128) > 0 { w.hear(b.view_of()[0].to_i64()) }
+    }
+    // POLLERR: the last reader closed its end.
+    if (batch[2] >> 48) & 8 != 0 { w.closed = true }
+    batch[0] >> 48 != 0
+}
+
+/// Polls `batch`, and asks for signals meanwhile when nothing delivers them.
+fn Watch.wait_ready(mut w: Watch, mut batch: Vec<u64>, count: u64, timeout: i32) -> i32 needs { Posix } {
+    if w.signals != ASKED { return Posix.poll_fds(mut batch, std.ffi.CNfds.from_u64(count), timeout) }
+    if std.os.target() is .Wasm {
+        // A signal ends the host's `poll` early.
+        let n = Posix.poll_fds(mut batch, std.ffi.CNfds.from_u64(count), timeout)
+        let sig = take_signal()
+        if sig != 0 { w.hear(sig.to_i64()) }
+        return n
+    }
+    let left = timeout
+    while true {
+        let sig = take_signal()
+        if sig != 0 {
+            w.hear(sig.to_i64())
+            return Posix.poll_fds(mut batch, std.ffi.CNfds.from_u64(count), 0)
+        }
+        let n = Posix.poll_fds(mut batch, std.ffi.CNfds.from_u64(count), if left < 0 { ASK_MS } else { std.num.min(left, ASK_MS) })
+        if n != 0 { return n }
+        if left >= 0 {
+            left -= std.num.min(left, ASK_MS)
+            if left == 0 { return 0 }
+        }
+    }
+    0
+}
+
+/// A `struct pollfd` asking for input.
+fn poll_entry(fd: i32) -> u64 { (if fd < 0 { 4294967295 } else { fd.to_u64() }) | 4294967296 }
+
+// ---------------------------------------------------------------------------
+// Resources
+
+fn change_stamp(path: str) -> str needs { std.os.Libc } { if meta(path) is .Some(m) { "${m.size}:${m.mtime}:${m.ctime}:${m.ino}" } else { "-" } }
+
+fn content_id(path: str) -> str needs { Posix, std.os.Libc } { if !exists(path) { "-" } else if is_dir(path) { "dir" } else { file_digest(path, 262143) } }
+
+/// Everything `stat`, `lstat` and `readlink` can tell about an entry.
+fn metadata_id(path: str) -> str needs { std.os.Libc, Posix } {
+    let own = if link_meta(path) is .Some(m) { "${m.mode}:${m.size}:${if m.is_link() { read_link(path) } else { "" }}" } else { "-" }
+    let there = if meta(path) is .Some(m) { "${m.mode}:${m.size}" } else { "-" }
+    "$own $there"
+}
+
+/// Identity of a resource that is not a file's content.
+fn Vm.entry_id(vm: Vm, kind: u8, name: str) -> str needs { std.os.Libc, Posix } {
+    if kind == 'm' { return metadata_id(name) }
+    let found: Vec<str> = []
+    glob(name, vm.dir, true, mut found)
+    // `G` also tells what kind of entry each match is.
+    if kind == 'G' { for k in 0..found.len() { found[k].push(":${entry_kind(absolute(vm.dir, found[k]))}") } }
+    text_digest(joined(found, "\n"))
+}
+
+/// Notes that the program itself depends on a file (`r`) or a glob (`g`).
+fn Vm.watch_for(mut vm: Vm, kind: u8, name: str, shown: str) needs { Posix, std.os.Libc } {
+    if !vm.watch.on() || vm.watch.mute || (vm.forked && vm.watch.link < 0) { return }
+    let path = if kind == 'g' || kind == 'G' { name.clone() } else { normalize(absolute(vm.dir, name)) }
+    for s in vm.watch.seen { if s.kind == kind && s.path == path { return } }
+    let x = SeenSource { path: path.clone(), shown: shown.clone(), kind, stamp: if kind != 'r' { "" } else { change_stamp(path) }, id: if kind != 'r' { vm.entry_id(kind, path) } else { content_id(path) } }
+    if vm.watch.link >= 0 { let _ = write_fd(vm.watch.link, "$kind\t${escape(x.path)}\t${escape(x.shown)}\t${x.stamp}\t${x.id}\n") }
+    vm.watch.seen.push(x)
+}
+
+/// Listens to a directory, or to the nearest one that exists.
+fn Watch.place(mut w: Watch, dir: str) needs { std.os.Libc, Posix } {
+    let at = if dir.is_empty() { "." } else { dir.clone() }
+    while !is_dir(at) && at != "/" && at != "." { at = dirname(at) }
+    let id = if meta(at) is .Some(m) { m.ino } else { 0 }
+    if w.places.lookup_str(at) is .Some(old) && old == id { return }
+    w.places.insert(at.clone(), id)
+    // It may have changed before anything listened.
+    w.dirty = true
+    if w.notify < 0 && !w.polling {
+        w.notify = change_door()
+        if w.notify < 0 { w.polling = true }
+    }
+    if w.polling { return }
+    let raw: Vec<u8> = std.bytes.of_str(at)
+    raw.push(0)
+    if !listen_to(w.notify, raw) { w.polling = true }
+}
+
+fn Watch.place_file(mut w: Watch, path: str) needs { std.os.Libc, Posix } {
+    let at = path.clone()
+    for _ in 0..8 {
+        w.place(dirname(at))
+        // What a link leads to matters as much as the link.
+        if !(link_meta(at) is .Some(m) && m.is_link()) { return }
+        at = normalize(absolute(dirname(at), read_link(at)))
+    }
+}
+
+/// Listens to every directory a glob looks into.
+fn Watch.place_glob(mut w: Watch, dir: str, pattern: str) needs { std.os.Libc, Posix } {
+    let full = absolute(dir, pattern)
+    let fixed = ""
+    let deep = false
+    for part in full.split("/") {
+        if deep || has_glob(part) || part.contains("{") {
+            deep = true
+            continue
+        }
+        if !part.is_empty() { fixed.push("/$part") }
+    }
+    if !is_dir(fixed) { return w.place(fixed) }
+    let todo: Vec<str> = [fixed]
+    while !todo.is_empty() && w.places.len() < 4096 {
+        let .Some(d) = todo.try_pop() else { break }
+        w.place(d)
+        for x in list_folder(d) ?? [] {
+            if x.name.starts_with(".") { continue }
+            let sub = "$d/${x.name}"
+            if link_meta(sub) is .Some(m) && m.is_dir() { todo.push(sub) }
+        }
+    }
+    if !todo.is_empty() { w.polling = true }
+}
+
+/// Whether what the program itself used has changed.
+fn Vm.sources_changed(mut vm: Vm) -> bool needs { std.sys.Clock, Posix, std.os.Libc } {
+    let found = false
+    for k in 0..vm.watch.seen.len() {
+        let path = vm.watch.seen[k].path.clone()
+        if vm.watch.seen[k].kind != 'r' {
+            let id = vm.entry_id(vm.watch.seen[k].kind, path)
+            if id == vm.watch.seen[k].id { continue }
+            vm.watch.seen[k].id = id
+        } else {
+            // Sources are few and small, and times can be set back.
+            let id = content_id(path)
+            if id == vm.watch.seen[k].id { continue }
+            vm.watch.seen[k].id = id
+        }
+        vm.watch.queued(vm.watch.seen[k].shown)
+        found = true
+    }
+    found
+}
+
+fn Watch.queued(mut w: Watch, name: str) needs { Posix, std.os.Libc, std.sys.Clock } { if !w.json { w.screen.say("info watch: change queued: $name\n") } }
+
+fn Vm.place_seen(mut vm: Vm) needs { std.os.Libc, Posix } {
+    for s in vm.watch.seen.clone() { if s.kind == 'g' || s.kind == 'G' { vm.watch.place_glob(vm.dir, s.path) } else { vm.watch.place_file(s.path) } }
+}
+
+// ---------------------------------------------------------------------------
+// Cycles
+
+fn Watch.begin(mut w: Watch) needs { Posix, std.os.Libc, std.sys.Clock } {
+    w.cycle += 1
+    w.began = now_ns()
+    w.cancelled = false
+    w.settled = false
+    if w.json { let _ = write_fd(1, "{\"schema\":1,\"type\":\"watch-cycle-started\",\"cycle\":${w.cycle}}\n") } else if !w.announced {
+        w.screen.say("Watching filesystem resources (OS notifications; 10s reconciliation; ${w.quiet}ms debounce)\n")
+    }
+    w.announced = true
+    if w.screen.begun { w.screen.start(w.cycle) }
+}
+
+/// Reports the end of a cycle and that the invocation waits.
+fn Watch.settle(mut w: Watch, good: bool, complete: u64, failed: u64, cancelled: u64) needs { Posix, std.os.Libc, std.sys.Clock } {
+    if w.settled { return }
+    w.settled = true
+    w.last = (complete, failed)
+    w.took = now_ns() - w.began
+    let outcome = if w.cancelled { "cancelled" } else if good { "success" } else { "failure" }
+    let took = now_ns() - w.began
+    if w.json {
+        let _ = write_fd(1, "{\"schema\":1,\"type\":\"watch-cycle-finished\",\"cycle\":${w.cycle},\"status\":\"$outcome\",\"elapsedMS\":${took / 1000000},\"completed\":$complete,\"failed\":$failed,\"cancelled\":$cancelled}\n{\"schema\":1,\"type\":\"watch-idle\",\"cycle\":${w.cycle},\"status\":\"$outcome\"}\n")
+        return
+    }
+    w.screen.finish(outcome)
+    let _ = write_fd(2, "${summary_line(w.text, w.color, "watch cycle ${w.cycle}", outcome, complete, failed, cancelled, took)}watch · waiting for changes · last cycle $outcome · Ctrl+C to stop\n")
+}
+
+/// The line that sums up a build: `outcome` is success, failure or cancelled.
+fn summary_line(text: bool, color: bool, what: str, outcome: str, complete: u64, failed: u64, cancelled: u64, took: u64) -> str needs { Posix, std.os.Libc } {
+    let style = match outcome { "success" => "32", "failure" => "1;31", _ => "33" }
+    if text {
+        let word = match outcome { "success" => "done ", "failure" => "error ", _ => "cancelled " }
+        return "${if color { paint(style, word) } else { word }}$what · $complete targets complete · $failed failed · $cancelled cancelled · ${took / 1000000}ms\n"
+    }
+    tally_row(color, (complete, failed, cancelled), 0, took, match outcome { "success" => "✓", "failure" => "failed", _ => "cancelled" }, style, line_width())
+}
+
+/// A program that cannot be read. A watching invocation waits for it.
+fn Watch.no_source(mut w: Watch, names: Vec<str>, code: str, message: str) -> (u8, bool) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if w.json && w.on() { let _ = write_fd(1, "{\"schema\":1,\"type\":\"diagnostic\",\"diagnostic\":{\"code\":\"$code\",\"severity\":\"error\",\"message\":${json_text(message)}}}\n") } else { let _ = write_fd(2, "error[$code]: $message\n") }
+    if !w.on() { return (1, false) }
+    let vm = Vm.new()
+    w.begin()
+    vm.watch = std.mem.replace(mut w, Watch.new())
+    for s in names { vm.watch_for('r', s, s) }
+    vm.watch.settle(false, 0, 0, 0)
+    let again = vm.await_change()
+    let code = 128 + vm.watch.stop
+    if !again { vm.watch.release() }
+    w = std.mem.replace(mut vm.watch, Watch.new())
+    w.seen = []
+    (code.to_u8(), again)
+}
+
+/// Waits until something the program used changes. False when interrupted.
+fn Vm.await_change(mut vm: Vm) -> bool needs { std.os.Libc, Posix, std.sys.Clock } {
+    vm.watch.guard()
+    vm.place_seen()
+    vm.watch.dirty = true
+    let changed: u64 = 0
+    let last = now_ms()
+    while vm.watch.stop == 0 {
+        let now = now_ms()
+        if vm.watch.ripe(now) || now - last >= vm.watch.interval() {
+            vm.place_seen()
+            vm.watch.dirty = false
+            last = now
+            if vm.sources_changed() { changed = now }
+        }
+        if changed > 0 && now - changed >= vm.watch.quiet.to_u64() { return true }
+        let _ = vm.watch.listen([], vm.watch.pause(changed, last))
+    }
+    false
+}
+
+fn Watch.interval(w: Watch) -> u64 { if w.polling { 200 } else { SCAN_MS } }
+
+/// Whether to look at what was heard: not while a file is being written.
+fn Watch.ripe(w: Watch, now: u64) -> bool { w.dirty && now - w.heard >= RIPE_MS }
+
+/// Milliseconds to wait before the next scan or rebuild is due.
+fn Watch.pause(w: Watch, changed: u64, last: u64) -> i32 needs { Posix, std.sys.Clock } {
+    let now = now_ms()
+    let due = last + w.interval()
+    if w.dirty { due = std.num.min(due, w.heard + RIPE_MS) }
+    if changed > 0 { due = std.num.min(due, changed + w.quiet.to_u64()) }
+    if due <= now { 0 } else { (due - now).to_i32() }
+}
+
+/// Ends the services kept for a next version of the program.
+fn Watch.release(mut w: Watch) needs { std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.ProcSys, Posix } {
+    for k in std.mem.take(mut w.kept) { w.stop_child(k.child) }
+    for h in std.mem.take(mut w.locks) { drop_lock(h.fd, true) }
+}
+
+// ---------------------------------------------------------------------------
+// Definitions as roots
+
+/// Evaluates a definition in a process of its own, so a change or a signal can
+/// end it. False when it failed or was given up.
+fn Vm.entry_apart(mut vm: Vm, name: str, g: u32, print: bool) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let link = vm.pipe(0)?
+    vm.watch.guard()
+    let pid = vm.fork(0)?
+    if pid == 0 {
+        let _ = Posix.close(link.read)
+        vm.forked = false
+        vm.watch.link = link.write
+        vm.watch.seen = []
+        let r = try vm.entry(name, g, print)
+        if r is .Err(_) && vm.json { quit(1) }
+        quit(vm.finish(r).to_i32())
+    }
+    let _ = Posix.close(link.write)
+    let buf = std.bytes.Bytes.new()
+    let ended = false
+    while !ended && vm.watch.stop == 0 {
+        let ready = vm.watch.listen([link.read], if vm.watch.cancel && vm.watch.polling { 200 } else { 10000 })
+        if ready[0] {
+            ended = read_fd(link.read, mut buf, 65536) == 0
+            while true {
+                let end = std.bytes.find_byte(buf.view_of(), 0, buf.len(), '\n')
+                if end >= buf.len() { break }
+                let f = fields(buf.view_range(0, end))
+                buf.consume(end + 1)
+                vm.watch.seen.push(SeenSource { kind: (parse_int(f[0]) ?? 0).to_u8(), path: f[1].clone(), shown: f[2].clone(), stamp: f[3].clone(), id: f[4].clone() })
+            }
+            vm.place_seen()
+            // It may have changed before anything listened.
+            vm.watch.dirty = true
+        }
+        if vm.watch.cancel && (vm.watch.dirty || vm.watch.polling) {
+            vm.watch.dirty = false
+            let old = [s.id.clone() for s in vm.watch.seen]
+            if vm.sources_changed() {
+                let names: Vec<str> = []
+                for k in 0..old.len() { if vm.watch.seen[k].id != old[k] { names.push(vm.watch.seen[k].path.clone()) } }
+                vm.warn_cancelled(names)
+                vm.watch.cancelled = true
+                // The next cycle starts because of this change.
+                for k in 0..old.len() {
+                    vm.watch.seen[k].id = old[k].clone()
+                    vm.watch.seen[k].stamp = ""
+                }
+                break
+            }
+        }
+    }
+    let _ = Posix.close(link.read)
+    if !ended { vm.watch.end_tree(pid) }
+    let x = reap(pid, true) ?? Exit { status: 1, signal: 0, raw: 0 }
+    vm.watch.unguard()
+    if vm.watch.stop != 0 || vm.watch.cancelled { fail Err { id: STOPPING } }
+    if x.status == 0 { vm.completed += 1 } else { vm.failed += 1 }
+    x.status == 0
+}
+
+fn Vm.warn_cancelled(mut vm: Vm, names: Vec<str>) needs { std.sys.Clock, Posix, std.os.Libc } {
+    let text = "cancelled active work because inputs changed:"
+    for s in names { text.push("\n  changed: ./${relative_to(vm.dir, s)}") }
+    vm.input_warning("INPUT_CHANGE_CANCELLED", text)
+}
+
+fn Vm.input_warning(mut vm: Vm, code: str, text: str) needs { std.sys.Clock, Posix, std.os.Libc } {
+    if vm.json { vm.event("input-warning", ",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0,\"diagnostic\":{\"code\":\"$code\",\"severity\":\"warning\",\"message\":${json_text(text)}}") } else { vm.watch.screen.say("warning[$code]: $text\n") }
+}
+
+/// Ends a process and everything below it, by force when it takes too long.
+fn Watch.end_tree(mut w: Watch, pid: i32) needs { std.sys.Env, std.os.Libc, Posix, std.sys.ProcSys, std.sys.Clock } { w.end_trees([pid]) }
+
+fn Watch.end_trees(mut w: Watch, pids: Vec<i32>) needs { std.sys.Env, std.os.Libc, Posix, std.sys.ProcSys, std.sys.Clock } {
+    if pids.is_empty() { return }
+    let all: Vec<i32> = []
+    // A list made first would miss a program that starts meanwhile.
+    for p in pids { signal_tree(p, 15, mut all) }
+    let below = [p for p in all if !pids.contains(p)]
+    let limit = now_ms() + 500
+    while now_ms() < limit {
+        let left = false
+        for p in all { if is_running(p) { left = true } }
+        if !left {
+            w.await_collected(below)
+            return
+        }
+        let _ = w.listen([], 2)
+        if w.again { w.give_up(all) }
+    }
+    for p in all { if is_running(p) { kill_tree(p, 9) } }
+    w.await_collected(below)
+}
+
+/// The system collects processes whose parents ended before them.
+fn Watch.await_collected(w: Watch, pids: Vec<i32>) needs { Posix, std.sys.ProcSys, std.sys.Clock } {
+    let limit = now_ms() + 200
+    for p in pids { while now_ms() < limit && send_signal(p, 0) == 0 { pause(500000) } }
+}
+
+/// A second signal ends the invocation at once, with all that it started.
+fn Watch.give_up(mut w: Watch, also: Vec<i32>) needs { std.sys.Env, std.os.Libc, Posix, std.sys.ProcSys, std.sys.Clock } {
+    for p in also { if is_running(p) { kill_tree(p, 9) } }
+    for kid in children_of(own_pid().to_i32()) {
+        // From below, so that each parent still collects its children.
+        let below: Vec<i32> = []
+        descendants(kid, mut below)
+        let k = below.len()
+        while k > 1 {
+            k -= 1
+            let _ = send_signal(below[k], 9)
+            let wait = now_ms() + 50
+            while now_ms() < wait && send_signal(below[k], 0) == 0 { pause(500000) }
+        }
+        let end = now_ms() + 100
+        while now_ms() < end && reap(kid, false).is_none() { pause(1000000) }
+        kill_tree(kid, 9)
+        let _ = reap(kid, false)
+    }
+    w.await_collected(also)
+    drop_memory()
+    quit(128 + w.stop.to_i32())
+}
+
+/// Ends a service and waits until its processes are gone.
+fn Watch.stop_child(mut w: Watch, c: Child) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if c.probe.pid > 0 {
+        kill_tree(c.probe.pid, 9)
+        let _ = reap(c.probe.pid, true)
+    }
+    let _ = Posix.close(c.reply)
+    let door = child_door(c.pid)
+    while reap(c.pid, false).is_none() {
+        let _ = w.listen([door], if door < 0 { 2 } else { -1 })
+        if w.again { w.give_up([]) }
+    }
+    if door >= 0 { let _ = Posix.close(door) }
+    let _ = Posix.close(c.link)
+}
+
+// ---------------------------------------------------------------------------
+// The build's side
+
+/// Stops every recipe. The targets under way end as cancelled.
+fn Build.halt(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let stay: Vec<Child> = []
+    for c in std.mem.take(mut b.running) {
+        if c.phase == Phase.Ready {
+            stay.push(c.clone())
+            continue
+        }
+        if c.phase != Phase.None { vm.watch.stop_child(c) } else {
+            vm.watch.end_tree(c.pid)
+            let _ = Posix.close(c.link)
+            let _ = Posix.close(c.reply)
+            let _ = Posix.close(c.above)
+            let _ = reap(c.pid, true)
+            if c.direct { b.let_go_here(vm, c.inst.to_u64()) }
+        }
+    }
+    b.running = stay
+    b.queue.clear()
+    b.starts.clear()
+    b.later.clear()
+    b.halted.clear()
+    for i in 0..b.insts.len() {
+        if b.insts[i].rule == NONE || b.insts[i].step == Step.New || b.insts[i].failed || b.insts[i].up || b.finished.contains(b.insts[i].node) { continue }
+        b.halted.push(b.insts[i].node)
+        b.notes.push(Note.Cancelled(i.to_u32()))
+    }
+    b.report_notes(mut vm)
+}
+
+/// Ends an interrupted build.
+fn Build.abandon(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    b.halt(mut vm)
+    b.release_services(mut vm)
+    vm.watch.release()
+    if vm.composed || b.roots.is_empty() || b.opt.watch >= 0 { return }
+    for i in 0..b.insts.len() {
+        if b.insts[i].node != b.roots[0] { continue }
+        let name = b.insts[i].name.clone()
+        if vm.json { vm.event("diagnostic", ",\"diagnostic\":{\"code\":\"EXEC_CANCELLED\",\"severity\":\"warning\",\"message\":\"\",\"target\":${json_text(name)},\"targetStack\":[${json_text(name)}]}") } else { vm.watch.screen.say("${if vm.color { "${paint("93", "warning")}[${paint("1", "EXEC_CANCELLED")}]" } else { "warning[EXEC_CANCELLED]" }}: [$name] \n") }
+    }
+}
+
+/// Listens to what the instances use.
+fn Build.place(mut b: Build, mut vm: Vm) needs { std.os.Libc, Posix } {
+    vm.place_seen()
+    for i in 0..b.insts.len() {
+        if b.insts[i].rule == NONE {
+            vm.watch.place_file(b.insts[i].name)
+            continue
+        }
+        for x in b.insts[i].items {
+            if x.kind == 'g' || x.kind == 'G' { vm.watch.place_glob(vm.dir, x.name) } else if x.kind == 'r' || x.kind == 't' || x.kind == 'm' { vm.watch.place_file(x.name) }
+        }
+    }
+}
+
+/// The nodes whose inputs differ from what they were made with.
+fn Build.changed_nodes(mut b: Build, mut vm: Vm, mut names: Vec<str>) -> Vec<u32> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let out: Vec<u32> = []
+    for i in 0..b.insts.len() {
+        let node = b.insts[i].node
+        if b.insts[i].rule == NONE {
+            if b.insts[i].mark.is_empty() { continue }
+            let path = b.insts[i].name.clone()
+            let id = b.measure(path)
+            if id == b.insts[i].mark { continue }
+            b.insts[i].mark = id
+            out.push(node)
+            if !names.contains(path) { names.push(path) }
+            continue
+        }
+        if b.insts[i].stale {
+            b.insts[i].stale = false
+            out.push(node)
+        }
+        for k in 0..b.insts[i].items.len() {
+            let kind = b.insts[i].items[k].kind
+            // A read that succeeded is an edge to its file.
+            if !(kind == 'g' || kind == 'G' || kind == 't' || kind == 'm' || (kind == 'r' && b.insts[i].failed)) { continue }
+            let path = b.insts[i].items[k].name.clone()
+            let id = if kind == 'r' { b.measure(path) } else if kind != 't' { vm.entry_id(kind, path) } else { (try b.identify(mut vm, kind, path)).ok() ?? "?" }
+            if id == b.insts[i].items[k].id { continue }
+            b.insts[i].items[k].id = id
+            if !out.contains(node) { out.push(node) }
+            let shown = if kind == 't' { normalize(absolute(vm.dir, path)) } else { path }
+            if !names.contains(shown) { names.push(shown) }
+        }
+    }
+    out
+}
+
+/// Looks for changes while recipes run. True when the cycle was given up.
+fn Build.look_around(mut b: Build, mut vm: Vm) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if now_ms() - vm.watch.scanned < 200 { return false }
+    b.place(mut vm)
+    if !vm.watch.dirty && !vm.watch.polling { return false }
+    vm.watch.dirty = false
+    let names: Vec<str> = []
+    let nodes = b.changed_nodes(mut vm, mut names)
+    vm.watch.scanned = now_ms()
+    for s in names { vm.watch.queued(s) }
+    for n in nodes { b.pending.push(n) }
+    if nodes.is_empty() || !vm.watch.cancel { return false }
+    vm.warn_cancelled(names)
+    vm.watch.cancelled = true
+    b.halt(mut vm)
+    true
+}
+
+/// Rebuilds after changes. Returns when the program has to be loaded again or
+/// the invocation was interrupted.
+fn Build.watch(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.watch.guard()
+    while true {
+        // Services of an earlier version that nothing asked for are gone.
+        vm.watch.release()
+        vm.watch.settle(b.failures == 0 && vm.failed == 0, b.complete, b.failures, b.cancelled)
+        b.place(mut vm)
+        let pending = std.mem.take(mut b.halted)
+        for n in std.mem.take(mut b.pending) { pending.push(n) }
+        let reload = false
+        let last = now_ms()
+        let changed: u64 = if pending.is_empty() { 0 } else { last }
+        vm.watch.dirty = true
+        while true {
+            if vm.watch.stop != 0 {
+                b.abandon(mut vm)
+                return
+            }
+            let now = now_ms()
+            if vm.watch.ripe(now) || now - last >= vm.watch.interval() {
+                b.place(mut vm)
+                vm.watch.dirty = false
+                last = now
+                if vm.sources_changed() {
+                    reload = true
+                    changed = now
+                }
+                let names: Vec<str> = []
+                for n in b.changed_nodes(mut vm, mut names) {
+                    pending.push(n)
+                    changed = now
+                }
+                for s in names { vm.watch.queued(s) }
+            }
+            if changed > 0 && now - changed >= vm.watch.quiet.to_u64() { break }
+            let wait = vm.watch.pause(changed, last)
+            let service = b.service_wait()
+            b.wait(mut vm, mut e, if service >= 0 { std.num.min(service, wait) } else { wait })
+            b.tend(mut vm, mut e)
+            b.report_notes(mut vm)
+            b.print_errors(mut vm)
+        }
+        if reload {
+            for c in std.mem.take(mut b.running) {
+                let i = c.inst.to_u64()
+                vm.watch.kept.push(Kept { key: b.insts[i].key.clone(), print: b.insts[i].print.clone(), child: c.clone(), service: b.insts[i].service.clone() })
+            }
+            // The next version of the program takes these over.
+            for h in std.mem.take(mut b.held) { vm.watch.locks.push(h.clone()) }
+            return
+        }
+        vm.watch.begin()
+        b.complete = 0
+        b.failures = 0
+        b.cancelled = 0
+        vm.completed = 0
+        vm.failed = 0
+        vm.recipe_status = 0
+        vm.trace.built = Map.new()
+        vm.forget()
+        b.thaw(mut vm)
+        for n in pending { e.refresh(n) }
+        // Uncached tasks run whenever anything below them does.
+        for n in b.restless.items() { if e.is_suspect(n) { e.refresh(n) } }
+        b.serve(mut vm, mut e)
+        if vm.watch.stop != 0 { return }
+        b.print_errors(mut vm)
+        b.verify_all(mut vm)
+        b.warn_unstable(mut vm)
+    }
+}
+
+/// Takes over the running service of an earlier version of the program.
+fn Build.adopt(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t: Task) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let i = t.inst.to_u64()
+    for k in 0..b.running.len() {
+        if b.running[k].inst != t.inst { continue }
+        // Its inputs changed: it starts again.
+        vm.watch.stop_child(b.drop_child(k))
+        b.insts[i].up = false
+        break
+    }
+    b.insts[i].restarts = 0
+    for k in 0..vm.watch.kept.len() {
+        if vm.watch.kept[k].key != b.insts[i].key { continue }
+        let end = vm.watch.kept.len() - 1
+        vm.watch.kept.swap(k, end)
+        let .Some(old) = vm.watch.kept.try_pop() else { return false }
+        if old.print != b.insts[i].print {
+            vm.watch.stop_child(old.child)
+            return false
+        }
+        let c = old.child
+        c.inst = t.inst
+        c.job = t.job
+        c.id = t.id
+        b.insts[i].service = old.service.clone()
+        b.running.push(c)
+        b.service_ready(mut vm, mut e, b.running.len() - 1)
+        return true
+    }
+    false
+}

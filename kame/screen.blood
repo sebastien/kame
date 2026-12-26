@@ -1,0 +1,677 @@
+// The live display of a build on a terminal: rows for what is running below
+// a log that scrolls, and the progress indicator of the terminal itself.
+//
+// While it is shown, each recipe prints into a pipe that the build empties:
+// nothing overwrites the rows, and the row of a recipe can show its last line.
+namespace kame
+
+const TICK_MS: i32 = 100
+const TICK_NS: u64 = 100000000
+const LOG_MS: i32 = 10
+const LOG_NS: u64 = 10000000
+/// What earlier builds took: `KTM1`, then `MS<tab>TARGET` lines.
+const TIMES: str = ".kame/cache/timing/times"
+const LONGEST_MS: i64 = 604800000
+
+/// A recipe or service that occupies a row.
+struct Worker { inst: u32, target: str, tool: str = "", state: str = "", from: u64 = 0, ready: bool = false, used: bool = true, last: str = "" }
+
+/// The output of a recipe, with the line that has not ended yet and the
+/// styles left on by those before.
+struct Feed { fd: i32, inst: u32, line: std.bytes.Bytes, style: str = "" }
+
+/// A target that is not finished: when it started, and the milliseconds it
+/// took last time, or 0.
+struct Pending { inst: u32, from: u64, estimate: i64, file: bool }
+
+/// The lock that everything waits for.
+struct Blocked { kind: str, path: str, owner: str, from: u64 }
+
+pub struct Screen {
+    /// Rows may be drawn.
+    live: bool = false
+    /// The progress indicator of the terminal is used.
+    bar: bool = false
+    begun: bool = false
+    color: bool = false
+    command: str = ""
+    subject: str = ""
+    dry: bool = false
+    cycle: i64 = 0
+    /// Something else moved the cursor: no more rows.
+    lost: bool = false
+    /// The last output did not end its line.
+    partial: bool = false
+    /// Recipes that use the terminal themselves.
+    lent: u64 = 0
+    rows: Vec<str> = []
+    width: u64 = 0
+    height: u64 = 0
+    drawn: u64 = 0
+    from: u64 = 0
+    feeds: Vec<Feed> = []
+    /// Lines for the log that are not shown yet, and when the last ones were.
+    queue: std.bytes.Bytes = std.bytes.Bytes.new()
+    logged: u64 = 0
+    /// Standard output is the same terminal.
+    both: bool = false
+    workers: Vec<Worker> = []
+    blocked: Option<Blocked> = .None
+    pending: Vec<Pending> = []
+    complete: u64 = 0
+    failed: u64 = 0
+    cancelled: u64 = 0
+    state: i32 = -1
+    percent: i32 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Fields
+
+fn on_terminal(fd: i32) -> (u64, u64) needs { std.os.Libc, Posix } {
+    if Posix.isatty(fd) != 1 { return (0, 0) }
+    if std.os.target() is .Wasm {
+        let size = Posix.host_size(fd)
+        return ((size & 65535).to_u64(), (size >> 16).to_u64())
+    }
+    let .Ok(w) = (try std.os.term_winsize(fd)) else { return (0, 0) }
+    (w.cols.to_u64(), w.rows.to_u64())
+}
+
+/// Cells that outcomes and summaries may fill, or 0 when they are not shown
+/// on a terminal.
+fn line_width() -> u64 needs { std.os.Libc, Posix } {
+    let w = on_terminal(2).0
+    if w > 2 { w - 2 } else { 0 }
+}
+
+/// `s` within `width` cells, on one line.
+fn clipped(s: str, width: u64) -> str {
+    for c in std.bytes.of_str(s) { if c < 32 || c == 127 { return "(see log)" } }
+    if cells_of(s) <= width { return s.clone() }
+    "${if width < 2 { "" } else { fitting_text(s, width - 1) }}…"
+}
+
+/// `s` in `width` cells; only the text itself is styled.
+fn padded(s: str, width: u64, style: str, color: bool) -> str {
+    let text = clipped(s, width)
+    let used = cells_of(text)
+    let out = if color && !style.is_empty() { paint(style, text) } else { text }
+    for _ in used..width { out.push(" ") }
+    out
+}
+
+/// A target within `width` cells; a long path keeps its last name.
+fn target_field(name: str, width: u64) -> str {
+    for c in std.bytes.of_str(name) { if c < 32 || c == 127 { return clipped(name, width) } }
+    if !pathlike(name) || width < 3 || cells_of(name) <= width { return clipped(name, width) }
+    let last = basename(name)
+    let used = cells_of(last)
+    if used + 2 < width { return "${clipped(dirname(name), width - used - 1)}/$last" }
+    "…/${clipped(last, width - 2)}"
+}
+
+/// `SUBJECT ... TIME - STATUS`, aligned to the right within `width` cells.
+fn outcome_row(color: bool, name: str, took: str, status: str, style: str, width: u64) -> str {
+    let gap = if took.is_empty() { "" } else { " - " }
+    let right = "$took$gap$status"
+    let need = cells_of(right)
+    let subject = if width >= 20 { target_field(name, if width > need + 4 { width - need - 4 } else { 1 }) } else { name.clone() }
+    let out = badge_of(color, subject)
+    let used = cells_of(subject) + 2 + need
+    for _ in 0..(if width > used + 1 { width - used } else { 1 }) { out.push(" ") }
+    "$out$took$gap${if color { paint(style, status) } else { status }}\n"
+}
+
+/// Counts, elapsed time and state.
+fn tally_row(color: bool, counts: (u64, u64, u64), running: u64, took: u64, status: str, style: str, width: u64) -> str {
+    let text = if width != 0 && width < 60 { "${counts.0} ok · ${counts.1} failed" } else { "${counts.0} complete · ${counts.1} failed${if running > 0 { " · $running running" } else { "" }}${if counts.2 > 0 { " · ${counts.2} cancelled" } else { "" }}" }
+    let right = cells_of(seconds(took)) + 3 + cells_of(status)
+    let left = if width >= right + 3 { padded(text, width - right - 2, "", false) } else { text }
+    "$left  ${seconds(took)} - ${if color && !style.is_empty() { paint(style, status) } else { status }}\n"
+}
+
+// ---------------------------------------------------------------------------
+// Rows
+
+fn Screen.remaining(s: Screen, inst: u32, now: u64) -> i64 {
+    for p in s.pending { if p.inst == inst { return p.estimate - ((now - p.from) / 1000000).to_i64() } }
+    0
+}
+
+fn Screen.compose(s: Screen, now: u64) -> Vec<str> {
+    let color = s.color
+    let running: u64 = 0
+    let ready: u64 = 0
+    for w in s.workers { if w.used { if w.ready { ready += 1 } else { running += 1 } } }
+    if running == 0 && s.blocked is .Some(x) {
+        let rows: Vec<str> = ["  ${if color { paint("93", "! BLOCKED") } else { "! BLOCKED" }}  ${clipped("${x.kind} lock · ${seconds(now - x.from)}", s.width - 15)}"]
+        rows.push(lock_row(color, "lock:", clipped(x.path, s.width - 12), "36").trim_end().clone())
+        rows.push(lock_row(color, "owner:", clipped(x.owner, s.width - 12), "1").trim_end().clone())
+        return rows
+    }
+    let heading = clipped("${s.command}${if s.dry { " dry-run" } else { "" }}${if s.cycle > 0 { " · cycle ${s.cycle}" } else { "" }} · workers: $running", s.width - 5)
+    let out: Vec<str> = ["── ${if color { paint("2", heading) } else { heading }}"]
+    let room = s.height - 3
+    if !s.subject.is_empty() && room > 0 { room -= 1 }
+    if (running > room || ready > 0) && room > 0 { room -= 1 }
+    let hidden: u64 = 0
+    // Rows that are left show what the workers printed last.
+    let spare = if room > running { room - running } else { 0 }
+    let half = s.width / 2 - 8
+    for k in 0..s.workers.len() {
+        if !s.workers[k].used || s.workers[k].ready { continue }
+        if out.len() > room {
+            hidden += 1
+            continue
+        }
+        let slot = "  ${k + 1}  "
+        let name = target_field(s.workers[k].target, half - 2)
+        let line = "${if color { paint("2", slot) } else { slot }}${badge_of(color, name)}"
+        for _ in cells_of(name) + 2..half { line.push(" ") }
+        line.push("  ${padded(s.workers[k].state, 11, "36", color)}")
+        let used = slot.len() + half + 13
+        if s.width >= 80 {
+            let size = s.width / 4 - 8
+            line.push("  ${padded(s.workers[k].tool, size, "33", color)}")
+            used += 2 + size
+        }
+        let left = s.width - 2 - used
+        let time = seconds(now - s.workers[k].from)
+        let rest = s.remaining(s.workers[k].inst, now)
+        if rest > 0 {
+            let eta = "ETA ~${seconds(rest.to_u64() * 1000000)}"
+            if cells_of(time) + 3 + eta.len() <= left { time = "$time · $eta" } else if eta.len() <= left { time = eta }
+        }
+        for _ in cells_of(time)..left { line.push(" ") }
+        line.push(clipped(time, left))
+        out.push(line)
+        if spare > 0 && !s.workers[k].last.is_empty() {
+            spare -= 1
+            room += 1
+            let said = clipped("↳ ${s.workers[k].last}", s.width - 7)
+            out.push("     ${if color { paint("2", said) } else { said }}")
+        }
+    }
+    if hidden > 0 || ready > 0 { out.push(clipped("$hidden hidden active · $ready ready services", s.width - 2)) }
+    if !s.subject.is_empty() { out.push("${if color { paint("2", "target ") } else { "target " }}${badge_of(color, target_field(s.subject, s.width - 11))}") }
+    let state = if s.dry { "planning" } else if s.command != "build" || s.tasklike() { "running" } else { "building" }
+    out.push(tally_row(color, (s.complete, s.failed, s.cancelled), running, now - s.from, state, "", s.width - 2).trim_end().clone())
+    out
+}
+
+/// Whether a task is under way, rather than files only.
+fn Screen.tasklike(s: Screen) -> bool {
+    for p in s.pending { if !p.file { return true } }
+    false
+}
+
+/// Takes the rows away, unless a resize may have moved them.
+fn Screen.clear(mut s: Screen, mut out: std.bytes.Bytes) needs { std.os.Libc, Posix } {
+    if s.rows.is_empty() { return }
+    if on_terminal(2) != (s.width, s.height) {
+        s.rows.clear()
+        s.lost = true
+        out.push_byte('\n')
+        return
+    }
+    for _ in 0..s.rows.len() { out.push_str("\u{1b}[1A\r\u{1b}[2K") }
+    s.rows.clear()
+}
+
+/// Draws what changed since the last time.
+fn Screen.draw(mut s: Screen, mut out: std.bytes.Bytes, now: u64) needs { std.os.Libc, Posix } {
+    if !s.live { return }
+    let size = on_terminal(2)
+    if s.lost || s.partial || s.lent > 0 || size.0 < 40 || size.1 < 4 || (!s.rows.is_empty() && size != (s.width, s.height)) { return s.clear(mut out) }
+    s.width = size.0
+    s.height = size.1
+    s.drawn = now
+    let next = s.compose(now)
+    let old = s.rows.len()
+    let n = next.len()
+    if old == n {
+        for k in 0..n { if next[k] != s.rows[k] { out.push_str("\u{1b}[${n - k}A\r${next[k]}\u{1b}[K\u{1b}[${n - k}B\r") } }
+    } else {
+        if old > 0 { out.push_str("\u{1b}[${old}A\r") }
+        for k in 0..std.num.max(old, n) { out.push_str("${if k < n { next[k].clone() } else { "" }}${if old > 0 { "\u{1b}[K" } else { "" }}\n") }
+        if old > n { out.push_str("\u{1b}[${old - n}A\r") }
+    }
+    s.rows = next
+}
+
+/// Writes a batch that the terminal shows at once.
+fn Screen.publish(mut s: Screen, out: std.bytes.Bytes) needs { std.os.Libc, Posix } {
+    if out.is_empty() { return }
+    if !s.live || s.lost {
+        let _ = write_fd(2, out.view_of())
+        return
+    }
+    let all = std.bytes.Bytes.new()
+    all.push_str("\u{1b}[?2026h")
+    all.push_bytes(out.view_of())
+    all.push_str("\u{1b}[?2026l")
+    let _ = write_fd(2, all.view_of())
+}
+
+/// Adds lines to the log above the rows.
+fn Screen.say(mut s: Screen, text: str) needs { std.os.Libc, Posix, std.sys.Clock } {
+    if !s.live || text.is_empty() {
+        let _ = write_fd(2, text)
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    s.clear(mut out)
+    s.unload(mut out)
+    out.push_str(text)
+    s.partial = !text.ends_with("\n")
+    s.draw(mut out, now_ns())
+    s.publish(out)
+}
+
+/// Whether text leaves the cursor on its line: colours, titles and the like.
+fn stays_put(b: [u8]) -> bool {
+    let k: u64 = 0
+    while k < b.len {
+        if b[k] != 27 {
+            if b[k] == 11 || b[k] == 12 { return false }
+            k += 1
+            continue
+        }
+        let end = past_control(b, k)
+        if end < k + 2 { return false }
+        let last = b[end - 1]
+        if b[k + 1] == '[' {
+            let shown = end >= k + 5 && b[k + 2] == '?' && b[k + 3] == '2' && b[k + 4] == '5'
+            if !(last == 'm' || last == 'K' || last == 'G' || last == 'C' || last == 'D' || shown) { return false }
+        } else if b[k + 1] != ']' && !(b[k + 1] >= 32 && b[k + 1] < 48) { return false }
+        k = end
+    }
+    true
+}
+
+/// The last line of `b` that shows something, without its styles. What a
+/// carriage return would overwrite does not count.
+fn last_shown(b: [u8]) -> str {
+    let end = b.len
+    while end > 0 {
+        let from = end
+        while from > 0 && b[from - 1] != '\n' && b[from - 1] != '\r' { from -= 1 }
+        let out = std.bytes.Bytes.new()
+        let k = from
+        while k < end {
+            if b[k] == 27 {
+                k = std.num.max(past_control(b[..end], k), k + 1)
+                continue
+            }
+            if b[k] == '\t' { out.push_byte(' ') } else if b[k] >= 32 && b[k] != 127 { out.push_byte(b[k]) }
+            k += 1
+        }
+        let text = std.text.trim(out.into_str_lossy())
+        if !text.is_empty() { return text.clone() }
+        if from == 0 { break }
+        end = from - 1
+    }
+    ""
+}
+
+/// The styles that are on after `b`, when `style` was before.
+fn style_after(style: str, b: [u8]) -> str {
+    let on = style.clone()
+    let k: u64 = 0
+    while k < b.len {
+        if b[k] != 27 {
+            k += 1
+            continue
+        }
+        let end = std.num.max(past_control(b, k), k + 1)
+        if end > k + 2 && b[k + 1] == '[' && b[end - 1] == 'm' {
+            let codes = std.text.from_utf8_lossy(b[k + 2..end - 1])
+            if codes.is_empty() || codes == "0" || codes.starts_with("0;") { on = "" }
+            if !(codes.is_empty() || codes == "0") && on.len() < 256 { on.push(std.text.from_utf8_lossy(b[k..end])) }
+        }
+        k = end
+    }
+    on
+}
+
+/// Takes in what a recipe printed: lines that ended go to the log, and the
+/// one under way is shown in the row of the recipe only.
+fn Screen.absorb(mut s: Screen, k: u64, data: std.bytes.Bytes) needs { std.os.Libc, Posix, std.sys.Clock } {
+    s.feeds[k].line.push_bytes(data.view_of())
+    let all = std.mem.replace(mut s.feeds[k].line, std.bytes.Bytes.new())
+    let b = all.view_of()
+    let last = last_shown(b)
+    if !last.is_empty() { for j in 0..s.workers.len() { if s.workers[j].used && s.workers[j].inst == s.feeds[k].inst { s.workers[j].last = last.clone() } } }
+    let end = b.len
+    while end > 0 && b[end - 1] != '\n' { end -= 1 }
+    let rest = b.len - end
+    // A line that never ends is not kept forever: only its last state counts.
+    if rest > 65536 {
+        let from = b.len
+        while from > end && b[from - 1] != '\r' { from -= 1 }
+        if from == end { end = b.len } else { s.feeds[k].line.push_bytes(b[from..]) }
+    } else { s.feeds[k].line.push_bytes(b[end..]) }
+    s.log(k, b[..end])
+}
+
+/// Output in small pieces is collected, as each picture has all rows.
+/// Styles that a recipe leaves on are its own: rows and other recipes do not
+/// get them.
+fn Screen.log(mut s: Screen, k: u64, b: [u8]) needs { std.os.Libc, Posix, std.sys.Clock } {
+    if b.len == 0 { return }
+    s.queue.push_str(s.feeds[k].style)
+    s.queue.push_bytes(b)
+    let on = style_after(s.feeds[k].style, b)
+    if !on.is_empty() { s.queue.push_str("\u{1b}[0m") }
+    s.feeds[k].style = on
+    s.catch_up(s.queue.len() > 262144)
+}
+
+/// Shows the collected lines, when it is time or `now_`.
+fn Screen.catch_up(mut s: Screen, now_: bool) needs { std.os.Libc, Posix, std.sys.Clock } {
+    if s.queue.is_empty() || (!now_ && now_ns() - s.logged < LOG_NS) { return }
+    let out = std.bytes.Bytes.new()
+    s.clear(mut out)
+    s.unload(mut out)
+    s.draw(mut out, now_ns())
+    s.publish(out)
+}
+
+fn Screen.unload(mut s: Screen, mut out: std.bytes.Bytes) needs { Posix, std.sys.Clock } {
+    if s.queue.is_empty() { return }
+    let all = std.mem.replace(mut s.queue, std.bytes.Bytes.new())
+    let b = all.view_of()
+    out.push_bytes(b)
+    // Whoever moves the cursor keeps it.
+    if !stays_put(b) { s.lost = true }
+    let end = b.len
+    if end > 4 && b[end - 1] == 'm' && b[end - 2] == '0' && b[end - 3] == '[' && b[end - 4] == 27 { end -= 4 }
+    s.partial = b[end - 1] != '\n'
+    s.logged = now_ns()
+}
+
+/// Passes on what recipes printed.
+fn Screen.drain(mut s: Screen) needs { std.os.Libc, Posix, std.sys.Clock } {
+    let k = s.feeds.len()
+    while k > 0 {
+        k -= 1
+        while readable(s.feeds[k].fd, 0) {
+            let data = std.bytes.Bytes.new()
+            if read_fd(s.feeds[k].fd, mut data, 65536) == 0 {
+                s.end_line(k)
+                let _ = Posix.close(s.feeds[k].fd)
+                s.feeds.swap(k, s.feeds.len() - 1)
+                s.feeds.truncate(s.feeds.len() - 1)
+                break
+            }
+            s.absorb(k, data)
+        }
+    }
+}
+
+/// Logs a last line that has no end.
+fn Screen.end_line(mut s: Screen, k: u64) needs { std.os.Libc, Posix, std.sys.Clock } {
+    let rest = std.mem.replace(mut s.feeds[k].line, std.bytes.Bytes.new())
+    if rest.is_empty() { return }
+    rest.push_byte('\n')
+    s.log(k, rest.view_of())
+}
+
+/// A recipe ended. What it left running may still print.
+fn Screen.quiet(mut s: Screen, inst: u32) needs { std.os.Libc, Posix, std.sys.Clock } {
+    s.drain()
+    for k in 0..s.feeds.len() { if s.feeds[k].inst == inst { s.end_line(k) } }
+    s.leave(inst)
+}
+
+/// Clears the rows before something else prints.
+fn Screen.make_room(mut s: Screen) needs { std.os.Libc, Posix, std.sys.Clock } {
+    s.catch_up(true)
+    if s.rows.is_empty() { return }
+    let out = std.bytes.Bytes.new()
+    s.clear(mut out)
+    s.publish(out)
+}
+
+/// Redraws when it is due.
+fn Screen.tick(mut s: Screen, soon: bool) needs { std.os.Libc, Posix, std.sys.Clock } {
+    if !s.live && !s.bar { return }
+    let now = now_ns()
+    if now - s.drawn < TICK_NS && !(soon && s.rows.is_empty()) { return }
+    s.estimate(now)
+    if !s.live || s.lost {
+        s.drawn = now
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    s.draw(mut out, now)
+    s.publish(out)
+}
+
+// ---------------------------------------------------------------------------
+// The indicator
+
+fn Screen.indicate(mut s: Screen, state: i32, percent: i32) needs { std.os.Libc, Posix } {
+    if !s.bar || (s.state == state && s.percent == percent) { return }
+    s.state = state
+    s.percent = percent
+    let _ = write_fd(2, "\u{1b}]9;4;$state;$percent\u{1b}\\")
+}
+
+/// Shows how much of the expected time has passed: the longest rest of all
+/// unfinished targets counts, as each includes what it waits for.
+fn Screen.estimate(mut s: Screen, now: u64) needs { std.os.Libc, Posix } {
+    if !s.bar || s.lent > 0 { return }
+    let rest: i64 = 0
+    let known = !s.pending.is_empty()
+    for p in s.pending {
+        let left = p.estimate - ((now - p.from) / 1000000).to_i64()
+        if left <= 0 { known = false }
+        rest = std.num.max(rest, left)
+    }
+    let percent = s.percent
+    if known {
+        let gone = ((now - s.from) / 1000000).to_i64()
+        percent = std.num.max(percent, std.num.min(100 * gone / (gone + rest), 99).to_i32())
+    }
+    s.indicate(if s.failed > 0 { 2 } else if known { 1 } else { 3 }, percent)
+}
+
+// ---------------------------------------------------------------------------
+// The course of an invocation
+
+/// Starts the display for a build, once per invocation or cycle.
+fn Vm.open_screen(mut vm: Vm, opt: Options, roots: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.json || vm.text || vm.hushed || opt.quiet { return }
+    if !vm.watch.screen.begun {
+        if Posix.isatty(2) != 1 || (env_value("TERM") ?? "") == "dumb" { return }
+        let size = on_terminal(2)
+        vm.watch.screen.live = size.0 >= 40 && size.1 >= 4
+        vm.watch.screen.bar = !opt.dry
+        vm.watch.screen.color = vm.color
+        vm.watch.screen.dry = opt.dry
+        vm.watch.screen.command = if vm.composed { "run" } else { "build" }
+        vm.watch.screen.both = Posix.isatty(1) == 1
+    }
+    vm.watch.screen.begun = true
+    vm.watch.screen.start(if vm.watch.on() { vm.watch.cycle } else { 0 })
+    if !roots.is_empty() { vm.watch.screen.subject = roots[0].clone() }
+}
+
+fn Screen.start(mut s: Screen, cycle: i64) needs { std.os.Libc, Posix, std.sys.Clock } {
+    if s.from > 0 && s.cycle == cycle { return }
+    s.cycle = cycle
+    s.from = now_ns()
+    s.complete = 0
+    s.failed = 0
+    s.cancelled = 0
+    s.pending.clear()
+    s.state = -1
+    s.indicate(3, 0)
+}
+
+/// A target begins: what it needs, or its own work.
+fn Screen.expect(mut s: Screen, inst: u32, estimate: i64, file: bool) needs { std.sys.Clock, Posix } { if s.live || s.bar { s.pending.push(Pending { inst, from: now_ns(), estimate, file }) } }
+
+fn Screen.settled(mut s: Screen, inst: u32, kind: u64) {
+    if !s.begun { return }
+    if kind == 0 { s.complete += 1 } else if kind == 1 { s.failed += 1 } else { s.cancelled += 1 }
+    for k in 0..s.pending.len() {
+        if s.pending[k].inst != inst { continue }
+        s.pending.swap(k, s.pending.len() - 1)
+        s.pending.truncate(s.pending.len() - 1)
+        break
+    }
+    s.leave(inst)
+}
+
+/// Gives `inst` a row, or says what it does now.
+fn Screen.occupy(mut s: Screen, inst: u32, target: str, state: str, tool: str) needs { std.sys.Clock, Posix } {
+    if !s.live { return }
+    let w = Worker { inst, target: target.clone(), tool: tool.clone(), state: state.clone(), from: now_ns() }
+    for k in 0..s.workers.len() {
+        if s.workers[k].used && s.workers[k].inst == inst {
+            w.last = s.workers[k].last.clone()
+            s.workers[k] = w
+            return
+        }
+    }
+    for k in 0..s.workers.len() {
+        if !s.workers[k].used {
+            s.workers[k] = w
+            return
+        }
+    }
+    s.workers.push(w)
+}
+
+fn Screen.leave(mut s: Screen, inst: u32) { for k in 0..s.workers.len() { if s.workers[k].inst == inst { s.workers[k].used = false } } }
+
+/// Shows the state of a service.
+fn Screen.serve(mut s: Screen, inst: u32, state: str) {
+    for k in 0..s.workers.len() {
+        if !s.workers[k].used || s.workers[k].inst != inst { continue }
+        s.workers[k].ready = state == "ready" || state == "checking-health"
+        s.workers[k].state = match state { "stopping" => "stopping", "restarting" => "retrying", _ => "running" }
+    }
+}
+
+/// Nothing is shown between builds.
+fn Screen.rest(mut s: Screen) needs { std.os.Libc, Posix, std.sys.Clock } {
+    if !s.begun { return }
+    s.drain()
+    s.make_room()
+}
+
+/// Ends the display of a cycle: `outcome` is that of its summary.
+fn Screen.finish(mut s: Screen, outcome: str) needs { std.os.Libc, Posix, std.sys.Clock } {
+    if !s.begun { return }
+    s.drain()
+    for k in 0..s.feeds.len() { s.end_line(k) }
+    s.rest()
+    if s.bar && s.state > 0 {
+        match outcome {
+            "success" => s.indicate(1, 100),
+            "failure" => s.indicate(2, s.percent),
+            _ => s.indicate(4, s.percent),
+        }
+        s.indicate(0, 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The side of a recipe
+
+/// In the process of a recipe: its output goes to the build, which shows it.
+fn Vm.behind_screen(mut vm: Vm, name: str, view: Option<std.sys.PipePair>) needs { Posix } {
+    let s = std.mem.replace(mut vm.watch.screen, Screen {})
+    for x in s.feeds { let _ = Posix.close(x.fd) }
+    let .Some(p) = view else { return }
+    let _ = Posix.close(p.read)
+    vm.err_fd = p.write
+    if s.both { vm.out_fd = p.write }
+    vm.who = name.clone()
+    vm.showing = true
+}
+
+// ---------------------------------------------------------------------------
+// History
+
+fn recorded_times() -> Map<str, i64> needs { std.os.Libc, Posix } {
+    let out: Map<str, i64> = Map.new()
+    let .Some(data) = slurp(TIMES) else { return out }
+    let text = data.to_str() ?? ""
+    if !text.starts_with("KTM1\n") { return out }
+    for line in text.lines() {
+        let .Ok(at) = (try line.find("\t")) else { continue }
+        let ms = parse_int(line[..at].clone()) ?? 0
+        if ms > 0 && ms <= LONGEST_MS { out.insert(line[at + 1..].clone(), ms) }
+    }
+    out
+}
+
+/// Whether finishing `i` took work, rather than a look at its records.
+fn Build.worked_on(b: Build, vm: Vm, i: u64) -> bool {
+    if b.insts[i].rule == NONE { return false }
+    if vm.rules[b.insts[i].rule.to_u64()].kind != 0 && b.insts[i].ran { return true }
+    for w in b.insts[i].wants { if w.node != NONE && b.worked.contains(w.node) { return true } }
+    false
+}
+
+/// Remembers how long targets took. Losing this only costs an estimate.
+fn Build.save_times(mut b: Build) needs { std.os.Libc, Posix } {
+    if b.took.is_empty() { return }
+    let all = recorded_times()
+    for t in std.mem.take(mut b.took) { all.insert(t.0.clone(), t.1) }
+    let out = std.bytes.Bytes.new()
+    out.push_str("KTM1\n")
+    all.for_each({ k, v => out.push_str("$v\t$k\n") })
+    let _ = try std.os.mkdir_all(dirname(TIMES))
+    let _ = write_atomic(TIMES, out.view_of())
+}
+
+fn shown_in(s: str) -> str { last_shown(std.bytes.of_str(s).view_of()) }
+
+fn stays(s: str) -> bool { stays_put(std.bytes.of_str(s).view_of()) }
+
+test "the last line of a worker is what a terminal would show" {
+    assert shown_in("one\ntwo\n") == "two"
+    assert shown_in("one\n\n  \n") == "one"
+    assert shown_in("one\ntwo") == "two"
+    assert shown_in("10%\r20%\r30%") == "30%"
+    assert shown_in("10%\r20%\r") == "20%"
+    assert shown_in("done\r\n") == "done"
+    assert shown_in("\u{1b}[1;32mok\u{1b}[0m\tfile\u{1b}(B\u{1b}[m\n") == "ok file"
+    assert shown_in("\n") == ""
+}
+
+test "colours keep the rows and cursor moves take them away" {
+    assert stays("\u{1b}[31mred\u{1b}[0m \u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\\r\n")
+    assert stays("\r\u{1b}[2K50%\u{1b}[?25l")
+    assert !stays("\u{1b}[2A")
+    assert !stays("\u{1b}[2J\u{1b}[H")
+    assert !stays("\u{1b}[?1049h")
+}
+
+test "a worker shows its last line while there is room" {
+    let s = Screen { live: true, command: "build", width: 60, height: 7, from: 0 }
+    s.workers.push(Worker { inst: 1, target: "a", state: "running", last: "compiling x" })
+    s.workers.push(Worker { inst: 2, target: "b", state: "running", last: "linking y" })
+    let rows = s.compose(0)
+    // Heading, two workers, two lines and the tally.
+    assert rows.len() == 6
+    assert rows[2] == "     ↳ compiling x"
+    assert rows[4] == "     ↳ linking y"
+    s.height = 6
+    assert s.compose(0).len() == 5
+    s.height = 5
+    assert s.compose(0).len() == 4
+}
+
+test "styles left on belong to the recipe" {
+    assert style_after("", std.bytes.of_str("\u{1b}[31mred\n").view_of()) == "\u{1b}[31m"
+    assert style_after("\u{1b}[31m", std.bytes.of_str("more\n").view_of()) == "\u{1b}[31m"
+    assert style_after("\u{1b}[31m", std.bytes.of_str("end\u{1b}[0m\n").view_of()) == ""
+    assert style_after("\u{1b}[31m", std.bytes.of_str("\u{1b}[m\u{1b}[1m").view_of()) == "\u{1b}[1m"
+}

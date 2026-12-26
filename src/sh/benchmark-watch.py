@@ -115,7 +115,7 @@ if __name__ == "__main__":
 	if args.samples < 1:
 		parser.error("samples must be positive")
 	signal.signal(signal.SIGALRM, timeout)
-	for backend, command in [("native", [str(Path("build/kame.debug").resolve())]),
+	for backend, command in [("native", [str(Path("dist/kame").resolve())]),
 			("wasm", ["node", str(Path("dist/kame.js").resolve())])]:
 		for debounce in (0, 100):
 			run(command, backend, debounce, args.samples)

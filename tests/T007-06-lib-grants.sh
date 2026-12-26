@@ -96,7 +96,7 @@ cli_expect_status 0
 cli_expect_stdout_contains "status: 0" "stdout: a'b; touch injected; #"
 cli_expect_no_file lib-grants/injected
 
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"

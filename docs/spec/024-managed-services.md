@@ -117,9 +117,8 @@ as bounded stdout/stderr events and retain independent per-stream truncation
 markers. JSON and human output report the same lifecycle transitions.
 JSON uses `service-state` records carrying target, generation, attempt and state.
 
-Embedding callers use `Start` and `Handle.PollReady` to observe root-service
-readiness while retaining the handle. Freeing or cancelling that handle releases
-a service outside a watch session through the same last-interest teardown path.
+Releasing the last interest in a root service tears it down,
+outside a watch session.
 Within a watch session, retention belongs to the watch session as well: releasing
 or cancelling non-service root handles does not stop an adopted service, while
 disposing the watch session or removing or replacing the service does.

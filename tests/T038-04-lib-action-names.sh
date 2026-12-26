@@ -6,7 +6,7 @@ test-start "T038-04 explicit library names"
 test-step "build artifacts"
 cd "$CLI_ROOT"
 cli_build
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"

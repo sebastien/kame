@@ -1,0 +1,739 @@
+// Document templates: a tokenizer for directive comments and interpolations,
+// a block parser producing `Seq` nodes, and rendering.
+namespace kame
+
+pub const STYLE_PLAIN: u8 = 0
+pub const STYLE_NONE: u8 = 1
+pub const STYLE_HTML: u8 = 2
+pub const STYLE_C: u8 = 3
+pub const STYLE_HASH: u8 = 4
+pub const STYLE_DASH: u8 = 5
+pub const STYLE_SEMI: u8 = 6
+pub const STYLE_PERCENT: u8 = 7
+pub const STYLE_POWERSHELL: u8 = 8
+pub const STYLE_BATCH: u8 = 9
+/// Decided from the content.
+pub const STYLE_AUTO: u8 = 10
+pub const STYLE_UNKNOWN: u8 = 255
+
+pub fn style_named(name: str) -> u8 {
+    match std.text.lower(name) {
+        "plain" => STYLE_PLAIN,
+        "none" => STYLE_NONE,
+        "html" => STYLE_HTML,
+        "c" => STYLE_C,
+        "hash" => STYLE_HASH,
+        "dash" => STYLE_DASH,
+        "semi" => STYLE_SEMI,
+        "percent" => STYLE_PERCENT,
+        "powershell" => STYLE_POWERSHELL,
+        "batch" => STYLE_BATCH,
+        "auto" => STYLE_AUTO,
+        _ => STYLE_UNKNOWN,
+    }
+}
+
+/// The name of a style; the content decides `auto`.
+fn style_label(style: u8) -> str {
+    let names = ["plain", "none", "html", "c", "hash", "dash", "semi", "percent", "powershell", "batch"]
+    if style.to_u64() < names.len() { names[style.to_u64()].clone() } else { "" }
+}
+
+pub fn style_of_path(path: str) -> u8 {
+    let name = basename(path)
+    let .Some(dot) = std.bytes.rfind_byte(std.bytes.of_str(name), '.') else { return STYLE_UNKNOWN }
+    match std.text.lower(name[dot + 1..]) {
+        "html" | "htm" | "xml" | "svg" | "vue" | "md" | "markdown" => STYLE_HTML,
+        "c" | "h" | "cc" | "cpp" | "hpp" | "java" | "js" | "mjs" | "ts" | "tsx" | "jsx" | "go" | "rs" | "css" | "scss" | "less" | "php" | "swift" | "kt" => STYLE_C,
+        "sh" | "bash" | "zsh" | "yaml" | "yml" | "py" | "rb" | "toml" | "ini" | "conf" | "properties" | "pl" | "r" => STYLE_HASH,
+        "sql" | "lua" | "hs" | "elm" | "ada" => STYLE_DASH,
+        "lisp" | "clj" | "cljs" | "el" | "scm" | "asm" => STYLE_SEMI,
+        "tex" | "erl" | "hrl" | "m" => STYLE_PERCENT,
+        "ps1" | "psm1" | "psd1" => STYLE_POWERSHELL,
+        "bat" | "cmd" => STYLE_BATCH,
+        "kmt" => STYLE_PLAIN,
+        _ => STYLE_UNKNOWN,
+    }
+}
+
+/// Block comment delimiters of a style, or empty strings.
+fn style_block(style: u8) -> (str, str) {
+    match style {
+        2 => ("<!--", "-->"),
+        3 => ("/*", "*/"),
+        8 => ("<#", "#>"),
+        _ => ("", ""),
+    }
+}
+
+/// Text tokens have an empty `word`; directive tokens span their operands.
+struct Tok { word: str, from: u64, to: u64, at: u64, left: bool, right: bool, malformed: bool }
+
+fn directive_word(s: str) -> bool {
+    match s {
+        "if" | "elif" | "else" | "for" | "with" | "match" | "case" | "let" | "include" | "raw" | "end" => true,
+        _ => false,
+    }
+}
+
+/// Reads `@keyword operands` occupying `src[from..to]`.
+fn Parser.read_directive(p: Parser, from: u64, to: u64) -> Option<Tok> {
+    let k = from
+    if k >= to || p.src[k] != '@' { return .None }
+    k += 1
+    let left = k < to && p.src[k] == '-'
+    if left { k += 1 }
+    let start = k
+    while k < to && std.text.is_ascii_alpha(p.src[k]) { k += 1 }
+    let word = p.slice(start, k)
+    if !directive_word(word) || (k < to && !is_white(p.src[k]) && p.src[k] != '-') { return .None }
+    let malformed = k < to && p.src[k] == '-'
+    let end = to
+    while end > k && is_white(p.src[end - 1]) { end -= 1 }
+    let right = end > k + 1 && p.src[end - 1] == '-' && is_white(p.src[end - 2])
+    if right {
+        end -= 1
+        while end > k && is_white(p.src[end - 1]) { end -= 1 }
+    }
+    while k < end && is_white(p.src[k]) { k += 1 }
+    .Some(Tok { word, from: k, to: end, at: from, left, right, malformed })
+}
+
+/// The offset of a line comment's `@`, when the prefix belongs to `style`.
+fn Parser.line_prefix(p: Parser, k: u64, to: u64, style: u8) -> Option<u64> {
+    let skip: u64 = 0
+    let b = p.src[k..to]
+    match style {
+        0 => { return .Some(k) }
+        3 => { if std.bytes.starts_with(b, "//") { skip = 2 } }
+        4 | 8 => { if std.bytes.starts_with(b, "#") { skip = 1 } }
+        5 => { if std.bytes.starts_with(b, "--") { skip = 2 } }
+        6 => { if std.bytes.starts_with(b, ";") { skip = 1 } }
+        7 => { if std.bytes.starts_with(b, "%") { skip = 1 } }
+        9 => {
+            if std.bytes.starts_with(b, "::") { skip = 2 }
+            else if b.len > 3 && std.text.ascii_lower(b[0]) == 'r' && std.text.ascii_lower(b[1]) == 'e' && std.text.ascii_lower(b[2]) == 'm' && is_white(b[3]) { skip = 3 }
+        }
+        _ => {}
+    }
+    if skip == 0 { return .None }
+    let j = k + skip
+    while j < to && is_blank(p.src[j]) { j += 1 }
+    .Some(j)
+}
+
+/// A complete block comment directive at `k`; also returns its end.
+fn Parser.comment_directive(p: Parser, k: u64, to: u64, style: u8) -> Option<(Tok, u64)> {
+    let marks = style_block(style)
+    if marks.0.is_empty() || !std.bytes.starts_with(p.src[k..to], marks.0) { return .None }
+    let from = k + marks.0.len()
+    let end = std.bytes.find(p.src, from, to, marks.1)
+    if end >= to { return .None }
+    while from < end && is_white(p.src[from]) { from += 1 }
+    let .Some(t) = p.read_directive(from, end) else { return .None }
+    .Some((t, end + marks.1.len()))
+}
+
+/// Offset past the `}` closing the interpolation opened at `k`, or 0.
+fn Parser.interpolation_end(p: Parser, k: u64) -> u64 {
+    let depth: u64 = 0
+    let j = k + 1
+    while j < p.src.len() {
+        let c = p.src[j]
+        if c == '"' {
+            j += 1
+            while j < p.src.len() && p.src[j] != '"' { j += if p.src[j] == '\\' { 2 } else { 1 } }
+        } else if c == '{' { depth += 1 } else if c == '}' {
+            depth -= 1
+            if depth == 0 { return j + 1 }
+        }
+        j += 1
+    }
+    0
+}
+
+/// Splits template lines (each including its line break) into tokens.
+fn Parser.tokens(p: Parser, lines: Vec<(u64, u64)>, style: u8) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let raw = false
+    let resume: u64 = 0
+    for line in lines {
+        let from = std.num.max(line.0, resume)
+        let to = line.1
+        if from >= to { continue }
+        let body = to
+        while body > from && (p.src[body - 1] == '\n' || p.src[body - 1] == '\r') { body -= 1 }
+        // A directive that is the whole line takes the line with it.
+        if from == line.0 && style != STYLE_NONE {
+            let k = from
+            while k < body && is_blank(p.src[k]) { k += 1 }
+            let whole: Option<Tok> = if p.line_prefix(k, body, style) is .Some(j) { p.read_directive(j, body) } else { .None }
+            if whole.is_none() {
+                if p.comment_directive(k, body, style) is .Some(d) {
+                    let rest = d.1
+                    while rest < body && is_blank(p.src[rest]) { rest += 1 }
+                    if rest == body { whole = .Some(d.0) }
+                }
+            }
+            if whole is .Some(t) {
+                let label = p.slice(t.from, t.to)
+                if !raw || (t.word == "end" && (label.is_empty() || label == "raw")) {
+                    raw = t.word == "raw"
+                    out.push(t)
+                    continue
+                }
+            }
+        }
+        let start = from
+        let k = from
+        let limit = to
+        while k < limit {
+            let c = p.src[k]
+            if c == '@' && !raw && k + 1 < limit && p.src[k + 1] == '@' {
+                k += 2
+                continue
+            }
+            if c == '@' && !raw && k + 1 < limit && p.src[k + 1] == '{' {
+                // An interpolation may continue over following lines.
+                let end = p.interpolation_end(k)
+                if end == 0 { break }
+                if end > limit {
+                    limit = std.num.min(std.bytes.find_byte(p.src, end, p.src.len(), '\n') + 1, p.src.len())
+                    resume = limit
+                }
+                k = end
+                continue
+            }
+            if p.comment_directive(k, limit, style) is .Some(d) {
+                let label = p.slice(d.0.from, d.0.to)
+                if !raw || (d.0.word == "end" && (label.is_empty() || label == "raw")) {
+                    if k > start { out.push(Tok { word: "", from: start, to: k, at: start, left: raw, right: false, malformed: false }) }
+                    raw = d.0.word == "raw"
+                    out.push(d.0)
+                    k = d.1
+                    start = k
+                    continue
+                }
+            }
+            k += 1
+        }
+        if limit > start { out.push(Tok { word: "", from: start, to: limit, at: start, left: raw, right: false, malformed: false }) }
+    }
+    // Trim markers remove whitespace of adjacent text.
+    for i in 0..out.len() {
+        if out[i].word.is_empty() { continue }
+        if out[i].left {
+            let j = i
+            while j > 0 && out[j - 1].word.is_empty() {
+                j -= 1
+                while out[j].to > out[j].from && is_white(p.src[out[j].to - 1]) { out[j].to -= 1 }
+                if out[j].to > out[j].from { break }
+            }
+        }
+        if out[i].right {
+            let j = i + 1
+            while j < out.len() && out[j].word.is_empty() {
+                while out[j].to > out[j].from && is_white(p.src[out[j].from]) { out[j].from += 1 }
+                if out[j].to > out[j].from { break }
+                j += 1
+            }
+        }
+    }
+    out
+}
+
+/// Parses a whole document template.
+pub fn Parser.document(mut p: Parser, mut h: Heap, mut errs: Errs, asked: u8) -> u32 fails { Err } {
+    let style = asked
+    let lines: Vec<(u64, u64)> = []
+    let k: u64 = 0
+    while k < p.src.len() {
+        let e = std.num.min(std.bytes.find_byte(p.src, k, p.src.len(), '\n') + 1, p.src.len())
+        lines.push((k, e))
+        k = e
+    }
+    if style == STYLE_AUTO {
+        style = STYLE_PLAIN
+        let seen: u64 = 0
+        for s in [STYLE_HTML, STYLE_C, STYLE_HASH, STYLE_DASH, STYLE_SEMI, STYLE_PERCENT, STYLE_BATCH, STYLE_POWERSHELL] {
+            // `#` lines are also PowerShell; only its block form is distinct.
+            if s == STYLE_POWERSHELL && seen > 0 { continue }
+            let hit = false
+            for t in p.tokens(lines, s) { if !t.word.is_empty() { hit = true } }
+            if hit {
+                style = s
+                seen += 1
+            }
+        }
+        if seen > 1 { fail p.fail_code(mut errs, "TPL_STYLE", 0, "ambiguous template comment style") }
+    }
+    p.template_lines(mut h, mut errs, lines, style)?
+}
+
+fn Parser.template_lines(mut p: Parser, mut h: Heap, mut errs: Errs, lines: Vec<(u64, u64)>, style: u8) -> u32 fails { Err } {
+    let toks = p.tokens(lines, style)
+    let was = p.document
+    p.document = true
+    let at: u64 = 0
+    let parsed = try p.template_body(mut h, mut errs, toks, mut at)
+    if parsed is .Err(e) && e.id.to_u64() < errs.all.len() && errs.all[e.id.to_u64()].code == "PARSE_ERR" {
+        // A mistake in the operands of a directive is one of the directive.
+        let pos = (errs.all[e.id.to_u64()].pos - p.base).to_u64()
+        for t in toks { if !t.word.is_empty() && t.from <= pos && pos <= t.to { errs.all[e.id.to_u64()].code = "TPL_PARSE" } }
+    }
+    let node = parsed?
+    if at < toks.len() { fail p.stray(mut errs, toks[at]) }
+    p.document = was
+    p.end = p.src.len()
+    node
+}
+
+fn Parser.stray(p: Parser, mut errs: Errs, t: Tok) -> Err {
+    let label = p.slice(t.from, t.to)
+    let labelled = match label {
+        "" | "if" | "for" | "with" | "match" | "raw" => true,
+        _ => false,
+    }
+    let bare = (t.word == "else" && t.to > t.from) || (t.word == "end" && !labelled)
+    if t.malformed || bare { return p.fail_code(mut errs, "TPL_PARSE", t.at, "malformed template directive") }
+    p.fail_code(mut errs, "TPL_BLOCK", t.at, "stray template directive")
+}
+
+/// Text and blocks up to a directive that belongs to the enclosing block.
+fn Parser.template_body(mut p: Parser, mut h: Heap, mut errs: Errs, toks: Vec<Tok>, mut at: u64) -> u32 fails { Err } {
+    let parts: Vec<u32> = []
+    let buf = std.bytes.Bytes.new()
+    let from: u64 = if at < toks.len() { toks[at].at } else { 0 }
+    while at < toks.len() {
+        let t = toks[at].clone()
+        if t.word.is_empty() {
+            if t.left { buf.push_bytes(p.src[t.from..t.to]) } else { p.template_text(mut h, mut errs, t.from, t.to, mut buf, mut parts)? }
+            at += 1
+            continue
+        }
+        if t.malformed { fail p.stray(mut errs, t) }
+        if t.word == "end" || t.word == "elif" || t.word == "else" || t.word == "case" { break }
+        p.flush(mut h, mut buf, mut parts, from)
+        at += 1
+        parts.push(p.template_block(mut h, mut errs, toks, mut at, t)?)
+    }
+    p.flush(mut h, mut buf, mut parts, from)
+    p.add(Op.Seq, 0, p.list(parts), 0, 0, from)
+}
+
+fn Parser.template_text(mut p: Parser, mut h: Heap, mut errs: Errs, from: u64, to: u64, mut buf: std.bytes.Bytes, mut parts: Vec<u32>) fails { Err } {
+    let k = from
+    while k < to {
+        let c = p.src[k]
+        if c == '@' && k + 1 < to && p.src[k + 1] == '@' {
+            buf.push_byte('@')
+            k += 2
+            continue
+        }
+        if c == '@' && k + 1 < to && p.src[k + 1] == '{' {
+            p.flush(mut h, mut buf, mut parts, k)
+            if p.interpolation_end(k) == 0 { fail p.fail(mut errs, k, "unclosed template interpolation; expected '}'") }
+            p.i = k + 2
+            p.end = p.src.len()
+            p.free = true
+            p.ws()
+            let start = p.i
+            if p.at(0) == '}' { fail p.fail(mut errs, start, "expected expression") }
+            let e = p.expr(mut h, mut errs)?
+            p.ws()
+            p.expect(mut errs, '}', "`}`")?
+            p.free = false
+            parts.push(p.add(Op.Emit, 0, e, 0, 0, start))
+            k = p.i
+            continue
+        }
+        buf.push_byte(c)
+        k += 1
+    }
+}
+
+/// Positions the parser on the operands of a directive.
+fn Parser.enter_operands(mut p: Parser, t: Tok) {
+    p.i = t.from
+    p.end = t.to
+    p.free = true
+}
+
+fn Parser.leave_operands(mut p: Parser, mut errs: Errs, t: Tok) fails { Err } {
+    p.ws()
+    p.free = false
+    if !p.eof() { fail p.fail_code(mut errs, "TPL_PARSE", t.at, "malformed template directive") }
+    p.end = p.src.len()
+}
+
+fn Parser.operand_expr(mut p: Parser, mut h: Heap, mut errs: Errs, t: Tok) -> u32 fails { Err } {
+    if t.to <= t.from { fail p.fail_code(mut errs, "TPL_PARSE", t.at, "malformed template directive") }
+    p.enter_operands(t)
+    let e = p.expr(mut h, mut errs)?
+    p.leave_operands(mut errs, t)?
+    e
+}
+
+fn Parser.close_block(mut p: Parser, mut errs: Errs, toks: Vec<Tok>, mut at: u64, open: Tok) fails { Err } {
+    if at >= toks.len() || toks[at].word != "end" {
+        if at < toks.len() && toks[at].malformed { fail p.stray(mut errs, toks[at]) }
+        if open.word == "raw" { fail p.fail_code(mut errs, "TPL_PARSE", open.at, "unterminated @raw block") }
+        fail p.fail_code(mut errs, "TPL_BLOCK", open.at, "unterminated @${if open.word == "elif" { "if" } else { open.word }} block")
+    }
+    let t = toks[at].clone()
+    let label = p.slice(t.from, t.to)
+    match label {
+        "" => {}
+        "if" | "for" | "with" | "match" | "raw" => {
+            if label != open.word { fail p.fail_code(mut errs, "TPL_BLOCK", t.at, "template block end label does not match opening directive") }
+        }
+        _ => { fail p.fail_code(mut errs, "TPL_PARSE", t.at, "malformed template directive") }
+    }
+    at += 1
+}
+
+/// The next clause keyword at this nesting level, or "".
+fn clause(toks: Vec<Tok>, at: u64) -> str { if at < toks.len() && !toks[at].malformed { toks[at].word.clone() } else { "" } }
+
+fn Parser.need_bare(p: Parser, mut errs: Errs, t: Tok) fails { Err } {
+    if t.to > t.from { fail p.fail_code(mut errs, "TPL_PARSE", t.at, "malformed template directive") }
+}
+
+const FOR_SHAPE: str = "expected @for NAME… in EXPR with unique names, any rest parameter last, and an optional sep EXPR"
+
+fn Parser.template_block(mut p: Parser, mut h: Heap, mut errs: Errs, toks: Vec<Tok>, mut at: u64, t: Tok) -> u32 fails { Err } {
+    let open = t.at
+    match t.word {
+        "if" => {
+            // Branches fold from the last clause to the first.
+            let conds: Vec<u32> = [p.operand_expr(mut h, mut errs, t)?]
+            let bodies: Vec<u32> = [p.template_body(mut h, mut errs, toks, mut at)?]
+            while clause(toks, at) == "elif" {
+                let c = toks[at].clone()
+                conds.push(p.operand_expr(mut h, mut errs, c)?)
+                at += 1
+                bodies.push(p.template_body(mut h, mut errs, toks, mut at)?)
+            }
+            let no = NONE
+            if clause(toks, at) == "else" {
+                p.need_bare(mut errs, toks[at])?
+                at += 1
+                no = p.template_body(mut h, mut errs, toks, mut at)?
+            }
+            p.close_block(mut errs, toks, mut at, t)?
+            let k = conds.len()
+            while k > 0 {
+                k -= 1
+                no = p.add(Op.If, 2, conds[k], bodies[k], no, open)
+            }
+            no
+        }
+        "for" => {
+            p.enter_operands(t)
+            let names: Vec<u32> = []
+            let rest = false
+            let good = true
+            while !p.eof() && !p.word_is("in") {
+                let s = p.scan_name()
+                if s.is_empty() || reserved(s) || rest || names.contains(h.name(s)) {
+                    good = false
+                    break
+                }
+                names.push(h.name(s))
+                if p.looking("...") {
+                    p.i += 3
+                    rest = true
+                }
+                p.ws()
+            }
+            if !good || names.is_empty() || !p.eat("in") { fail p.fail_code(mut errs, "TPL_PARSE", open, FOR_SHAPE) }
+            p.ws()
+            let items = p.for_operand(mut h, mut errs, t)?
+            let sep = NONE
+            if p.eat("sep") { sep = p.expr(mut h, mut errs)? }
+            p.leave_operands(mut errs, t)?
+            let body = p.template_body(mut h, mut errs, toks, mut at)?
+            p.close_block(mut errs, toks, mut at, t)?
+            let name = names[0]
+            if names.len() > 1 || rest {
+                // Destructure each row by spreading it into a lambda.
+                name = h.name("$$row")
+                let f = p.proto(h.name("function"), move names, rest, false, body, open)
+                let row = p.add(Op.Name, 0, name, 0, 0, open)
+                let call = p.add(Op.Call, 0, f, p.list([p.add(Op.Spread, 0, row, 0, 0, open)]), 0, open)
+                body = p.add(Op.Emit, 0, call, 0, 0, open)
+            }
+            p.add(Op.For, 2, p.list([name, items, sep]), body, 0, t.from)
+        }
+        "with" => {
+            let r = p.operand_expr(mut h, mut errs, t)?
+            let body = p.template_body(mut h, mut errs, toks, mut at)?
+            p.close_block(mut errs, toks, mut at, t)?
+            p.add(Op.WithFields, 0, r, body, 0, t.from)
+        }
+        "let" => {
+            p.enter_operands(t)
+            let s = p.scan_name()
+            p.ws()
+            if s.is_empty() || reserved(s) || p.at(0) != '=' || p.at(1) == '=' { fail p.fail_code(mut errs, "TPL_PARSE", open, "expected @let NAME = EXPR") }
+            p.i += 1
+            p.ws()
+            if p.eof() { fail p.fail_code(mut errs, "TPL_PARSE", open, "expected @let NAME = EXPR") }
+            let e = p.expr(mut h, mut errs)?
+            p.leave_operands(mut errs, t)?
+            p.add(Op.Let, 0, h.name(s), e, 0, open)
+        }
+        "include" => {
+            if t.to <= t.from { fail p.fail_code(mut errs, "TPL_PARSE", open, "malformed template directive") }
+            p.enter_operands(t)
+            let source = p.postfix(mut h, mut errs)?
+            p.ws()
+            let args: Vec<u32> = []
+            if !p.eof() { args.push(p.expr(mut h, mut errs)?) }
+            args.push(source)
+            p.leave_operands(mut errs, t)?
+            let f = p.konst(Val.Op(Lib.IncludeText), open)
+            p.add(Op.Emit, 0, p.add(Op.Call, 0, f, p.list(args), 0, open), 0, 0, open)
+        }
+        "raw" => {
+            p.need_bare(mut errs, t)?
+            let buf = std.bytes.Bytes.new()
+            while at < toks.len() && toks[at].word.is_empty() {
+                buf.push_bytes(p.src[toks[at].from..toks[at].to])
+                at += 1
+            }
+            p.close_block(mut errs, toks, mut at, t)?
+            let text = buf.to_str() ?? std.text.from_utf8_lossy(buf)
+            p.konst(h.str(move text), open)
+        }
+        "match" => {
+            let subject = p.operand_expr(mut h, mut errs, t)?
+            // Only whitespace may precede the first case.
+            while at < toks.len() && toks[at].word.is_empty() && p.slice(toks[at].from, toks[at].to).trim().is_empty() { at += 1 }
+            if clause(toks, at) != "case" { fail p.fail_code(mut errs, "TPL_BLOCK", open, "@match must begin with @case") }
+            let arms: Vec<u32> = []
+            while clause(toks, at) == "case" || clause(toks, at) == "else" {
+                let c = toks[at].clone()
+                let last = c.word == "else"
+                let pattern = NONE
+                if last { p.need_bare(mut errs, c)? } else {
+                    if c.to <= c.from { fail p.stray(mut errs, Tok { malformed: true, ..c }) }
+                    p.enter_operands(c)
+                    pattern = p.arm_pattern(mut h, mut errs)?
+                    p.named_matchers(mut h, mut errs, pattern)?
+                    p.leave_operands(mut errs, c)?
+                }
+                let names: Vec<u32> = []
+                p.names_of(mut h, pattern, mut names)
+                at += 1
+                let body = p.template_body(mut h, mut errs, toks, mut at)?
+                arms.push(pattern)
+                arms.push(p.list(names))
+                arms.push(body)
+                if last { break }
+            }
+            p.close_block(mut errs, toks, mut at, t)?
+            p.add(Op.MatchE, 2, subject, p.list(arms), 0, open)
+        }
+        _ => { fail p.stray(mut errs, t) }
+    }
+}
+
+/// The list operand of `@for`: `sep` ends it at the top nesting level.
+fn Parser.for_operand(mut p: Parser, mut h: Heap, mut errs: Errs, t: Tok) -> u32 fails { Err } {
+    let k = p.i
+    let depth: u64 = 0
+    let limit = p.end
+    while k < limit {
+        let c = p.src[k]
+        if c == '"' {
+            k += 1
+            while k < limit && p.src[k] != '"' { k += if p.src[k] == '\\' { 2 } else { 1 } }
+        } else if c == '(' || c == '[' || c == '{' { depth += 1 } else if c == ')' || c == ']' || c == '}' { if depth > 0 { depth -= 1 } }
+        else if depth == 0 && c == 's' && is_white(p.src[k - 1]) && k + 3 < limit && std.bytes.starts_with(p.src[k..limit], "sep") && is_white(p.src[k + 3]) { break }
+        k += 1
+    }
+    if k == p.i || p.eof() { fail p.fail_code(mut errs, "TPL_PARSE", t.at, FOR_SHAPE) }
+    p.end = std.num.min(k, limit)
+    let e = p.expr(mut h, mut errs)?
+    p.ws()
+    if !p.eof() { fail p.fail_code(mut errs, "TPL_PARSE", t.at, FOR_SHAPE) }
+    p.end = limit
+    e
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+
+/// `render PAYLOAD? STYLE? SOURCE`.
+fn Vm.render_source(mut vm: Vm, mark: u64, argc: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if argc < 1 || argc > 3 { vm.want(Lib.Render, mark, 1, pos)? }
+    if argc == 2 && vm.stack[mark + 1] is .Rec(_) && !(vm.stack[mark] is .Rec(_)) {
+        // `render SOURCE PAYLOAD` reads naturally too.
+        let source = vm.stack[mark]
+        vm.stack[mark] = vm.stack[mark + 1]
+        vm.stack[mark + 1] = source
+    }
+    let source = vm.stack[mark + argc - 1]
+    let scope = vm.lent_scope()
+    let payload: Val = if argc > 1 && vm.stack[mark] is .Rec(_) { vm.stack[mark] } else { Val.Nil }
+    let styled = argc == 3 || (argc == 2 && !(payload is .Rec(_)))
+    if argc == 3 && payload is .Nil { fail vm.expects("render", 1, "record", vm.stack[mark], pos) }
+    match source {
+        .Str(_) | .Path(_) | .Bytes(_) => {}
+        _ => { fail vm.expects("render", argc, "path, string or bytes", source, pos) }
+    }
+    let style = STYLE_PLAIN
+    if styled {
+        let .Str(id) = vm.stack[mark + argc - 2] else { fail vm.expects("render", argc - 1, "comment style", vm.stack[mark + argc - 2], pos) }
+        style = style_named(vm.h.strs[id.to_u64()])
+        if style == STYLE_UNKNOWN { fail vm.err("TPL_STYLE", "unknown comment style", pos) }
+    }
+    match source {
+        .Str(id) => {
+            let text: Vec<u8> = std.bytes.of_str(vm.h.strs[id.to_u64()])
+            vm.render_in("<template>", move text, style, payload, scope.0, scope.1, pos)?
+        }
+        .Bytes(id) => {
+            let text = vm.h.blobs[id.to_u64()].clone()
+            if (try std.text.from_utf8_slice(text.view_of())) is .Err(_) { fail vm.err("EXPR_INVALID", "`render` template source contains bytes that are not valid UTF-8", pos) }
+            vm.render_in("<template>", move text, style, payload, scope.0, scope.1, pos)?
+        }
+        .Path(id) => {
+            let path = vm.h.strs[id.to_u64()].clone()
+            if !styled || style == STYLE_AUTO {
+                let known = style_of_path(path)
+                if known != STYLE_UNKNOWN { style = known } else if !styled { fail vm.err("TPL_STYLE", "unknown template extension", pos) }
+            }
+            vm.need_read(path, "render", pos)?
+            vm.note_read(path)?
+            let full = normalize(absolute(vm.dir, path))
+            if vm.loading.contains(full) { fail vm.err("TPL_CYCLE", "template includes itself: $path", pos) }
+            let .Some(text) = slurp(path) else { fail vm.err("FS_ERR", "cannot read file", pos) }
+            vm.loading.push(full)
+            let depth = vm.loading.len()
+            let r = try vm.render_in(path, text.into_vec(), style, payload, scope.0, scope.1, pos)
+            vm.loading.truncate(depth - 1)
+            r?
+        }
+        _ => { fail vm.expects("render", argc, "path, string or bytes", source, pos) }
+    }
+}
+
+/// Renders with the fields of `payload` over a lent scope.
+fn Vm.render_in(mut vm: Vm, name: str, move text: Vec<u8>, style: u8, payload: Val, names: Vec<u32>, vals: Vec<Val>, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if names.is_empty() { return vm.render_text(name, move text, style, payload, pos)? }
+    let all = names.clone()
+    let values = vals.clone()
+    if payload is .Rec(id) {
+        for k in 0..vm.h.recs[id.to_u64()].keys.len() {
+            let key = vm.h.recs[id.to_u64()].keys[k]
+            let v = vm.h.recs[id.to_u64()].vals[k]
+            if all.find_index({ x => x == key }) is .Some(j) { values[j] = v } else {
+                all.push(key)
+                values.push(v)
+            }
+        }
+    }
+    let merged = vm.h.rec(Rec { keys: move all, vals: move values })
+    vm.stack.push(merged)
+    let v = vm.render_text(name, move text, style, merged, pos)?
+    let _ = vm.stack.try_pop()
+    v
+}
+
+/// Parses and renders template text with the fields of `payload` in scope.
+pub fn Vm.render_text(mut vm: Vm, name: str, move text: Vec<u8>, style: u8, payload: Val, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let f = vm.compile_template(name, move text, style, payload, pos)?
+    vm.stack.push(f)
+    let at = vm.stack.len()
+    if payload is .Rec(id) { for k in 0..vm.h.recs[id.to_u64()].vals.len() { vm.stack.push(vm.h.recs[id.to_u64()].vals[k]) } }
+    vm.rendering += 1
+    let r = try vm.apply(at, pos)
+    vm.rendering -= 1
+    r?
+}
+
+pub fn Vm.compile_template(mut vm: Vm, name: str, move text: Vec<u8>, style: u8, payload: Val, pos: u32) -> Val fails { Err } {
+    let code = std.mem.replace(mut vm.code, Code.new())
+    let p = Parser.new(move code, name, move text, true)
+    let r = try p.document(mut vm.h, mut vm.errs, style)
+    vm.code = p.finish()
+    if r is .Err(e) { vm.vet_text(.Some(e), .Some(style_label(style)), "")? }
+    let node = r?
+    let params: Vec<u32> = []
+    if payload is .Rec(id) { for k in 0..vm.h.recs[id.to_u64()].keys.len() { params.push(vm.h.recs[id.to_u64()].keys[k]) } }
+    let proto = resolve_with(mut vm.code, mut vm.h, mut vm.g, vm.module_at(pos), node, move params)
+    vm.code.protos[proto.to_u64()].block = false
+    vm.h.func(proto, [])
+}
+
+/// How to call the function whose name an expansion at `pos` holds.
+fn Vm.call_advice(vm: Vm, pos: u32) -> str {
+    let s = vm.source_of(pos)
+    let src = vm.code.sources[s].text.view_of()
+    let at = (pos - vm.code.sources[s].base).to_u64()
+    let end = std.bytes.find_byte(src, at, src.len, '}')
+    if at >= 2 && end < src.len && src[at - 1] == '{' {
+        let name = std.bytes.to_str(src[at..end]) ?? ""
+        if is_name(name) { return "Use ${std.bytes.to_str(src[at - 2..at]) ?? ""}$name ()} to invoke it without arguments." }
+    }
+    "Invoke the callable explicitly before rendering its result."
+}
+
+pub fn Vm.render(mut vm: Vm, id: u32, mut out: std.bytes.Bytes) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    match n.op {
+        .Seq => { for k in 0..vm.code.count(n.a) { vm.render(vm.code.item(n.a, k), mut out)? } }
+        .Const => {
+            let v = vm.code.consts[n.a.to_u64()]
+            let _ = vm.h.push_scalar(mut out, v)
+        }
+        .Emit => {
+            let v = vm.eval(n.a)?
+            if v is .Pat(_) || !vm.h.push_scalar(mut out, v) {
+                let e = vm.err("EXPR_INVALID", "cannot render ${vm.h.kind(v)} as text; use an explicit conversion", n.pos)
+                if vm.h.kind(v) == "callable" { vm.errs.all[e.id.to_u64()].tips.push(vm.call_advice(n.pos)) }
+                fail e
+            }
+        }
+        .Let => {
+            let v = vm.eval(n.b)?
+            vm.assign(n, v)
+        }
+        .If => {
+            if vm.eval(n.a)?.truthy() { vm.render(n.b, mut out)? } else if n.c != NONE { vm.render(n.c, mut out)? }
+        }
+        .For => {
+            let items = vm.eval(vm.code.item(n.a, 1))?
+            let slot = vm.base + n.c.to_u64()
+            let list = vm.materialize(items, -1, n.pos)?
+            vm.stack[slot - 1] = list
+            let .List(xs) = list else { fail vm.err("EXPR_INVALID", "`template-map` argument 2 expects list; got ${vm.h.kind(list)}", n.pos) }
+            let sep = vm.code.item(n.a, 2)
+            let between = std.bytes.Bytes.new()
+            if sep != NONE {
+                let s = vm.eval(sep)?
+                if !vm.h.push_scalar(mut between, s) { fail vm.err("EXPR_INVALID", "cannot render ${vm.h.kind(s)} as text; use an explicit conversion", n.pos) }
+            }
+            for k in 0..vm.h.lists[xs.to_u64()].len() {
+                if k > 0 { out.push_bytes(between.view_of()) }
+                let v = vm.h.lists[xs.to_u64()][k]
+                vm.stack[slot] = if n.flag & BOXED != 0 { vm.h.cell(v) } else { v }
+                vm.render(n.b, mut out)?
+            }
+        }
+        .WithFields => {
+            let r = vm.eval(n.a)?
+            if !(r is .Rec(_)) { fail vm.err("EXPR_INVALID", "with needs a record", n.pos) }
+            vm.stack[vm.base + n.c.to_u64()] = if n.flag & BOXED != 0 { vm.h.cell(r) } else { r }
+            vm.render(n.b, mut out)?
+        }
+        .MatchE => {
+            let subject = vm.eval(n.a)?
+            let arm = vm.match_arm(n, subject)?
+            if arm != NONE { vm.render(arm, mut out)? }
+        }
+        _ => { fail vm.err("EXPR_INVALID", "unexpected template node", n.pos) }
+    }
+}

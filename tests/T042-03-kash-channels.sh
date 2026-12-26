@@ -7,7 +7,7 @@ test-start "T042-03 Kash named channel parity"
 cd "$CLI_ROOT"
 cli_build
 if [ -n "${KAME_WASM:-}" ]; then
-	wasm_wrapper="$CLI_ROOT/src/js/kame.js"
+	wasm_wrapper="$CLI_ROOT/dist/kame.js"
 else
 	make dist-wasm >/dev/null
 	wasm_wrapper="$CLI_ROOT/dist/kame.js"

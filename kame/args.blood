@@ -1,0 +1,113 @@
+// `parse-args`: command-line options described by a schema record.
+namespace kame
+
+struct CliOption { key: u32, names: Vec<str>, arity: str, repeat: str, seen: bool, on: bool, values: Vec<Val> }
+
+fn valid_alias(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 2 { return b[0] == '-' && std.text.is_ascii_alnum(b[1]) }
+    if b.len < 3 || b[0] != '-' || b[1] != '-' || !std.text.is_ascii_alpha(b[2]) { return false }
+    for c in b[3..] { if !std.text.is_ascii_alnum(c) && c != '-' { return false } }
+    true
+}
+
+fn Vm.word_field(vm: Vm, r: Val, name: str) -> str {
+    if vm.h.field(r, name) is .Some(.Sym(id)) { vm.h.names[id.to_u64()].clone() } else { "" }
+}
+
+/// Reads and validates the schema; `.None` when it is malformed.
+fn Vm.option_schema(vm: Vm, v: Val) -> Option<Vec<CliOption>> {
+    let .Rec(id) = v else { return .None }
+    let out: Vec<CliOption> = []
+    let taken: Vec<str> = []
+    for k in 0..vm.h.recs[id.to_u64()].keys.len() {
+        let d = vm.h.recs[id.to_u64()].vals[k]
+        let .Rec(f) = d else { return .None }
+        if vm.h.recs[f.to_u64()].keys.len() != 3 { return .None }
+        let arity = vm.word_field(d, "arity")
+        let repeat = vm.word_field(d, "repeat")
+        if arity != "flag" && arity != "one" && arity != "many" { return .None }
+        if repeat != "reject" && repeat != "replace" && repeat != "append" || arity == "flag" && repeat == "append" { return .None }
+        let .Some(.List(l)) = vm.h.field(d, "names") else { return .None }
+        let names: Vec<str> = []
+        for x in vm.h.lists[l.to_u64()] {
+            let .Str(s) = x else { return .None }
+            let name = vm.h.strs[s.to_u64()].clone()
+            if !valid_alias(name) || taken.contains(name) { return .None }
+            taken.push(name.clone())
+            names.push(name)
+        }
+        if names.is_empty() { return .None }
+        out.push(CliOption { key: vm.h.recs[id.to_u64()].keys[k], names, arity, repeat, seen: false, on: false, values: [] })
+    }
+    .Some(out)
+}
+
+fn Vm.args_error(mut vm: Vm, index: u64, option: str, message: str, pos: u32) -> Err {
+    vm.err("ARGS_INVALID", if option.is_empty() { "argument $index: $message" } else { "argument $index (option $option): $message" }, pos)
+}
+
+fn optional_token(s: str) -> bool { s.len() > 1 && s.starts_with("-") }
+
+fn Vm.parse_args(mut vm: Vm, schema: Val, list: Val, pos: u32) -> Val fails { Err } {
+    let .Some(options) = vm.option_schema(schema) else { fail vm.err("EXPR_INVALID", "`parse-args` expects a schema with unique aliases, arity and repeat policy", pos) }
+    let .List(id) = list else { fail vm.expects("parse-args", 2, "list of strings", list, pos) }
+    let argv = vm.h.lists[id.to_u64()].clone()
+    let texts: Vec<str> = []
+    for v in argv {
+        let .Str(s) = v else { fail vm.expects("parse-args", 2, "list of strings", list, pos) }
+        texts.push(vm.h.strs[s.to_u64()].clone())
+    }
+    let operands: Vec<Val> = []
+    let ended = false
+    let i: u64 = 0
+    while i < texts.len() {
+        let token = texts[i].clone()
+        let at = i
+        i += 1
+        if !ended && token == "--" {
+            ended = true
+            continue
+        }
+        if ended || !optional_token(token) {
+            operands.push(argv[at])
+            continue
+        }
+        let attached: Option<str> = .None
+        if token.starts_with("--") {
+            if (try token.find("=")) is .Ok(cut) {
+                attached = .Some(token[cut + 1..].clone())
+                token = token[..cut].clone()
+            }
+        }
+        let found = options.len()
+        for k in 0..options.len() { if options[k].names.contains(token) { found = k } }
+        if found == options.len() { fail vm.args_error(at, "", "unknown option", pos) }
+        let name = vm.h.names[options[found].key.to_u64()].clone()
+        if options[found].seen && options[found].repeat == "reject" { fail vm.args_error(at, name, "repeated option", pos) }
+        options[found].seen = true
+        if options[found].arity == "flag" {
+            if attached.is_some() { fail vm.args_error(at, name, "flag takes no value", pos) }
+            options[found].on = true
+            continue
+        }
+        if options[found].repeat == "replace" { options[found].values.clear() }
+        let count: u64 = 0
+        if attached is .Some(s) {
+            options[found].values.push(vm.h.str(s.clone()))
+            count += 1
+        }
+        while i < texts.len() && !optional_token(texts[i]) && (options[found].arity == "many" || count == 0) {
+            options[found].values.push(argv[i])
+            count += 1
+            i += 1
+        }
+        if count == 0 { fail vm.args_error(at, name, "missing value", pos) }
+    }
+    let r = Rec.new()
+    for o in options { r.put(o.key, if o.arity == "flag" { Val.Bool(o.on) } else { vm.h.list(o.values.clone()) }) }
+    let out = Rec.new()
+    out.put(vm.h.name("options"), vm.h.rec(move r))
+    out.put(vm.h.name("operands"), vm.h.list(move operands))
+    vm.h.rec(move out)
+}

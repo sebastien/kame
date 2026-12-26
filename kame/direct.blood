@@ -1,0 +1,311 @@
+// Recipes of plain commands, started without a copy of the interpreter.
+//
+// A recipe normally runs in a fork of the build. When all it does is run
+// programs with arguments that are already known, the build starts them itself,
+// one after the other. Whatever is not plain, or fails, takes the usual way: a
+// program that has run is not run again, the fork is told how many ended well
+// (`Vm.ran`) and how the last one failed (`Vm.replay`).
+namespace kame
+
+/// Operations that only compute with text and lists.
+fn is_light(op: Lib) -> bool {
+    match op {
+        .Join | .Split | .Strip | .Concat | .Slice | .Sorted | .Unique | .Subst | .Starts | .Ends | .Upper | .Lower | .Basename | .Dirname | .Splitext | .Ext | .Joinpath | .Relpath | .Text => true,
+        _ => false,
+    }
+}
+
+/// Whether evaluating `id` only reads values and computes with text.
+fn Vm.is_plain(vm: Vm, id: u32, depth: u32) -> bool {
+    if depth > 8 { return false }
+    let n = vm.code.nodes[id.to_u64()]
+    match n.op {
+        .Const | .Local | .Captured => true,
+        .Global => {
+            let k = n.a.to_u64()
+            if !(vm.g.vals[k] is .Unset) { return true }
+            if !vm.g.more[k].is_empty() || vm.g.lazy[k] == NONE { return false }
+            let made = vm.code.nodes[vm.g.lazy[k].to_u64()]
+            made.op == Op.Lambda && vm.is_plain(vm.code.protos[made.a.to_u64()].body, depth + 1)
+        }
+        .Field | .Group | .Emit | .Spread => vm.is_plain(n.a, depth + 1),
+        .If => vm.is_plain(n.a, depth + 1) && vm.is_plain(n.b, depth + 1) && (n.c == NONE || vm.is_plain(n.c, depth + 1)),
+        .Call => {
+            if n.flag & LENT != 0 || !vm.is_light_call(n.a) { return false }
+            for k in 0..vm.code.count(n.b) { if !vm.is_plain(vm.code.item(n.b, k), depth + 1) { return false } }
+            true
+        }
+        .Interp | .Seq | .ListE => {
+            for k in 0..vm.code.count(n.a) { if !vm.is_plain(vm.code.item(n.a, k), depth + 1) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn Vm.is_light_call(vm: Vm, head: u32) -> bool {
+    let n = vm.code.nodes[head.to_u64()]
+    n.op == Op.Const && vm.code.consts[n.a.to_u64()] is .Op(op) && is_light(op)
+}
+
+/// The number of programs that rule `r` runs, when its body is nothing but
+/// programs with plain arguments, or a script for a shell with plain values;
+/// 0 for other rules.
+fn Vm.direct_steps(vm: Vm, r: u64) -> u64 {
+    if (vm.rules[r].kind != 1 && vm.rules[r].kind != 3) || !(vm.rules[r].meta is .Nil) || vm.rules[r].flags & RULE_CACHED != 0 || vm.rules[r].flags & 3 == RULE_SERVICE { return 0 }
+    let .Func(f) = vm.rules[r].body else { return 0 }
+    let p = vm.h.funcs[f.to_u64()].proto.to_u64()
+    if vm.code.protos[p].generator { return 0 }
+    let body = vm.code.protos[p].body
+    if vm.rules[r].kind == 3 { return if vm.is_plain(body, 0) { 1 } else { 0 } }
+    let n = vm.code.nodes[body.to_u64()]
+    if n.op != Op.Block { return if vm.is_direct(n) { 1 } else { 0 } }
+    let count = vm.code.count(n.a)
+    for k in 0..count { if !vm.is_direct(vm.code.nodes[vm.code.item(n.a, k).to_u64()]) { return 0 } }
+    count
+}
+
+/// Whether `n` runs one program with plain arguments.
+fn Vm.is_direct(vm: Vm, n: Node) -> bool {
+    if n.op != Op.Cmd || n.b != NONE || vm.code.count(n.a) == 0 || vm.code.item(n.a, 0) != ITEM_TEXT { return false }
+    let head = vm.code.nodes[vm.code.item(n.a, 1).to_u64()]
+    if head.op != Op.Const { return false }
+    let .Str(s) = vm.code.consts[head.a.to_u64()] else { return false }
+    let name = vm.h.strs[s.to_u64()]
+    match name {
+        "" | "true" | "false" | "echo" | "printf" | "test" | "[" | "cd" | "wait" | "kill" | "source" => { return false }
+        _ => {}
+    }
+    if vm.is_foreign(name) { return false }
+    if vm.h.name_ids_find(name) is .Some(id) { if vm.find_name(vm.module_at(n.pos), id).is_some() { return false } }
+    let k: u64 = 0
+    while k < vm.code.count(n.a) {
+        let kind = vm.code.item(n.a, k)
+        if kind >= ITEM_ERR_TO_OUT && kind <= ITEM_TO_ERR {
+            k += 3
+            continue
+        }
+        if (kind > ITEM_SPREAD && !is_file_item(kind)) || !vm.is_plain(vm.code.item(n.a, k + 1), 0) { return false }
+        k += 3
+    }
+    true
+}
+
+/// Ends the evaluation of a direct recipe where its program would start.
+fn Vm.probe_command(mut vm: Vm, p: Prepared, n: Node) -> Err needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.need_run(p.argv[0], n.pos)?
+    vm.note_env([])
+    if vm.executable(p.argv[0]) is .Some(path) {
+        vm.probed = p.argv.clone()
+        vm.probed.push(path)
+        vm.probed_io = p.io
+    }
+    Err { id: STOPPING }
+}
+
+/// Opens the files of a direct recipe in place of their stand-ins. One that
+/// is special may block, which only a fork can afford.
+fn Vm.open_probed(mut vm: Vm) -> Option<Vec<i32>> needs { std.os.Libc, Posix } {
+    let fds: Vec<i32> = []
+    for f in vm.probed_files {
+        let fits = if meta(f.0) is .Some(m) { m.is_file() || f.0 == "/dev/null" } else { true }
+        let fd = if fits { (try std.os.Libc.open(f.0, f.1 | O_CLOEXEC, 438)).ok() ?? -1 } else { -1 }
+        if fd < 0 {
+            close_fds(fds)
+            return .None
+        }
+        fds.push(fd)
+    }
+    .Some(fds)
+}
+
+fn close_fds(fds: Vec<i32>) needs { Posix } { for fd in fds { let _ = Posix.close(fd) } }
+
+/// Finds the words and streams of program `step` of a direct recipe, which go
+/// to `probed`. `seen` has what the earlier ones used.
+fn Build.probe(mut b: Build, mut vm: Vm, i: u64, step: u64, seen: Vec<(u8, str)>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let r = b.insts[i].rule.to_u64()
+    let pos = vm.rules[r].pos
+    vm.probed = []
+    vm.probed_files = []
+    vm.probed_io = Io { input: vm.in_fd, output: vm.out_fd, error: vm.err_fd }
+    vm.trace.reset(b.owned(vm, i))
+    for x in seen { vm.trace.seen.insert("${x.0}${x.1}", true) }
+    vm.trace.env_mark = vm.env_log.len()
+    let need = vm.trace.need.clone()
+    let saved = vm.save()
+    let at = b.push_body(mut vm, i)
+    vm.lent = b.lent(i)
+    if vm.rules[r].kind == 3 {
+        vm.inert = true
+        let v = try vm.apply(at, pos)
+        vm.inert = false
+        if v is .Ok(x) && (try vm.text_of(x, pos)) is .Ok(text) && vm.executable(b.insts[i].shell[0]) is .Some(path) {
+            vm.probed = b.insts[i].shell.clone()
+            vm.probed.push(if text.ends_with("\n") { text[..text.len() - 1].clone() } else { text })
+            vm.note_script_env(vm.probed[vm.probed.len() - 1])
+            vm.probed.push(path)
+        }
+    } else {
+        vm.probing = true
+        vm.passed = step
+        let _ = try vm.apply(at, pos)
+        vm.passed = 0
+        vm.probing = false
+    }
+    vm.lent = []
+    vm.context = []
+    vm.trace.on = false
+    vm.trace.need = need
+    vm.restore(saved)
+}
+
+/// The descriptor behind an output of a direct recipe. `above` takes what the
+/// live rows show, unless it is -1.
+fn Vm.placed(vm: Vm, fd: i32, files: Vec<i32>, above: i32) -> i32 {
+    if fd <= -100 { return files[(-100 - fd).to_u64()] }
+    if above >= 0 && (fd == vm.err_fd || vm.watch.screen.both) { above } else { fd }
+}
+
+/// Starts the first program of a direct recipe. Returns false when the recipe
+/// has to run in a fork.
+fn Build.start_direct(mut b: Build, mut vm: Vm, t: Task) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let i = t.inst.to_u64()
+    let r = b.insts[i].rule.to_u64()
+    if !(std.os.target() is .Linux) { return false }
+    if vm.replay.is_some() || vm.ran > 0 || vm.json || vm.text || b.opt.limited || vm.deadline > 0 || vm.each > 0 || b.insts[i].tty { return false }
+    if !b.insts[i].env.is_empty() || !b.insts[i].may_read.is_empty() || !b.insts[i].may_unset.is_empty() || !vm.desk.aliases.is_empty() { return false }
+    let steps = vm.direct_steps(r)
+    steps > 0 && b.start_step(mut vm, t, 0, steps, [], -1)
+}
+
+/// Starts program `step` of the `steps` of a direct recipe. The locks of the
+/// recipe are taken with the first one, and free when this returns false.
+/// `open` is where the earlier ones print for the live rows; it is closed once
+/// nothing else needs it.
+fn Build.start_step(mut b: Build, mut vm: Vm, t: Task, step: u64, steps: u64, move before: Vec<(u8, str)>, open: i32) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let i = t.inst.to_u64()
+    let above = open
+    b.probe(mut vm, i, step, before)
+    let seen = std.mem.take(mut vm.trace.items)
+    let argv = std.mem.take(mut vm.probed)
+    let .Some(path) = argv.try_pop() else {
+        if step > 0 { b.let_go_here(vm, i) }
+        let _ = Posix.close(above)
+        return false
+    }
+    if b.null < 0 { b.null = (try std.os.Libc.open("/dev/null", O_RDONLY | O_CLOEXEC, 0)).ok() ?? -1 }
+    if step == 0 && (b.null < 0 || !b.hold_here(vm, i)) { return false }
+    let view: Option<std.sys.PipePair> = if vm.watch.screen.live && above < 0 { (try vm.pipe(0)).ok() } else { .None }
+    if view is .Some(p) { above = p.write }
+    let .Some(files) = vm.open_probed() else {
+        let _ = Posix.close(above)
+        if view is .Some(p) { let _ = Posix.close(p.read) }
+        b.let_go_here(vm, i)
+        return false
+    }
+    let to = vm.probed_io
+    let io = Io { input: if to.input <= -100 { files[(-100 - to.input).to_u64()] } else { b.null }, output: vm.placed(to.output, files, above), error: vm.placed(to.error, files, above) }
+    // Before the program can change them.
+    let reads: Vec<(str, str)> = [(x.1.clone(), stamp_of(x.1)) for x in seen if x.0 == 'r']
+    vm.flush()
+    let pid = vm.start_program_here(path, argv, io)
+    close_fds(files)
+    let door = if pid > 0 { child_door(pid) } else { -1 }
+    if door < 0 || step + 1 == steps {
+        let _ = Posix.close(above)
+        above = -1
+    }
+    if door < 0 {
+        // Without a handle nobody would notice its end; it must not run on.
+        if pid > 0 {
+            vm.watch.end_tree(pid)
+            let _ = reap(pid, true)
+        }
+        if view is .Some(p) { let _ = Posix.close(p.read) }
+        b.let_go_here(vm, i)
+        return false
+    }
+    if view is .Some(p) { vm.watch.screen.feeds.push(Feed { fd: p.read, inst: t.inst, line: std.bytes.Bytes.new() }) }
+    vm.watch.screen.occupy(t.inst, b.insts[i].name, "running", path)
+    b.running.push(Child { inst: t.inst, pid, link: door, reply: -1, buf: std.bytes.Bytes.new(), job: t.job, id: t.id, blocked: 0, error: false, again: false, direct: true, step, steps, above })
+    for x in reads { b.insts[i].reads.push((x.0.clone(), x.1.clone())) }
+    for x in seen { if x.0 == 'w' { b.insts[i].wrote.push(x.1.clone()) } else if x.0 != 'd' { b.observe(mut vm, i, x.0, x.1) } }
+    for x in seen { if x.0 == 't' { vm.learn_tool(x.1) } }
+    for x in seen { before.push((x.0, x.1.clone())) }
+    // Definitions come last, as from a recipe that has ended.
+    if step + 1 == steps { for x in before { if x.0 == 'd' { b.observe(mut vm, i, x.0, x.1) } } } else { b.running[b.running.len() - 1].seen = before }
+    true
+}
+
+/// Goes on with a direct recipe after program `c` ended well.
+fn Build.next_step(mut b: Build, mut vm: Vm, c: Child) -> Result<bool, Err> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let t = Task { inst: c.inst, work: Work.Start, job: c.job, id: c.id }
+    if b.start_step(mut vm, t, c.step + 1, c.steps, c.seen.clone(), c.above) { return .Ok(true) }
+    // A fork does the rest. What was read so far must still not have changed.
+    let i = c.inst.to_u64()
+    let reads = std.mem.take(mut b.insts[i].reads)
+    b.insts[i].items.truncate(b.insts[i].base)
+    vm.ran = c.step + 1
+    let r = try b.start(mut vm, t)
+    vm.ran = 0
+    for x in reads { b.insts[i].reads.push((x.0.clone(), x.1.clone())) }
+    r
+}
+
+/// Starts a program with the usual effect of signals; 0 when it cannot.
+fn Vm.start_program_here(mut vm: Vm, path: str, argv: Vec<str>, io: Io) -> i32 needs { std.sys.ProcSys } {
+    // Other systems give no handle for a program.
+    if !(std.os.target() is .Linux) { return 0 }
+    vm.refresh_env()
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    // Move stderr first when it aliases a descriptor about to be replaced.
+    if io.output != 2 {
+        if io.error != 2 { let _ = std.sys.ProcSys.actions_dup(mut actions, io.error, 2) }
+        if io.output != 1 { let _ = std.sys.ProcSys.actions_dup(mut actions, io.output, 1) }
+    } else {
+        let _ = std.sys.ProcSys.actions_dup(mut actions, io.output, 1)
+        if io.error != 2 { let _ = std.sys.ProcSys.actions_dup(mut actions, io.error, 2) }
+    }
+    let _ = std.sys.ProcSys.actions_dup(mut actions, io.input, 0)
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let none = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, 8)
+    let pid = std.sys.SpawnPid { value: 0 }
+    let r = try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attrs), argv, vm.envp)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    if r is .Ok(0) { pid.value } else { 0 }
+}
+
+/// The names that keep other invocations from producing the same outputs.
+fn Build.held_names(b: Build, vm: Vm, i: u64) -> Vec<str> {
+    let names = b.owned(vm, i)
+    if names.is_empty() { names.push("task ${b.insts[i].name}") }
+    names
+}
+
+/// Takes the locks of `hold_outputs` for this process, unless one is taken.
+fn Build.hold_here(mut b: Build, vm: Vm, i: u64) -> bool needs { std.os.Libc, Posix } {
+    // The file stays open: closing it would release what others here hold.
+    if b.targets < 0 { b.targets = (try std.os.Libc.open("$OUTPUTS/targets", O_RDWR | O_CREAT | O_CLOEXEC, 384)).ok() ?? -1 }
+    // Without the file there is no lock in a fork either.
+    if b.targets < 0 { return true }
+    let taken: Vec<u64> = []
+    for n in lock_spots(b.held_names(vm, i)) {
+        if !take_byte(b.targets, n) {
+            for k in taken { free_byte(b.targets, k) }
+            return false
+        }
+        taken.push(n)
+    }
+    true
+}
+
+fn Build.let_go_here(b: Build, vm: Vm, i: u64) needs { Posix } {
+    if b.targets < 0 { return }
+    for n in lock_spots(b.held_names(vm, i)) { free_byte(b.targets, n) }
+}

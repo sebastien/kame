@@ -97,44 +97,4 @@ NODE
 	then test-ok "$backend collected Result retains stage identity"; else test-fail "$backend collected Result: $(cat "$directory/error")"; fi
 done
 
-test-step "Node requires complete failure-collection descriptors before effects"
-if timeout 30 node --input-type=module <<'NODE'
-import assert from 'node:assert/strict';
-import childProcess from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, unlinkSync, rmdirSync } from 'node:fs';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { syncBuiltinESMExports } from 'node:module';
-const { Kame } = await import(process.env.KAME_TEST_WASM_WRAPPER);
-const directory = mkdtempSync(join(tmpdir(), 'kame-collect-')), output = join(directory, 'output');
-writeFileSync(output, 'preserve');
-const kame = await Kame.create({ wasmPath: process.env.KAME_WASM });
-const program = await kame.compile(`task probe\n\t(printf a, printf b) |(merge :failure collect) cat > ${JSON.stringify(output)}\n`);
-const prototype = Object.getPrototypeOf(program.module), dispatch = prototype.dispatch, spawn = childProcess.spawn;
-let mutate, calls = 0, launches = 0;
-prototype.dispatch = function (...args) {
-  if (args[2] === 37) { calls++; const graph = JSON.parse(args[3]); mutate(graph); args[3] = JSON.stringify(graph); }
-  return dispatch.apply(this, args);
-};
-childProcess.spawn = (...args) => { launches++; return spawn(...args); }; syncBuiltinESMExports();
-try {
-  const mutations = [
-    (graph) => { delete graph.failurePolicy; }, (graph) => { graph.failurePolicy = 0; },
-    (graph) => { graph.failurePolicy = 2; }, (graph) => { graph.failurePolicy = '1'; },
-    (graph) => { graph.failurePolicy = null; }, (graph) => { delete graph.kinds; },
-    (graph) => { delete graph.orders; }, (graph) => { delete graph.buffers; },
-    (graph) => { delete graph.overflows; }, (graph) => { delete graph.bufferItems; },
-  ];
-  for (mutate of mutations) {
-    await assert.rejects(program.build('probe', { grants: [{ capability: 'run', names: [] }, { capability: 'write', names: [directory] }] }), (error) => error.code === 'KASH_MUX_ARITY');
-    assert.equal(readFileSync(output, 'utf8'), 'preserve');
-  }
-  assert.equal(calls, mutations.length, 'failure collection must use wire kind 37');
-  assert.equal(launches, 0);
-} finally {
-  prototype.dispatch = dispatch; childProcess.spawn = spawn; syncBuiltinESMExports();
-  await kame.dispose(); unlinkSync(output); rmdirSync(directory);
-}
-NODE
-then test-ok "failure collection cannot silently downgrade on forwarded hosts"; else test-fail "forwarded failure policy validation"; fi
 test-end

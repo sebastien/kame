@@ -10,7 +10,7 @@ different aspects of the same work?
 | `publish.kash` | Build, validate, and summarize with processes | Runnable with standalone Kash and `kame` on PATH |
 
 Commands run from this directory with `kame` on PATH, or the absolute path to
-the repository's `build/kame.debug`.
+the repository's `dist/kame`.
 
 ## First, compute without publishing
 

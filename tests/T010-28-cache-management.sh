@@ -12,7 +12,7 @@ cd "$CLI_ROOT"
 
 test-step "build native and wasm artifacts"
 if [ -n "${KAME_WASM:-}" ]; then
-	wasm_cli="$CLI_ROOT/src/js/kame.js"
+	wasm_cli="$CLI_ROOT/dist/kame.js"
 else
 	make dist-wasm >/dev/null
 	wasm_cli="$CLI_ROOT/dist/kame.js"
@@ -51,7 +51,7 @@ for path in sys.argv[1:]:
     rows = json.load(open(path, encoding="utf-8"))
     assert rows, f"no records in {path}"
     assert all(set(row) == {"backend", "key", "bytes"} and row["bytes"] >= 0 for row in rows)
-    assert {row["backend"] for row in rows} <= {"tasks", "host", "file-context", "timing"}
+    assert {row["backend"] for row in rows} <= {"tasks", "file-context", "timing"}
 PY
 then test-ok "native and wasm list managed record metadata"; else test-fail "cache list JSON is invalid"; fi
 
@@ -59,7 +59,7 @@ test-step "successful publication evicts oldest records at the backend bound"
 for host_project in "native:$native" "wasm:$wasm"; do
   host="${host_project%%:*}"
   project="${host_project#*:}"
-  if [ "$host" = native ]; then bucket="$project/.kame/cache/tasks"; else bucket="$project/.kame/cache/host"; fi
+  bucket="$project/.kame/cache/tasks"
   printf link-safe >"$project/marker"
   ln -sf "$project/marker" "$bucket/keep-link"
   for i in $(seq -w 1 1024); do printf x >"$bucket/old-$i"; done

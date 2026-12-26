@@ -1,0 +1,436 @@
+namespace reactive
+
+// A scripted driver: every node runs a list of steps, one per poll.
+enum T { N(i64), L(Vec<T>) }
+
+fn show(v: T) -> str {
+    match v {
+        .N(n) => "$n",
+        .L(xs) => {
+            let parts = [show(x) for x in xs]
+            "[${std.text.join(parts, " ")}]"
+        }
+    }
+}
+
+enum Op {
+    Val(i64)
+    Chunk(i64)
+    EndBatch
+    Open
+    Close
+    End
+    Nest(Vec<Op>)
+    Need(str)
+    NeedOrdered(str)
+    /// Waits for all, or fails with the first failure it hears of.
+    All(Vec<str>)
+    Sum(Vec<str>)
+    Host(u64)
+    Got
+    Fail
+    Forever
+}
+
+struct Src { ops: Vec<Op>, at: u64 }
+
+struct Rig { scripts: Map<str, Vec<Op>>, log: Vec<str>, opened: u64, closed: u64, last: Option<Job> }
+
+fn Rig.new() -> Rig { Rig { scripts: Map.new(), log: [], opened: 0, closed: 0, last: .None } }
+
+impl Driver<T, Src> for Rig {
+    fn open(mut d: Rig, key: str, node: u32) -> Src {
+        d.opened += 1
+        d.log.push("open $key")
+        Src { ops: d.scripts.lookup_str(key) ?? [], at: 0 }
+    }
+    fn close(mut d: Rig, move source: Src) { d.closed += 1 }
+    fn make_list(mut d: Rig, move items: Vec<T>) -> T { T.L(items) }
+    fn same(d: Rig, node: u32, before: T, after: T) -> bool { show(before) == show(after) }
+    fn poll(mut d: Rig, mut e: Engine<T, Src>, job: Job, mut source: Src) -> Poll {
+        d.last = .Some(job)
+        if source.at >= source.ops.len() { return Poll.Completed }
+        let op = source.ops[source.at].clone()
+        source.at += 1
+        match op {
+            .Val(n) => { e.emit(mut d, job, .Value(T.N(n))) }
+            .Chunk(n) => { e.emit(mut d, job, .Chunk(T.N(n))) }
+            .EndBatch => { e.emit(mut d, job, .EndBatch) }
+            .Open => { e.emit(mut d, job, .StartCollection) }
+            .Close => { e.emit(mut d, job, .EndCollection) }
+            .End => { e.emit(mut d, job, .EndStream) }
+            .Nest(ops) => {
+                d.opened += 1
+                e.nest(job, Src { ops: ops.clone(), at: 0 })
+            }
+            .Need(k) => {
+                let to = e.node(k)
+                if e.depend(job, to, false) == Dep.Pending { return Poll.Waiting }
+            }
+            .NeedOrdered(k) => {
+                let to = e.node(k)
+                if e.depend(job, to, true) == Dep.Pending { return Poll.Waiting }
+            }
+            .All(ks) => {
+                let pending = false
+                for k in ks {
+                    let r = e.depend(job, e.node(k), false)
+                    if r == Dep.Failed { return Poll.Failed }
+                    if r == Dep.Pending { pending = true }
+                }
+                source.at -= 1
+                if pending { return Poll.Waiting }
+                source.at += 1
+            }
+            .Sum(ks) => {
+                let total: i64 = 0
+                for k in ks { if e.value(e.node(k)) is .Some(v) { if v is .N(n) { total += n } } }
+                e.publish(job, T.N(total))
+            }
+            .Host(r) => {
+                e.submit(job, r)
+                return Poll.Waiting
+            }
+            .Got => { if e.take_completion(job) is .Some(v) { e.publish(job, move v) } }
+            .Fail => { return Poll.Failed }
+            .Forever => {
+                source.at -= 1
+                e.emit(mut d, job, .Value(T.N(source.at.to_i64())))
+            }
+        }
+        Poll.Progress
+    }
+}
+
+fn rig_add(mut d: Rig, mut e: Engine<T, Src>, key: str, move ops: Vec<Op>) -> u32 {
+    d.scripts.insert(key.clone(), move ops)
+    e.define(key)
+}
+
+fn shown(e: Engine<T, Src>, id: u32) -> str { if e.value(id) is .Some(v) { show(v) } else { "none" } }
+
+fn code(e: Engine<T, Src>, id: u32) -> str {
+    if e.diagnostic(id) is .Some(d) { d.code.clone() } else { "" }
+}
+
+fn drain(mut e: Engine<T, Src>, sub: u64) -> str {
+    let out: Vec<str> = []
+    while e.next_event(sub) is .Some(ev) {
+        out.push(match ev {
+            .Value { revision, value } => "$revision:${show(value)}",
+            .Dependency { .. } => "dep",
+            .Invalidated => "invalidated",
+            .Completed => "completed",
+            .Failed(d) => "failed ${d.code}",
+            .Cancelled => "cancelled",
+        })
+    }
+    std.text.join(out, " ")
+}
+
+test "lazy, shared and static-before-dependent" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    let a = rig_add(mut d, mut e, "a", [.Val(2)])
+    let b = rig_add(mut d, mut e, "b", [.Sum(["a"])])
+    let c = rig_add(mut d, mut e, "c", [.Sum(["a", "b"])])
+    e.add_static(b, a, false)
+    e.add_static(c, a, false)
+    e.add_static(c, b, false)
+    assert e.run(mut d) == 0
+    e.request(c)
+    e.request(c)
+    e.run(mut d)
+    assert std.text.join(d.log, ",") == "open a,open b,open c"
+    assert shown(e, c) == "4"
+    assert e.height(c) == 2
+    assert e.revision(c) == 1
+    assert d.opened == d.closed
+}
+
+test "materializes batches, collections and nested sources" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    let a = rig_add(mut d, mut e, "a", [.Chunk(1), .Chunk(2), .EndBatch, .EndBatch, .Val(7), .Chunk(3), .End])
+    let b = rig_add(mut d, mut e, "b", [.Open, .Chunk(1), .Open, .Close, .Close, .Nest([.Chunk(8), .End]), .Val(9)])
+    let c = rig_add(mut d, mut e, "c", [.Close])
+    let u = rig_add(mut d, mut e, "u", [.Open, .End])
+    let v = rig_add(mut d, mut e, "v", [.Chunk(1), .Val(2)])
+    let sa = e.subscribe(a)
+    let sb = e.subscribe(b)
+    for id in [c, u, v] { e.request(id) }
+    e.run(mut d)
+    assert drain(mut e, sa) == "1:[1 2] 2:[] 3:7 4:[3] completed"
+    assert drain(mut e, sb) == "1:[[1 []] 8] 2:9 completed"
+    for id in [c, u, v] {
+        assert e.state(id) == State.Failed
+        assert code(e, id) == "EXPR_INVALID"
+    }
+    assert d.opened == d.closed
+}
+
+test "dynamic dependencies, cycles and failures" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    rig_add(mut d, mut e, "leaf", [.Val(5)])
+    let top = rig_add(mut d, mut e, "top", [.Need("leaf"), .Sum(["leaf"])])
+    let x = rig_add(mut d, mut e, "x", [.Need("y")])
+    let y = rig_add(mut d, mut e, "y", [.Need("x")])
+    let self_loop = rig_add(mut d, mut e, "z", [.Need("z")])
+    let bad = rig_add(mut d, mut e, "bad", [.Fail])
+    let after = rig_add(mut d, mut e, "after", [.Val(1)])
+    e.add_static(after, bad, false)
+    let missing = e.node("missing")
+    for id in [top, x, self_loop, after, missing] { e.request(id) }
+    e.run(mut d)
+    assert shown(e, top) == "5"
+    assert code(e, y) == "DEP_CYCLE"
+    assert code(e, self_loop) == "DEP_CYCLE"
+    assert code(e, after) == "DEP_FAILED"
+    assert code(e, missing) == "TGT_MISSING"
+}
+
+test "invalidation crosses a diamond once" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    let a = rig_add(mut d, mut e, "a", [.Val(1)])
+    let b = rig_add(mut d, mut e, "b", [.Need("a"), .Sum(["a"])])
+    let c = rig_add(mut d, mut e, "c", [.Need("a"), .Sum(["a"])])
+    let z = rig_add(mut d, mut e, "z", [.Need("b"), .Need("c"), .Sum(["b", "c"])])
+    e.request(z)
+    e.run(mut d)
+    assert shown(e, z) == "2"
+    d.scripts.insert("a", [.Val(10)])
+    d.log.clear()
+    e.invalidate(a)
+    assert shown(e, z) == "none"
+    e.run(mut d)
+    assert shown(e, z) == "20"
+    assert d.log.len() == 4
+    assert e.revision(z) == 2
+    assert e.interest(b) == 1
+    assert e.interest(a) == 2
+    assert d.opened == d.closed
+}
+
+test "a refresh stops where values stay the same" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    let x = rig_add(mut d, mut e, "x", [.Val(1)])
+    let a = rig_add(mut d, mut e, "a", [.Need("x"), .Val(7)])
+    let b = rig_add(mut d, mut e, "b", [.Need("x"), .Sum(["x"])])
+    let c = rig_add(mut d, mut e, "c", [.Need("a"), .Sum(["a"])])
+    let z = rig_add(mut d, mut e, "z", [.Need("b"), .Need("c"), .Sum(["b", "c"])])
+    e.request(z)
+    e.run(mut d)
+    assert shown(e, z) == "8"
+    // Nothing above an unchanged value runs.
+    d.log.clear()
+    e.refresh(x)
+    assert e.is_suspect(z)
+    assert shown(e, z) == "none"
+    e.run(mut d)
+    assert shown(e, z) == "8"
+    assert std.text.join(d.log, " ") == "open x"
+    assert !e.is_suspect(z)
+    // A change goes through the branches it alters, each once.
+    d.log.clear()
+    d.scripts.insert("x", [.Val(3)])
+    e.refresh(x)
+    e.run(mut d)
+    assert shown(e, z) == "10"
+    assert std.text.join(d.log, " ") == "open x open a open b open z"
+    assert e.revision(c) == 1
+    // Refreshing a dependent together with its source runs both once.
+    d.log.clear()
+    e.refresh(x)
+    e.refresh(b)
+    e.run(mut d)
+    assert d.log.len() == 2
+    // A failure reaches every dependent.
+    d.scripts.insert("x", [.Fail])
+    e.refresh(x)
+    e.run(mut d)
+    assert e.state(x) == State.Failed
+    d.scripts.insert("x", [.Val(3)])
+    e.refresh(x)
+    e.run(mut d)
+    assert shown(e, z) == "10"
+    assert e.interest(x) == 2
+    assert d.opened == d.closed
+}
+
+test "order-only reasons yield to a normal path" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    let a = rig_add(mut d, mut e, "a", [.Val(1)])
+    let b = rig_add(mut d, mut e, "b", [.NeedOrdered("a"), .Val(1)])
+    let c = rig_add(mut d, mut e, "c", [.NeedOrdered("a"), .Need("a"), .Val(1)])
+    let z = rig_add(mut d, mut e, "z", [.Need("b"), .Need("c"), .Val(1)])
+    e.request(z)
+    e.run(mut d)
+    e.invalidate(a)
+    assert e.order_only_invalidation(b)
+    assert !e.order_only_invalidation(c)
+    assert !e.order_only_invalidation(z)
+}
+
+test "subscribers coalesce, never replay and never lose terminals" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    let ops: Vec<Op> = [.Val(n.to_i64()) for n in 1..=20]
+    let a = rig_add(mut d, mut e, "a", move ops)
+    let s = e.subscribe(a)
+    e.run(mut d)
+    let got = drain(mut e, s)
+    assert got.starts_with("1:1 ")
+    assert got.ends_with("20:20 completed")
+    assert got.split(" ").len() <= 9
+    let late = e.subscribe(a)
+    assert drain(mut e, late) == "20:20 completed"
+}
+
+test "a dependent restarts with the newest publication" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    rig_add(mut d, mut e, "a", [.Val(1), .Val(2), .Val(3)])
+    let b = rig_add(mut d, mut e, "b", [.Need("a"), .Sum(["a"])])
+    e.request(b)
+    e.run(mut d)
+    assert shown(e, b) == "3"
+    assert d.opened == d.closed
+}
+
+test "host completions, stale rejection and cancellation" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    let a = rig_add(mut d, mut e, "a", [.Host(41), .Got])
+    let r1 = e.request(a)
+    let r2 = e.request(a)
+    e.run(mut d)
+    let .Some(old) = d.last else { return }
+    e.invalidate(a)
+    e.run(mut d)
+    e.complete_host(Completion { job: old, request: 41, payload: T.N(1) })
+    e.run(mut d)
+    assert e.state(a) == State.Waiting
+    e.release(r1)
+    assert e.state(a) == State.Waiting
+    let .Some(job) = d.last else { return }
+    e.complete_host(Completion { job, request: 41, payload: T.N(2) })
+    e.run(mut d)
+    assert shown(e, a) == "2"
+    let b = rig_add(mut d, mut e, "b", [.Host(42), .Got])
+    let r3 = e.request(b)
+    e.run(mut d)
+    e.take_host_requests()
+    e.release(r3)
+    let reqs = e.take_host_requests()
+    assert reqs.len() == 1
+    assert reqs[0] == HostRequest.Cancel { node: b, request: 42 }
+    assert e.state(b) == State.Cancelled
+    e.release(r2)
+    e.teardown(mut d)
+    assert d.opened == d.closed
+}
+
+test "suspension pauses only exclusively suspended work" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    let a = rig_add(mut d, mut e, "a", [.Host(1), .Got])
+    let b = rig_add(mut d, mut e, "b", [.Need("a"), .Sum(["a"])])
+    let r = e.request(b)
+    e.run(mut d)
+    e.suspend(r)
+    e.suspend(r)
+    assert e.take_host_requests().len() == 1
+    let .Some(job) = d.last else { return }
+    e.complete_host(Completion { job, request: 1, payload: T.N(4) })
+    assert e.run(mut d) == 0
+    e.resume(r)
+    e.run(mut d)
+    assert shown(e, b) == "4"
+    let r2 = e.request(a)
+    e.suspend(r)
+    e.invalidate(a)
+    assert e.run(mut d) > 0
+    e.release(r)
+    e.release(r2)
+    assert e.interest(a) == 0
+    e.teardown(mut d)
+    assert d.opened == d.closed
+}
+
+test "an endless source cannot starve other nodes" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    let a = rig_add(mut d, mut e, "a", [.Forever])
+    let z = rig_add(mut d, mut e, "z", [.Val(1), .Val(2)])
+    e.request(a)
+    e.request(z)
+    let steps: u64 = 0
+    while steps < 12 {
+        if e.next_job() is .Some(job) { e.step(mut d, job) }
+        steps += 1
+    }
+    assert e.state(z) == State.Complete
+}
+
+// Wide nodes find their edges through an index instead of a scan.
+test "wide nodes track every edge" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    let names: Vec<str> = ["n:${k + 100}" for k in 0..60]
+    let steps: Vec<Op> = []
+    for s in names { steps.push(Op.Need(s.clone())) }
+    steps.push(Op.Sum(names.clone()))
+    let sum = rig_add(mut d, mut e, "sum", move steps)
+    for k in 0..names.len() {
+        let id = rig_add(mut d, mut e, names[k], [.Val(1)])
+        if k % 2 == 0 { e.add_static(sum, id, false) }
+    }
+    e.request(sum)
+    e.run(mut d)
+    assert shown(e, sum) == "60"
+    assert e.height(sum) == 1
+    let _ = rig_add(mut d, mut e, "n:140", [.Val(5)])
+    e.run(mut d)
+    assert shown(e, sum) == "64"
+    let _ = rig_add(mut d, mut e, "n:141", [.Val(3)])
+    e.run(mut d)
+    assert shown(e, sum) == "66"
+    assert e.add_static(e.node("n:100"), sum, false) == Dep.Cycle
+    assert d.opened == d.closed
+}
+
+// With `eager`, a failure reaches the root while other work still waits, and
+// releasing the root cancels only what nothing else asks for.
+test "a failed root lets go of the work only it needs" {
+    let d = Rig.new()
+    let e: Engine<T, Src> = Engine.new()
+    e.eager = true
+    let slow = rig_add(mut d, mut e, "slow", [.Host(2), .Got])
+    let shared = rig_add(mut d, mut e, "shared", [.Host(3), .Got])
+    let _ = rig_add(mut d, mut e, "bad", [.Host(1), .Fail])
+    let mid = rig_add(mut d, mut e, "mid", [.All(["bad", "slow", "shared"]), .Val(1)])
+    let top = rig_add(mut d, mut e, "top", [.All(["mid"]), .Val(1)])
+    let other = rig_add(mut d, mut e, "other", [.All(["shared"]), .Val(1)])
+    let r = e.request(top)
+    e.request(other)
+    e.run(mut d)
+    assert e.state(slow) == State.Waiting
+    e.complete_host(Completion { job: Job { node: e.node("bad"), generation: e.generation(e.node("bad")), attempt: 1 }, request: 1, payload: T.N(0) })
+    e.run(mut d)
+    assert e.state(mid) == State.Failed
+    assert e.state(top) == State.Failed
+    assert e.state(slow) == State.Waiting
+    e.take_host_requests()
+    e.release(r)
+    let reqs = e.take_host_requests()
+    assert reqs.len() == 1
+    assert reqs[0] == HostRequest.Cancel { node: slow, request: 2 }
+    assert e.state(shared) == State.Waiting
+    assert e.state(other) == State.Waiting
+    e.teardown(mut d)
+    assert d.opened == d.closed
+}

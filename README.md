@@ -24,8 +24,8 @@ recipes use Kash by default. Standalone `.kash` scripts use the same action synt
 
 ## Quick start
 
-Use a matching native Linux or macOS binary, the Windows launcher bundle, or
-the Node.js/WebAssembly package. The Windows bundle and npm package require
+Use a matching native Linux binary, the Windows launcher bundle, or the
+Node.js/WebAssembly package, which also serves macOS. The Windows bundle and npm package require
 Node.js 18 or later. The [installation guide](docs/ref-installation.md) covers
 release verification and [building from source](docs/ref-contributing.md).
 

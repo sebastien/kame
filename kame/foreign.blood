@@ -1,0 +1,395 @@
+// Shells of another language that a session keeps: `source bash FILE as NAME`
+// starts one, and `NAME/FUNCTION` calls into it.
+namespace kame
+
+/// Requests arrive NUL-delimited on descriptor 3 and replies leave on 4.
+fn bridge() -> str {
+    r##"_kash_bridge_read() { IFS= builtin read -r -d '' "$1" <&3; }
+_kash_bridge_edit() {
+	local _kash_bridge_key=${2%%=*} _kash_bridge_declaration _kash_bridge_flags
+	[[ $_kash_bridge_key =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ && $_kash_bridge_key != _kash_bridge_* ]] || return 1
+	if _kash_bridge_declaration=$(builtin declare -p -- "$_kash_bridge_key" 2>/dev/null); then
+		_kash_bridge_flags=${_kash_bridge_declaration#declare -}
+		_kash_bridge_flags=${_kash_bridge_flags%% *}
+		[[ $_kash_bridge_flags != *[aAilunr]* ]] || return 1
+	fi
+	if [[ $1 == set ]]; then
+		builtin export -- "$2"
+	else
+		builtin unset -v -- "$2"
+	fi
+}
+_kash_bridge_snapshot() {
+	local _kash_bridge_key _kash_bridge_declaration _kash_bridge_flags
+	while IFS= builtin read -r _kash_bridge_key; do
+		case $_kash_bridge_key in
+			_kash_bridge_*|SHLVL|PWD|OLDPWD|_|BASH_ENV|BASHOPTS|SHELLOPTS) continue ;;
+		esac
+		[[ $_kash_bridge_key =~ ^[a-zA-Z_][a-zA-Z_0-9]*$ ]] || continue
+		_kash_bridge_declaration=$(builtin declare -p -- "$_kash_bridge_key") || return
+		_kash_bridge_flags=${_kash_bridge_declaration#declare -}
+		_kash_bridge_flags=${_kash_bridge_flags%% *}
+		[[ $_kash_bridge_flags == *a* || $_kash_bridge_flags == *A* || $_kash_bridge_flags == *n* ]] && continue
+		[[ ${!_kash_bridge_key+x} ]] || continue
+		builtin printf '%s=%s\0' "$_kash_bridge_key" "${!_kash_bridge_key}"
+	done < <(builtin compgen -e)
+	builtin printf '\0'
+}
+readonly _kash_bridge_out=$1 _kash_bridge_err=$2
+set --
+while _kash_bridge_read _kash_bridge_mode; do
+	_kash_bridge_read _kash_bridge_directory &&
+		_kash_bridge_read _kash_bridge_command || exit 125
+	while _kash_bridge_read _kash_bridge_value && [[ -n $_kash_bridge_value ]]; do
+		_kash_bridge_edit set "$_kash_bridge_value" || exit 125
+	done
+	while _kash_bridge_read _kash_bridge_value && [[ -n $_kash_bridge_value ]]; do
+		_kash_bridge_edit unset "$_kash_bridge_value" || exit 125
+	done
+	_kash_bridge_read _kash_bridge_count || exit 125
+	_kash_bridge_args=()
+	while (( _kash_bridge_count > 0 )); do
+		_kash_bridge_read _kash_bridge_value || exit 125
+		_kash_bridge_args+=("$_kash_bridge_value")
+		_kash_bridge_count=$((_kash_bridge_count - 1))
+	done
+	{
+		builtin cd -- "$_kash_bridge_directory" || exit 125
+		_kash_bridge_snapshot >&4 || exit 125
+		_kash_bridge_status=0
+		if [[ $_kash_bridge_mode == source ]]; then
+			builtin source "$_kash_bridge_command" || _kash_bridge_status=$?
+		else
+			if ! builtin declare -F -- "$_kash_bridge_command" >/dev/null; then
+				_kash_bridge_status=127
+			else
+				"$_kash_bridge_command" ${_kash_bridge_args[@]+"${_kash_bridge_args[@]}"} || _kash_bridge_status=$?
+			fi
+		fi
+		_kash_bridge_snapshot >&4 || exit 125
+		if [[ $_kash_bridge_mode == source ]]; then
+			while IFS= builtin read -r _kash_bridge_name; do
+				case $_kash_bridge_name in
+					_kash_bridge_*|*/*) continue ;;
+				esac
+				builtin printf '%s\0' "$_kash_bridge_name" >&4
+			done < <(builtin compgen -A function)
+		fi
+		builtin printf '\0%s\0' "$_kash_bridge_status" >&4
+	} >"$_kash_bridge_out" 2>"$_kash_bridge_err" || exit 125
+done"##
+}
+
+/// Names that each side keeps to itself.
+fn synced(name: str) -> bool {
+    match name {
+        "SHLVL" | "PWD" | "OLDPWD" | "_" | "BASH_ENV" | "BASHOPTS" | "SHELLOPTS" => false,
+        _ => !name.starts_with("_kash_bridge_"),
+    }
+}
+
+pub struct ForeignShell {
+    space: str
+    pid: i32 = -1
+    send: i32 = -1
+    receive: i32 = -1
+    /// Holds the pipes of the present output.
+    dir: str = ""
+    functions: Vec<str> = []
+    /// The environment as the shell knows it.
+    env: Vec<(str, str)> = []
+    unsets: Vec<str> = []
+    /// Variables that the shell itself added, with their values.
+    introduced: Vec<(str, str)> = []
+}
+
+struct ShellReply { before: Vec<(str, str)>, after: Vec<(str, str)>, functions: Vec<str>, status: i64 }
+
+fn pair_value(all: Vec<(str, str)>, name: str) -> Option<str> {
+    for x in all { if x.0 == name { return .Some(x.1.clone()) } }
+    .None
+}
+
+/// The NUL-terminated tokens of a whole reply, or nothing while it is partial.
+fn read_reply(data: [u8]) -> Option<ShellReply> {
+    let r = ShellReply { before: [], after: [], functions: [], status: 0 }
+    let section: u32 = 0
+    let k: u64 = 0
+    while k < data.len {
+        let end = std.bytes.find_byte(data, k, data.len, 0)
+        if end >= data.len { return .None }
+        let text = std.text.from_utf8_lossy(data[k..end])
+        k = end + 1
+        if section == 3 {
+            r.status = parse_int(text) ?? 125
+            return .Some(r)
+        }
+        if text.is_empty() {
+            section += 1
+            continue
+        }
+        if section == 2 {
+            r.functions.push(text)
+            continue
+        }
+        let at = std.bytes.find_byte(std.bytes.of_str(text).view_of(), 0, text.len(), '=')
+        if at >= text.len() { continue }
+        let name = text[..at].clone()
+        let value = text[at + 1..].clone()
+        let pair = (name, value)
+        if section == 0 { r.before.push(pair) } else { r.after.push(pair) }
+    }
+    .None
+}
+
+fn Vm.foreign_at(vm: Vm, space: str) -> u64 {
+    for k in 0..vm.shells.len() { if vm.shells[k].space == space { return k } }
+    vm.shells.len()
+}
+
+/// Whether `head` names a function of a kept shell.
+pub fn Vm.is_foreign(vm: Vm, head: str) -> bool {
+    if vm.shells.is_empty() || !head.contains("/") || head.starts_with("/") || head.starts_with(".") { return false }
+    vm.foreign_at(head.split("/")[0]) < vm.shells.len()
+}
+
+pub fn Vm.foreign_refusal(mut vm: Vm, pos: u32) -> Err { vm.err("FEATURE_UNSUP", "foreign shells require a direct foreground command", pos) }
+
+/// The environment that programs get, by name.
+fn Vm.known_env(vm: Vm) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    vm.env.for_each { k, v =>
+        if env_name(k) { out.push((k.clone(), v.clone())) }
+    }
+    out
+}
+
+fn Vm.put_env(mut vm: Vm, name: str, value: Option<str>) {
+    if name == "PATH" {
+        if vm.units > 0 { vm.env_log.push(("\0", vm.search.clone())) }
+        vm.search = value.clone()
+    }
+    vm.env_set(name, value.clone())
+}
+
+/// Ends a shell; its name may be used again.
+fn Vm.drop_shell(mut vm: Vm, k: u64) needs { std.os.Libc, std.sys.ProcSys, Posix } {
+    let s = vm.shells[k].clone()
+    if s.pid > 0 {
+        kill_tree(s.pid, 9)
+        let _ = send_signal(-s.pid, 9)
+        let _ = reap(s.pid, true)
+        let _ = Posix.close(s.send)
+        let _ = Posix.close(s.receive)
+        remove_tree(s.dir)
+    }
+    vm.shells[k].pid = -1
+}
+
+/// `source SHELL PATH as NAME [unset ENV-NAME...]`
+pub fn Vm.foreign_source(mut vm: Vm, argv: Vec<str>, pos: u32) -> Exit needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let shape = "expected source SHELL PATH as NAME [unset ENV-NAME …]"
+    if argv.len() < 5 { fail vm.err("PARSE_ERR", "expected source PATH [-- ARG …] or source SHELL PATH as NAME", pos) }
+    if argv[3] != "as" { fail vm.err("PARSE_ERR", shape, pos) }
+    let space = argv[4].clone()
+    if !env_name(space.replace("-", "_")) || space == "x" || space == "env" || space == "std" || space == "module" { fail vm.err("PARSE_ERR", shape, pos) }
+    if argv[1] != "bash" { fail vm.err("FEATURE_UNSUP", "unsupported foreign shell", vm.word_pos(pos, 1)) }
+    let unsets: Vec<str> = []
+    if argv.len() > 5 {
+        if argv.len() == 6 || argv[5] != "unset" { fail vm.err("PARSE_ERR", "expected unset ENV-NAME …", pos) }
+        for k in 6..argv.len() {
+            if !env_name(argv[k]) || unsets.contains(argv[k]) { fail vm.err("PARSE_ERR", "invalid or duplicate foreign shell unset name", vm.word_pos(pos, k)) }
+            unsets.push(argv[k].clone())
+        }
+    }
+    if !vm.caps.run.all { fail vm.err("CAP_DENIED", "foreign shells require unrestricted run authority", pos) }
+    if vm.dry { return Exit { status: 0, signal: 0, raw: 0 } }
+    let k = vm.foreign_at(space)
+    if k < vm.shells.len() && vm.shells[k].pid > 0 { fail vm.err("DEF_INVALID", "foreign shell namespace is already active", pos) }
+    let at = vm.word_pos(pos, 2)
+    if argv[2].is_empty() { fail vm.err("EXPR_INVALID", "source requires a nonempty path", at) }
+    let path = vm.homed(argv[2])
+    if path.starts_with("~/") { fail vm.err("RES_INVALID", "foreign source requires an absolute HOME for ~/", at) }
+    let full = normalize(absolute(vm.dir, path))
+    if !vm.may_read(full) { fail vm.err("CAP_DENIED", "foreign source path requires read authority", at) }
+    let shell = ForeignShell { space, unsets }
+    vm.start_shell(mut shell, pos)?
+    if k < vm.shells.len() { vm.shells[k] = shell } else { vm.shells.push(shell) }
+    vm.exchange(k, "source", full, [], pos)?
+}
+
+/// Calls `NAME/FUNCTION ARG...`.
+pub fn Vm.foreign_call(mut vm: Vm, argv: Vec<str>, pos: u32) -> Exit needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let space = argv[0].split("/")[0].clone()
+    let k = vm.foreign_at(space)
+    let name = argv[0][space.len() + 1..].clone()
+    if !vm.caps.run.all { fail vm.err("CAP_DENIED", "foreign shells require unrestricted run authority", pos) }
+    if vm.dry { return Exit { status: 0, signal: 0, raw: 0 } }
+    if vm.shells[k].pid <= 0 || !vm.shells[k].functions.contains(name) { fail vm.err("REF_MISSING", "foreign shell function is not available: ${argv[0]}", pos) }
+    vm.exchange(k, "call", name, argv[1..].to_vec(), pos)?
+}
+
+fn Vm.start_shell(mut vm: Vm, mut s: ForeignShell, pos: u32) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if std.os.target() is .Wasm { fail vm.err("FEATURE_UNSUP", "host does not support foreign shells", pos) }
+    let .Some(bash) = vm.executable("bash") else { fail vm.err("TOOL_MISSING", "cannot resolve bash", pos) }
+    let root = vm.memory.clone()
+    let _ = Posix.make_dir(c_path(root), 448)
+    vm.shell_count += 1
+    s.dir = "$root/shell-${vm.shell_count}"
+    let _ = Posix.make_dir(c_path(s.dir), 448)
+    for name in ["out", "err"] { if Posix.mkfifo(c_path("${s.dir}/$name"), 384) != 0 { fail vm.err("HOST_FAIL", "foreign shell worker is unavailable", pos) } }
+    let ask = vm.pipe(pos)?
+    let answer = vm.pipe(pos)?
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    // Through higher descriptors, since either end may be 3 or 4 itself.
+    let _ = std.sys.ProcSys.actions_dup(mut actions, ask.read, 200)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, answer.write, 201)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, 200, 3)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, 201, 4)
+    for fd in [0i32, 1, 2] { let _ = std.sys.ProcSys.actions_open(mut actions, fd, "/dev/null", 2, 0) }
+    let env: Vec<str> = []
+    vm.env.for_each { k, v =>
+        if k != "BASH_ENV" && k != "BASHOPTS" && k != "SHELLOPTS" && !k.starts_with("BASH_FUNC_") && !k.starts_with("_kash_bridge_") { env.push("$k=$v") }
+    }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let graph = std.mem.replace(mut vm.desk.graph, -1)
+    let code = vm.spawn_apart(mut pid, bash, false, mut actions, ["bash", "--noprofile", "--norc", "-c", bridge(), "kash-bash", "${s.dir}/out", "${s.dir}/err"], env)
+    vm.desk.graph = graph
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = Posix.close(ask.read)
+    let _ = Posix.close(answer.write)
+    if code != 0 {
+        let _ = Posix.close(ask.write)
+        let _ = Posix.close(answer.read)
+        fail vm.err("HOST_FAIL", "foreign shell worker is unavailable", pos)
+    }
+    s.pid = pid.value
+    s.send = ask.write
+    s.receive = answer.read
+}
+
+/// One request and its reply, while the output of the shell passes through.
+fn Vm.exchange(mut vm: Vm, k: u64, mode: str, command: str, args: Vec<str>, pos: u32) -> Exit needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.flush()
+    let s = vm.shells[k].clone()
+    let now = vm.known_env()
+    let request = std.bytes.Bytes.new()
+    for x in [mode.clone(), vm.dir.clone(), command.clone()] {
+        request.push_str(x)
+        request.push_byte(0)
+    }
+    if mode == "call" { for v in now {
+        if !synced(v.0) || pair_value(s.env, v.0) == .Some(v.1.clone()) { continue }
+        request.push_str("${v.0}=${v.1}")
+        request.push_byte(0)
+    } }
+    request.push_byte(0)
+    if mode == "call" { for v in s.env {
+        if !synced(v.0) || vm.env.contains_str(v.0) { continue }
+        request.push_str(v.0)
+        request.push_byte(0)
+    } }
+    request.push_byte(0)
+    request.push_str("${args.len()}")
+    request.push_byte(0)
+    for a in args {
+        request.push_str(a)
+        request.push_byte(0)
+    }
+    // Both ends of each pipe, so that it lasts until the shell is done.
+    let ends: Vec<i32> = []
+    for name in ["out", "err"] {
+        for flags in [O_RDONLY, O_WRONLY] { ends.push((try std.os.Libc.open("${s.dir}/$name", flags | O_NONBLOCK | O_CLOEXEC, 0)).ok() ?? -1) }
+    }
+    let good = write_fd(s.send, request.view_of())
+    let data = std.bytes.Bytes.new()
+    let reply: Option<ShellReply> = .None
+    let late = false
+    while good && reply.is_none() {
+        let left: i32 = 1000
+        if vm.deadline > 0 {
+            let t = now_ns()
+            if t >= vm.deadline {
+                late = true
+                break
+            }
+            left = std.num.min((vm.deadline - t) / 1000000 + 1, 1000).to_i32()
+        }
+        let ready = vm.watch.listen([ends[0], ends[2], s.receive], left)
+        if vm.watch.stop != 0 { break }
+        vm.watch.halt = false
+        if ready[0] { vm.forward(ends[0], vm.out_fd) }
+        if ready[1] { vm.forward(ends[2], vm.err_fd) }
+        if ready[2] {
+            if read_fd(s.receive, mut data, 65536) == 0 || data.len() > 4194304 { break }
+            reply = read_reply(data.view_of())
+        }
+    }
+    let stopped = vm.watch.stop != 0
+    if reply.is_none() {
+        // What it started may still hold the pipes.
+        let _ = send_signal(-s.pid, 9)
+    }
+    let _ = Posix.close(ends[1])
+    let _ = Posix.close(ends[3])
+    if !stopped {
+        vm.forward(ends[0], vm.out_fd)
+        vm.forward(ends[2], vm.err_fd)
+    }
+    let _ = Posix.close(ends[0])
+    let _ = Posix.close(ends[2])
+    let .Some(r) = reply else {
+        vm.drop_shell(k)
+        if stopped { return Exit { status: 130, signal: 2, raw: 0 } }
+        if late { fail vm.err("RECIPE_TIMEOUT", "foreign shell exchange timed out", pos) }
+        fail vm.err("HOST_FAIL", "foreign shell exchange failed", pos)
+    }
+    if mode == "source" && r.status != 0 {
+        vm.drop_shell(k)
+        return Exit { status: r.status, signal: 0, raw: 0 }
+    }
+    if (try vm.adopt_env(k, r, now, pos)) is .Err(e) {
+        vm.drop_shell(k)
+        fail e
+    }
+    if mode == "source" { vm.shells[k].functions = r.functions.clone() }
+    Exit { status: r.status, signal: 0, raw: 0 }
+}
+
+/// Copies what `from` holds now to `to`.
+fn Vm.forward(mut vm: Vm, from: i32, to: i32) needs { std.os.Libc, Posix } {
+    while true {
+        let b = std.bytes.Bytes.new()
+        if !readable(from, 0) || read_fd(from, mut b, 65536) == 0 { return }
+        if !write_fd(to, b.view_of()) { return }
+    }
+}
+
+/// Changes of the shell's exported variables become those of the session.
+fn Vm.adopt_env(mut vm: Vm, k: u64, r: ShellReply, now: Vec<(str, str)>, pos: u32) fails { Err } {
+    let gone: Vec<str> = []
+    for v in r.before { if pair_value(r.after, v.0).is_none() { gone.push(v.0.clone()) } }
+    for name in gone {
+        let .Some(old) = pair_value(now, name) else { continue }
+        if !vm.shells[k].unsets.contains(name) && pair_value(vm.shells[k].introduced, name) != .Some(old) { fail vm.err("CAP_DENIED", "foreign shell removal was not authorized for $name", pos) }
+    }
+    for name in gone {
+        vm.put_env(name, .None)
+        vm.shells[k].introduced = [x.clone() for x in vm.shells[k].introduced if x.0 != name]
+    }
+    for v in r.after {
+        if pair_value(r.before, v.0) == .Some(v.1.clone()) { continue }
+        let old = pair_value(now, v.0)
+        let own = pair_value(vm.shells[k].introduced, v.0)
+        if old.is_none() || own.is_some() && own == old {
+            vm.shells[k].introduced = [x.clone() for x in vm.shells[k].introduced if x.0 != v.0]
+            vm.shells[k].introduced.push(v.clone())
+        }
+        vm.put_env(v.0, .Some(v.1.clone()))
+    }
+    vm.shells[k].env = vm.known_env()
+}
+
+/// Ends every kept shell.
+pub fn Vm.close_shells(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix } { for k in 0..vm.shells.len() { vm.drop_shell(k) } }

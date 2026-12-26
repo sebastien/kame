@@ -1,0 +1,2716 @@
+// The Kamefile build driver.
+//
+// `reactive.Engine` owns the graph: demand, ordering, cycles, failure and
+// invalidation. `Build` is its driver and stays free of effects: a poll only
+// inspects node state and queues a `Task`. `Build.serve` performs queued tasks
+// (planning, freshness checks, recipes) and completes them back into the graph.
+namespace kame
+
+/// Largest number of recipes `poll` watches at once.
+const MAX_JOBS: u64 = 512
+
+/// Where a producible target comes from.
+struct Maker { rule: u32, output: u32, pattern: str }
+
+pub struct Targets { files: Map<str, u32>, tasks: Map<str, u32>, makers: Vec<Maker>, tasklike: Vec<Maker> }
+
+pub fn Targets.new() -> Targets { Targets { files: Map.new(), tasks: Map.new(), makers: [], tasklike: [] } }
+
+struct Choice { rule: u32, caps: Vec<(str, str)> }
+
+/// One prerequisite of an instance.
+struct Want {
+    group: i64
+    order: bool
+    /// Display text, exactly as `inputs` shows it.
+    name: str
+    /// Absolute path of a file prerequisite, or "".
+    path: str
+    /// Engine node, or `NONE` for a lazy definition.
+    node: u32
+    symbol: bool
+}
+
+@derive(Eq, Copy)
+enum Step { New, Planned, Demand, Checked, Running, Settle }
+
+/// Why a saved result cannot be used, with the resource to blame, if any.
+struct Why { code: str, message: str, kind: str = "", name: str = "", aspect: str = "" }
+
+/// An observation in a freshness record: kind, name, identity.
+struct Item { kind: u8, name: str, id: str }
+
+struct Inst {
+    key: str
+    /// `NONE` for a source file, whose `name` is its absolute path.
+    rule: u32
+    name: str
+    node: u32
+    scope: Vec<(str, str)>
+    /// How many leading scope entries are captures.
+    caps: u64
+    outputs: Vec<str>
+    /// The variables its recipe sees beyond the environment of the build: those
+    /// of whoever requires it, then its own.
+    env: Vec<(str, str)>
+    given: Vec<(str, str)> = []
+    claimed: bool = false
+    shell: Vec<str>
+    print: str
+    wants: Vec<Want>
+    step: Step
+    /// Identity of a source file when it was used, and whether a recipe saw
+    /// an input change.
+    mark: str = ""
+    stale: bool = false
+    at: u64
+    /// Generated files the current step still needs.
+    needs: Vec<str>
+    changed: Vec<str>
+    items: Vec<Item>
+    /// Files the recipe read, with their version then, and files it wrote.
+    reads: Vec<(str, str)>
+    wrote: Vec<str>
+    /// Files that a recipe wrote or published by name.
+    made: Vec<str> = []
+    /// What a cached task printed.
+    logs: Vec<Item> = []
+    /// Environment names the rule delegates to its recipe.
+    may_read: Vec<str> = []
+    may_unset: Vec<str> = []
+    /// The comma group whose earlier groups are complete.
+    behind: i64 = 0
+    started: u64
+    /// The failure as JSON, when events are requested.
+    cause: str
+    failed: bool
+    /// Settings of a service, whether it has been ready, and its restarts.
+    service: ServiceConfig = ServiceConfig {}
+    up: bool = false
+    restarts: i64 = 0
+    /// How often a service was given up and started again, and its last state.
+    generation: u64 = 0
+    attempt: u64 = 1
+    state: str = ""
+    /// The freshness check asked for the recipe, and why.
+    ran: bool
+    /// The recipe uses the terminal itself.
+    tty: bool = false
+    front: bool = false
+    why: Why = Why { code: "", message: "" }
+    /// Failed attempts, and the items known before the first one.
+    tries: u64
+    base: u64
+    /// First requester, for diagnostics.
+    by: u32
+}
+
+@derive(Copy, Eq)
+enum Work { Digest, Plan, Check, Start, Resume, Refuse, Stop }
+
+@derive(Copy)
+struct Task { inst: u32, work: Work, job: reactive.Job, id: u64 }
+
+/// A recipe running in a forked child.
+struct Child {
+    inst: u32
+    pid: i32
+    link: i32
+    reply: i32
+    buf: std.bytes.Bytes
+    job: reactive.Job
+    id: u64
+    blocked: u64
+    error: bool
+    again: bool
+    /// How far a service is; `None` for other recipes.
+    phase: Phase = Phase.None
+    probe: Probe = Probe {}
+    /// The program itself, without a fork that reports; `link` is its handle.
+    direct: bool = false
+    /// Which of the programs of such a recipe this is, and what the ones so far
+    /// used.
+    step: u64 = 0
+    steps: u64 = 1
+    seen: Vec<(u8, str)> = []
+    /// Where the ones that follow print, or -1.
+    above: i32 = -1
+}
+
+enum Note { Done(u32), Failed(u32), Cancelled(u32) }
+
+struct Stamp { size: u64, mtime: i64, ctime: i64, ino: u64, id: str }
+
+pub struct Options { pub jobs: u64, pub dry: bool, pub force: bool, pub verbose: bool, pub quiet: bool, pub watch: i64, pub retry: u64, pub shell: Vec<str>, pub logs: u64 = 65536, pub limited: bool = false, pub who: str = "kame" }
+
+pub struct Build {
+    /// The mistake that ended the build.
+    fatal: Option<Err> = .None
+    env_ids: Map<str, str> = Map.new()
+    /// What the project adds to and removes from the variables that count.
+    monitored: Vec<str> = []
+    /// Open files of the ownership ledger, or -1; `unowned` when it cannot be
+    /// kept, and then nothing is claimed.
+    ledger: i32 = -1
+    lease: i32 = -1
+    /// The file of output locks, and an empty input, for direct recipes.
+    targets: i32 = -1
+    null: i32 = -1
+    unowned: bool = false
+    /// The log of the build state was damaged.
+    spoiled: bool = false
+    /// So was the record of the cached task that was looked up last.
+    damaged: bool = false
+    guarded: str = ""
+    /// Locks held against other processes, and the steps that wait for one.
+    held: Vec<Held> = []
+    parked: Vec<Parked> = []
+    /// Identity of the build, and how many sources belong to it.
+    context: str = ""
+    authored: u64 = 0
+    opt: Options
+    insts: Vec<Inst>
+    index: Map<str, u32>
+    queue: Vec<Task>
+    starts: Vec<Task>
+    running: Vec<Child>
+    notes: Vec<Note>
+    errors: Vec<str>
+    records: Map<str, Vec<Item>>
+    stamps: Map<str, Stamp>
+    log: std.bytes.Bytes
+    lines: u64
+    torn: bool = false
+    forks: u64 = 0
+    ids: u64
+    complete: u64
+    failures: u64
+    cancelled: u64 = 0
+    /// Nodes finished in this cycle, and those given up in it.
+    finished: Map<u32, bool> = Map.new()
+    /// Targets that run on every request.
+    restless: Set<u32> = Set.new()
+    /// Targets that took work, and the milliseconds of each.
+    worked: Set<u32> = Set.new()
+    took: Vec<(str, i64)> = []
+    times: Map<str, i64> = Map.new()
+    halted: Vec<u32> = []
+    /// Nodes whose inputs changed during the cycle.
+    pending: Vec<u32> = []
+    /// Requested nodes, and services to start again with their time.
+    roots: Vec<u32> = []
+    /// The engine's handles of what is requested.
+    asked: Vec<(u64, u32)> = []
+    later: Vec<(u64, Task)> = []
+    /// Inputs that changed while a recipe used them.
+    unstable: Vec<str>
+    /// Whether anything ran since the inputs were last looked at.
+    acted: bool = false
+    /// Identities already checked since the last effect.
+    known: Map<str, str>
+}
+
+// ---------------------------------------------------------------------------
+// Target selection
+
+/// Whether a pattern has captures or alternatives to fill in.
+fn has_braces(s: str) -> bool {
+    let skip = false
+    for c in std.bytes.of_str(s) {
+        if !skip && c == '{' { return true }
+        skip = !skip && c == '\\'
+    }
+    false
+}
+
+fn relative_to(dir: str, path: str) -> str { if path.starts_with("$dir/") { path[dir.len() + 1..].clone() } else { path.clone() } }
+
+/// A pattern of files relative to `dir` when it is below it, else absolute.
+fn rooted_pattern(dir: str, s: str) -> str {
+    let rest = if s.starts_with("./") { s[2..].clone() } else { s.clone() }
+    if !rest.starts_with("../") { return relative_to(dir, absolute(dir, rest)) }
+    let up = dir.clone()
+    while rest.starts_with("../") {
+        up = dirname(up)
+        rest = rest[3..].clone()
+    }
+    "${escape_glob(if up == "/" { "" } else { up })}/$rest"
+}
+
+/// Registers declared outputs for lookup.
+fn Vm.index_targets(mut vm: Vm) {
+    vm.targets = Targets.new()
+    for id in vm.declared {
+        let r = id.to_u64()
+        let file = vm.rules[r].flags & 3 == RULE_FILE
+        for k in 0..vm.rules[r].outputs.len() {
+            let s = vm.rules[r].outputs[k].clone()
+            if has_glob(s) {
+                let pattern = if file { rooted_pattern(vm.dir, s) } else { s }
+                let m = Maker { rule: id, output: k.to_u32(), pattern }
+                if file { vm.targets.makers.push(m) } else { vm.targets.tasklike.push(m) }
+            } else if file { vm.targets.files.insert(normalize(absolute(vm.dir, unescape(s))), id) } else { vm.targets.tasks.insert(s, id) }
+        }
+    }
+}
+
+/// What a declaration searched for must not be what the build makes.
+pub fn Vm.check_searches(mut vm: Vm) needs { Posix, std.os.Libc } fails { Err } {
+    for s in std.mem.take(mut vm.searched) {
+        let wanted = absolute(vm.dir, if s.1.starts_with("./") { s.1[2..].clone() } else { s.1 })
+        for id in vm.declared {
+            let r = id.to_u64()
+            if vm.rules[r].flags & 3 != RULE_FILE { continue }
+            for name in vm.rules[r].outputs {
+                if is_uri(name) != is_uri(s.0) { continue }
+                let made = vm.host_pattern(name)
+                made = absolute(vm.dir, if made.starts_with("./") { made[2..].clone() } else { made })
+                let hit = if has_glob(name) {
+                    patterns_meet(wanted, made) ?? {
+                        let found: Vec<str> = []
+                        glob(s.1, vm.dir, true, mut found)
+                        let seen = false
+                        for f in found { if match_pattern(made, absolute(vm.dir, if f.starts_with("./") { f[2..].clone() } else { f }), false).is_some() { seen = true } }
+                        seen
+                    }
+                } else { match_pattern(wanted, normalize(unescape(made)), true).is_some() }
+                if !hit { continue }
+                let e = vm.err("DISCOVERY_OVERLAP", "discovery pattern overlaps declared output: ${s.0}", s.2)
+                let i = e.id.to_u64()
+                vm.errs.all[i].arg = s.3
+                let at = vm.output_span(id, name)
+                vm.errs.all[i].related.push(("output declared here: $name", at.0, at.1))
+                fail e
+            }
+        }
+    }
+}
+
+/// `PREFIX CAPTURE SUFFIX` of a template with one `*` or `**` capture.
+fn single_capture(p: str) -> Option<(str, str, bool)> {
+    let b: [u8] = p
+    let open = std.bytes.find_byte(b, 0, b.len, '{')
+    let end: u64 = 0
+    let inner = ""
+    if open < b.len {
+        let close = group_close(b, open)
+        inner = p[open + 1..close].clone()
+        end = close + 1
+        if inner.contains(":") { inner = inner[inner.find(":") ?? 0..].clone() } else { inner = ":*" }
+        inner = inner[1..].clone()
+    } else {
+        open = std.bytes.find_byte(b, 0, b.len, '*')
+        if open >= b.len { return .None }
+        end = open + 1
+        if end < b.len && b[end] == '*' { end += 1 }
+        inner = p[open..end].clone()
+    }
+    let head = p[..open].clone()
+    let tail = p[end..].clone()
+    if (inner != "*" && inner != "**") || has_glob(head) || has_glob(tail) || tail.contains("{") { return .None }
+    .Some((head, tail, inner == "**"))
+}
+
+/// Whether template `a` strictly specializes `b` (spec 045).
+fn specializes(a: str, b: str) -> bool {
+    let .Some(x) = single_capture(a) else { return false }
+    let .Some(y) = single_capture(b) else { return false }
+    if !x.0.starts_with(y.0) || !x.1.ends_with(y.1) { return false }
+    let head = x.0[y.0.len()..].clone()
+    let tail = x.1[..x.1.len() - y.1.len()].clone()
+    if !y.2 && (x.2 || head.contains("/") || tail.contains("/")) { return false }
+    !head.is_empty() || !tail.is_empty() || (y.2 && !x.2)
+}
+
+fn same_caps(a: Vec<(str, str)>, b: Vec<(str, str)>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() { if a[k].0 != b[k].0 || a[k].1 != b[k].1 { return false } }
+    true
+}
+
+/// Selects the rule instance producing a task name or an absolute file path.
+/// A matched output pattern as its rule spells it.
+fn Vm.shown_pattern(vm: Vm, rule: u32, pattern: str) -> str {
+    for s in vm.rules[rule.to_u64()].outputs { if s == pattern || s == "./$pattern" { return s.clone() } }
+    pattern.clone()
+}
+
+fn Vm.choose(mut vm: Vm, name: str, file: bool) -> Option<Choice> fails { Err } {
+    let literal = if file { vm.targets.files.lookup_str(name) } else { vm.targets.tasks.lookup_str(name) }
+    if literal is .Some(rule) { return .Some(Choice { rule, caps: [] }) }
+    let text = if file { relative_to(vm.dir, name) } else { name.clone() }
+    let hits: Vec<(Choice, str)> = []
+    let count = if file { vm.targets.makers.len() } else { vm.targets.tasklike.len() }
+    for k in 0..count {
+        let rule = if file { vm.targets.makers[k].rule } else { vm.targets.tasklike[k].rule }
+        let pattern = if file { vm.targets.makers[k].pattern.clone() } else { vm.targets.tasklike[k].pattern.clone() }
+        let .Some(m) = match_pattern(pattern, text, true) else { continue }
+        hits.push((Choice { rule, caps: captures_of(pattern, text, m) }, pattern))
+    }
+    let best: Option<Choice> = .None
+    let first = ""
+    for i in 0..hits.len() {
+        let beaten = false
+        for j in 0..hits.len() { if file && hits[i].0.rule != hits[j].0.rule && specializes(hits[j].1, hits[i].1) { beaten = true } }
+        if beaten { continue }
+        if best is .Some(b) {
+            if b.rule == hits[i].0.rule && same_caps(b.caps, hits[i].0.caps) { continue }
+            fail vm.ambiguous(if file && !text.starts_with("/") && !text.starts_with("../") { "./$text" } else { text }, b.rule, vm.shown_pattern(b.rule, first), hits[i].0.rule, vm.shown_pattern(hits[i].0.rule, hits[i].1))
+        }
+        best = .Some(hits[i].0.clone())
+        first = hits[i].1.clone()
+    }
+    best
+}
+
+fn pathlike(s: str) -> bool { s.contains("/") }
+
+/// Records a file observation. A generated file that has not been brought up to
+/// date in this run is requested first: the recipe waits, or the enclosing
+/// expression is retried once the producer finished.
+pub fn Vm.note_read(mut vm: Vm, path: str) needs { std.sys.Clock, Posix, std.os.Libc } fails { Err } {
+    vm.watch_for('r', path, normalize(absolute(vm.dir, path)))
+    if !vm.trace.on { return }
+    let full = normalize(absolute(vm.dir, path))
+    if vm.reports() {
+        vm.tell_need(full, if vm.known.contains(full) { 2 } else { 3 })
+        vm.known.insert(full.clone())
+    }
+    if vm.trace.own.contains(full) { return }
+    if vm.trace.look && exists(full) { return vm.note('r', full) }
+    if !vm.trace.built.contains(full) && vm.choose(full, true)?.is_some() {
+        vm.trace.built.insert(full.clone(), true)
+        if vm.trace.link < 0 {
+            let _ = vm.trace.built.remove(full)
+            vm.trace.need = full.clone()
+            vm.trace.need_level = vm.trace.level
+            fail Err { id: NEEDING }
+        }
+        let _ = write_fd(vm.trace.link, "N\t${escape(full)}\n")
+        let b = std.bytes.Bytes.new()
+        let _ = read_fd(vm.trace.reply, mut b, 1)
+        if b.is_empty() || b.view_of()[0] != '1' { fail vm.err("", "", 0) }
+    }
+    vm.note('r', full)
+}
+
+/// Cheap identity of a file's current version.
+fn stamp_of(path: str) -> str needs { std.os.Libc } { if meta(path) is .Some(m) { "${m.size}:${m.mtime}:${m.ino}" } else { "-" } }
+
+/// Marks a file as changed by the recipe itself, which is not instability.
+pub fn Vm.note_write(mut vm: Vm, path: str) needs { Posix, std.os.Libc } {
+    if vm.trace.on { vm.note('w', normalize(absolute(vm.dir, path))) }
+}
+
+pub fn Vm.note(mut vm: Vm, kind: u8, name: str) needs { Posix, std.os.Libc } {
+    if !vm.trace.on { return }
+    let key = "$kind$name"
+    if vm.trace.seen.contains(key) { return }
+    vm.trace.seen.insert(key, true)
+    // Definitions are identified after the recipe, when their value is known.
+    if vm.trace.link >= 0 && kind != 'd' { let _ = write_fd(vm.trace.link, "T\t$kind\t${escape(name)}\t${vm.seen_as(kind, name)}\n") } else {
+        vm.trace.items.push((kind, name.clone()))
+        vm.trace.levels.push(vm.trace.level)
+    }
+}
+
+/// What a recipe saw, for the builder: it may look only after another change.
+fn Vm.seen_as(vm: Vm, kind: u8, name: str) -> str needs { Posix, std.os.Libc } {
+    match kind {
+        'r' => stamp_of(name),
+        'g' | 'm' | 'G' => vm.entry_id(kind, name),
+        _ => "",
+    }
+}
+
+/// One-line field encoding for child messages and the state log.
+fn escape(s: str) -> str {
+    if !s.contains("\n") && !s.contains("\t") && !s.contains("\\") { return s.clone() }
+    s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")
+}
+
+fn fields(line: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < line.len {
+        if line[k] == '\t' {
+            out.push(std.text.from_utf8_lossy(buf.view_of()))
+            buf.clear()
+        } else if line[k] == '\\' && k + 1 < line.len {
+            k += 1
+            buf.push_byte(if line[k] == 'n' { '\n' } else if line[k] == 't' { '\t' } else { line[k] })
+        } else { buf.push_byte(line[k]) }
+        k += 1
+    }
+    out.push(std.text.from_utf8_lossy(buf.view_of()))
+    out
+}
+
+// ---------------------------------------------------------------------------
+// The engine driver: pure state transitions
+
+impl reactive.Driver<Val, u32> for Build {
+    fn open(mut d: Build, key: str, node: u32) -> u32 {
+        let i = d.index.lookup_str(key) ?? 0
+        let k = i.to_u64()
+        d.insts[k].step = Step.New
+        d.insts[k].needs = []
+        d.insts[k].items = []
+        d.insts[k].changed = []
+        d.insts[k].started = 0
+        d.insts[k].failed = false
+        let _ = d.finished.remove(node)
+        i
+    }
+    fn close(mut d: Build, move source: u32) {
+        // A cancelled generation stops its recipe.
+        for k in 0..d.running.len() {
+            // A service outlives the job that started it.
+            if d.running[k].inst == source && d.running[k].phase != Phase.Ready { d.queue.push(Task { inst: source, work: Work.Stop, job: d.running[k].job, id: d.running[k].id }) }
+        }
+    }
+    fn make_list(mut d: Build, move items: Vec<Val>) -> Val { Val.Int(items.len().to_i64()) }
+    fn same(d: Build, node: u32, before: Val, after: Val) -> bool {
+        // What an uncached task did cannot be compared.
+        if d.restless.contains(node) { return false }
+        match before {
+            .Nil => after is .Nil,
+            .Int(x) => if after is .Int(y) { x == y } else { false },
+            _ => false,
+        }
+    }
+    fn poll(mut d: Build, mut e: reactive.Engine<Val, u32>, job: reactive.Job, mut source: u32) -> reactive.Poll {
+        let i = source.to_u64()
+        let told = e.take_completion(job)
+        if d.insts[i].failed { return d.fail(mut e, job, source) }
+        if !d.insts[i].needs.is_empty() && told.is_none() || told is .Some(.Sym(_)) {
+            // `Sym` reports generated files a step discovered.
+            let pending = false
+            let broken = false
+            for k in 0..d.insts[i].needs.len() {
+                let need = d.insts[i].needs[k].clone()
+                let node = e.node(need)
+                match e.depend(job, node, true) {
+                    .Pending => { pending = true }
+                    .Failed => { broken = true }
+                    .Cycle => { return d.cycle(mut e, source) }
+                    .Ready => {}
+                }
+            }
+            if pending { return reactive.Poll.Waiting }
+            d.insts[i].needs = []
+            if d.insts[i].step == Step.Running {
+                d.insts[i].failed = false
+                d.push(mut e, job, source, if broken { Work.Refuse } else { Work.Resume })
+                return reactive.Poll.Waiting
+            }
+            if broken { return d.fail(mut e, job, source) }
+            d.push(mut e, job, source, if d.insts[i].step == Step.Planned { Work.Plan } else if d.insts[i].step == Step.Checked { Work.Check } else { Work.Start })
+            return reactive.Poll.Waiting
+        }
+        match d.insts[i].step {
+            .New => {
+                let source_file = d.insts[i].rule == NONE
+                d.insts[i].step = if source_file { Step.Running } else { Step.Planned }
+                d.push(mut e, job, source, if source_file { Work.Digest } else { Work.Plan })
+                return reactive.Poll.Waiting
+            }
+            .Planned => {
+                d.insts[i].step = Step.Demand
+                d.insts[i].at = 0
+                return reactive.Poll.Progress
+            }
+            .Demand => {
+                // One comma group at a time; members of a group run together.
+                let group: i64 = -1
+                let pending = false
+                let broken = false
+                while d.insts[i].at < d.insts[i].wants.len() {
+                    let k = d.insts[i].at
+                    group = d.insts[i].wants[k].group
+                    while k < d.insts[i].wants.len() && d.insts[i].wants[k].group == group {
+                        let node = d.insts[i].wants[k].node
+                        let order = d.insts[i].wants[k].order
+                        k += 1
+                        if node == NONE { continue }
+                        match e.depend(job, node, order) {
+                            .Pending => { pending = true }
+                            .Failed => { broken = true }
+                            .Cycle => { return d.cycle(mut e, source) }
+                            .Ready => {}
+                        }
+                    }
+                    if pending && !(broken && e.eager) { return reactive.Poll.Waiting }
+                    if broken { return d.fail(mut e, job, source) }
+                    d.insts[i].at = k
+                }
+                d.insts[i].step = Step.Checked
+                d.push(mut e, job, source, Work.Check)
+                return reactive.Poll.Waiting
+            }
+            .Checked => {
+                if told is .Some(.Int(_)) { d.insts[i].step = Step.Settle } else {
+                    d.insts[i].step = Step.Running
+                    d.push(mut e, job, source, Work.Start)
+                    return reactive.Poll.Waiting
+                }
+            }
+            .Running => { d.insts[i].step = Step.Settle }
+            .Settle => {}
+        }
+        if d.opt.watch >= 0 && d.insts[i].rule != NONE {
+            // Reads found while running become edges, so a change reaches here.
+            let pending = false
+            for k in 0..d.insts[i].items.len() {
+                if d.insts[i].items[k].kind != 'r' { continue }
+                let path = d.insts[i].items[k].name.clone()
+                let node = d.source_node(mut e, path)
+                if e.depend(job, node, false) == reactive.Dep.Pending { pending = true }
+            }
+            if pending { return reactive.Poll.Waiting }
+        }
+        e.publish(job, told ?? Val.Nil)
+        if d.insts[i].rule != NONE && !d.insts[i].up { d.notes.push(Note.Done(source)) }
+        reactive.Poll.Completed
+    }
+}
+
+fn Build.push(mut b: Build, mut e: reactive.Engine<Val, u32>, job: reactive.Job, inst: u32, work: Work) {
+    b.ids += 1
+    let t = Task { inst, work, job, id: b.ids }
+    e.submit(job, b.ids)
+    if work == Work.Start { b.starts.push(t) } else { b.queue.push(t) }
+}
+
+fn Build.fail(mut b: Build, mut e: reactive.Engine<Val, u32>, job: reactive.Job, inst: u32) -> reactive.Poll {
+    b.notes.push(Note.Failed(inst))
+    e.fail(job, reactive.Diagnostic.new("BUILD_FAILED", "target failed"))
+    reactive.Poll.Waiting
+}
+
+fn Build.cycle(mut b: Build, mut e: reactive.Engine<Val, u32>, inst: u32) -> reactive.Poll {
+    // `Engine.depend` has failed the node already.
+    let _ = e.len()
+    b.errors.push("error[DEP_CYCLE]: dependency cycle\n")
+    b.notes.push(Note.Failed(inst))
+    reactive.Poll.Waiting
+}
+
+fn Build.source_node(mut b: Build, mut e: reactive.Engine<Val, u32>, path: str) -> u32 {
+    if b.index.contains(path) { return e.node(path) }
+    b.add(mut e, path, path, NONE, [], NONE)
+}
+
+fn Build.add(mut b: Build, mut e: reactive.Engine<Val, u32>, key: str, name: str, rule: u32, move scope: Vec<(str, str)>, by: u32) -> u32 {
+    let node = e.define(key)
+    b.index.insert(key.clone(), b.insts.len().to_u32())
+    b.insts.push(Inst {
+        key: key.clone(), rule, name: name.clone(), node, scope, caps: 0, outputs: [], env: [], shell: [], print: "", wants: [], step: Step.New, at: 0,
+        needs: [], changed: [], items: [], reads: [], wrote: [], started: 0, cause: "", failed: false, ran: false, tries: 0, base: 0, by,
+    })
+    node
+}
+
+// ---------------------------------------------------------------------------
+// File identity and the state log
+
+/// Content digest of a file, "-" when missing. A digest is reused while size,
+/// times and inode are unchanged; one taken within a clock tick of the file's
+/// last change is not remembered, because a later write could go unnoticed.
+/// Forgets observations that an effect may have changed.
+fn Build.thaw(mut b: Build, mut vm: Vm) {
+    if !b.known.is_empty() { b.known = Map.new() }
+    if !vm.globs.is_empty() { vm.globs = Map.new() }
+}
+
+fn Build.digest(mut b: Build, path: str) -> str needs { std.sys.Env, Posix, std.os.Libc, std.sys.Clock } {
+    if b.known.lookup_str(path) is .Some(id) { return id.clone() }
+    let id = b.measure(path)
+    // While recipes run, files may change at any time.
+    if b.running.is_empty() { b.known.insert(path.clone(), id.clone()) }
+    id
+}
+
+fn Build.measure(mut b: Build, path: str) -> str needs { std.sys.Env, Posix, std.os.Libc, std.sys.Clock } {
+    let .Some(m) = meta(path) else { return "-" }
+    if m.is_dir() { return "dir" }
+    if b.stamps.lookup(path) is .Some(s) {
+        if s.size == m.size && s.mtime == m.mtime && s.ctime == m.ctime && s.ino == m.ino { return s.id.clone() }
+    }
+    let id = shared_digest(path, m)
+    if wall_ns() - m.ctime > 20000000 {
+        b.save_line("S\t${escape(path)}\t${m.size}\t${m.mtime}\t${m.ctime}\t${m.ino}\t$id\n")
+        b.stamps.insert(path.clone(), Stamp { size: m.size, mtime: m.mtime, ctime: m.ctime, ino: m.ino, id: id.clone() })
+    }
+    id
+}
+
+/// Identity of an artifact. A symbolic link is its own target text: what the
+/// link leads to belongs to whoever made that, and may not exist.
+fn Build.identity(mut b: Build, path: str) -> str needs { std.sys.Env, std.os.Libc, Posix, std.sys.Clock } {
+    if (try std.os.lstat_bytes(std.bytes.of_str(path))) is .Ok(st) && std.sys.stat_mode(st).to_u32() & 61440 == 40960 { return "link ${text_digest(read_link(path))}" }
+    b.digest(path)
+}
+
+/// Files from this size on have their digest kept for every project.
+const SHARED_SIZE: u64 = 262144
+
+/// The digest of a file. Large ones, such as compilers, are remembered in the
+/// user's cache by path and identity, so that no project hashes them again.
+/// The format is the one of the Go implementation. Any failure means hashing.
+fn shared_digest(path: str, m: Meta) -> str needs { std.sys.Clock, std.sys.Env, Posix, std.os.Libc } {
+    if m.size < SHARED_SIZE || !path.starts_with("/") || (env_value("KAME_DIGEST_CACHE") ?? "") == "0" { return file_digest(path, m.size) }
+    let base = env_value("XDG_CACHE_HOME") ?? ""
+    if std.os.target() is .MacOs || base.is_empty() {
+        let home = env_value("HOME") ?? ""
+        base = if home.is_empty() { "" } else if std.os.target() is .MacOs { "$home/Library/Caches" } else { "$home/.cache" }
+    }
+    if !base.starts_with("/") { return file_digest(path, m.size) }
+    let name = "$base/kame/digests/${text_digest(path)}"
+    let record = std.bytes.Bytes.new()
+    record.push_str("KDM1")
+    for x in [m.dev, m.ino, m.size, m.mtime.to_u64(), m.ctime.to_u64()] { record.push_u64_le(x) }
+    if slurp(name) is .Some(old) && old.len() == 76 && old.view_range(0, 44) == record.view_of() { return std.text.to_hex(std.slice.to_vec(old.view_range(44, 76))) }
+    let id = file_digest(path, m.size)
+    if id.len() != 64 || wall_ns() - std.num.max(m.mtime, m.ctime) < 2000000000 { return id }
+    let digits = std.bytes.of_str(id)
+    for k in 0..32 { record.push_byte((hex_digit(digits[k * 2]) ?? 0) * 16 + (hex_digit(digits[k * 2 + 1]) ?? 0)) }
+    let _ = write_atomic(name, record.view_of())
+    id
+}
+
+/// Hashes in pieces, so large artifacts stay out of memory. The buffer is no
+/// larger than a file of the expected `size` needs.
+fn file_digest(path: str, size: u64) -> str needs { Posix, std.os.Libc } {
+    let .Ok(fd) = (try std.os.Libc.open(path, O_RDONLY | O_CLOEXEC, 0)) else { return "?" }
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    let piece = std.num.min(std.num.max(size + 1, 512), 262144)
+    while read_fd(fd, mut buf, piece) > 0 {
+        h.update(buf.view_of())
+        buf.clear()
+    }
+    let file = std.os.from_raw(fd)
+    std.os.close_quiet(move file)
+    std.text.to_hex(h.finish().to_vec())
+}
+
+fn text_digest(s: str) -> str { std.text.to_hex(std.crypto.sha256(std.bytes.of_str(s)).to_vec()) }
+
+fn Build.save_line(mut b: Build, s: str) {
+    b.log.push_str(s)
+    b.lines += 1
+}
+
+const STATE: str = ".kame/cache/file-context/state.log"
+/// Closes a line that an interrupted run left without its end.
+const TORN: str = "torn"
+
+fn Build.load(mut b: Build) needs { Posix, std.os.Libc } {
+    let .Some(text) = slurp(STATE) else { return }
+    let v = text.view_of()
+    let k: u64 = 0
+    // Every line starts with a letter and a tab.
+    b.spoiled = v.len > 0 && (v.len < 2 || v[1] != '\t')
+    while k < v.len {
+        let e = std.bytes.find_byte(v, k, v.len, '\n')
+        // A torn last line was never completed; ignore it.
+        if e >= v.len {
+            b.torn = true
+            break
+        }
+        let f = fields(v[k..e])
+        k = e + 1
+        b.lines += 1
+        if f[f.len() - 1] == TORN { continue }
+        if f[0] == "S" && f.len() == 7 {
+            b.stamps.insert(f[1].clone(), Stamp {
+                size: (parse_int(f[2]) ?? 0).to_u64(), mtime: parse_int(f[3]) ?? 0, ctime: parse_int(f[4]) ?? 0, ino: (parse_int(f[5]) ?? 0).to_u64(),
+                id: f[6].clone(),
+            })
+        } else if f[0] == "R" && f.len() > 1 {
+            let items: Vec<Item> = []
+            let j: u64 = 2
+            while j + 2 < f.len() {
+                items.push(Item { kind: if f[j].is_empty() { ' ' } else { f[j].byte(0) }, name: f[j + 1].clone(), id: f[j + 2].clone() })
+                j += 3
+            }
+            b.records.insert(f[1].clone(), move items)
+        }
+    }
+}
+
+fn record_line(key: str, items: Vec<Item>) -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str("R\t${escape(key)}")
+    for x in items {
+        s.push_byte('\t')
+        s.push_byte(x.kind)
+        s.push_str("\t${escape(x.name)}\t${escape(x.id)}")
+    }
+    s.push_byte('\n')
+    s.to_str() ?? ""
+}
+
+/// Remembers the large sources this run vetted.
+fn Vm.persist_vetted(mut vm: Vm) needs { Posix, std.os.Libc } {
+    if vm.vetted.is_empty() { return }
+    let all = std.bytes.Bytes.new()
+    // Old digests go once there are many.
+    if slurp(PARSED) is .Some(old) && old.view_of().len < 8192 { all.push_bytes(old.view_of()) }
+    all.push_bytes(vm.vetted.view_of())
+    let _ = try std.os.mkdir_all(".kame")
+    let _ = write_atomic(PARSED, all.view_of())
+    vm.vetted.clear()
+}
+
+/// Appends pending log lines; rewrites the log once most lines are stale.
+fn Build.persist(mut b: Build) needs { Posix, std.os.Libc } {
+    if b.log.is_empty() { return }
+    if b.spoiled || b.lines > 256 && b.lines > 3 * (b.records.len() + b.stamps.len()) {
+        let all = std.bytes.Bytes.new()
+        b.records.for_each { k, v => all.push_str(record_line(k, v)) }
+        b.stamps.for_each { k, s => all.push_str("S\t${escape(k)}\t${s.size}\t${s.mtime}\t${s.ctime}\t${s.ino}\t${s.id}\n") }
+        if write_atomic(STATE, all.view_of()) {
+            b.lines = b.records.len() + b.stamps.len()
+            b.torn = false
+            b.spoiled = false
+            b.log.clear()
+        }
+        return
+    }
+    let _ = try std.os.mkdir_all(dirname(STATE))
+    let .Ok(fd) = (try std.os.Libc.open(STATE, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 420)) else { return }
+    if b.torn {
+        let all = std.bytes.Bytes.new()
+        all.push_str("\t$TORN\n")
+        all.push_bytes(b.log.view_of())
+        b.log = all
+        b.torn = false
+    }
+    let _ = write_fd(fd, b.log.view_of())
+    let file = std.os.from_raw(fd)
+    std.os.close_quiet(move file)
+    b.log.clear()
+}
+
+/// Identity of a definition: its value, or its source text for functions.
+fn Vm.definition_id(mut vm: Vm, k: u32) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let v = vm.global(k, 0)?
+    let buf = std.bytes.Bytes.new()
+    if v is .Func(id) {
+        let p = vm.h.funcs[id.to_u64()].proto.to_u64()
+        let pos = vm.code.nodes[vm.code.protos[p].body.to_u64()].pos
+        let s = vm.source_of(pos)
+        let text = vm.code.sources[s].text.view_of()
+        let at = std.num.min((pos - vm.code.sources[s].base).to_u64(), text.len)
+        let from = at
+        while from > 0 && text[from - 1] != '\n' { from -= 1 }
+        // The function's own line plus every following indented line.
+        let end = std.bytes.find_byte(text, at, text.len, '\n')
+        while end + 1 < text.len && (is_blank(text[end + 1]) || text[end + 1] == '\n') { end = std.bytes.find_byte(text, end + 1, text.len, '\n') }
+        buf.push_bytes(text[from..end])
+        for j in 0..vm.h.funcs[id.to_u64()].caps.len() { let _ = vm.h.push_source(mut buf, vm.h.funcs[id.to_u64()].caps[j]) }
+    } else if !vm.h.push_source(mut buf, v) {
+        for s in vm.code.sources { buf.push_bytes(s.text.view_of()) }
+    }
+    std.text.to_hex(std.crypto.sha256(buf.view_of()).to_vec())
+}
+
+/// Current identity of a recorded observation.
+fn Build.identify(mut b: Build, mut vm: Vm, kind: u8, name: str) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    match kind {
+        'r' | 'i' => b.digest(name),
+        'o' => b.identity(name),
+        'g' | 'm' | 'G' => vm.entry_id(kind, name),
+        'E' => {
+            let own = words_of(name)
+            let all: Vec<str> = []
+            vm.env.for_each { k, v =>
+                if !own.contains(k) { all.push("$k=$v") }
+            }
+            all.sort()
+            text_digest(joined(all, "\0"))
+        }
+        'e' => if vm.env.lookup_str(name) is .Some(s) { text_digest(s) } else { "-" },
+        'd' => {
+            let f = fields(std.bytes.of_str(name))
+            let module = (parse_int(f[0]) ?? 0).to_u32()
+            let .Some(id) = vm.h.name_ids_find(if f.len() > 1 { f[1] } else { "" }) else { return "-" }
+            let .Some(k) = vm.g.find(module, id) else { return "-" }
+            vm.definition_id(k)?
+        }
+        't' => if meta(name) is .Some(m) { "${m.size}:${m.mtime}:${m.ino}" } else { "-" },
+        _ => "",
+    }
+}
+
+fn Build.observe(mut b: Build, mut vm: Vm, i: u64, kind: u8, name: str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let own: Option<str> = .None
+    // Nothing tells when memory changes.
+    if vm.watch.on() && !vm.memory.is_empty() && name.starts_with(vm.memory) { vm.watch.polling = true }
+    // The recipe saw the variables that the rule sets, not those around it.
+    if kind == 'e' { for v in b.insts[i].env { if v.0 == name { own = .Some(v.1.clone()) } } }
+    let id = if own is .Some(s) { text_digest(s) } else if kind == 'E' { b.env_id(vm, i, name) } else { (try b.identify(mut vm, kind, name)).ok() ?? "?" }
+    b.insts[i].items.push(Item { kind, name: name.clone(), id })
+}
+
+/// Looks up a program that a recipe used, so that later recipes know it when
+/// they start. Directories of the project may still gain programs.
+fn Vm.learn_tool(mut vm: Vm, path: str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let name = basename(path)
+    if vm.trace.on || vm.paths.contains_str(name) || !vm.search_dir.is_empty() { return }
+    for d in (vm.search ?? "/usr/local/bin:/usr/bin:/bin").split(":") { if !d.starts_with("/") || "$d/".starts_with("${vm.dir}/") { return } }
+    let _ = vm.executable(name)
+}
+
+// ---------------------------------------------------------------------------
+// Host work
+
+fn Vm.path_list(mut vm: Vm, xs: Vec<str>) -> Val {
+    let out: Vec<Val> = []
+    for s in xs { out.push(vm.h.str(s.clone())) }
+    vm.h.list(move out)
+}
+
+/// Pushes the captures and target arguments of an instance.
+fn Build.push_scope(b: Build, mut vm: Vm, i: u64) {
+    vm.scope = b.insts[i].scope.clone()
+    let r = b.insts[i].rule.to_u64()
+    for c in vm.rules[r].captures {
+        let name = vm.h.names[c.to_u64()].clone()
+        let v = Val.Nil
+        let count = b.insts[i].caps
+        if positional(name) is .Some(k) && k < count { v = vm.h.str(b.insts[i].scope[k].1.clone()) }
+        for s in b.insts[i].scope { if s.0 == name { v = vm.h.str(s.1.clone()) } }
+        if v is .Nil && name == "captures" {
+            let all: Vec<Val> = []
+            for k in 0..count { all.push(vm.h.str(b.insts[i].scope[k].1.clone())) }
+            v = vm.h.list(move all)
+        }
+        vm.stack.push(v)
+    }
+    for k in 0..vm.rules[r].args.len() {
+        let name = vm.h.names[vm.rules[r].args[k].to_u64()].clone()
+        let v = vm.rules[r].defaults[k]
+        for s in b.insts[i].scope { if s.0 == name { v = vm.h.str(s.1.clone()) } }
+        vm.stack.push(v)
+    }
+}
+
+/// A target argument in which `~` stands for the home directory.
+fn Vm.home_argument(mut vm: Vm, text: str, name: str, pos: u32) -> str fails { Err } {
+    if text != "~" && !text.starts_with("~/") { return text.clone() }
+    let full = vm.at_home(text)
+    if full.starts_with("~") { fail vm.err("TGT_ARGUMENT", "target argument $name requires an absolute HOME for ~", pos) }
+    full
+}
+
+/// Finds or creates the node producing `name`; `NONE` when nothing does.
+fn Build.resolve(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, name: str, by: u32, args: Vec<(str, str)>, pos: u32) -> u32 needs { std.os.Libc } fails { Err } {
+    let found: Option<Choice> = .None
+    let full = ""
+    if !pathlike(name) { found = vm.choose(name, false)? }
+    if found.is_none() {
+        full = normalize(absolute(vm.dir, vm.homed(name)))
+        found = vm.choose(full, true)?
+    }
+    if found.is_none() && by == NONE && first_space(name) is .Some(at) && vm.choose(name[..at].clone(), false)? is .Some(c) {
+        // One word of the command line may hold a target and its arguments.
+        let given = vm.target_words(name, at, c.rule, true)?
+        return b.resolve(mut vm, mut e, name[..at].clone(), by, given, pos)?
+    }
+    let .Some(c) = found else { return NONE }
+    let r = c.rule.to_u64()
+    for k in 0..args.len() {
+        let a = args[k].clone()
+        for j in 0..k {
+            if args[j].0 != a.0 { continue }
+            let e = vm.err("TGT_ARGUMENT", "duplicate target argument: ${a.0}", pos)
+            let full_name = name.clone()
+            for x in args { full_name.push(" ${x.0}=${x.1}") }
+            if by == NONE { vm.errs.all[e.id.to_u64()].target = full_name }
+            fail e
+        }
+        let known = false
+        for x in vm.rules[r].args { if vm.h.names[x.to_u64()] == a.0 { known = true } }
+        if known { continue }
+        let full_name = name.clone()
+        for x in args { full_name.push(" ${x.0}=${x.1}") }
+        if by == NONE { fail vm.no_rule(full_name) }
+        fail vm.err("TGT_ARGUMENT", "unknown target argument: ${a.0}", pos)
+    }
+    let scope = c.caps.clone()
+    let key = "rule ${c.rule}"
+    for x in c.caps { key.push("\t${escape(x.0)}=${escape(x.1)}") }
+    let label = name.clone()
+    for k in 0..vm.rules[r].args.len() {
+        let want = vm.h.names[vm.rules[r].args[k].to_u64()].clone()
+        let given = false
+        for a in args {
+            if a.0 != want { continue }
+            given = true
+            scope.push((a.0.clone(), vm.home_argument(a.1, want, pos)?))
+            key.push("\t${escape(a.0)}=${escape(a.1)}")
+            label.push(" ${a.0}=${a.1}")
+        }
+        if !given && vm.rules[r].defaults[k] is .Str(s) && vm.h.strs[s.to_u64()].starts_with("~") {
+            let text = vm.h.strs[s.to_u64()].clone()
+            scope.push((want.clone(), vm.home_argument(text, want, pos)?))
+        }
+        if !given && vm.rules[r].defaults[k] is .Unset { fail vm.err("TGT_ARGUMENT", "missing required target argument: $want", pos) }
+    }
+    if b.index.contains(key) { return e.node(key) }
+    let outputs: Vec<str> = []
+    let file = vm.rules[r].flags & 3 == RULE_FILE
+    if file {
+        for k in 0..vm.rules[r].outputs.len() {
+            let t = vm.rules[r].outputs[k].clone()
+            let s = if has_braces(t) { vm.fill(t, c.caps, vm.rules[r].pos)? } else if has_glob(t) && !full.is_empty() { name.clone() } else { unescape(t) }
+            if outputs.contains(s) { fail vm.err("PARSE_ERR", "duplicate output path: $s", vm.rules[r].pos) }
+            outputs.push(s)
+        }
+        // A file outside of the project keeps the spelling of its request.
+        if !full.is_empty() && !name.starts_with("/") && full.starts_with(if vm.dir == "/" { "/" } else { "${vm.dir}/" }) { label = "./${relative_to(vm.dir, full)}" }
+    } else { outputs.push(name.clone()) }
+    let node = b.add(mut e, key, label, c.rule, move scope, by)
+    let flags = vm.rules[c.rule.to_u64()].flags
+    if flags & RULE_ALWAYS != 0 || (flags & 3 == RULE_TASK && flags & RULE_CACHED == 0) { b.restless.insert(node) }
+    let i = b.insts.len() - 1
+    b.insts[i].outputs = outputs
+    b.insts[i].caps = c.caps.len()
+    node
+}
+
+/// Evaluates lazy definitions afresh under the environment of a rule. Returns
+/// what `unscope` needs, or nothing when the rule sets no variables.
+fn Vm.scope_env(mut vm: Vm, vars: Vec<(str, str)>) -> Option<Scoped> {
+    if vars.is_empty() { return .None }
+    let env = vm.env.clone()
+    // The list keeps the earlier values alive.
+    let vals = vm.h.list(vm.g.vals.clone())
+    vm.stack.push(vals)
+    for v in vars { vm.env_set(v.0, .Some(v.1.clone())) }
+    for k in 0..vm.g.vals.len() { if vm.g.lazy[k] != NONE || !vm.g.more[k].is_empty() { vm.g.vals[k] = Val.Unset } }
+    .Some(Scoped { env, vals })
+}
+
+/// The current environment and definitions, for `unscope`.
+fn Vm.keep_scope(mut vm: Vm) -> Option<Scoped> {
+    let vals = vm.h.list(vm.g.vals.clone())
+    vm.stack.push(vals)
+    .Some(Scoped { env: vm.env.clone(), vals })
+}
+
+fn Vm.unscope(mut vm: Vm, move s: Option<Scoped>) {
+    let .Some(x) = s else { return }
+    if x.vals is .List(id) { for k in 0..vm.h.lists[id.to_u64()].len() { vm.g.vals[k] = vm.h.lists[id.to_u64()][k] } }
+    vm.env = x.env.clone()
+    vm.env_dirty = true
+    vm.paths = Map.new()
+}
+
+struct Scoped { env: Map<str, str>, vals: Val }
+
+/// Evaluates the settings of a rule. Mistaken ones refuse the target before
+/// anything of it runs.
+fn Build.prepare(mut b: Build, mut vm: Vm, inst: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let i = inst.to_u64()
+    let set = try b.settings(mut vm, i)
+    if set is .Err(x) { b.refuse(mut vm, i, x) }
+    set?
+}
+
+/// Lets a mistake in what a target declares end the build before it starts.
+fn Build.refuse(b: Build, mut vm: Vm, i: u64, x: Err) {
+    let k = x.id.to_u64()
+    if k >= vm.errs.all.len() { return }
+    let at = vm.rules[b.insts[i].rule.to_u64()].pos
+    vm.errs.all[k].fatal = true
+    vm.errs.all[k].sealed = true
+    if !vm.composed { vm.errs.all[k].target = b.insts[i].name.clone() }
+    vm.errs.all[k].frames = [f.clone() for f in vm.errs.all[k].frames if f.pos != at && vm.errs.all[k].pos != 0]
+}
+
+/// `own` over `given`, in the order of names.
+fn overlaid(given: Vec<(str, str)>, own: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for v in given { if !own.any({ o => o.0 == v.0 }) { out.push((v.0.clone(), v.1.clone())) } }
+    for k in 0..own.len() {
+        let last = true
+        for j in k + 1..own.len() { if own[j].0 == own[k].0 { last = false } }
+        if last { out.push((own[k].0.clone(), own[k].1.clone())) }
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+fn same_env(a: Vec<(str, str)>, b: Vec<(str, str)>) -> bool {
+    if a.len() != b.len() { return false }
+    for x in a { if !b.any({ y => y.0 == x.0 && y.1 == x.1 }) { return false } }
+    true
+}
+
+/// Binds `node`, which `by` requires, to the environment of `by`. A recipe
+/// runs once, so whoever shares it has to agree on what it sees.
+fn Build.claim(mut b: Build, mut vm: Vm, e: reactive.Engine<Val, u32>, node: u32, by: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let k = (b.index.lookup_str(e.key(node)) ?? NONE).to_u64()
+    if k >= b.insts.len() || b.insts[k].rule == NONE || k == by { return }
+    let env = [(v.0.clone(), v.1.clone()) for v in b.insts[by].env]
+    if !b.insts[k].claimed {
+        b.insts[k].claimed = true
+        b.insts[k].given = env
+        return
+    }
+    if same_env(b.insts[k].given, env) { return }
+    // Own settings may hide the difference.
+    let saved = vm.save()
+    let old = std.mem.replace(mut b.insts[k].given, [])
+    let r = try b.settings(mut vm, k)
+    vm.restore(saved)
+    let own = b.insts[k].env.clone()
+    b.insts[k].given = old
+    b.insts[k].env = overlaid(b.insts[k].given, own)
+    r?
+    if !same_env(b.insts[k].env, overlaid(env, own)) { fail vm.err("ENV_CONFLICT", "shared prerequisite has a different recipe environment", 0) }
+}
+
+/// Identity of the environment a process of the instance starts with: what the
+/// rule and the command line set, and the inherited variables that count.
+fn Build.env_id(mut b: Build, vm: Vm, i: u64, except: str) -> str {
+    let own = words_of(except)
+    let key = "$except\n"
+    for v in b.insts[i].env { key.push("${escape(v.0)}=${escape(v.1)}\n") }
+    if b.env_ids.lookup_str(key) is .Some(id) { return id }
+    let all: Vec<str> = []
+    let usual = words_of(MONITORED)
+    vm.env.for_each { k, v =>
+        if !b.insts[i].env.any({ o => o.0 == k }) && !own.contains(k) && (own.contains("+$k") || vm.env_given.contains(k) || env_counts(b.monitored, usual, k)) { all.push("$k=$v") }
+    }
+    for v in b.insts[i].env { all.push("${v.0}=${v.1}") }
+    all.sort()
+    let id = text_digest(joined(all, "\0"))
+    b.env_ids.insert(key, id.clone())
+    id
+}
+
+/// Evaluates prerequisites.
+fn Build.plan(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, inst: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let i = inst.to_u64()
+    let r = b.insts[i].rule.to_u64()
+    let pos = vm.rules[r].pos
+    if vm.rules[r].kind == 2 && (vm.rules[r].flags & 3 != RULE_FILE || vm.rules[r].outputs.len() != 1) {
+        let e = vm.err("EXPR_INVALID", "expression body requires exactly one local file output", 0)
+        vm.errs.all[e.id.to_u64()].fatal = true
+        vm.errs.all[e.id.to_u64()].sealed = true
+        fail e
+    }
+    if vm.rules[r].kind == CLEANING {
+        // Before any prerequisite named after it is looked at.
+        if !vm.look { b.clean_now(mut vm, i)? }
+        return
+    }
+    let _ = vm.scope_env(b.insts[i].env)
+    vm.stack.push(vm.rules[r].inputs)
+    let at = vm.stack.len()
+    b.push_scope(mut vm, i)
+    vm.selecting = true
+    vm.deciding = true
+    let r = try vm.apply(at, pos)
+    vm.selecting = false
+    vm.deciding = vm.scouting
+    if r is .Err(x) && x.id.to_u64() < vm.errs.all.len() && b.insts[i].by == NONE {
+        let code = vm.errs.all[x.id.to_u64()].code.clone()
+        if code != "FS_ERR" && code != "HOST_FAIL" && !code.starts_with("TGT_") && code != "DEP_CYCLE" && code != "GEN_REQUIRED" { b.refuse(mut vm, i, x) }
+    }
+    let v = r?
+    vm.stack.push(v)
+    let floor = vm.stack.len()
+    let wants: Vec<Want> = []
+    let .List(all) = v else { return }
+    for k in 0..vm.h.lists[all.to_u64()].len() {
+        let .List(t) = vm.h.lists[all.to_u64()][k] else { continue }
+        let .Int(group) = vm.h.lists[t.to_u64()][0] else { continue }
+        let order = vm.h.lists[t.to_u64()][1].truthy()
+        let x = vm.h.lists[t.to_u64()][2]
+        if x is .Func(_) {
+            if b.insts[i].behind < group && !vm.look {
+                for w in wants { if w.node != NONE && !b.insts[i].needs.contains(e.key(w.node)) { b.insts[i].needs.push(e.key(w.node)) } }
+                b.insts[i].behind = group
+                if !b.insts[i].needs.is_empty() { fail Err { id: NEEDING } }
+            }
+            vm.stack.push(x)
+            vm.deciding = true
+            let y = try vm.apply(vm.stack.len(), pos)
+            vm.deciding = vm.scouting
+            x = y?
+            vm.stack.push(x)
+        }
+        b.flatten(mut vm, mut e, inst, x, group, order, pos, mut wants)?
+    }
+    b.insts[i].wants = wants
+    vm.stack.truncate(floor - 1)
+}
+
+/// Replaces the named groups of an input pattern by the target's captures:
+/// `./out/{name:*}.o : ./src/{name:*}.c` pairs each object with its source.
+fn Vm.bound_captures(mut vm: Vm, pat: str, scope: Vec<(str, str)>, count: u64, pos: u32) -> str fails { Err } {
+    let b: [u8] = pat
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < b.len {
+        if b[k] == '\\' && k + 1 < b.len {
+            out.push_bytes(b[k..k + 2])
+            k += 2
+            continue
+        }
+        let end = k + 1
+        while b[k] == '{' && end < b.len && name_char(b[end]) { end += 1 }
+        if b[k] != '{' || end == k + 1 {
+            out.push_byte(b[k])
+            k += 1
+            continue
+        }
+        let name = std.bytes.to_str(b[k + 1..end]) ?? ""
+        let hit = false
+        for j in 0..count {
+            if scope[j].0 != name && positional(name) != .Some(j) { continue }
+            push_escaped(mut out, scope[j].1)
+            hit = true
+            break
+        }
+        if !hit { fail vm.err("PAT_INVALID", "pattern reference is missing: $name", pos) }
+        k = group_close(b, k) + 1
+    }
+    out.to_str() ?? ""
+}
+
+fn Build.flatten(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, inst: u32, x: Val, group: i64, order: bool, pos: u32, mut out: Vec<Want>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    match x {
+        .Nil => {}
+        .List(id) => {
+            for k in 0..vm.h.lists[id.to_u64()].len() {
+                let y = vm.h.lists[id.to_u64()][k]
+                b.flatten(mut vm, mut e, inst, y, group, order, pos, mut out)?
+            }
+        }
+        .Pat(id) => {
+            let raw = vm.h.strs[id.to_u64()].clone()
+            let pat = vm.bound_captures(raw, b.insts[inst.to_u64()].scope, b.insts[inst.to_u64()].caps, pos)?
+            if pat != raw && !has_glob(pat) {
+                b.want(mut vm, mut e, inst, unescape(pat), false, group, order, pos, mut out)?
+                return
+            }
+            let found: Vec<str> = []
+            vm.expand_glob(pat, true, mut found)
+            for s in found { b.want(mut vm, mut e, inst, s, false, group, order, pos, mut out)? }
+        }
+        .Str(id) | .Path(id) => {
+            let s = vm.h.strs[id.to_u64()].clone()
+            b.want(mut vm, mut e, inst, s, false, group, order, pos, mut out)?
+        }
+        .Sym(id) => {
+            let s = vm.h.names[id.to_u64()].clone()
+            b.want(mut vm, mut e, inst, s, true, group, order, pos, mut out)?
+        }
+        _ => { fail vm.err("EXPR_INVALID", "a rule input must be a string, resource, list or nil; got ${vm.h.kind(x)}", pos) }
+    }
+}
+
+fn env_name(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !(std.text.is_ascii_alnum(c) || c == '_') { return false } }
+    b.len > 0 && !std.text.is_ascii_digit(b[0])
+}
+
+fn first_space(s: str) -> Option<u64> {
+    let b = std.bytes.of_str(s)
+    for k in 0..b.len() { if is_white(b.byte(k)) { return .Some(k) } }
+    .None
+}
+
+fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(s)
+    for k in 0..b.len() + 1 {
+        if k < b.len() && !is_white(b.byte(k)) {
+            word.push_byte(b.byte(k))
+            continue
+        }
+        if word.len() > 0 { out.push(word.to_str() ?? "") }
+        word.clear()
+    }
+    out
+}
+
+/// The arguments in a name such as `deploy region=west`, whose target ends at
+/// `at` and is made by `rule`.
+fn Vm.target_words(mut vm: Vm, name: str, at: u64, rule: u32, root: bool) -> Vec<(str, str)> fails { Err } {
+    let given: Vec<(str, str)> = []
+    for w in words_of(name[at..].clone()) {
+        let k = std.bytes.find_byte(std.bytes.of_str(w).view_of(), 0, w.len(), '=')
+        let wrong = ""
+        if k == 0 || k >= w.len() { wrong = "malformed target argument assignment: $w" } else {
+            let known = false
+            for x in vm.rules[rule.to_u64()].args { if vm.h.names[x.to_u64()] == w[..k] { known = true } }
+            if !known { wrong = "unknown target argument: ${w[..k]}" }
+            for g in given { if g.0 == w[..k] { wrong = "duplicate target argument: ${g.0}" } }
+        }
+        if !wrong.is_empty() {
+            let e = vm.err("TGT_ARGUMENT", move wrong, 0)
+            if root { vm.errs.all[e.id.to_u64()].target = name.clone() }
+            fail e
+        }
+        given.push((w[..k].clone(), w[k + 1..].clone()))
+    }
+    given
+}
+
+fn Build.want(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, inst: u32, name: str, symbol: bool, group: i64, order: bool, pos: u32, mut out: Vec<Want>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let node = b.resolve(mut vm, mut e, name, inst, [], pos)?
+    let path = ""
+    if node == NONE && !symbol && first_space(name) is .Some(at) && vm.choose(name[..at].clone(), false)? is .Some(c) {
+        let given = vm.target_words(name, at, c.rule, false)?
+        node = b.resolve(mut vm, mut e, name[..at].clone(), inst, given, 0)?
+    }
+    let task = true
+    if node != NONE {
+        let n = b.insts[(b.index.lookup_str(e.key(node)) ?? 0).to_u64()].rule
+        task = vm.rules[n.to_u64()].flags & 3 != RULE_FILE
+    }
+    if node == NONE && !pathlike(name) {
+        if vm.h.name_ids_find(name) is .Some(id) && vm.g.find(0, id) is .Some(k) {
+            if !order {
+                let ident = vm.definition_id(k)?
+                b.insts[inst.to_u64()].items.push(Item { kind: 'd', name: "0\t$name", id: ident })
+            }
+            out.push(Want { group, order, name: name.clone(), path: "", node: NONE, symbol: true })
+            return
+        }
+        if symbol || !exists(name) { fail vm.err("TGT_NO_RULE", "no rule for target: $name", 0) }
+    }
+    if node == NONE || !task { path = normalize(absolute(vm.dir, vm.host_file(name))) }
+    if node == NONE { node = b.source_node(mut e, path) } else { b.claim(mut vm, e, node, inst.to_u64())? }
+    out.push(Want { group, order, name: name.clone(), path, node, symbol: task && path.is_empty() })
+}
+
+fn Build.settings(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let r = b.insts[i].rule.to_u64()
+    let print = "${if b.opt.retry > 0 { "retry ${b.opt.retry}\n" } else { "" }}${vm.rules[r].body_text}\n${joined(b.insts[i].outputs, "\n")}"
+    for s in b.insts[i].scope { print.push("\n${s.0}=${s.1}") }
+    b.insts[i].env = []
+    b.insts[i].shell = []
+    let shell = Val.Nil
+    let given = false
+    let tty = false
+    let foreground = false
+    b.insts[i].may_read = []
+    b.insts[i].may_unset = []
+    if !(vm.rules[r].meta is .Nil) {
+        vm.stack.push(vm.rules[r].meta)
+        let at = vm.stack.len()
+        b.push_scope(mut vm, i)
+        vm.deciding = true
+        let x = try vm.apply(at, vm.rules[r].pos)
+        vm.deciding = vm.scouting
+        let v = x?
+        vm.stack.push(v)
+        let .Rec(id) = v else { fail vm.err("EXPR_INVALID", "rule settings must be a record; got ${vm.h.kind(v)}", vm.rules[r].pos) }
+        if b.is_service(vm, i) {
+            let read = try vm.service_config(v)
+            if read is .Err(e) { if vm.rules[r].meta is .Func(f) { vm.errs.all[e.id.to_u64()].pos = vm.code.nodes[vm.code.protos[vm.h.funcs[f.to_u64()].proto.to_u64()].body.to_u64()].pos } }
+            b.insts[i].service = read?
+        }
+        let text = std.bytes.Bytes.new()
+        let _ = vm.h.push_source(mut text, v)
+        print.push("\n${text.to_str() ?? ""}")
+        for k in 0..vm.h.recs[id.to_u64()].keys.len() {
+            let key = vm.h.names[vm.h.recs[id.to_u64()].keys[k].to_u64()].clone()
+            let x = vm.h.recs[id.to_u64()].vals[k]
+            match key {
+                "shell" => {
+                    shell = x
+                    given = true
+                }
+                "env" => {
+                    let .Rec(vars) = x else { fail vm.err("EXPR_INVALID", "env metadata requires a record of strings", 0) }
+                    for j in 0..vm.h.recs[vars.to_u64()].keys.len() {
+                        let name = vm.h.names[vm.h.recs[vars.to_u64()].keys[j].to_u64()].clone()
+                        let text = if vm.h.recs[vars.to_u64()].vals[j] is .Str(s) { vm.h.strs[s.to_u64()].clone() } else { "\0" }
+                        if !env_name(name) || text.contains("\0") { fail vm.err("EXPR_INVALID", "env metadata requires valid names and string values without NUL", 0) }
+                        b.insts[i].env.push((name, text))
+                    }
+                }
+                "executor" if vm.rules[r].flags & 3 == RULE_FILE => {
+                    let .Str(s) = x else { fail vm.err("EXPR_INVALID", "executor metadata requires a local or registered remote executor string", 0) }
+                    let to = vm.h.strs[s.to_u64()].clone()
+                    if to != "local" {
+                        if !to.starts_with("remote:") || to.len() == 7 { fail vm.err("EXPR_INVALID", "executor metadata must be local or remote:NAME", 0) }
+                        fail vm.err("FEATURE_UNSUP", "remote executor is not configured: ${to[7..]}", 0)
+                    }
+                }
+                "authority" => {
+                    let .Rec(set) = x else { fail vm.err("EXPR_INVALID", "authority metadata requires a record", 0) }
+                    for j in 0..vm.h.recs[set.to_u64()].keys.len() {
+                        let field = vm.h.names[vm.h.recs[set.to_u64()].keys[j].to_u64()].clone()
+                        if field != "read" && field != "unset" { fail vm.err("EXPR_INVALID", "authority metadata accepts only read and unset", 0) }
+                        let .List(names) = vm.h.recs[set.to_u64()].vals[j] else { fail vm.err("EXPR_INVALID", "authority requires a list of environment names", 0) }
+                        let seen: Vec<str> = []
+                        for v in vm.h.lists[names.to_u64()] {
+                            let name = if v is .Str(s) { vm.h.strs[s.to_u64()].clone() } else { "" }
+                            if !env_name(name) || seen.contains(name) { fail vm.err("EXPR_INVALID", "authority requires distinct valid environment names", 0) }
+                            seen.push(name)
+                        }
+                        if field == "read" { b.insts[i].may_read = seen } else { b.insts[i].may_unset = seen }
+                    }
+                }
+                "tty" => {
+                    if !(x is .Bool(_)) { fail vm.err("EXPR_INVALID", "tty metadata requires true or false", 0) }
+                    tty = x.truthy()
+                }
+                "foreground" => {
+                    if !(x is .Bool(_)) { fail vm.err("EXPR_INVALID", "foreground metadata requires true or false", 0) }
+                    foreground = x.truthy()
+                }
+                _ => {}
+            }
+        }
+        vm.stack.truncate(vm.stack.len() - 1)
+    }
+    if !given && vm.h.name_ids_find("SHELL") is .Some(id) && vm.g.find(0, id) is .Some(k) {
+        vm.deciding = true
+        let x = try vm.global(k, vm.rules[r].pos)
+        vm.deciding = vm.scouting
+        shell = x?
+        given = true
+    }
+    if given && !(shell is .Sym(_) && vm.rules[r].kind != 3) {
+        // A list is the whole command line before the script.
+        if shell is .List(id) {
+            for k in 0..vm.h.lists[id.to_u64()].len() {
+                let .Str(s) = vm.h.lists[id.to_u64()][k] else {
+                    b.insts[i].shell = []
+                    break
+                }
+                b.insts[i].shell.push(vm.h.strs[s.to_u64()].clone())
+            }
+        } else if shell is .Str(s) { b.insts[i].shell = [vm.h.strs[s.to_u64()].clone(), "-c"] }
+        if b.insts[i].shell.is_empty() || b.insts[i].shell[0].is_empty() { fail vm.err("EXPR_INVALID", "shell requires kash, an executable string, or a nonempty string argv list", 0) }
+    }
+    if b.insts[i].shell.is_empty() {
+        b.insts[i].shell = b.opt.shell.clone()
+        if b.insts[i].shell.is_empty() { b.insts[i].shell.push("/bin/sh") }
+        b.insts[i].shell.push("-c")
+    }
+    if foreground && !tty { fail vm.err("EXPR_INVALID", "foreground metadata requires tty: true", 0) }
+    b.insts[i].tty = tty
+    b.insts[i].front = foreground
+    if tty && vm.rules[r].kind > 1 && !vm.rules[r].body_text.is_empty() { fail vm.err("FEATURE_UNSUP", "terminal handoff requires a Kash recipe", 0) }
+    if tty && std.os.target() is .Wasm && vm.rules[r].body is .Func(_) { fail vm.err("FEATURE_UNSUP", "terminal handoff is not supported on Node", 0) }
+    // What the enclosing declaration block computed belongs to the rule.
+    for v in [vm.rules[r].body, vm.rules[r].inputs] {
+        let .Func(f) = v else { continue }
+        for c in vm.h.funcs[f.to_u64()].caps {
+            let x = if c is .Cell(k) { vm.h.cells[k.to_u64()] } else { c }
+            let text = std.bytes.Bytes.new()
+            if vm.h.push_source(mut text, x) { print.push("\n^${std.text.from_utf8_lossy(text.view_of())}") }
+        }
+    }
+    if given { print.push("\ngiven") }
+    for s in b.insts[i].shell { print.push("\n$s") }
+    if !b.insts[i].given.is_empty() { b.insts[i].env = overlaid(b.insts[i].given, b.insts[i].env) }
+    b.insts[i].print = text_digest(print)
+}
+
+fn Build.record_key(b: Build, vm: Vm, i: u64) -> str {
+    if vm.rules[b.insts[i].rule.to_u64()].flags & 3 == RULE_FILE { return relative_to(vm.dir, normalize(absolute(vm.dir, b.insts[i].outputs[0]))) }
+    let s = "task ${b.insts[i].name}"
+    s
+}
+
+/// Record items holding what a cached task printed: `x` stdout, `y` stderr.
+fn is_log(kind: u8) -> bool { kind == 'x' || kind == 'y' }
+
+/// Prints the output of a cached task that did not have to run.
+fn Build.replay(b: Build, mut vm: Vm, i: u64) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.rules[b.insts[i].rule.to_u64()].flags & RULE_CACHED == 0 { return }
+    let items = b.records.lookup_str(b.record_key(vm, i)) ?? []
+    for x in items {
+        if !is_log(x.kind) { continue }
+        let text = std.bytes.of_str(x.name)
+        if vm.json {
+            let line = std.bytes.Bytes.new()
+            line.push_str(b.fields_of(vm, i))
+            push_data(mut line, if x.id == "b" { unlog(x.name) } else { text })
+            line.push_str(",\"cached\":true")
+            if x.id == "t" { line.push_str(",\"truncated\":true") }
+            vm.event(if x.kind == 'x' { "stdout" } else { "stderr" }, line.to_str() ?? "")
+        } else {
+            vm.flush()
+            let raw = if x.id == "b" { unlog(x.name) } else { text }
+            let _ = write_fd(if x.kind == 'x' { 1 } else { 2 }, raw)
+        }
+    }
+}
+
+/// Decides whether the accepted record still holds. False means run.
+fn Build.fresh(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, i: u64) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let r = b.insts[i].rule.to_u64()
+    let flags = vm.rules[r].flags
+    let file = flags & 3 == RULE_FILE
+    // Missing sources fail before any recipe of this target.
+    let named: Map<str, bool> = Map.new()
+    for x in b.insts[i].items { if x.kind == 'i' { named.insert(x.name.clone(), true) } }
+    let ids: Vec<str> = []
+    for k in 0..b.insts[i].wants.len() {
+        let w = b.insts[i].wants[k].clone()
+        if w.path.is_empty() {
+            ids.push("")
+            continue
+        }
+        let id = b.digest(w.path)
+        ids.push(id.clone())
+        if id == "-" && e.key(w.node) == w.path { fail vm.err("TGT_NO_RULE", "required input does not exist: ${w.name}", 0) }
+        // An input named twice is recorded once.
+        let rel = relative_to(vm.dir, w.path)
+        if !w.order && !named.contains_str(rel) {
+            named.insert(rel.clone(), true)
+            b.insts[i].items.push(Item { kind: 'i', name: rel, id })
+        }
+    }
+    b.recall(vm, i)
+    let old = b.records.lookup_str(b.record_key(vm, i)) ?? []
+    b.insts[i].changed = []
+    b.insts[i].why = if old.is_empty() {
+        if b.spoiled || b.damaged { Why { code: "record-invalid", message: "saved record invalid or incompatible" } } else if file { Why { code: "proof-unverifiable", message: "saved record unavailable" } } else { Why { code: "record-missing", message: "saved record missing" } }
+    } else { Why { code: "proof-unverifiable", message: "reuse proof unavailable" } }
+    let inputs: Map<str, str> = Map.new()
+    let lost = false
+    if file { for s in b.insts[i].outputs { if !exists(s) { lost = true } } }
+    for x in old { if x.kind == 'i' || x.kind == 'D' { inputs.insert(x.name.clone(), x.id.clone()) } }
+    let listed: Map<str, bool> = Map.new()
+    for k in 0..ids.len() {
+        let w = b.insts[i].wants[k].clone()
+        if w.path.is_empty() || w.order || listed.contains_str(w.name) { continue }
+        if !lost && inputs.lookup_str(relative_to(vm.dir, w.path)) is .Some(id) && id == ids[k] { continue }
+        listed.insert(w.name.clone(), true)
+        b.insts[i].changed.push(w.name)
+    }
+    // The outcome of a task that is not cached cannot be told apart.
+    if !file { for w in b.insts[i].wants { if !w.order && b.restless.contains(w.node) { return false } } }
+    if b.opt.force || flags & RULE_ALWAYS != 0 || (!file && flags & RULE_CACHED == 0) || old.is_empty() { return false }
+    if old[0].kind != 'f' || old[0].id != b.insts[i].print {
+        b.insts[i].why = Why { code: "guard-changed", message: "source/context guard changed" }
+        // The same program with another recipe has read something else.
+        if old[0].name == b.guard(vm) {
+            for x in old {
+                if (x.kind != 'r' && x.kind != 'e') || b.identify(mut vm, x.kind, x.name)? == x.id { continue }
+                b.insts[i].why = vm.blame(x, "input-changed")
+                break
+            }
+        }
+        return false
+    }
+    // A pattern that finds other files explains the inputs that follow.
+    for x in b.insts[i].items {
+        if x.kind != 'g' { continue }
+        for y in old {
+            if y.kind == 'g' && y.name == x.name && y.id != x.id {
+                b.insts[i].why = vm.blame(y, "membership-changed")
+                return false
+            }
+        }
+    }
+    // Declared inputs must match one for one.
+    let declared: u64 = 0
+    let mine: u64 = 0
+    let others: u64 = 0
+    for x in b.insts[i].items {
+        if x.kind != 'i' && x.kind != 'd' { continue }
+        mine += 1
+        if !(inputs.lookup_str(x.name) is .Some(id) && id == x.id) {
+            b.insts[i].why = vm.blame(x, if x.kind == 'd' && old[0].name != b.guard(vm) { "guard-changed" } else if inputs.contains_str(x.name) { "input-changed" } else { "membership-changed" })
+            return false
+        }
+    }
+    for x in old { if x.kind == 'i' || x.kind == 'D' { declared += 1 } else if x.kind == 'r' || x.kind == 'm' || x.kind == 'g' || x.kind == 'G' || x.kind == 'd' { others += 1 } }
+    if declared != mine {
+        for x in old {
+            if x.kind != 'i' && x.kind != 'D' { continue }
+            let there = false
+            for y in b.insts[i].items { if (y.kind == 'i' || y.kind == 'd') && y.name == x.name { there = true } }
+            if there { continue }
+            b.insts[i].why = vm.blame(x, "membership-changed")
+            break
+        }
+        return false
+    }
+    if file && declared + others == 0 {
+        b.insts[i].why = Why { code: "proof-unverifiable", message: UNPROVEN }
+        return false
+    }
+    // Generated files read last time are brought up to date before comparing.
+    for x in old {
+        if x.kind == 'r' && !vm.trace.built.contains(x.name) && vm.choose(x.name, true)?.is_some() { b.need(mut vm, mut e, i, x.name)? }
+    }
+    if !b.insts[i].needs.is_empty() { fail Err { id: NEEDING } }
+    for x in old {
+        if x.kind == 'f' || x.kind == 'i' || x.kind == 'D' || x.kind == 'o' || is_log(x.kind) { continue }
+        let id = if x.kind == 'E' { b.env_id(vm, i, x.name) } else { b.identify(mut vm, x.kind, x.name)? }
+        if id == x.id { continue }
+        b.insts[i].why = vm.blame(x, if x.kind == 'd' && old[0].name != b.guard(vm) { "guard-changed" } else { "input-changed" })
+        return false
+    }
+    for x in old {
+        if x.kind != 'o' { continue }
+        let id = b.identity(x.name)
+        if id == x.id { continue }
+        b.insts[i].why = vm.blame(x, if id == "-" { "output-missing" } else { "output-changed" })
+        return false
+    }
+    // A watch looks at what was observed, whoever observed it.
+    for x in old { if x.kind != 'f' && x.kind != 'i' && x.kind != 'D' && x.kind != 'o' && !is_log(x.kind) { b.insts[i].items.push(x.clone()) } }
+    // The source around this rule changed, though nothing of the rule itself.
+    if old[0].name != b.guard(vm) {
+        b.explain(mut vm, i, "reevaluate", Why { code: "guard-changed", message: "source/context guard changed" })
+        old[0] = Item { kind: 'f', name: b.guard(vm), id: old[0].id.clone() }
+        let key = b.record_key(vm, i)
+        if file { b.save_line(record_line(key, old)) } else { store_task(key, record_line(key, old)) }
+        b.records.insert(key, old.clone())
+    }
+    true
+}
+
+/// Identity of the whole program and its settings.
+fn Build.guard(mut b: Build, vm: Vm) -> str {
+    if b.guarded.is_empty() {
+        let all = std.bytes.Bytes.new()
+        for s in vm.code.sources {
+            all.push_bytes(s.text.view_of())
+            all.push_byte(0)
+        }
+        for s in vm.settings { all.push_str(s) }
+        b.guarded = std.text.to_hex(std.crypto.sha256(all.view_of()).to_vec())[..16].clone()
+    }
+    b.guarded.clone()
+}
+
+const UNPROVEN: str = "rule has no reusable material input proof"
+
+/// The reason that a changed observation gives.
+fn Vm.blame(vm: Vm, x: Item, code: str) -> Why {
+    let file = normalize(absolute(vm.dir, x.name))
+    match x.kind {
+        'E' => Why { code: "process-environment-changed", message: "process environment changed", aspect: "value" },
+        'e' => Why { code: "environment-changed", message: "environment variable changed", kind: "environment", name: x.name.clone(), aspect: "value" },
+        'g' | 'G' => {
+            let rel = if file.starts_with("${vm.dir}/") { "./${relative_to(vm.dir, file)}" } else { file }
+            Why { code: "membership-changed", message: "dependency membership changed", kind: "glob", name: rel, aspect: "value" }
+        }
+        'o' => Why { code: code.clone(), message: if code == "output-missing" { "output missing" } else { "output changed" }, kind: "file", name: file, aspect: "content" },
+        'd' | 'D' if code == "input-changed" => Why { code: code.clone(), message: "input changed", kind: "definition", name: x.name.strip_prefix("0\t") ?? x.name.clone(), aspect: "value" },
+        'd' | 'D' => Why { code: "guard-changed", message: "source/context guard changed" },
+        _ => Why { code: code.clone(), message: if code == "input-changed" { "input changed" } else { "dependency membership changed" }, kind: if x.kind == 't' { "tool" } else { "file" }, name: file, aspect: if x.kind == 'i' { "value" } else if x.kind == 'm' { "metadata" } else { "content" } },
+    }
+}
+
+/// Says why a target is looked at again or runs.
+fn Build.explain(b: Build, mut vm: Vm, i: u64, decision: str, w: Why) needs { std.sys.Clock, std.os.Libc, Posix } {
+    if vm.text {
+        let _ = write_fd(2, "${vm.tint("36", "info ")}[${b.insts[i].name}] $decision: ${w.message}\n")
+        return
+    }
+    if !vm.json { return }
+    let on = if w.kind.is_empty() { "" } else { ",\"dependency\":{\"node\":0,\"resource\":{\"kind\":\"${w.kind}\",\"name\":${json_text(w.name)}}}" }
+    let aspect = if w.aspect.is_empty() { "" } else { ",\"aspect\":\"${w.aspect}\"" }
+    vm.event("target-reason", "${b.fields_of(vm, i)}$on,\"decision\":\"$decision\",\"reason\":\"${w.code}\",\"message\":\"${w.message}\"$aspect")
+}
+
+/// Explains why the recipe of `i` starts.
+fn Build.explain_start(b: Build, mut vm: Vm, i: u64) needs { std.sys.Clock, std.os.Libc, Posix } {
+    let rule = vm.rules[b.insts[i].rule.to_u64()].clone()
+    let file = rule.flags & 3 == RULE_FILE
+    if b.opt.dry || rule.kind == CLEANING { return }
+    if b.opt.force { return b.explain(mut vm, i, "execute", Why { code: "forced", message: "forced execution" }) }
+    if rule.flags & RULE_ALWAYS != 0 { return b.explain(mut vm, i, "execute", Why { code: "always", message: "always rule" }) }
+    if !file {
+        b.explain(mut vm, i, "execute", if rule.flags & RULE_CACHED != 0 { b.insts[i].why.clone() } else { Why { code: "uncached-task", message: "uncached task" } })
+        return
+    }
+    b.explain(mut vm, i, "reevaluate", b.insts[i].why)
+    if rule.kind != 2 { b.explain_run(mut vm, i) }
+}
+
+/// Explains why outputs are made again, once the recipe itself is known.
+fn Build.explain_run(b: Build, mut vm: Vm, i: u64) needs { std.sys.Clock, std.os.Libc, Posix } {
+    let w = b.insts[i].why.clone()
+    let inputs = false
+    for x in b.insts[i].items { if x.kind == 'i' || x.kind == 'd' || x.kind == 'g' || x.kind == 'r' { inputs = true } }
+    if w.code == "guard-changed" { w = Why { code: "implementation-changed", message: "implementation changed" } } else if !inputs && w.kind.is_empty() { w = Why { code: "proof-unverifiable", message: UNPROVEN } }
+    b.explain(mut vm, i, "execute", w)
+}
+
+/// Adds the producer of a generated file to the instance's pending needs.
+fn Build.need(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, i: u64, full: str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let node = b.resolve(mut vm, mut e, full, i.to_u32(), [], 0)?
+    if node == NONE { return }
+    b.claim(mut vm, e, node, i)?
+    let key = e.key(node)
+    if !b.insts[i].needs.contains(key) { b.insts[i].needs.push(key) }
+}
+
+fn Build.owned(b: Build, vm: Vm, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if vm.rules[b.insts[i].rule.to_u64()].flags & 3 == RULE_FILE { for s in b.insts[i].outputs { out.push(normalize(absolute(vm.dir, s))) } }
+    out
+}
+
+/// Pushes the body closure with its arguments and returns the frame mark.
+fn Build.push_body(b: Build, mut vm: Vm, i: u64) -> u64 {
+    let r = b.insts[i].rule.to_u64()
+    vm.stack.push(vm.rules[r].body)
+    let at = vm.stack.len()
+    let inputs: Vec<Val> = []
+    for w in b.insts[i].wants {
+        if w.order { continue }
+        inputs.push(vm.h.str(w.name.clone()))
+    }
+    let given = vm.h.list(move inputs)
+    vm.stack.push(given)
+    let file = vm.rules[r].flags & 3 == RULE_FILE
+    let made = if file { vm.path_list(b.insts[i].outputs) } else {
+        let own: Vec<Val> = [vm.h.str(b.insts[i].outputs[0].clone())]
+        vm.h.list(move own)
+    }
+    vm.stack.push(made)
+    let changed = if file { vm.path_list(b.insts[i].changed) } else { Val.Unset }
+    vm.stack.push(changed)
+    let from = vm.stack.len()
+    b.push_scope(mut vm, i)
+    vm.ruling = vm.rules[r].pos
+    vm.context = [("inputs", given), ("outputs", made)]
+    if file { vm.context.push(("changed-inputs", changed)) }
+    let all: Option<Val> = .None
+    for k in 0..vm.rules[r].captures.len() { if vm.h.names[vm.rules[r].captures[k].to_u64()] == "captures" { all = .Some(vm.stack[from + k]) } }
+    if all is .Some(v) { vm.context.push(("captures", v)) }
+    at
+}
+
+fn Build.publish_value(b: Build, mut vm: Vm, i: u64, v: Val) needs { std.sys.Clock, Posix, std.os.Libc } fails { Err } {
+    let r = b.insts[i].rule.to_u64()
+    if vm.rules[r].flags & 3 != RULE_FILE || b.insts[i].outputs.len() != 1 { fail vm.err("EXPR_INVALID", "returning an artifact value requires one file output", vm.rules[r].pos) }
+    let path = b.insts[i].outputs[0].clone()
+    let ok = match v {
+        .Str(id) => write_atomic(path, std.bytes.of_str(vm.h.strs[id.to_u64()])),
+        .Bytes(id) => write_atomic(path, vm.h.blobs[id.to_u64()]),
+        _ => { fail vm.err("EXPR_INVALID", "an artifact value must be text or bytes; got ${vm.h.kind(v)}", vm.rules[r].pos) }
+    }
+    if !ok { fail vm.err("FS_ERR", "cannot write $path", vm.rules[r].pos) }
+    if vm.json && !vm.hushed {
+        let data = std.bytes.Bytes.new()
+        if v is .Str(id) { data.push_str(vm.h.strs[id.to_u64()]) } else if v is .Bytes(id) { data.push_bytes(vm.h.blobs[id.to_u64()]) }
+        if vm.reports() { vm.effects.push(vm.effect_fields("publish", data.view_of(), 0)) } else {
+            let who = std.mem.replace(mut vm.who, b.fields_of(vm, i))
+            vm.event("effect", vm.effect_fields("publish", data.view_of(), 0))
+            vm.who = who
+        }
+    }
+}
+
+/// Whether the only output already has the content `v`.
+fn Build.publishes_same(b: Build, vm: Vm, i: u64, v: Val) -> bool needs { Posix, std.os.Libc } {
+    let .Some(old) = slurp(b.insts[i].outputs[0]) else { return false }
+    match v {
+        .Str(id) => old.view_of() == std.bytes.of_str(vm.h.strs[id.to_u64()]),
+        .Bytes(id) => old.view_of() == vm.h.blobs[id.to_u64()].view_of(),
+        _ => false,
+    }
+}
+
+/// Paths an instance declares as ordinary inputs.
+fn Build.lent(b: Build, i: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in b.insts[i].wants { if !w.order && !w.symbol { out.push(w.path.clone()) } }
+    out
+}
+
+/// Publishes the artifact bytes that a successful recipe wrote.
+fn Vm.commit(mut vm: Vm, pos: u32) needs { Posix, std.os.Libc } fails { Err } {
+    for s in std.mem.take(mut vm.staged) { if !write_atomic(s.0, s.1.view_of()) { fail vm.err("FS_ERR", "cannot write ${s.0}", pos) } }
+}
+
+/// Collects inputs that changed while the recipe ran.
+fn Build.verify_inputs(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    for x in b.insts[i].items.clone() {
+        if x.kind != 'g' || !b.insts[i].ran || x.id == ((try b.identify(mut vm, 'g', x.name)).ok() ?? "?") { continue }
+        let name = if x.name.starts_with("/") { "./${relative_to(vm.dir, x.name)}" } else if x.name.starts_with("./") { x.name.clone() } else { "./${x.name}" }
+        b.insts[i].stale = true
+        if !b.unstable.contains(name) { b.unstable.push(name) }
+    }
+    // A file rule that rewrites its own input cannot be reproduced.
+    let strict = vm.rules[b.insts[i].rule.to_u64()].flags & 3 == RULE_FILE || vm.rules[b.insts[i].rule.to_u64()].flags & RULE_CACHED != 0
+    for w in std.mem.take(mut b.insts[i].reads) {
+        if stamp_of(w.0) == w.1 || (!strict && b.insts[i].wrote.contains(w.0)) { continue }
+        let name = "./${relative_to(vm.dir, w.0)}"
+        b.insts[i].stale = true
+        if !b.unstable.contains(name) { b.unstable.push(name) }
+    }
+}
+
+/// Looks once more at what the finished targets consumed: a later recipe, or
+/// someone else, may have changed it since.
+fn Build.verify_all(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !b.acted { return }
+    b.acted = false
+    b.thaw(mut vm)
+    for i in 0..b.insts.len() {
+        if b.insts[i].rule == NONE || b.insts[i].failed || b.insts[i].up || !b.finished.contains(b.insts[i].node) { continue }
+        let flags = vm.rules[b.insts[i].rule.to_u64()].flags
+        if flags & 3 == RULE_SERVICE { continue }
+        let bare = flags & 3 == RULE_TASK && flags & RULE_CACHED == 0
+        for k in 0..b.insts[i].items.len() {
+            let kind = b.insts[i].items[k].kind
+            if kind != 'i' && kind != 'r' { continue }
+            let path = absolute(vm.dir, b.insts[i].items[k].name)
+            if b.digest(path) == b.insts[i].items[k].id { continue }
+            path = normalize(path)
+            if (bare && b.insts[i].wrote.contains(path)) { continue }
+            let name = "./${relative_to(vm.dir, path)}"
+            if !b.unstable.contains(name) { b.unstable.push(name) }
+        }
+    }
+}
+
+/// Evaluates a body without effects or processes. Work that depends on a
+/// generated file, or on the result of an effect, is left out.
+fn Build.rehearse(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let r = b.insts[i].rule.to_u64()
+    let saved = vm.save()
+    let old = vm.dry
+    vm.dry = true
+    vm.trace.on = false
+    vm.lent = b.lent(i)
+    vm.inert = vm.rules[r].kind != 1
+    let at = b.push_body(mut vm, i)
+    let v = try vm.apply(at, vm.rules[r].pos)
+    vm.inert = false
+    vm.lent = []
+    vm.context = []
+    vm.dry = old
+    vm.restore(saved)
+    vm.staged = []
+    let guessed = std.mem.replace(mut vm.guessed, false)
+    if v is .Err(e) && e.id == NEEDING { fail e }
+    if v is .Err(e) && e.id < STOPPING && !(guessed && vm.errs.all[e.id.to_u64()].code != "FS_ERR") { fail e }
+}
+
+/// Runs the body of an instance. Returns true when a child was started.
+fn Build.start(mut b: Build, mut vm: Vm, t: Task) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let i = t.inst.to_u64()
+    let r = b.insts[i].rule.to_u64()
+    let kind = vm.rules[r].kind
+    if kind == 0 { return false }
+    if kind == CLEANING { return false }
+    if b.opt.dry {
+        // What an action reads may only exist once its earlier lines have run.
+        if kind != 1 { b.rehearse(mut vm, i)? } else if vm.rules[r].body is .Func(f) {
+            // Its syntax is known, though.
+            let body = vm.code.protos[vm.h.funcs[f.to_u64()].proto.to_u64()].body
+            if vm.code.nodes[body.to_u64()].op == Op.Broken { fail Err { id: vm.code.nodes[body.to_u64()].a } }
+        }
+        return false
+    }
+    if vm.rules[r].flags & 3 == RULE_FILE { 
+        for s in b.insts[i].outputs {
+            let _ = try std.os.mkdir_all(dirname(s))
+            if !is_dir(dirname(s)) { fail vm.err("FS_ERR", "[${b.insts[i].name}] cannot create output directory", 0) }
+        }
+    }
+    b.doubt_outputs(mut vm, i, b.owned(vm, i))
+    b.acted = true
+    if kind == 2 {
+        // Content expressions are read-only, so they run in this process.
+        vm.trace.reset(b.owned(vm, i))
+        let saved = vm.save()
+        let at = b.push_body(mut vm, i)
+        vm.lent = b.lent(i)
+        vm.inert = true
+        vm.watch.mute = true
+        let v = try vm.apply(at, vm.rules[r].pos)
+        vm.watch.mute = false
+        vm.inert = false
+        vm.lent = []
+        vm.context = []
+        vm.trace.on = false
+        if !(v is .Ok(_)) { vm.restore(saved) }
+        let made = v?
+        let same = b.insts[i].why.code == "guard-changed" && b.publishes_same(vm, i, made)
+        if !same && !b.opt.force && vm.rules[r].flags & RULE_ALWAYS == 0 { b.explain_run(mut vm, i) }
+        b.publish_value(mut vm, i, made)?
+        for x in std.mem.take(mut vm.trace.items) { if x.0 != 'w' && x.0 != 'W' { b.observe(mut vm, i, x.0, x.1) } }
+        return false
+    }
+    if b.insts[i].tries == 0 { b.insts[i].base = b.insts[i].items.len() } else { b.insts[i].items.truncate(b.insts[i].base) }
+    b.insts[i].wrote.clear()
+    b.insts[i].made.clear()
+    b.insts[i].reads.clear()
+    b.insts[i].logs.clear()
+    for w in b.insts[i].wants { if !w.order && !w.symbol { b.insts[i].reads.push((w.path.clone(), stamp_of(w.path))) } }
+    if b.start_direct(mut vm, t) { return true }
+    let link = vm.pipe(vm.rules[r].pos)?
+    let reply = vm.pipe(vm.rules[r].pos)?
+    // A child starts with a copy of the page tables of the whole graph.
+    if b.insts.len() > 1500 && b.forks % 256 == 0 { pack_heap() }
+    b.forks += 1
+    if b.insts[i].tty {
+        vm.watch.screen.rest()
+        vm.watch.screen.lent += 1
+    } else { vm.watch.screen.occupy(t.inst, b.insts[i].name, "evaluating", "kame") }
+    let view: Option<std.sys.PipePair> = if vm.watch.screen.live { (try vm.pipe(0)).ok() } else { .None }
+    let pid = vm.fork(vm.rules[r].pos)?
+    if pid == 0 {
+        let _ = Posix.close(link.read)
+        let _ = Posix.close(reply.write)
+        vm.behind_screen(b.insts[i].name, view)
+        b.child(mut vm, i, link.write, reply.read)
+        quit(0)
+    }
+    let _ = Posix.close(link.write)
+    let _ = Posix.close(reply.read)
+    if view is .Some(p) {
+        let _ = Posix.close(p.write)
+        vm.watch.screen.feeds.push(Feed { fd: p.read, inst: t.inst, line: std.bytes.Bytes.new() })
+    }
+    b.running.push(Child { inst: t.inst, pid, link: link.read, reply: reply.write, buf: std.bytes.Bytes.new(), job: t.job, id: t.id, blocked: 0, error: false, again: false, phase: if b.is_service(vm, i) { Phase.Starting } else { Phase.None } })
+    true
+}
+
+/// The forked recipe process.
+fn Build.child(mut b: Build, mut vm: Vm, i: u64, link: i32, reply: i32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    // Siblings' pipes would keep their readers waiting for an end of file.
+    for c in b.running {
+        let _ = Posix.close(c.link)
+        let _ = Posix.close(c.reply)
+        let _ = Posix.close(c.above)
+    }
+    if b.is_service(vm, i) { vm.supervise_service(link, reply, b.insts[i].service.grace, vm.rules[b.insts[i].rule.to_u64()].pos) }
+    if b.ledger >= 0 { let _ = Posix.close(b.ledger) }
+    if b.is_service(vm, i) { vm.each = 0 } else if vm.each > 0 { vm.deadline = now_ns() + vm.each }
+    if !b.is_service(vm, i) {
+        hold_outputs(b.held_names(vm, i))
+    }
+    vm.trace.reset(b.owned(vm, i))
+    vm.trace.env_mark = vm.env_log.len()
+    vm.trace.link = link
+    vm.trace.reply = reply
+    vm.in_fd = (try std.os.Libc.open("/dev/null", O_RDONLY | O_CLOEXEC, 0)).ok() ?? 0
+    let _ = vm.scope_env(b.insts[i].env)
+    let relay: Option<Relay> = .None
+    if vm.json || vm.text { vm.who = if vm.json { b.fields_of(vm, i) } else { b.insts[i].name.clone() } }
+    let cached = vm.rules[b.insts[i].rule.to_u64()].flags & RULE_CACHED != 0
+    // Commands that do not get the terminal keep writing to a pipe.
+    let split = b.insts[i].tty && Posix.isatty(vm.out_fd) == 1
+    if vm.json || cached || split { relay = (try vm.start_relay(b.fields_of(vm, i), if cached { link } else { -1 }, if cached || b.opt.limited { b.opt.logs } else { 0 })).ok() }
+    let r = try b.recipe(mut vm, i)
+    vm.flush()
+    if r is .Ok(_) || (r is .Err(x) && x.id == EXITING && vm.exit_code == 0) {
+        vm.trace.on = false
+        for x in std.mem.take(mut vm.trace.items) {
+            let id = (try b.identify(mut vm, x.0, x.1)).ok() ?? "?"
+            let _ = write_fd(link, "T\t${x.0}\t${escape(x.1)}\t\t$id\n")
+        }
+    }
+    if vm.reports() && (r is .Ok(_) || (r is .Err(x) && x.id == EXITING && vm.exit_code == 0)) { for x in std.mem.take(mut vm.effects) { vm.event("effect", x) } }
+    let cut: i64 = 0
+    if relay is .Some(x) { cut = vm.stop_relay(x) }
+    if r is .Err(e) {
+        if e.id == EXITING {
+            if vm.exit_code == 0 { return }
+            e = vm.err("RECIPE_FAIL", "recipe exited unsuccessfully", vm.exit_at)
+            vm.errs.all[e.id.to_u64()].status = vm.exit_code
+            vm.errs.all[e.id.to_u64()].exited = true
+            vm.errs.all[e.id.to_u64()].past = vm.exit_at
+        }
+        let at = e.id.to_u64()
+        if vm.json && !vm.errs.all[at].program.is_empty() {
+            vm.errs.all[at].kept = if cached || b.opt.limited { b.opt.logs.to_i64() } else { 0 }
+            vm.errs.all[at].cut = cut
+        }
+        let text = if vm.errs.all[e.id.to_u64()].code.is_empty() { "" } else { b.diagnose(mut vm, i, e) }
+        // Mistakes in the source fail the same way again.
+        let again = vm.errs.all[e.id.to_u64()].code != "PARSE_ERR" && vm.errs.all[e.id.to_u64()].code != "EXEC_CANCELLED"
+        let _ = write_fd(link, "E\t${escape(text)}\t${if again { "1" } else { "0" }}\t${if vm.errs.all[at].exited { 0 } else { vm.errs.all[at].status }}\n")
+    }
+}
+
+fn Build.recipe(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let r = b.insts[i].rule.to_u64()
+    let pos = vm.rules[r].pos
+    let at = b.push_body(mut vm, i)
+    vm.lent = b.lent(i)
+    vm.forked = false
+    if b.insts[i].tty {
+        // Rules of a source are in order; the next one ends this recipe.
+        let end: u32 = 4294967295
+        for x in vm.rules { if x.pos > pos && x.pos < end { end = x.pos } }
+        vm.loan = Loan { tty: true, front: b.insts[i].front, named_tty: vm.names_setting(pos, end, "tty"), named_front: vm.names_setting(pos, end, "foreground"), shared: b.opt.jobs > 1 }
+    }
+    vm.may_unset = b.insts[i].may_unset.clone()
+    for s in b.insts[i].may_read { vm.caps.env.roots.push(s.clone()) }
+    vm.serving = vm.rules[r].flags & 3 == RULE_SERVICE
+    // The text of a shell recipe is a template without effects of its own.
+    vm.inert = vm.rules[r].kind == 3
+    let v = try vm.apply(at, pos)
+    vm.inert = false
+    if v is .Ok(_) || (v is .Err(x) && x.id == EXITING && vm.exit_code == 0) { vm.commit(pos)? }
+    let v = v?
+    if vm.rules[r].kind != 3 {
+        if v is .Nil { return }
+        b.publish_value(mut vm, i, v)?
+        return
+    }
+    let text = vm.text_of(v, pos)?
+    let argv = b.insts[i].shell.clone()
+    argv.push(if text.ends_with("\n") { text[..text.len() - 1].clone() } else { text })
+    vm.note('t', vm.executable(argv[0]) ?? "")
+    vm.note_script_env(argv[argv.len() - 1])
+    let shown: Option<Shown> = if vm.who.is_empty() { .None } else { .Some(vm.shell_started(argv)) }
+    let ran = try vm.spawn_plain(argv, pos)
+    if shown is .Some(s) { vm.command_ended(s) }
+    let x = ran?
+    if x.status != 0 {
+        let line = vm.first_body_line(pos)
+        let late = x.status == TIMED_OUT
+        if late { x = Exit { status: 143, signal: 15, raw: 0 } }
+        let e = if late { vm.err("RECIPE_TIMEOUT", "recipe timed out", line.0) } else { vm.err("RECIPE_FAIL", "recipe exited unsuccessfully", line.0) }
+        vm.errs.all[e.id.to_u64()].past = line.1
+        vm.errs.all[e.id.to_u64()].program = argv[0].clone()
+        vm.errs.all[e.id.to_u64()].status = x.status
+        vm.errs.all[e.id.to_u64()].signal = x.signal
+        if late { vm.errs.all[e.id.to_u64()].cause = TIMED_CAUSE.clone() }
+        fail e
+    }
+}
+
+/// The span of the first line below the header of the rule at `pos`.
+fn Vm.first_body_line(vm: Vm, pos: u32) -> (u32, u32) {
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let text = vm.code.sources[s].text.view_of()
+    let k = std.bytes.find_byte(text, (pos - base).to_u64(), text.len, '\n')
+    while k < text.len && is_white(text[k]) { k += 1 }
+    if k >= text.len { return (pos, 0) }
+    let end = std.bytes.find_byte(text, k, text.len, '\n')
+    (base + k.to_u32(), base + end.to_u32())
+}
+
+fn Build.record(mut b: Build, mut vm: Vm, i: u64, e: Err) needs { Posix } {
+    let text = b.diagnose(mut vm, i, e)
+    b.insts[i].cause = text.clone()
+    b.errors.push(text)
+}
+
+/// The identity members of a target's events.
+fn Build.fields_of(b: Build, vm: Vm, i: u64) -> str {
+    let file = vm.rules[b.insts[i].rule.to_u64()].flags & 3 == RULE_FILE
+    let out = target_fields(b.insts[i].name, b.insts[i].node.to_u64() + 1, if file { "file" } else if b.is_service(vm, i) { "service" } else if vm.rules[b.insts[i].rule.to_u64()].flags & RULE_CACHED != 0 { "task" } else { "target" }, if file { normalize(absolute(vm.dir, vm.homed(b.insts[i].name))) } else { b.full_name(vm, i) })
+    if b.insts[i].generation == 0 && b.insts[i].attempt == 1 { return out }
+    out.replace("\"generation\":0,\"attempt\":1", "\"generation\":${b.insts[i].generation},\"attempt\":${b.insts[i].attempt}")
+}
+
+/// The name of a target with every argument spelled out.
+fn Build.full_name(b: Build, vm: Vm, i: u64) -> str {
+    let r = b.insts[i].rule.to_u64()
+    let name = b.insts[i].name.clone()
+    if vm.rules[r].args.is_empty() || b.insts[i].outputs.is_empty() { return name }
+    if first_space(name) is .Some(at) { name = name[..at].clone() }
+    for k in 0..vm.rules[r].args.len() {
+        let arg = vm.h.names[vm.rules[r].args[k].to_u64()].clone()
+        let value = if vm.rules[r].defaults[k] is .Str(s) { vm.h.strs[s.to_u64()].clone() } else { "" }
+        for s in b.insts[i].scope { if s.0 == arg { value = s.1.clone() } }
+        name.push("\u{0}$arg\u{0}$value")
+    }
+    name
+}
+
+/// Renders a target failure with its request chain.
+fn Build.diagnose(b: Build, mut vm: Vm, i: u64, e: Err) -> str needs { Posix } {
+    // Applying the rule itself is the rule frame, not a call.
+    let x = e.id.to_u64()
+    let at = vm.rules[b.insts[i].rule.to_u64()].pos
+    if x < vm.errs.all.len() {
+        vm.errs.all[x].frames = [f.clone() for f in vm.errs.all[x].frames if f.pos != at]
+        // A failed definition explains itself; what demanded it does not matter.
+        if !vm.errs.all[x].sealed && !vm.errs.all[x].exited {
+            vm.errs.all[x].frames.push(Frame { kind: "rule", label: b.insts[i].name.clone(), pos: at })
+            for f in vm.rules[b.insts[i].rule.to_u64()].origin { vm.errs.all[x].frames.push(f.clone()) }
+        }
+    }
+    let extra = ""
+    let chain = b.insts[i].name.clone()
+    let k = b.insts[i].by
+    let steps: u64 = 0
+    while k != NONE && steps < 32 {
+        chain = "${b.insts[k.to_u64()].name} -> $chain"
+        k = b.insts[k.to_u64()].by
+        steps += 1
+    }
+    if steps > 0 { extra = "  required by $chain\n" }
+    if vm.json {
+        let stack = json_text(b.insts[i].name)
+        let up = b.insts[i].by
+        while up != NONE && steps > 0 {
+            stack = "${json_text(b.insts[up.to_u64()].name)},$stack"
+            up = b.insts[up.to_u64()].by
+            steps -= 1
+        }
+        let name = b.insts[i].name.clone()
+        if vm.composed && x < vm.errs.all.len() && vm.errs.all[x].sealed { return vm.failure_json(e, "") }
+        if x < vm.errs.all.len() && !vm.errs.all[x].target.is_empty() { name = vm.errs.all[x].target.clone() }
+        return vm.failure_json(e, ",\"target\":${json_text(name)},\"targetStack\":[$stack]")
+    }
+    vm.diagnostic(e, "[${b.insts[i].name}] ", extra)
+}
+
+/// Accepts the outputs of a finished recipe and records its observations.
+fn Build.accept(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let r = b.insts[i].rule.to_u64()
+    let flags = vm.rules[r].flags
+    let file = flags & 3 == RULE_FILE
+    if b.opt.dry || (!file && flags & RULE_CACHED == 0) { return }
+    // A record made while an input changed must never count as current.
+    let items: Vec<Item> = [Item { kind: 'f', name: b.guard(vm), id: if b.insts[i].stale { "?" } else { b.insts[i].print.clone() } }]
+    if file {
+        for s in b.insts[i].outputs {
+            let full = normalize(absolute(vm.dir, s))
+            let id = b.identity(full)
+            if id == "-" || (link_meta(full) is .Some(m) && !m.is_link() && is_dir(full)) { fail vm.err("OUTPUT_MISSING", "recipe omitted readable declared output: $s", 0) }
+            items.push(Item { kind: 'o', name: full, id })
+        }
+    }
+    for x in b.insts[i].items {
+        let kind: u8 = if x.kind == 'd' && b.declares(i, x.name) { 'D' } else { x.kind }
+        let again = false
+        for y in items { if y.kind == kind && y.name == x.name { again = true } }
+        if !again { items.push(Item { kind, name: x.name.clone(), id: x.id.clone() }) }
+    }
+    for x in b.insts[i].logs { items.push(x.clone()) }
+    let key = b.record_key(vm, i)
+    if file { b.save_line(record_line(key, items)) } else { store_task(key, record_line(key, items)) }
+    b.records.insert(key, move items)
+}
+
+fn Build.declares(b: Build, i: u64, name: str) -> bool {
+    for w in b.insts[i].wants { if w.node == NONE && "0\t${w.name}" == name { return true } }
+    false
+}
+
+/// Revision published for a target: a digest prefix of what it produced.
+fn Build.revision(mut b: Build, vm: Vm, i: u64) -> i64 needs { std.sys.Env, Posix, std.os.Libc, std.sys.Clock } {
+    let all = ""
+    for s in b.owned(vm, i) { all.push(b.identity(s)) }
+    let h = std.crypto.sha256(std.bytes.of_str(all))
+    let n: i64 = 0
+    for k in 0..7 { n = n * 256 + h[k].to_i64() }
+    n
+}
+
+fn Build.finish_task(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t: Task, r: Result<Val, Err>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let i = t.inst.to_u64()
+    let payload = Val.Nil
+    match r {
+        .Ok(v) => { payload = v }
+        .Err(x) => {
+            if x.id == NEEDING {
+                // The producer runs first; then the same step is retried.
+                if b.insts[i].needs.is_empty() {
+                    let need = vm.trace.need.clone()
+                    if (try b.need(mut vm, mut e, i, need)) is .Err(y) {
+                        b.insts[i].failed = true
+                        b.record(mut vm, i, y)
+                    }
+                }
+                b.insts[i].items.clear()
+                if t.work == Work.Start { b.insts[i].step = Step.Settle }
+                payload = Val.Sym(0)
+            } else {
+                b.insts[i].failed = true
+                b.record(mut vm, i, x)
+            }
+        }
+    }
+    e.complete_host(reactive.Completion { job: t.job, request: t.id, payload })
+}
+
+fn Build.perform(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t: Task) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let rows = vm.watch.screen.live && b.insts[t.inst.to_u64()].rule != NONE
+    if rows {
+        vm.watch.screen.occupy(t.inst, b.insts[t.inst.to_u64()].name, "evaluating", "kame")
+        vm.watch.screen.tick(true)
+    }
+    b.carry_out(mut vm, mut e, t)
+    if rows {
+        for c in b.running { if c.inst == t.inst { return } }
+        vm.watch.screen.leave(t.inst)
+    }
+}
+
+fn Build.carry_out(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t: Task) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let i = t.inst.to_u64()
+    if b.insts[i].started == 0 {
+        b.insts[i].started = now_ns()
+        if vm.watch.screen.begun && b.insts[i].rule != NONE { vm.watch.screen.expect(t.inst, b.times.lookup_str(b.insts[i].name) ?? 0, vm.rules[b.insts[i].rule.to_u64()].flags & 3 == RULE_FILE) }
+    }
+    let saved = vm.save()
+    let busy = vm.busy
+    match t.work {
+        .Digest => {
+            let id = b.digest(b.insts[i].name)
+            b.insts[i].mark = id.clone()
+            let v = if id == "-" { Val.Nil } else {
+                let n: i64 = 0
+                let h = std.bytes.of_str(id)
+                for k in 0..std.num.min(h.len(), 14) { n = n * 16 + (h[k] & 15).to_i64() }
+                Val.Int(n)
+            }
+            b.finish_task(mut vm, mut e, t, .Ok(v))
+        }
+        .Plan => {
+            // Observations of prerequisites are covered by the plan itself.
+            vm.trace.reset([])
+            b.insts[i].items.clear()
+            if b.running.is_empty() { vm.frozen = 1 }
+            let kept: Option<Scoped> = if vm.rules[b.insts[i].rule.to_u64()].meta is .Nil && b.insts[i].given.is_empty() { .None } else { vm.keep_scope() }
+            let r = try b.prepare(mut vm, t.inst)
+            if vm.json && r is .Ok(_) {
+                vm.event("target-started", b.fields_of(vm, i))
+            } else if vm.text && r is .Ok(_) { let _ = write_fd(2, "started [${b.insts[i].name}]\n") }
+            if r is .Ok(_) && b.is_service(vm, i) { b.service_state(mut vm, i, "provisioning") }
+            if r is .Ok(_) { r = try b.plan(mut vm, mut e, t.inst) }
+            vm.unscope(kept)
+            vm.frozen = 0
+            if r is .Err(x) && x.id.to_u64() < vm.errs.all.len() && vm.errs.all[x.id.to_u64()].fatal {
+                b.fatal = .Some(x)
+                b.starts.clear()
+                b.queue.clear()
+                return
+            }
+            if vm.json {
+                let who = b.fields_of(vm, i)
+                for w in b.insts[i].wants {
+                    if w.node == NONE { continue }
+                    let name = if w.path.is_empty() { w.name.clone() } else { w.path.clone() }
+                    vm.event("dependency", "$who,\"dependency\":{\"node\":${w.node + 1},\"resource\":{\"kind\":\"${if w.path.is_empty() { "target" } else { "file" }}\",\"name\":${json_text(name)}}}")
+                }
+            }
+            vm.trace.on = false
+            vm.restore(saved)
+            // New members of an input glob matter to a watching build.
+            for x in std.mem.take(mut vm.trace.items) { if x.0 == 'g' || x.0 == 'G' { b.observe(mut vm, i, x.0, x.1) } }
+            b.finish_task(mut vm, mut e, t, if r is .Err(x) { .Err(x) } else { .Ok(Val.Nil) })
+        }
+        .Check => {
+            let keep = b.insts[i].items.clone()
+            let kept = vm.scope_env(b.insts[i].env)
+            let r = try b.fresh(mut vm, mut e, i)
+            vm.unscope(kept)
+            vm.restore(saved)
+            if r is .Ok(true) {
+                let v = Val.Int(b.revision(vm, i))
+                b.finish_task(mut vm, mut e, t, .Ok(v))
+            } else {
+                let x: Result<Val, Err> = if r is .Err(f) { .Err(f) } else { .Ok(Val.Nil) }
+                let retry = r is .Err(f) && f.id == NEEDING
+                b.finish_task(mut vm, mut e, t, x)
+                if retry { b.insts[i].items = keep }
+            }
+        }
+        .Start => {
+            b.insts[i].ran = true
+            b.thaw(mut vm)
+            b.explain_start(mut vm, i)
+            if b.is_service(vm, i) && b.adopt(mut vm, mut e, t) { return }
+            let r = try b.start(mut vm, t)
+            vm.restore(saved)
+            if r is .Ok(true) { return }
+            if r is .Err(x) {
+                let keep = b.insts[i].items.clone()
+                b.finish_task(mut vm, mut e, t, .Err(x))
+                b.insts[i].items = keep
+                return
+            }
+            b.settle(mut vm, mut e, t)
+        }
+        .Resume | .Refuse | .Stop => {
+            // Wakes a recipe blocked on a generated file, or ends it.
+            for k in 0..b.running.len() {
+                if b.running[k].inst != t.inst { continue }
+                b.running[k].job = t.job
+                b.running[k].id = t.id
+                while b.running[k].blocked > 0 {
+                    let _ = write_fd(b.running[k].reply, if t.work == Work.Resume { "1" } else { "0" })
+                    b.running[k].blocked -= 1
+                }
+                if t.work == Work.Stop { let _ = send_signal(b.running[k].pid, 15) }
+            }
+        }
+    }
+    vm.busy = busy
+}
+
+fn Build.settle(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t: Task) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let i = t.inst.to_u64()
+    b.verify_inputs(mut vm, i)
+    if (try b.accept(mut vm, i)) is .Err(x) {
+        b.finish_task(mut vm, mut e, t, .Err(x))
+        return
+    }
+    if vm.rules[b.insts[i].rule.to_u64()].kind != 0 {
+        let made = b.owned(vm, i)
+        for s in b.insts[i].made { if !made.contains(s) { made.push(s.clone()) } }
+        b.claim_outputs(mut vm, i, made)
+    }
+    let v = Val.Int(b.revision(vm, i))
+    b.finish_task(mut vm, mut e, t, .Ok(v))
+}
+
+/// Handles one message line from a running recipe.
+fn Build.message(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, k: u64, f: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let i = b.running[k].inst.to_u64()
+    match f[0] {
+        "T" => {
+            let kind = (parse_int(f[1]) ?? 0).to_u8()
+            if kind == 'W' {
+                b.insts[i].made.push(f[2].clone())
+                return
+            }
+            if kind == 'w' {
+                b.insts[i].wrote.push(f[2].clone())
+                return
+            }
+            if f.len() > 4 {
+                b.insts[i].items.push(Item { kind, name: f[2].clone(), id: f[4].clone() })
+                return
+            }
+            if kind == 'g' || kind == 'm' || kind == 'G' {
+                if !vm.memory.is_empty() && f[2].starts_with(vm.memory) { vm.watch.polling = true }
+                b.insts[i].items.push(Item { kind, name: f[2].clone(), id: f[3].clone() })
+                return
+            }
+            b.observe(mut vm, i, kind, f[2])
+            if kind == 't' { vm.learn_tool(f[2]) }
+            if kind == 'r' { b.insts[i].reads.push((f[2].clone(), f[3].clone())) }
+        }
+        "U" => b.service_started(mut vm, mut e, k),
+        "P" => vm.watch.screen.occupy(b.running[k].inst, b.insts[i].name, "running", f[1]),
+        "Q" => vm.watch.screen.occupy(b.running[k].inst, b.insts[i].name, "evaluating", "kame"),
+        "L" => b.insts[i].logs.push(Item { kind: f[1].byte(0), name: f[3].clone(), id: f[2].clone() }),
+        "N" => {
+            b.running[k].blocked += 1
+            let r = try b.need(mut vm, mut e, i, f[1])
+            if r is .Err(x) { b.record(mut vm, i, x) }
+            if b.insts[i].needs.is_empty() {
+                let _ = write_fd(b.running[k].reply, if r is .Err(_) { "0" } else { "1" })
+                b.running[k].blocked -= 1
+                return
+            }
+            e.complete_host(reactive.Completion { job: b.running[k].job, request: b.running[k].id, payload: Val.Sym(0) })
+        }
+        "E" => {
+            b.running[k].error = true
+            if b.insts[i].tries < b.opt.retry && f.len() > 2 && f[2] == "1" {
+                b.running[k].again = true
+                return
+            }
+            // The first process that failed decides the status of a run.
+            if f.len() > 3 && vm.recipe_status == 0 { vm.recipe_status = parse_int(f[3]) ?? 0 }
+            if !f[1].is_empty() {
+                b.insts[i].cause = f[1].clone()
+                // A service may still recover by starting again.
+                if b.running[k].phase == Phase.None { b.errors.push(f[1].clone()) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Waits for recipe messages, up to `timeout` milliseconds.
+fn Build.wait(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, timeout: i32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let count = b.running.len()
+    let fds: Vec<i32> = [c.link for c in b.running]
+    for x in vm.watch.screen.feeds { fds.push(x.fd) }
+    let ready = vm.watch.listen(fds, if vm.watch.screen.queue.is_empty() || (timeout >= 0 && timeout < LOG_MS) { timeout } else { LOG_MS })
+    vm.watch.screen.catch_up(false)
+    if vm.watch.stop != 0 { return }
+    let printed = false
+    for k in count..ready.len() { if ready[k] { printed = true } }
+    if printed { vm.watch.screen.drain() }
+    let k = count
+    while k > 0 {
+        k -= 1
+        if !ready[k] { continue }
+        let got = read_fd(b.running[k].link, mut b.running[k].buf, 4096)
+        while true {
+            let end = std.bytes.find_byte(b.running[k].buf.view_of(), 0, b.running[k].buf.len(), '\n')
+            if end >= b.running[k].buf.len() { break }
+            let f = fields(b.running[k].buf.view_range(0, end))
+            b.running[k].buf.consume(end + 1)
+            b.message(mut vm, mut e, k, f)
+        }
+        if got > 0 { continue }
+        let last = b.running.len() - 1
+        b.running.swap(k, last)
+        let .Some(c) = b.running.try_pop() else { break }
+        b.thaw(mut vm)
+        let _ = Posix.close(c.link)
+        let _ = Posix.close(c.reply)
+        let x = reap(c.pid, true) ?? Exit { status: 0, signal: 0, raw: 0 }
+        if c.direct && x.status == 0 && c.step + 1 < c.steps {
+            if b.next_step(mut vm, c) is .Err(y) {
+                vm.watch.screen.quiet(c.inst)
+                b.insts[c.inst.to_u64()].failed = true
+                b.record(mut vm, c.inst.to_u64(), y)
+                e.complete_host(reactive.Completion { job: c.job, request: c.id, payload: Val.Nil })
+            }
+            continue
+        }
+        let _ = Posix.close(c.above)
+        vm.watch.screen.quiet(c.inst)
+        if b.insts[c.inst.to_u64()].tty { vm.watch.screen.lent -= std.num.min(vm.watch.screen.lent, 1) }
+        let t = Task { inst: c.inst, work: Work.Start, job: c.job, id: c.id }
+        let i = c.inst.to_u64()
+        b.insts[i].needs = []
+        if c.direct {
+            b.let_go_here(vm, i)
+            if x.status != 0 {
+                // A fork explains the failure.
+                b.insts[i].items.truncate(b.insts[i].base)
+                vm.replay = .Some(x)
+                vm.ran = c.step
+                let r = try b.start(mut vm, t)
+                vm.ran = 0
+                vm.replay = .None
+                if r is .Err(y) {
+                    b.insts[i].failed = true
+                    b.record(mut vm, i, y)
+                    e.complete_host(reactive.Completion { job: t.job, request: t.id, payload: Val.Nil })
+                }
+                continue
+            }
+        }
+        if c.phase != Phase.None {
+            b.service_ended(mut vm, mut e, c, x)
+            continue
+        }
+        if c.again {
+            b.insts[i].tries += 1
+            if (try b.start(mut vm, t)) is .Err(y) {
+                b.insts[i].failed = true
+                b.record(mut vm, i, y)
+                e.complete_host(reactive.Completion { job: t.job, request: t.id, payload: Val.Nil })
+            }
+            continue
+        }
+        if c.error || x.status != 0 {
+            b.insts[i].failed = true
+            if !c.error { b.errors.push("error[RECIPE_FAIL]: [${b.insts[i].name}] recipe ended unexpectedly (status ${x.status})\n") }
+            e.complete_host(reactive.Completion { job: t.job, request: t.id, payload: Val.Nil })
+        } else { b.settle(mut vm, mut e, t) }
+    }
+}
+
+fn seconds(ns: u64) -> str {
+    let tenths = (ns + 50000000) / 100000000
+    "${tenths / 10}.${tenths % 10}s"
+}
+
+fn Build.report_notes(mut b: Build, mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if b.notes.is_empty() { return }
+    vm.flush()
+    let out = std.bytes.Bytes.new()
+    let width = line_width()
+    for n in std.mem.take(mut b.notes) {
+        let i = match n {
+            .Done(k) => k.to_u64(),
+            .Failed(k) => k.to_u64(),
+            .Cancelled(k) => k.to_u64(),
+        }
+        b.unlock(i.to_u32())
+        if n is .Cancelled(_) {
+            b.cancelled += 1
+            vm.cancelled += 1
+            vm.watch.screen.settled(i.to_u32(), 2)
+            if vm.hushed { continue }
+            if vm.json { vm.event("target-cancelled", "${b.fields_of(vm, i)},\"diagnostic\":{\"code\":\"EXEC_CANCELLED\",\"severity\":\"warning\",\"message\":\"\"}") } else { out.push_str(if vm.text { "cancelled [${b.insts[i].name}] cancelled\n" } else { outcome_row(vm.color, b.insts[i].name, "", "cancelled", "33", width) }) }
+            continue
+        }
+        let good = n is .Done(_)
+        b.finished.insert(b.insts[i].node, true)
+        if good { b.complete += 1 } else { b.failures += 1 }
+        let took = if b.insts[i].started == 0 { 0 } else { now_ns() - b.insts[i].started }
+        vm.watch.screen.settled(i.to_u32(), if good { 0 } else { 1 })
+        if good && !b.opt.dry && took > 0 && b.worked_on(vm, i) {
+            b.worked.insert(b.insts[i].node)
+            b.took.push((b.insts[i].name.clone(), std.num.max((took / 1000000).to_i64(), 1)))
+        }
+        if good { for p in b.owned(vm, i) { vm.trace.built.insert(p.clone(), true) } }
+        if vm.hushed { continue }
+        if good && !b.insts[i].ran { b.replay(mut vm, i) }
+        if vm.json {
+            let who = b.fields_of(vm, i)
+            if good {
+                vm.completed += 1
+                let file = vm.rules[b.insts[i].rule.to_u64()].flags & 3 == RULE_FILE
+                vm.event("target-value", "$who,\"value\":${if file { "{\"kind\":\"string\",\"data\":${json_text(b.insts[i].name)}}" } else { "{\"kind\":\"nil\"}" }}")
+                if b.opt.dry && b.is_service(vm, i) { b.service_state(mut vm, i, "terminal") }
+                vm.event("target-completed", who)
+            } else {
+                vm.failed += 1
+                vm.event("target-failed", if b.insts[i].cause.is_empty() { who } else { "$who,\"diagnostic\":${b.insts[i].cause}" })
+            }
+            continue
+        }
+        if good && b.opt.quiet { continue }
+        if vm.text {
+            let name = b.insts[i].name.clone()
+            out.push_str(if good { vm.tint("32", "done [$name] complete") } else { vm.tint("1;31", "error [$name] failed") })
+            out.push_byte('\n')
+            if !good { for s in std.mem.take(mut b.errors) { out.push_str(s) } }
+            continue
+        }
+        out.push_str(outcome_row(vm.color, b.insts[i].name, seconds(took), if good { "✓" } else { "failed" }, if good { "32" } else { "1;31" }, width))
+    }
+    vm.watch.screen.say(out.to_str() ?? "")
+}
+
+/// Runs the graph until it is idle: every root settled, no recipe running.
+/// A requested target that failed needs nothing more: what only it asked for
+/// does not start, and ends when it runs already.
+fn Build.give_up_failed(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let gone = false
+    let k = b.asked.len()
+    while k > 0 {
+        k -= 1
+        if e.state(b.asked[k].1) != reactive.State.Failed { continue }
+        e.release(b.asked[k].0)
+        let _ = try b.asked.swap_remove(k)
+        gone = true
+    }
+    if !gone { return false }
+    let _ = e.run(mut b)
+    b.starts = [t for t in b.starts if e.is_wanted(t.job)]
+    b.queue = [t for t in b.queue if e.is_wanted(t.job)]
+    b.later = [x for x in b.later if e.is_wanted(x.1.job)]
+    b.parked = [Parked { task: x.task, since: x.since, said: x.said } for x in b.parked if e.is_wanted(x.task.job)]
+    let ending: Vec<Child> = []
+    let stay: Vec<Child> = []
+    for c in std.mem.take(mut b.running) { if c.phase == Phase.Ready || e.is_wanted(c.job) { stay.push(c.clone()) } else { ending.push(c.clone()) } }
+    b.running = stay
+    vm.watch.end_trees([c.pid for c in ending if c.phase == Phase.None])
+    for c in ending {
+        if c.phase != Phase.None { vm.watch.stop_child(c) } else {
+            let _ = Posix.close(c.link)
+            let _ = Posix.close(c.reply)
+            let _ = Posix.close(c.above)
+            let _ = reap(c.pid, true)
+        }
+        vm.watch.screen.quiet(c.inst)
+        if b.insts[c.inst.to_u64()].tty { vm.watch.screen.lent -= std.num.min(vm.watch.screen.lent, 1) }
+        if c.direct { b.let_go_here(vm, c.inst.to_u64()) }
+        b.unlock(c.inst)
+    }
+    b.thaw(mut vm)
+    true
+}
+
+fn Build.serve(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    while true {
+        if b.fatal.is_some() {
+            // Nothing more starts; what runs already ends in order.
+            b.starts.clear()
+            b.queue.clear()
+        }
+        let _ = e.run(mut b)
+        b.report_notes(mut vm)
+        if e.eager && b.give_up_failed(mut vm, mut e) { continue }
+        if !b.queue.is_empty() {
+            for t in std.mem.take(mut b.queue) {
+                if b.fatal.is_some() { break }
+                let said: u64 = 0
+                if t.work == Work.Check && !b.locked(mut vm, t, now_ns(), mut said) { b.parked.push(Parked { task: t, since: now_ns(), said }) } else { b.perform(mut vm, mut e, t) }
+            }
+            continue
+        }
+        // Recipes blocked on a generated file do not hold a job slot.
+        let active: u64 = 0
+        for c in b.running { if c.blocked == 0 && c.phase != Phase.Ready { active += 1 } }
+        if !b.starts.is_empty() && active < b.opt.jobs && b.running.len() < MAX_JOBS {
+            let t = b.starts[0]
+            b.starts.drop_front(1)
+            let said: u64 = 0
+            if b.locked(mut vm, t, now_ns(), mut said) { b.perform(mut vm, mut e, t) } else { b.parked.push(Parked { task: t, since: now_ns(), said }) }
+            continue
+        }
+        if b.fatal.is_some() { b.parked.clear() }
+        if !b.parked.is_empty() && b.unpark(mut vm, mut e) { continue }
+        if !b.busy() || b.fatal.is_some() && b.running.is_empty() { break }
+        let wait = b.service_wait()
+        if vm.watch.on() { wait = if wait < 0 { 200 } else { std.num.min(wait, 200) } }
+        if vm.watch.screen.live || vm.watch.screen.bar { wait = if wait < 0 { TICK_MS } else { std.num.min(wait, TICK_MS) } }
+        if !b.parked.is_empty() { wait = if wait < 0 { RETRY_MS } else { std.num.min(wait, RETRY_MS) } }
+        vm.watch.screen.tick(false)
+        b.wait(mut vm, mut e, wait)
+        if vm.watch.stop != 0 {
+            b.abandon(mut vm)
+            b.unlock_all()
+            return
+        }
+        b.tend(mut vm, mut e)
+        if vm.watch.on() && b.look_around(mut vm) { break }
+    }
+    if !vm.watch.on() && !b.running.is_empty() { b.release_services(mut vm) }
+    if b.running.is_empty() { b.unlock_all() }
+    if !b.opt.dry {
+        b.persist()
+        b.save_times()
+        vm.persist_vetted()
+    }
+}
+
+pub fn Build.new(move opt: Options) -> Build {
+    Build {
+        opt, insts: [], index: Map.new(), queue: [], starts: [], running: [], notes: [], errors: [], records: Map.new(), stamps: Map.new(),
+        log: std.bytes.Bytes.new(), lines: 0, ids: 0, complete: 0, failures: 0, unstable: [], known: Map.new(),
+    }
+}
+
+fn Build.print_errors(mut b: Build, mut vm: Vm) needs { std.sys.Clock, Posix, std.os.Libc } {
+    vm.hushed = false
+    for s in std.mem.take(mut b.errors) { if vm.json { if !vm.composed { vm.event("diagnostic", ",\"diagnostic\":$s") } } else { vm.watch.screen.say(s) } }
+}
+
+/// The failure to select a requested target.
+fn Vm.no_rule(mut vm: Vm, name: str) -> Err {
+    let e = vm.err("TGT_NO_RULE", "no rule for target: $name", 0)
+    let i = e.id.to_u64()
+    // Session entries are values as much as targets, so they stay unlabelled.
+    if vm.entries { return e }
+    vm.errs.all[i].target = name.clone()
+    if name != "clean" && known_command(name) { vm.errs.all[i].tips.push("`$name` is a command, not a target; use `kame do $name`.") }
+    e
+}
+
+fn Vm.no_default(mut vm: Vm) -> Err {
+    let names: Vec<str> = []
+    for id in vm.declared {
+        if vm.rules[id.to_u64()].flags & 3 == RULE_FILE { continue }
+        for s in vm.rules[id.to_u64()].outputs { if !templated(s) && !pathlike(s) && !names.contains(s) { names.push(s.clone()) } }
+    }
+    let e = vm.err("TGT_NO_DEFAULT", "no target was requested and no default target is defined", 0)
+    vm.errs.all[e.id.to_u64()].notes.push("available targets: ${if names.is_empty() { "(none)" } else { joined(names, ", ") }}")
+    if !vm.composed { vm.errs.all[e.id.to_u64()].tips.push("define a default target or name a target explicitly") }
+    e
+}
+
+fn Build.warn_unstable(mut b: Build, mut vm: Vm) needs { std.sys.Clock, Posix, std.os.Libc } {
+    if b.unstable.is_empty() { return }
+    let text = "inputs changed or could not be verified during this build; outputs may be inconsistent"
+    for s in std.mem.take(mut b.unstable) { text.push("\n  changed: $s") }
+    text.push(if vm.watch.on() { "\na rebuild is queued for changed inputs" } else { "\nrun the build again to ensure consistent outputs" })
+    vm.input_warning("INPUT_UNSTABLE", text)
+}
+
+/// Builds the requested targets. Returns false when any of them failed.
+pub fn Build.run(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, roots: Vec<(str, Vec<(str, str)>)>) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let from = now_ns()
+    vm.watch.guard()
+    b.load()
+    b.monitor(mut vm)?
+    let nodes: Vec<u32> = []
+    let first: Option<Err> = .None
+    if b.opt.dry && !b.opt.quiet && !vm.dry { let _ = write_fd(2, "info build: dry-run · no effects or processes\n") }
+    for r in roots {
+        let found = try b.resolve(mut vm, mut e, r.0, NONE, r.1, 0)
+        if found is .Err(x) && x.id < STOPPING && !vm.entries && vm.errs.all[x.id.to_u64()].code == "TGT_ARGUMENT" && vm.errs.all[x.id.to_u64()].target.is_empty() { vm.errs.all[x.id.to_u64()].target = r.0.clone() }
+        let node = found?
+        if node == NONE {
+            // An existing plain file is already up to date.
+            if exists(r.0) && pathlike(r.0) { continue }
+            let x = vm.no_rule(r.0)
+            if first is .Some(f) { vm.errs.all[f.id.to_u64()].more.push(x) } else { first = .Some(x) }
+            continue
+        }
+        if !nodes.contains(node) { nodes.push(node) }
+    }
+    if first is .Some(f) { fail f }
+    b.roots = nodes.clone()
+    e.eager = !vm.watch.on() && b.opt.watch < 0
+    vm.open_screen(b.opt, [r.0.clone() for r in roots])
+    if vm.watch.screen.begun { b.times = recorded_times() }
+    // The settings of every root are checked before the first one has effects.
+    for n in nodes {
+        let inst = b.index.lookup_str(e.key(n)) ?? NONE
+        if inst != NONE { b.insts[inst.to_u64()].claimed = true }
+        if inst == NONE || b.insts[inst.to_u64()].rule == NONE || vm.rules[b.insts[inst.to_u64()].rule.to_u64()].meta is .Nil { continue }
+        let saved = vm.save()
+        let r = try b.prepare(mut vm, inst)
+        vm.restore(saved)
+        if r is .Err(x) && x.id < STOPPING { fail x }
+    }
+    let ready = true
+    for n in nodes {
+        // A cleaning happens between the targets around it.
+        let inst = b.index.lookup_str(e.key(n)) ?? NONE
+        let sweep = inst != NONE && b.insts[inst.to_u64()].rule != NONE && vm.rules[b.insts[inst.to_u64()].rule.to_u64()].kind == CLEANING
+        if sweep && !ready { b.serve(mut vm, mut e) }
+        if vm.watch.stop != 0 { break }
+        b.asked.push((e.request(n), n))
+        ready = false
+        if sweep {
+            b.serve(mut vm, mut e)
+            ready = true
+        }
+    }
+    if !ready { b.serve(mut vm, mut e) }
+    // An interrupted build stays deaf to the usual effect of its signals.
+    if !vm.stage_held && vm.watch.stop == 0 { vm.watch.unguard() }
+    if !vm.watch.on() { vm.watch.screen.rest() }
+    if b.fatal is .Some(x) { fail x }
+    b.print_errors(mut vm)
+    if vm.watch.stop == 0 { b.verify_all(mut vm) }
+    b.warn_unstable(mut vm)
+    b.summary(mut vm, from)
+    b.failures == 0 && vm.watch.stop == 0
+}
+
+/// Sums up the builds of a session, whose own work ends it.
+pub fn Vm.session_summary(mut vm: Vm, good: bool, took: u64) needs { Posix, std.os.Libc, std.sys.Clock } {
+    if !vm.tallied { return }
+    let b = Build.new(Options { jobs: 0, dry: false, force: false, verbose: false, quiet: false, watch: -1, retry: 0, shell: [], logs: 0 })
+    b.complete = vm.tally.0
+    b.failures = vm.tally.1
+    b.cancelled = vm.tally.2
+    vm.composed = true
+    b.summarize(mut vm, good, took)
+}
+
+fn Build.summary(mut b: Build, mut vm: Vm, from: u64) needs { Posix, std.os.Libc, std.sys.Clock } {
+    if b.opt.quiet { return }
+    if vm.watch.on() { return }
+    if vm.composed {
+        vm.tallied = true
+        vm.tally = (vm.tally.0 + b.complete, vm.tally.1 + b.failures, vm.tally.2 + b.cancelled)
+        return
+    }
+    b.summarize(mut vm, b.failures == 0, now_ns() - from)
+}
+
+fn Build.summarize(b: Build, mut vm: Vm, good: bool, took: u64) needs { std.sys.Clock, Posix, std.os.Libc } {
+    let outcome = if vm.watch.stop != 0 { "cancelled" } else if good { "success" } else { "failure" }
+    vm.watch.screen.finish(outcome)
+    let _ = write_fd(2, summary_line(vm.text, vm.color, if vm.composed { "run" } else { "build" }, outcome, b.complete, b.failures, b.cancelled, took))
+}
+
+fn unlog(s: str) -> Vec<u8> { (try std.enc.base64_decode_vec(std.bytes.of_str(s), std.enc.Base64.Standard)).ok() ?? [] }

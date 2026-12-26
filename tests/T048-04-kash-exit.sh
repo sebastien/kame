@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T048-04 Kash deliberate exit"
 cli_build
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
@@ -13,7 +13,8 @@ for backend in native wasm; do
 	work="$TMPDIR/$backend"
 	mkdir -p "$work"
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_runner"); fi
-	invoke() { "${runner[@]}" do run -C "$work" --allow-run --allow-read --allow-write "$@"; }
+	# Kash reads any variable by default; these cases need a limit to be denied.
+	invoke() { "${runner[@]}" do run -C "$work" --allow-run --allow-read --allow-write --allow-env=KAME_EXIT_ALLOWED "$@"; }
 	run_case() {
 		local expected="$1" output="$2" text="$3" status=0
 		invoke -l kash -c "$text" -c 'printf forbidden-later-fragment' >"$work/out" 2>"$work/err" || status=$?

@@ -353,17 +353,8 @@ tool lists, cache lists, and AST output retain their existing schemas/framing.
 its existing depth and explicit `--expand` behavior. It is not the implementation
 of the new file inventories or a prerequisite command the user must run.
 
-The WASM `kame_wasm_plan` query returns the same recursive schema-2 document;
-its retained `expand` argument does not disable automatic discovery. The graph
-query uses kind `0` for inputs, `1` for outputs, `2` for unchanged schema-1 span,
-and `3` for plan. Kind `3` receives a JSON string array of roots in the target
-buffer so multiple roots share one graph; its `expand` argument selects
-`plan --affected`. Inspection queries may return
-`HOST_NEEDED`; service only the authorized read-only request and retry. A size
-probe or buffer-too-small retry is not a new inspection or permission to execute.
-Downstream queries retain their catalogue cursor across host yields rather than
-rebuilding all consumer discovery per file observation. This transient state is
-released on completion, failure, query replacement, or runtime disposal.
+The Node runner returns the same recursive schema-2 document. Inspection never
+starts artifact producers.
 
 ## Acceptance criteria
 

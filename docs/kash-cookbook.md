@@ -1,7 +1,7 @@
 # Operational Kash cookbook
 
-For this checkout, run `make build/kame.debug dist-wasm`, then use
-`build/kame.debug` or `node dist/kame.js` in place of `kame`.
+For this checkout, run `make dist dist-wasm`, then use
+`dist/kame` or `node dist/kame.js` in place of `kame`.
 See the [Kash reference](skills/kame/ref/kash.md) for syntax and process topology.
 
 A complete, harmless example is

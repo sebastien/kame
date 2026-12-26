@@ -1,0 +1,165 @@
+// Commands that need no program: help, version and the cache.
+namespace kame
+
+const PRESENTATION: [str; 6] = ["-o", "--output", "--color", "--diagnostic-format", "--json", ""]
+
+/// Whether the word after `a` belongs to it.
+fn takes_value(a: str) -> bool {
+    for f in FLAGS_WITH_VALUES { if f == a { return true } }
+    a == "--indent" || a == "--indent-width" || a == "--picker"
+}
+
+/// Drops output options, which every command accepts anywhere.
+fn plain_arguments(argv: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let k = from
+    while k < argv.len() {
+        let a = argv[k].clone()
+        k += 1
+        if a == "--" {
+            out.push(a)
+            while k < argv.len() {
+                out.push(argv[k].clone())
+                k += 1
+            }
+            break
+        }
+        let name = if a.starts_with("--") && a.contains("=") { a[..a.find("=") ?? 0].clone() } else { a.clone() }
+        let shown = false
+        for p in PRESENTATION { if p == name && !p.is_empty() { shown = true } }
+        if shown {
+            if name == a && a != "--json" { k += 1 }
+            continue
+        }
+        out.push(a.clone())
+        if takes_value(a) && k < argv.len() {
+            out.push(argv[k].clone())
+            k += 1
+        }
+    }
+    out
+}
+
+/// `--help` and `--version` win over everything before `--`.
+fn early_action(argv: Vec<str>, start: u64, json: bool) -> bool needs { std.sys.Env, std.os.Libc, Posix } {
+    let args = plain_arguments(argv, start)
+    let help = false
+    let version = false
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k].clone()
+        if a == "--" { break }
+        if a == "-h" || a == "--help" { help = true }
+        if a == "-V" || a == "--version" { version = true }
+        k += if takes_value(a) { 2 } else { 1 }
+    }
+    if help {
+        let topic = ""
+        if args[0] == "do" { topic = if args.len() > 1 && args[1] != "help" && known_command(args[1]) { args[1].clone() } else { "do" } }
+        write_help(topic, json, report_colors(argv))
+        return true
+    }
+    if version { write_version(json) }
+    version
+}
+
+fn help_main(argv: Vec<str>, from: u64, json: bool) -> u8 needs { std.sys.Env, std.os.Libc, Posix } {
+    let args = plain_arguments(argv, from)
+    if !args.is_empty() && args[0] == "--" { let _ = try args.remove(0) }
+    if args.len() > 1 { return usage_error(json, "OPT_VALUE_INVALID", "help accepts at most one command").0 }
+    let topic = if args.is_empty() || args[0] == "help" { "do" } else { args[0].clone() }
+    if topic != "do" && !known_command(topic) {
+        return usage_error(json, "CMD_UNKNOWN", if json { "unknown command: $topic" } else { "unknown command: $topic\nhelp: run 'kame do --help' to list commands" }).0
+    }
+    write_help(topic, json, report_colors(argv))
+    0
+}
+
+fn headed(color: bool, text: str) -> str { if color { paint("1", text) } else { text.clone() } }
+
+/// Lists or removes what earlier builds left to compare with.
+fn cache_main(argv: Vec<str>, from: u64, json: bool) -> u8 needs { std.sys.Env, std.os.Libc, Posix } {
+    let args = plain_arguments(argv, from)
+    let action = ""
+    let dir = "."
+    let dry = false
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k].clone()
+        k += 1
+        if a == "--" {
+            if k < args.len() { return usage_error(json, "OPT_VALUE_INVALID", "unexpected cache operands").0 }
+            break
+        }
+        if a == "-n" || a == "--dry-run" { dry = true } else if a == "list" || a == "clean" {
+            if !action.is_empty() { return usage_error(json, "OPT_CONFLICT", "cache accepts one action").0 }
+            action = a
+        } else if a == "-C" || a == "--directory" {
+            if k == args.len() { return usage_error(json, "OPT_NO_VALUE", "missing value for $a").0 }
+            dir = args[k].clone()
+            k += 1
+            if dir.is_empty() { return usage_error(json, "OPT_VALUE_INVALID", "empty value for $a").0 }
+        } else if a.starts_with("--directory=") {
+            dir = a[12..].clone()
+            if dir.is_empty() { return usage_error(json, "OPT_VALUE_INVALID", "empty value for --directory").0 }
+        } else if a.starts_with("-") { return usage_error(json, "OPT_UNKNOWN", "unknown cache option: $a").0 } else { return usage_error(json, "OPT_VALUE_INVALID", "unexpected cache argument: $a").0 }
+    }
+    if action.is_empty() { return usage_error(json, "OPT_NO_VALUE", "cache requires the list or clean action").0 }
+    if dry && action != "clean" { return usage_error(json, "OPT_CONFLICT", "--dry-run requires cache clean").0 }
+    if !is_dir(dir) {
+        let _ = usage_error(json, "FS_ERR", "cannot use working directory: $dir")
+        return 1
+    }
+    let found: Vec<(str, str, u64, str)> = []
+    if link_meta("$dir/$TASKS") is .Some(t) && t.is_dir() {
+        let names = [x.name.clone() for x in list_folder("$dir/$TASKS") ?? []]
+        names.sort()
+        for name in names {
+            let path = "$dir/$TASKS/$name"
+            if link_meta(path) is .Some(m) && m.is_file() { found.push(("tasks", name.clone(), m.size, path.clone())) }
+        }
+    }
+    // What is known about files is one log.
+    if link_meta("$dir/$STATE") is .Some(m) && m.is_file() { found.push(("file-context", "state.log", m.size, "$dir/$STATE")) }
+    if action == "list" {
+        if json {
+            let rows = ["{\"backend\":\"${x.0}\",\"key\":${json_text(x.1)},\"bytes\":${x.2}}" for x in found]
+            let _ = write_fd(1, "[${std.text.join(rows, ",")}]\n")
+        } else {
+            let color = report_colors(argv)
+            let text = "${headed(color, "cache list")}\n"
+            for x in found { text.push("  ${headed(color, "backend")}: ${x.0}\n  ${headed(color, "key")}: ${x.1}\n  ${headed(color, "bytes")}: ${x.2}\n") }
+            if found.is_empty() { text.push("  no managed records\n") }
+            let _ = write_fd(1, text)
+        }
+        return 0
+    }
+    let removed: u64 = 0
+    let would = if dry { found.len() } else { 0 }
+    if !dry { for x in found {
+        std.os.unlink_quiet(x.3)
+        if exists(x.3) {
+            let _ = usage_error(json, "FS_ERR", "cannot remove cache record")
+            return 1
+        }
+        removed += 1
+    } }
+    if json {
+        let _ = write_fd(1, "{\"schema\":1,\"type\":\"cache-clean-result\",\"removed\":$removed${if dry { ",\"wouldRemove\":$would,\"dryRun\":true" } else { "" }}}\n")
+    } else { let _ = write_fd(2, if dry { "cache clean · would remove $would cache records\n" } else { "done cache clean · removed $removed cache records\n" }) }
+    0
+}
+
+/// The invocation as other processes see it: neither options nor values, which
+/// may be secret.
+fn lock_command(argv: Vec<str>, from: u64) -> str {
+    let out = "kame"
+    let k = from
+    while k < argv.len() && argv[k] != "--" {
+        let a = argv[k].clone()
+        k += if takes_value(a) { 2 } else { 1 }
+        if takes_value(a) || a.contains("=") || (a.starts_with("-") && a != "--watch") { continue }
+        out.push(" $a")
+    }
+    printable(if out.len() > 127 { std.text.from_utf8_lossy(std.bytes.of_str(out)[..127]) } else { out })
+}

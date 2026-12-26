@@ -1,0 +1,537 @@
+// What the editor knows about a partly typed entry: the kinds of its words,
+// and what a word could become.
+namespace kame
+
+// ---------------------------------------------------------------------------
+// Kinds of words
+
+const T_COMMAND: u8 = 1
+const T_KEYWORD: u8 = 2
+const T_DEFINED: u8 = 3
+const T_OPTION: u8 = 4
+const T_STRING: u8 = 5
+const T_VARIABLE: u8 = 6
+const T_OPERATOR: u8 = 7
+const T_COMMENT: u8 = 8
+const T_FUNCTION: u8 = 9
+const T_CONSTANT: u8 = 10
+const T_NUMBER: u8 = 11
+const T_UNKNOWN: u8 = 12
+
+fn token_style(kind: u8) -> str {
+    match kind {
+        T_COMMAND => "1;32",
+        T_KEYWORD => "1;35",
+        T_DEFINED | T_FUNCTION => "34",
+        T_OPTION => "36",
+        T_STRING => "33",
+        T_VARIABLE => "1;36",
+        T_OPERATOR => "1",
+        T_COMMENT => "2",
+        T_CONSTANT | T_NUMBER => "35",
+        _ => "1;31",
+    }
+}
+
+/// Classifies Kash text byte by byte. Unclosed parts reach the end, so that
+/// text typed so far is classified as far as it goes.
+struct Lexer { s: Vec<u8>, kinds: Vec<u8>, commands: Vec<(u64, u64)> }
+
+fn Lexer.mark(mut l: Lexer, kind: u8, from: u64, to: u64) -> u64 {
+    let end = std.num.min(to, l.s.len())
+    for k in from..end { l.kinds[k] = kind }
+    std.num.max(from, end)
+}
+
+fn Lexer.has(l: Lexer, at: u64, s: str) -> bool { begins(l.s, at, s) }
+
+fn ends_word(c: u8) -> bool { kame.syntax.one_of(" \t\r\n;|&<>)", c) }
+fn thin(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+fn Lexer.word_end(l: Lexer, at: u64) -> u64 {
+    let k = at
+    while k < l.s.len() && !ends_word(l.s[k]) && l.s[k] != '(' { k += 1 }
+    k
+}
+
+fn Lexer.skip(l: Lexer, at: u64) -> u64 {
+    let k = at
+    while k < l.s.len() && thin(l.s[k]) { k += 1 }
+    k
+}
+
+fn Lexer.redirection(l: Lexer, at: u64) -> u64 {
+    let n = l.s.len()
+    let k = at
+    if k < n && (l.s[k] >= '0' && l.s[k] <= '9' || l.s[k] == '&') { k += 1 }
+    if k >= n || l.s[k] != '>' && l.s[k] != '<' { return at }
+    k += 1
+    if k < n && l.s[k] == '>' { k += 1 }
+    if k + 1 < n && l.s[k] == '&' && l.s[k + 1] >= '0' && l.s[k + 1] <= '9' { k += 2 }
+    k
+}
+
+fn command_word(s: str) -> bool {
+    match s {
+        "alias" | "unalias" | "def" | "defer" | "elif" | "else" | "exit" | "for" | "if" | "let" | "match" | "return" | "while" | "with" => true,
+        _ => false,
+    }
+}
+
+/// The end of `key:` at the start of a command, or `at`.
+fn Lexer.setup_end(l: Lexer, at: u64) -> u64 {
+    let k = at
+    while k < l.s.len() && kame.syntax.setup_byte(l.s[k], k == at) { k += 1 }
+    if k == at || k >= l.s.len() || l.s[k] != ':' { return at }
+    if k + 1 < l.s.len() && !is_white(l.s[k + 1]) && l.s[k + 1] != ')' && l.s[k + 1] != ',' { return at }
+    k + 1
+}
+
+fn Lexer.run(mut l: Lexer, from: u64, closing: u8) -> u64 {
+    let k = from
+    let n = l.s.len()
+    let command = true
+    let setup = false
+    while k < n {
+        let c = l.s[k]
+        if closing != 0 && c == closing { return l.mark(T_OPERATOR, k, k + 1) }
+        if thin(c) || c == ')' { k += 1 } else if c == '\n' || c == ';' {
+            if c == ';' { let _ = l.mark(T_OPERATOR, k, k + 1) }
+            k += 1
+            command = true
+            setup = false
+        } else if c == '#' { k = l.mark(T_COMMENT, k, std.bytes.find_byte(l.s, k, n, '\n')) } else if l.has(k, "&&") || l.has(k, "||") {
+            k = l.mark(T_OPERATOR, k, k + 2)
+            command = true
+        } else if c == '|' || c == '&' && !l.has(k, "&>") {
+            k = l.mark(T_OPERATOR, k, k + 1)
+            command = true
+        } else if l.redirection(k) > k {
+            k = l.mark(T_OPERATOR, k, l.redirection(k))
+            k = l.word(k, 0)
+        } else if setup {
+            k = l.word(k, 0)
+            setup = false
+        } else if c == '(' {
+            k = l.items(k + 1, ')', true)
+            command = false
+        } else if command {
+            let end = l.setup_end(k)
+            if end != k {
+                k = l.mark(T_CONSTANT, k, end)
+                setup = true
+                continue
+            }
+            end = l.word_end(k)
+            let word = std.text.from_utf8_lossy(l.s[k..end])
+            if command_word(word) {
+                let _ = l.mark(T_KEYWORD, k, end)
+                k = l.after_keyword(word, end)
+                command = word == "if" || word == "elif" || word == "while" || word == "else" || word == "defer"
+            } else {
+                let start = k
+                k = l.word(k, T_COMMAND)
+                l.commands.push((start, k))
+                command = false
+            }
+        } else { k = l.word(k, if c == '-' { T_OPTION } else { 0 }) }
+    }
+    k
+}
+
+fn Lexer.defines(l: Lexer, at: u64) -> bool {
+    let k = l.skip(at)
+    l.has(k, "?=") || l.has(k, "=") && !l.has(k, "==")
+}
+
+fn Lexer.value(mut l: Lexer, at: u64) -> u64 {
+    let k = l.skip(at)
+    let end = l.mark(T_OPERATOR, k, k + if l.s[k] == '?' { 2 } else { 1 })
+    l.items(end, 0, false)
+}
+
+fn Lexer.after_keyword(mut l: Lexer, word: str, at: u64) -> u64 {
+    let k = l.skip(at)
+    let n = l.s.len()
+    match word {
+        "alias" => {
+            let end = k
+            while end < n && !ends_word(l.s[end]) && l.s[end] != '=' { end += 1 }
+            let _ = l.mark(T_DEFINED, k, end)
+            if l.defines(end) { l.value(end) } else { end }
+        }
+        "let" => {
+            let end = l.mark(T_DEFINED, k, l.word_end(k))
+            if l.defines(end) { l.value(end) } else { end }
+        }
+        "def" => {
+            k = l.mark(T_DEFINED, k, l.word_end(k))
+            while true {
+                if l.defines(k) { return l.value(k) }
+                k = l.skip(k)
+                if l.has(k, "()") {
+                    k += 2
+                    continue
+                }
+                let end = l.word_end(k)
+                if end == k { return k }
+                k = l.mark(T_DEFINED, k, end)
+            }
+            k
+        }
+        "for" => {
+            k = l.skip(l.mark(T_DEFINED, k, l.word_end(k)))
+            if l.has(k, "in") && (k + 2 == n || ends_word(l.s[k + 2])) { k = l.mark(T_KEYWORD, k, k + 2) }
+            l.items(k, 0, false)
+        }
+        "match" | "return" | "exit" | "with" => l.items(k, 0, false),
+        _ => at,
+    }
+}
+
+/// One word; its quoted and computed parts have kinds of their own.
+fn Lexer.word(mut l: Lexer, at: u64, kind: u8) -> u64 {
+    let k = at
+    let n = l.s.len()
+    while k < n && !ends_word(l.s[k]) {
+        match l.s[k] {
+            '\\' => { k = l.mark(kind, k, k + 2) }
+            '\'' => { k = l.mark(T_STRING, k, std.bytes.find_byte(l.s, k + 1, n, '\'') + 1) }
+            '"' => { k = l.quoted(k) }
+            '$' => { k = l.substitution(k) }
+            '(' => { k = l.items(k + 1, ')', true) }
+            _ => { k = l.mark(kind, k, k + 1) }
+        }
+    }
+    k
+}
+
+fn Lexer.quoted(mut l: Lexer, at: u64) -> u64 {
+    let n = l.s.len()
+    let k = l.mark(T_STRING, at, at + 1)
+    while k < n && l.s[k] != '"' {
+        if l.s[k] == '\\' { k = l.mark(T_STRING, k, k + 2) } else if l.s[k] == '$' && k + 1 < n && (l.s[k + 1] == '(' || l.s[k + 1] == '{' || letter(l.s[k + 1])) { k = l.substitution(k) } else { k = l.mark(T_STRING, k, k + 1) }
+    }
+    l.mark(T_STRING, k, k + 1)
+}
+
+fn letter(c: u8) -> bool { c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
+
+fn Lexer.substitution(mut l: Lexer, at: u64) -> u64 {
+    let n = l.s.len()
+    let k = at + 1
+    if l.has(k, "...") { k += 3 }
+    if k < n && l.s[k] == '(' && k == at + 1 {
+        let from = l.mark(T_OPERATOR, at, k + 1)
+        return l.run(from, ')')
+    }
+    if k < n && l.s[k] == '{' {
+        let end = k + 1
+        while end < n && (word_byte(l.s[end]) || kame.syntax.one_of("-./?!", l.s[end])) { end += 1 }
+        if end < n && l.s[end] == '}' { return l.mark(T_VARIABLE, at, end + 1) }
+        let from = l.mark(T_OPERATOR, at, k + 1)
+        return l.items(from, '}', false)
+    }
+    while k < n && (word_byte(l.s[k]) || l.s[k] == '-' || l.s[k] == '.') { k += 1 }
+    if k == at + 1 { k } else { l.mark(T_VARIABLE, at, k) }
+}
+
+/// Items of an expression, up to `closing` or the end of the line.
+fn Lexer.items(mut l: Lexer, from: u64, closing: u8, first: bool) -> u64 {
+    let k = from
+    let n = l.s.len()
+    let head = first
+    while k < n {
+        let c = l.s[k]
+        if closing != 0 && c == closing { return k + 1 }
+        if closing == 0 && (c == '\n' || c == ';' || c == '#') { return k }
+        if thin(c) || c == '\n' {
+            k += 1
+            continue
+        }
+        match c {
+            '(' => { k = l.items(k + 1, ')', true) }
+            '[' => { k = l.items(k + 1, ']', false) }
+            '{' => { k = l.items(k + 1, '}', false) }
+            ')' | ']' | '}' | ',' => {
+                k += 1
+                continue
+            }
+            '"' => {
+                let end = k + 1
+                while end < n && l.s[end] != '"' { end += if l.s[end] == '\\' { 2 } else { 1 } }
+                k = l.mark(T_STRING, k, end + 1)
+            }
+            '$' => { k = l.substitution(k) }
+            _ => {
+                let end = k
+                while end < n && !thin(l.s[end]) && !kame.syntax.one_of("\n()[]{}\";,", l.s[end]) { end += 1 }
+                if end == k { end += 1 }
+                let digit_at = if c == '-' { k + 1 } else { k }
+                let kind = if head { T_FUNCTION } else if c == ':' { T_CONSTANT } else if digit_at < end && l.s[digit_at] >= '0' && l.s[digit_at] <= '9' { T_NUMBER } else if c == '|' || end == k + 1 && c == '=' || end == k + 2 && l.has(k, "??") { T_OPERATOR } else { 0 }
+                k = l.mark(kind, k, end)
+            }
+        }
+        head = false
+    }
+    k
+}
+
+/// The style of each byte of an entry; commands that do not exist stand out.
+fn Vm.entry_styles(mut vm: Vm, text: str) -> Vec<u8> needs { std.os.Libc } {
+    let l = Lexer { s: std.bytes.of_str(text), kinds: [0 for _ in 0..text.len()], commands: [] }
+    let _ = l.run(0, 0)
+    for w in l.commands {
+        if w.0 > 0 && !kame.syntax.one_of(" \t\n;|&(", l.s[w.0 - 1]) || w.1 < l.s.len() && !kame.syntax.one_of(" \t\n;|&)<>", l.s[w.1]) { continue }
+        let .Some(name) = literal_word(text[w.0..w.1]) else { continue }
+        if name.is_empty() || vm.command_known(name) { continue }
+        let _ = l.mark(T_UNKNOWN, w.0, w.1)
+    }
+    l.kinds
+}
+
+fn Vm.command_known(mut vm: Vm, name: str) -> bool needs { std.os.Libc } {
+    for k in vm.desk.edit.known { if k.0 == name { return k.1 } }
+    let found = session_words(name) || vm.desk.alias(name) < vm.desk.aliases.len() || vm.defined(name).is_some()
+    if !found { found = if name.starts_with("x/") { vm.desk_tool(name[2..]).is_some() } else if name.contains("/") { exists(absolute(vm.dir, name)) } else { vm.desk_tool(name).is_some() } }
+    vm.desk.edit.known.push((name.clone(), found))
+    found
+}
+
+/// A word that stands for itself, decoded; nothing when it is computed.
+fn literal_word(raw: str) -> Option<str> {
+    if raw.is_empty() { return .Some("") }
+    let p = kame.syntax.Px.new(std.bytes.of_str(raw))
+    p.kash = true
+    let e = p.word(true).to_u64()
+    if p.pos != raw.len() || !p.diags.is_empty() || p.x[e].home || p.x[e].glob { return .None }
+    let out = ""
+    for part in p.x[e].parts {
+        if part.node != kame.syntax.NO { return .None }
+        out.push(part.text)
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// Candidates
+
+const SESSION_WORDS: str = "alias define or list command aliases|unalias remove command aliases|cd change the session directory|source run a file in the session|jobs list jobs|fg resume a job in the foreground|bg resume a job in the background|wait wait for jobs to finish|history list, pause, or delete command history|option inspect or change shell options|explain show the full report of the latest failure|complete refresh or show command completion specs"
+const HISTORY_WORDS: str = "-l show local history|--local show local history|-g show global history|--global show global history|on resume recording in this session|off pause recording in this session|clear delete retained entries|redact find possible secrets or delete entries"
+const OPERATIONS: str = "not 1|bool 1|blank? 1|fail! 1|finally! 2-3|fmt 1|eval 1|parse-json 1|parse-args 2|sub-token 3|str 0+|json 1|count 1|add 2|sub 2|mul 2|div 2|mod 2|neg 1|eq? 2|ne? 2|lt? 2|gt? 2|gte? 2|lte? 2|in? 2|has-key? 2|success? 1|template-cat 0+|text 1|render 1-3|template-include 1-2|template-apply 2|template-map 2|template-trim-start 1|template-trim-end 1|tool 1|source-dir 0|get 2-3|first 1|nth 2|apply 2|list 0+|indexed 1|items 1|put 3|merge 0+|record? 1|list? 1|string? 1|nil? 1|bool? 1|number? 1|int? 1|float? 1|bytes? 1|callable? 1|resource? 1|pattern? 1|process? 1|empty? 1|digest 2|map 2|flatmap 2|filter 2|filter-out 2|reduce 2-3|collect! 1-2|concat 0+|slice 2-3|sorted 1|unique 1|join 2|resource 1|split 2|strip 1|line 1|pattern 1|subst 2-3|match? 1-2|includes? 2|regex-match 2|resub 3|capture 2|bind 2|regex-group 2|starts? 2|ends? 2|black 1|red 1|green 1|yellow 1|blue 1|magenta 1|cyan 1|white 1|bold 1|dim 1|uppercase 1|lowercase 1|basename 1|dirname 1|splitext 1|ext 1|joinpath 0+|relpath 2|abspath 1|read 1|exists? 1|stat 1|lstat 1|readlink 1|wildcard 1+|files 1+|dirs 1+|write! 2|publish! 2|env 1|sh! 1-2|shell-template! 2|out! 1+|err! 1+|nop 0+|now 0|monotonic 0|parse-usage 1|render-usage 1|merge-usage 1|parse-man 1|man-redirect 1|parse-fish-completions 2"
+
+fn session_words(name: str) -> bool {
+    for w in SESSION_WORDS.split("|") { if w.starts_with(name) && w.len() > name.len() && w.byte(name.len()) == ' ' { return true } }
+    false
+}
+
+fn keyword(name: str) -> bool { command_word(name) && name != "alias" && name != "unalias" }
+
+/// Splits `NAME text` at its first blank.
+fn told(s: str) -> (str, str) {
+    let k = s.find(" ") ?? s.len()
+    (s[..k].clone(), if k < s.len() { s[k + 1..].clone() } else { "" })
+}
+
+fn escaped_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(s) {
+        if kame.syntax.one_of(" \t\\()[]{}|;&<>\"'$$@#*?~", c) { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
+/// Where the text after the last unescaped delimiter begins.
+fn after_delimiter(text: str, delimiters: str) -> u64 {
+    let b = std.bytes.of_str(text)
+    let start: u64 = 0
+    let k: u64 = 0
+    while k < b.len() {
+        if b[k] == '\\' && k + 1 < b.len() {
+            let end = kame.syntax.continuation(b, k, b.len())
+            k = if end != k { end } else { k + 2 }
+            continue
+        }
+        if kame.syntax.one_of(delimiters, b[k]) { start = k + 1 }
+        k += 1
+    }
+    start
+}
+
+/// Whether the byte at `at` follows an odd number of backslashes.
+fn is_escaped(text: str, at: u64) -> bool {
+    let k = at
+    while k > 0 && text.byte(k - 1) == '\\' { k -= 1 }
+    (at - k) % 2 != 0
+}
+
+/// Whether a word after `text`, which has no trailing blanks, is a command.
+fn starts_command(text: str) -> bool {
+    let n = text.len()
+    if n == 0 || text.ends_with("$$(") && !is_escaped(text, n - 2) || kame.syntax.one_of("|;&", text.byte(n - 1)) && !is_escaped(text, n - 1) { return true }
+    for w in ["if", "elif", "while"] {
+        if !text.ends_with(w) { continue }
+        let rest = text[..n - w.len()].clone()
+        if (rest.is_empty() || rest.ends_with(" ") || rest.ends_with("\t")) && starts_command(std.text.trim_end(rest)) { return true }
+    }
+    false
+}
+
+fn group_rank(tag: str) -> u64 { match tag { "session commands" => 0, "keywords" => 1, "commands" => 2, "functions" => 3, "bindings" => 4, "subcommands" => 5, "options" => 6, "values" => 7, _ => 8 } }
+
+/// What the word before `at` could become, and where it begins.
+fn Vm.completions(mut vm: Vm, text: str, at: u64) -> (u64, Vec<Cand>) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let from = after_delimiter(text[..at], " \t\r\n()[]|;&<>=\"'")
+    let all = vm.candidates(text[from..at].clone(), text[..from].clone())
+    // Groups in their order, names within them sorted, and no name twice.
+    all.sort_by({ a, b => if group_rank(a.tag) != group_rank(b.tag) { group_rank(a.tag).cmp(group_rank(b.tag)) } else { std.text.cmp(a.text, b.text) } })
+    let seen: Map<str, bool> = Map.new()
+    let out: Vec<Cand> = []
+    for c in all {
+        if seen.contains_str(c.text) { continue }
+        seen.insert(c.text.clone(), true)
+        let next = c.clone()
+        if next.shown.is_empty() { next.shown = c.text.clone() }
+        out.push(next)
+    }
+    (from, out)
+}
+
+fn offer(mut out: Vec<Cand>, word: str, text: str, about: str, tag: str) { if text.starts_with(word) { out.push(Cand { text: text.clone(), about: about.clone(), tag: tag.clone() }) } }
+
+/// Arguments of the commands that manage settings and history.
+fn own_arguments(word: str, line: str) -> Option<Vec<Cand>> {
+    let w = std.text.split_whitespace(line)
+    if w.is_empty() { return .None }
+    let out: Vec<Cand> = []
+    if w[0] == "option" {
+        let k: u64 = if w.len() > 1 && (w[1] == "-l" || w[1] == "--local" || w[1] == "-g" || w[1] == "--global") { 2 } else { 1 }
+        if w.len() == k {
+            for s in settings_known() { offer(mut out, word, s.name, s.about, "session commands") }
+            if k == 1 { for f in ["-l", "--local", "-g", "--global"] { offer(mut out, word, f, "option scope", "session commands") } }
+        } else if w.len() == k + 1 {
+            for s in settings_known() { if s.name == w[k] && !s.choices.is_empty() { for c in s.choices.split("|") { offer(mut out, word, c, "", "session commands") } } }
+        }
+        return .Some(out)
+    }
+    if w[0] != "history" { return .None }
+    if w.len() == 1 {
+        for x in HISTORY_WORDS.split("|") {
+            let (text, about) = told(x)
+            offer(mut out, word, text, about, if text.starts_with("-") { "options" } else { "subcommands" })
+        }
+    } else if w.len() == 2 && w[1] == "redact" {
+        offer(mut out, word, "--all", "delete all detected candidates", "options")
+        offer(mut out, word, "local", "entries matching the local recall scope", "values")
+        offer(mut out, word, "global", "any retained entry", "values")
+    } else if w.len() == 2 && w[1] == "clear" {
+        offer(mut out, word, "local", "this repository or directory", "values")
+        offer(mut out, word, "global", "all retained scopes", "values")
+    }
+    .Some(out)
+}
+
+/// Names of the session: callable or not, with what they are.
+fn Vm.session_names(vm: Vm, callable: bool, word: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for k in 0..vm.g.names.len() {
+        if vm.g.owners[k] != 0 { continue }
+        let name = vm.h.names[vm.g.names[k].to_u64()]
+        if !name.starts_with(word) || vm.defined(name).is_none() { continue }
+        let about = if vm.g.vals[k] is .Func(f) {
+            let p = vm.code.protos[vm.h.funcs[f.to_u64()].proto.to_u64()]
+            let s = "function"
+            for j in 0..p.params.len() { s = "$s ${vm.h.names[p.params[j].to_u64()]}${if p.rest && j + 1 == p.params.len() { "..." } else { "" }}" }
+            s
+        } else if vm.g.eager[k] { "let" } else { "lazy" }
+        if about.starts_with("function") == callable { out.push((name.clone(), about)) }
+    }
+    if callable {
+        for x in OPERATIONS.split("|") {
+            let (name, arity) = told(x)
+            if name.starts_with(word) { out.push((name, "operation, $arity args")) }
+        }
+    }
+    out
+}
+
+fn Vm.candidates(mut vm: Vm, word: str, before: str) -> Vec<Cand> needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let line = before[after_delimiter(before, "\n")..].clone()
+    if own_arguments(word, line) is .Some(all) { return all }
+    let trimmed = std.text.trim_end(line).clone()
+    if word.starts_with("$$") { return [Cand { text: "$$${n.0}", about: n.1.clone(), tag: "bindings" } for n in vm.session_names(false, word[1..])] }
+    if line.ends_with("(") && !line.ends_with("$$(") { return [Cand { text: n.0.clone(), about: n.1.clone(), tag: "functions" } for n in vm.session_names(true, word)] }
+    if starts_command(trimmed) && !word.contains("/") {
+        let out: Vec<Cand> = []
+        for a in vm.desk.aliases { if a.0.starts_with(word) { out.push(Cand { text: a.0.clone(), about: std.text.join(a.1, " "), tag: "commands" }) } }
+        if trimmed.is_empty() {
+            for x in SESSION_WORDS.split("|") {
+                let (text, about) = told(x)
+                if text.starts_with(word) { out.push(Cand { text, about, tag: "session commands" }) }
+            }
+        }
+        for k in ["def", "defer", "elif", "else", "exit", "for", "if", "let", "match", "return", "while", "with"] { if k.starts_with(word) { out.push(Cand { text: k.clone(), tag: "keywords" }) } }
+        vm.programs(word, mut out)
+        return out
+    }
+    if std.text.trim(line) == "cd" { return vm.paths(word, true) }
+    if vm.command_arguments(word, before) is .Some(all) { return all }
+    vm.paths(word, false)
+}
+
+fn Vm.path_folders(vm: Vm) -> Vec<str> {
+    let path = if vm.env.lookup_str("PATH") is .Some(p) { p.clone() } else { "" }
+    [if d.starts_with("/") { d.clone() } else { absolute(vm.dir, d) } for d in path.split(":")]
+}
+
+fn can_run(path: str) -> bool needs { std.os.Libc } { if meta(path) is .Some(m) { m.is_file() && m.mode & 73 != 0 } else { false } }
+
+fn Vm.programs(vm: Vm, raw: str, mut out: Vec<Cand>) needs { std.os.Libc, Posix } {
+    let .Some(word) = literal_word(raw) else { return }
+    let seen: Map<str, bool> = Map.new()
+    for d in vm.path_folders() {
+        let .Some(all) = list_folder(d) else { continue }
+        for x in all {
+            if !x.name.starts_with(word) || x.name.starts_with(".") && !word.starts_with(".") || seen.contains_str(x.name) || !can_run("$d/${x.name}") { continue }
+            seen.insert(x.name.clone(), true)
+            let link = x.kind == std.sys.FileKind.Symlink
+            out.push(Cand { text: escaped_name(x.name), shown: "${x.name}${if link { "@" } else { "*" }}", about: d.clone(), tag: "commands", style: if link { "36" } else { "32" } })
+        }
+    }
+}
+
+/// Entries of the directory that the word names so far.
+fn Vm.paths(vm: Vm, word: str, folders: bool) -> Vec<Cand> needs { std.os.Libc, Posix } {
+    let slash = if word.contains("/") { (std.text.rfind(word, "/") ?? 0) + 1 } else { 0 }
+    let typed = word[..slash].clone()
+    let root = vm.dir.clone()
+    let raw = typed.clone()
+    let home = vm.env.lookup_str("HOME") ?? ""
+    if !home.is_empty() && raw.starts_with("~/") {
+        root = home
+        raw = raw[2..].clone()
+    }
+    let .Some(folder) = literal_word(raw) else { return [] }
+    // The rest is part of a path and no home directory of its own.
+    let .Some(base) = literal_word("/${word[slash..]}") else { return [] }
+    base = base[1..].clone()
+    let .Some(all) = list_folder(if folder.is_empty() { root } else { absolute(root, folder) }) else { return [] }
+    let out: Vec<Cand> = []
+    for x in all {
+        if !x.name.starts_with(base) || x.name.starts_with(".") && !base.starts_with(".") { continue }
+        let full = "${if folder.is_empty() { root.clone() } else { absolute(root, folder) }}/${x.name}"
+        let is_folder = is_dir(full)
+        if folders && !is_folder { continue }
+        let mode: u32 = if link_meta(full) is .Some(m) { m.mode } else { 0 }
+        let kind = mode & 61440
+        let c = Cand { text: "$typed${escaped_name(x.name)}", shown: x.name.clone(), tag: "files" }
+        let (sign, style, about) = if kind == 40960 { ("@", "36", "") } else if is_folder { ("", "34", "") } else if kind == 4096 { ("|", "33", "fifo") } else if kind == 49152 { ("=", "33", "socket") } else if kind == 8192 || kind == 24576 { ("#", "33", "device") } else if kind == 32768 { if mode & 73 != 0 { ("*", "32", "") } else { ("", "", "") } } else { ("", "33", "special") }
+        c.shown = "${c.shown}$sign${if is_folder { "/" } else { "" }}"
+        c.style = style.clone()
+        c.about = about.clone()
+        if is_folder { c.text = "${c.text}/" }
+        out.push(c)
+    }
+    out
+}

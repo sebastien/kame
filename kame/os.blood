@@ -1,0 +1,361 @@
+// Thin POSIX layer: file metadata, descriptors, spawning and waiting.
+namespace kame
+
+pub shareable extern service Posix {
+    fn fork() -> i32 fails { std.os.Errno } = "fork";
+    fn close(fd: i32) -> i32 = "close";
+    fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    /// NUL-terminated path bytes; the C side ignores the length argument.
+    fn chdir_bytes(path: [u8]) -> i32 fails { std.os.Errno } = "chdir";
+    fn getcwd(mut buf: [u8]) -> u64 = "getcwd";
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 = "lseek";
+    fn isatty(fd: i32) -> i32 = "isatty";
+    fn access(path: std.ffi.CStr, mode: i32) -> i32 = "access";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    /// `out` must hold PATH_MAX bytes; returns 0 on failure.
+    fn tee(from: i32, to: i32, size: u64, flags: u32) -> i64 = "tee";
+    fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
+    fn pidfd_open(pid: i32, flags: u32) -> i32 = "pidfd_open";
+    fn setpgid(pid: i32, group: i32) -> i32 = "setpgid";
+    fn readlink(@ptr path: [u8], @ptr mut out: [u8], size: u64) -> i64 = "readlink";
+    fn pwrite_words(fd: i32, @ptr data: [u64], count: u64, at: i64) -> i64 = "pwrite";
+    fn pread_words(fd: i32, @ptr mut data: [u64], count: u64, at: i64) -> i64 = "pread";
+    fn pwrite_bytes(fd: i32, @ptr data: [u8], count: u64, at: i64) -> i64 = "pwrite";
+    fn pread_bytes(fd: i32, @ptr mut data: [u8], count: u64, at: i64) -> i64 = "pread";
+    fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
+    fn lock_range(fd: i32, command: i32, ...@ptr lock: [u64]) -> i32 fails { std.os.Errno } = "fcntl";
+    fn sigpending(@ptr mut set: [u64]) -> i32 = "sigpending";
+    fn sigwait(@ptr set: [u64], @ptr mut sig: [i32]) -> i32 = "sigwait";
+    fn uname(@ptr mut names: [u8]) -> i32 = "uname";
+    fn proc_listchildpids(pid: i32, @ptr mut pids: [i32], size: i32) -> i32 = "proc_listchildpids";
+    fn proc_pidpath(pid: i32, @ptr mut path: [u8], size: u32) -> i32 = "proc_pidpath";
+    fn openat(dir: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat";
+    fn fstatat(dir: i32, @ptr path: [u8], mut st: std.sys.CStat, flags: i32) -> i32 fails { std.os.Errno } = "fstatat";
+    fn readlinkat(dir: i32, @ptr path: [u8], @ptr mut out: [u8], size: u64) -> i64 = "readlinkat";
+    fn renameat(from: i32, @ptr name: [u8], to: i32, @ptr other: [u8]) -> i32 fails { std.os.Errno } = "renameat";
+    fn linkat(from: i32, @ptr name: [u8], to: i32, @ptr other: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat";
+    fn unlinkat(dir: i32, @ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat";
+    fn mkdirat(dir: i32, @ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat";
+    fn write_some(fd: i32, @ptr data: [u8], count: u64) -> i64 = "write";
+    fn madvise(from: u64, size: u64, advice: i32) -> i32 = "madvise";
+    fn raise_signal(sig: i32) -> i32 = "raise";
+    fn memfd_create(@ptr name: [u8], flags: u32) -> i32 = "memfd_create";
+    fn chmod_bytes(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    /// Signal sets are the words of a `sigset_t`; the old one is not wanted.
+    fn sigprocmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "sigprocmask";
+    fn signalfd(fd: i32, @ptr set: [u64], flags: i32) -> i32 = "signalfd";
+    fn inotify_init1(flags: i32) -> i32 = "inotify_init1";
+    fn inotify_add_watch(fd: i32, @ptr path: [u8], mask: u32) -> i32 = "inotify_add_watch";
+    /// Each entry is a packed `struct pollfd`.
+    fn poll_fds(@ptr mut fds: [u64], count: std.ffi.CNfds, timeout: i32) -> i32 = "poll";
+    fn nanosleep(@ptr time: [u64], left: u64) -> i32 = "nanosleep";
+    fn geteuid() -> u32 = "geteuid";
+    fn make_dir(@ptr path: [u8], mode: u32) -> i32 = "mkdir";
+    fn mkfifo(@ptr path: [u8], mode: u32) -> i32 = "mkfifo";
+    fn flock(fd: i32, how: i32) -> i32 = "flock";
+    fn tcsetpgrp(fd: i32, group: i32) -> i32 = "tcsetpgrp";
+    fn tcgetpgrp(fd: i32) -> i32 = "tcgetpgrp";
+    fn getpgid(pid: i32) -> i32 = "getpgid";
+    /// A `struct termios` as words.
+    fn tcgetattr(fd: i32, @ptr mut modes: [u64]) -> i32 = "tcgetattr";
+    fn tcsetattr(fd: i32, how: i32, @ptr modes: [u64]) -> i32 = "tcsetattr";
+    fn waitid(kind: i32, id: i32, @ptr mut info: [u64], options: i32) -> i32 = "waitid";
+    fn localtime_r(@ptr time: [i64], @ptr mut parts: [u64]) -> u64 = "localtime_r";
+    fn strftime(@ptr mut out: [u8], room: u64, @ptr format: [u8], @ptr parts: [u64]) -> u64 = "strftime";
+    // Only a WebAssembly host has these.
+    fn host_text(kind: i32, at: i32, @ptr mut out: [u8], room: i32) -> i32 = "host_text";
+    fn host_list(@ptr path: [u8]) -> i32 = "host_list";
+    fn host_clock(kind: i32) -> i64 = "host_clock";
+    fn host_exit(status: i32) = "host_exit";
+    fn host_kill(pid: i32, sig: i32) -> i32 = "host_kill";
+    fn host_signal(sig: i32, how: i32) -> i32 = "host_signal";
+    fn host_pid() -> i32 = "host_pid";
+    fn host_size(fd: i32) -> i64 = "host_size";
+    fn host_owner(fd: i32) -> i32 = "host_owner";
+    fn host_changes() -> i32 = "host_changes";
+    fn host_heed(fd: i32, @ptr path: [u8]) -> i32 = "host_heed";
+    fn host_pipe(@ptr mut ends: [i32]) -> i32 = "host_pipe";
+    fn host_wait(pid: i32, options: i32) -> i64 = "host_wait";
+    fn host_spawn(@ptr all: [u8], size: i32) -> i32 = "host_spawn";
+    fn host_write(fd: i32, @ptr data: [u8], count: i32) -> i32 = "host_write";
+    fn host_read(fd: i32, @ptr mut data: [u8], count: i32) -> i32 = "host_read";
+    fn realpath(@ptr path: [u8], @ptr mut out: [u8]) -> u64 = "realpath";
+}
+
+/// Gathers the heap in large pages, which `fork` copies as one entry each. A
+/// kernel that cannot simply leaves the small ones.
+pub fn pack_heap() needs { std.os.Libc, Posix } {
+    if !(std.os.target() is .Linux) { return }
+    let .Some(maps) = slurp("/proc/self/maps") else { return }
+    for line in (maps.to_str() ?? "").split("\n") {
+        if !line.ends_with("[heap]") { continue }
+        let dash = line.find("-") ?? 0
+        let end = line.find(" ") ?? 0
+        if dash == 0 || end <= dash { return }
+        let from = (hex_value(line[..dash]) + 2097151) / 2097152 * 2097152
+        let to = hex_value(line[dash + 1..end]) / 2097152 * 2097152
+        // One call for all would stop at the first piece without a free page.
+        let at = from
+        while at < to {
+            let _ = Posix.madvise(at, 2097152, 25)
+            at += 2097152
+        }
+        return
+    }
+}
+
+fn hex_value(s: str) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = s
+    for c in b { n = n * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u64() }
+    n
+}
+
+/// Resolves every symbolic link of an existing path; "" when it is missing.
+pub fn resolve_links(path: str) -> str needs { Posix } {
+    if path.len() >= 4096 { return "" }
+    let from: Vec<u8> = std.bytes.of_str(path)
+    from.push(0)
+    let to: Vec<u8> = std.Vec.zeroed_u8(4096)
+    if Posix.realpath(from, mut to) == 0 { return "" }
+    let n = std.bytes.find_byte(to, 0, to.len(), 0)
+    std.bytes.to_str(to[..n]) ?? ""
+}
+
+pub const O_RDONLY: i32 = 0
+pub const O_WRONLY: i32 = 1
+pub const O_RDWR: i32 = 2
+pub const O_CREAT: i32 = std.os.O_CREAT
+pub const O_EXCL: i32 = std.os.O_EXCL
+pub const O_TRUNC: i32 = std.os.O_TRUNC
+pub const O_APPEND: i32 = std.os.O_APPEND
+pub const O_NONBLOCK: i32 = std.os.O_NONBLOCK
+pub const O_CLOEXEC: i32 = std.os.O_CLOEXEC
+
+@derive(Copy, Eq)
+pub struct Meta { pub mode: u32, pub size: u64, pub mtime: i64, pub ctime: i64, pub ino: u64, pub dev: u64 }
+
+pub fn Meta.is_dir(m: Meta) -> bool { m.mode & 61440 == 16384 }
+pub fn Meta.is_file(m: Meta) -> bool { m.mode & 61440 == 32768 }
+
+fn nanos(t: std.os.Timespec) -> i64 { t.sec.wrapping_mul(1000000000).wrapping_add(t.nsec) }
+
+pub fn meta(path: str) -> Option<Meta> needs { std.os.Libc } {
+    let .Some(st) = (try std.os.stat_bytes(path)).ok() else { return .None }
+    .Some(meta_of(st))
+}
+
+fn meta_of(st: std.sys.CStat) -> Meta {
+    Meta {
+        mode: std.sys.stat_mode(st).to_u32(), size: std.sys.stat_size(st).to_u64(), mtime: nanos(std.sys.stat_mtime(st)),
+        ctime: nanos(std.sys.stat_ctime(st)), ino: std.sys.stat_ino(st), dev: std.sys.stat_dev(st),
+    }
+}
+
+/// Size and times of an open file, which writes to it change.
+pub fn fd_stamp(fd: i32) -> (u64, i64, i64) needs { std.os.Libc } {
+    let st = std.sys.zero_stat()
+    if (try std.os.Libc.fstat(fd, mut st)) is .Err(_) { return (0, 0, 0) }
+    let m = meta_of(st)
+    (m.size, m.mtime, m.ctime)
+}
+
+/// The target of a symbolic link, or "" when `path` is not one.
+pub fn read_link(path: str) -> str needs { Posix } {
+    let p: Vec<u8> = []
+    p.append_copy(std.bytes.of_str(path))
+    p.push(0)
+    let buf: Vec<u8> = std.Vec.zeroed_u8(4096)
+    let n = Posix.readlink(p, mut buf, 4096)
+    let out = std.bytes.Bytes.new()
+    if n > 0 { out.push_bytes(buf[0..n.to_u64()]) }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// Metadata of the entry itself, without following a symbolic link.
+pub fn link_meta(path: str) -> Option<Meta> needs { std.os.Libc } {
+    let .Some(st) = (try std.os.lstat_bytes(path)).ok() else { return .None }
+    .Some(meta_of(st))
+}
+
+pub fn Meta.is_link(m: Meta) -> bool { m.mode & 61440 == 40960 }
+
+pub fn exists(path: str) -> bool needs { std.os.Libc } { meta(path).is_some() }
+pub fn is_dir(path: str) -> bool needs { std.os.Libc } { if meta(path) is .Some(m) { m.is_dir() } else { false } }
+
+pub fn cwd() -> str needs { Posix } {
+    let buf: Vec<u8> = std.Vec.zeroed_u8(4096)
+    if Posix.getcwd(mut buf) == 0 { return "." }
+    let n = std.bytes.find_byte(buf, 0, buf.len(), 0)
+    std.bytes.to_str(buf[..n]) ?? "."
+}
+
+pub fn write_fd(fd: i32, bytes: [u8]) -> bool needs { Posix, std.os.Libc } {
+    let at: u64 = 0
+    while at < bytes.len {
+        if std.os.target() is .Wasm {
+            let n = Posix.host_write(fd, bytes[at..], (bytes.len - at).to_i32())
+            if n < 0 { return false }
+            at += n.to_u64()
+            continue
+        }
+        let .Some(n) = (try std.os.Libc.write(fd, bytes[at..])).ok() else { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+/// Appends up to one buffer from `fd`; returns the byte count, 0 at the end.
+pub fn read_fd(fd: i32, mut into: std.bytes.Bytes, want: u64) -> u64 needs { Posix, std.os.Libc } {
+    let old = into.len()
+    into.reserve(want)
+    into.resize(old + want, 0)
+    let n: i64 = 0
+    while true {
+        match (try read_part(fd, mut into.slice_mut(old, old + want))) {
+            .Ok(k) => {
+                n = k
+                break
+            }
+            .Err(e) => { if e.code != 4 { break } }
+        }
+    }
+    into.truncate(old + n.to_u64())
+    n.to_u64()
+}
+
+pub fn slurp(path: str) -> Option<std.bytes.Bytes> needs { Posix, std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    if std.os.target() is .Wasm {
+        if is_dir(path) { return .None }
+        let .Ok(fd) = (try std.os.Libc.open(path, O_RDONLY | O_CLOEXEC, 0)) else { return .None }
+        while read_fd(fd, mut out, 65536) > 0 {}
+        let _ = Posix.close(fd)
+        return .Some(out)
+    }
+    match (try std.os.read_file(path, mut out)) {
+        .Ok(_) => .Some(out),
+        .Err(_) => .None,
+    }
+}
+
+pub fn dirname(path: str) -> str {
+    let b: [u8] = path
+    if std.bytes.rfind_byte(b, '/') is .Some(k) {
+        return if k == 0 { "/" } else { std.bytes.to_str(b[..k]) ?? "." }
+    }
+    "."
+}
+
+pub fn basename(path: str) -> str {
+    let b: [u8] = path
+    // Trailing slashes do not name anything.
+    if b.len == 0 { return "." }
+    let n = b.len
+    while n > 1 && b[n - 1] == '/' { n -= 1 }
+    b = b[..n]
+    if std.bytes.rfind_byte(b, '/') is .Some(k) { return if b.len == 1 { "/" } else { std.bytes.to_str(b[k + 1..]) ?? "" } }
+    std.bytes.to_str(b) ?? path.clone()
+}
+
+/// Lexically normalizes a path, resolving `.` and `..`.
+pub fn normalize(path: str) -> str {
+    let b: [u8] = path
+    let rooted = b.len > 0 && b[0] == '/'
+    let parts: Vec<Span> = []
+    let up: u64 = 0
+    let k: u64 = 0
+    while k <= b.len {
+        let e = std.bytes.find_byte(b, k, b.len, '/')
+        let n = e - k
+        if n == 0 || (n == 1 && b[k] == '.') {} else if n == 2 && b[k] == '.' && b[k + 1] == '.' {
+            if parts.len() > up { parts.truncate(parts.len() - 1) } else if !rooted {
+                parts.push(Span { from: k, to: e })
+                up += 1
+            }
+        } else { parts.push(Span { from: k, to: e }) }
+        k = e + 1
+    }
+    let out = std.bytes.Bytes.new()
+    if rooted { out.push_byte('/') }
+    let first = true
+    for s in parts {
+        if !first { out.push_byte('/') }
+        first = false
+        out.push_bytes(b[s.from..s.to])
+    }
+    if out.is_empty() { return "." }
+    out.to_str() ?? path.clone()
+}
+
+/// A finished child: exit status, or 128 + signal with `signal` set.
+@derive(Copy)
+/// `raw` is the status of an accepted nonzero exit.
+pub struct Exit { pub status: i64, pub signal: i64, pub raw: i64 }
+
+pub fn decode_status(raw: i32) -> Exit {
+    let low = raw & 127
+    if low == 0 { return Exit { status: ((raw >> 8) & 255).to_i64(), signal: 0, raw: 0 } }
+    Exit { status: 128 + low.to_i64(), signal: low.to_i64(), raw: 0 }
+}
+
+pub fn parse_int(s: str) -> Option<i64> {
+    let n: Option<i64> = try std.num.parse_i64(s)
+    n
+}
+
+/// Waits for one child; `.None` when it is still running and `block` is off.
+/// Whether `fd` has input or has closed, waiting at most `ms` milliseconds.
+pub fn readable(fd: i32, ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(-1, 1)
+    batch.items[0] = std.os.PollFd { fd, events: 1, revents: 0 }
+    let n = (try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms)).ok() ?? 1
+    n > 0
+}
+
+/// Whether `fd` takes a little more within `ms` milliseconds.
+fn writable(fd: i32, ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(-1, 1)
+    batch.items[0] = std.os.PollFd { fd, events: 4, revents: 0 }
+    let n = (try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), ms)).ok() ?? 1
+    n > 0
+}
+
+/// Signals a process and all of its descendants, parents first.
+pub fn kill_tree(pid: i32, sig: i32) needs { std.os.Libc, Posix, std.sys.ProcSys } {
+    let all: Vec<i32> = []
+    signal_tree(pid, sig, mut all)
+}
+
+/// The same, and collects the processes that got the signal.
+fn signal_tree(pid: i32, sig: i32, mut all: Vec<i32>) needs { std.os.Libc, Posix, std.sys.ProcSys } {
+    all.push(pid)
+    // A stopped process cannot start another one behind this look at it.
+    let ends = std.os.target() is .Linux && (sig == 9 || sig == 15)
+    if ends { stop_still(pid) }
+    let kids = children_of(pid)
+    let _ = send_signal(pid, sig)
+    for k in kids { signal_tree(k, sig, mut all) }
+    if ends { let _ = send_signal(pid, std.os.SIGCONT) }
+}
+
+pub fn reap(pid: i32, block: bool) -> Option<Exit> needs { Posix, std.sys.ProcSys } {
+    let st = std.sys.SpawnStatus { value: 0 }
+    while true {
+        if std.os.target() is .Wasm {
+            let got = Posix.host_wait(pid, if block { 0 } else { 1 })
+            if got == 0 { return .None }
+            if got < 0 { return .Some(Exit { status: 127, signal: 0, raw: 0 }) }
+            return .Some(decode_status((got & 65535).to_i32()))
+        }
+        match (try std.sys.ProcSys.wait(pid, mut st, if block { 0 } else { 1 })) {
+            .Ok(k) => {
+                if k == 0 { return .None }
+                return .Some(decode_status(st.value))
+            }
+            .Err(e) => { if e.code != 4 { return .Some(Exit { status: 127, signal: 0, raw: 0 }) } }
+        }
+    }
+    .None
+}

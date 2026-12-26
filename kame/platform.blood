@@ -1,0 +1,343 @@
+// What differs between the systems Kame runs on.
+//
+// Linux has a descriptor for everything: children, signals, changes of files,
+// memory. Elsewhere the same questions are asked now and then instead. Those
+// paths use POSIX calls only.
+namespace kame
+
+/// Stands for "signals are asked for" where no descriptor delivers them.
+const ASKED: i32 = 1073741824
+
+/// How long to wait between two questions, in milliseconds.
+const ASK_MS: i32 = 5
+
+/// A descriptor that is ready once child `pid` ended, or -1.
+/// Copies what waits in a pipe without taking it; -1 where that is impossible.
+fn copy_pipe(from: i32, to: i32) -> i64 needs { Posix } { if std.os.target() is .Linux { Posix.tee(from, to, 65536, 0) } else { -1 } }
+
+/// Makes this process the parent of its descendants whose parents end.
+fn adopt_orphans() needs { Posix } {
+    if std.os.target() is .Linux { let _ = Posix.prctl(36, 1, 0, 0, 0) }
+}
+
+pub fn child_door(pid: i32) -> i32 needs { Posix } { if std.os.target() is .Linux { Posix.pidfd_open(pid, 0) } else { -1 } }
+
+/// A descriptor that delivers the blocked signals of `set`, or `ASKED`.
+fn signal_door(set: Vec<u64>) -> i32 needs { Posix } { if std.os.target() is .Linux { Posix.signalfd(-1, set, 526336) } else { ASKED } }
+
+/// A descriptor that reports changes of directories, or -1.
+fn change_door() -> i32 needs { Posix } { if std.os.target() is .Linux { Posix.inotify_init1(526336) } else if std.os.target() is .Wasm { Posix.host_changes() } else { -1 } }
+
+fn listen_to(door: i32, raw: Vec<u8>) -> bool needs { Posix } {
+    // Attributes, writes, moves, creation and removal.
+    if std.os.target() is .Linux { Posix.inotify_add_watch(door, raw, 4046) >= 0 } else if std.os.target() is .Wasm { Posix.host_heed(door, raw) >= 0 } else { false }
+}
+
+/// An open file without a name.
+pub fn memory_file() -> i32 needs { std.os.Libc, Posix } {
+    if std.os.target() is .Linux { return Posix.memfd_create("kame\0", 1) }
+    for k in 0..1000 {
+        let path = "/tmp/kame-${own_pid()}-$k"
+        if (try std.os.Libc.open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 384)) is .Ok(fd) {
+            std.os.unlink_quiet(path)
+            return fd
+        }
+    }
+    -1
+}
+
+/// Changes which signals wait for `take_signal` or a signal door.
+fn hold_signals(on: bool, set: Vec<u64>) needs { Posix } { let _ = Posix.sigprocmask(if on { std.os.SIG_UNBLOCK - 1 } else { std.os.SIG_UNBLOCK }, set, 0) }
+
+/// Takes a held signal that arrived, or 0.
+fn take_signal() -> i32 needs { Posix } {
+    let set: Vec<u64> = [0 for _ in 0..16]
+    if Posix.sigpending(mut set) != 0 { return 0 }
+    for sig in [15i32, 2, 1, 17, 18, 20, 21, 22] {
+        let bit = 1u64 << (sig - 1).to_u64()
+        if set[0] & bit == 0 { continue }
+        let one: Vec<u64> = [0 for _ in 0..16]
+        one[0] = bit
+        let got: Vec<i32> = [0]
+        if Posix.sigwait(one, mut got) == 0 { return got[0] }
+    }
+    0
+}
+
+/// The children of a process.
+fn children_of(pid: i32) -> Vec<i32> needs { std.os.Libc, Posix } {
+    let out: Vec<i32> = []
+    if !(std.os.target() is .Linux) {
+        let found: Vec<i32> = [0 for _ in 0..4096]
+        let n = Posix.proc_listchildpids(pid, mut found, 16384)
+        for k in 0..found.len() { if k.to_i64() < n.to_i64() && found[k] > 0 { out.push(found[k]) } }
+        return out
+    }
+    if slurp("/proc/$pid/task/$pid/children") is .Some(b) {
+        for w in (b.to_str() ?? "").split(" ") { if parse_int(w) is .Some(k) { out.push(k.to_i32()) } }
+    }
+    out
+}
+
+/// Whether a process still runs; one that only waits to be reaped does not.
+fn is_running(pid: i32) -> bool needs { std.os.Libc, Posix } {
+    if !(std.os.target() is .Linux) {
+        let path: Vec<u8> = std.Vec.zeroed_u8(4096)
+        return Posix.proc_pidpath(pid, mut path, 4096) > 0
+    }
+    let .Some(b) = slurp("/proc/$pid/stat") else { return false }
+    !(b.to_str() ?? "").contains(") Z ")
+}
+
+/// Stops a process and waits until it stands still, for a while at most.
+fn stop_still(pid: i32) needs { std.sys.ProcSys, std.os.Libc, Posix } {
+    if send_signal(pid, std.os.SIGSTOP) != 0 { return }
+    for _ in 0..200 {
+        let .Some(b) = slurp("/proc/$pid/stat") else { return }
+        let text = std.text.from_utf8_lossy(b.view_of())
+        if text.contains(") Z ") { return }
+        if text.contains(") T ") || text.contains(") t ") {
+            if !is_starting(text) { return }
+            // It is about to start a program, which would escape a signal that
+            // waits until then. Look again once that is done.
+            let _ = send_signal(pid, std.os.SIGCONT)
+            pause(20000)
+            if send_signal(pid, std.os.SIGSTOP) != 0 { return }
+        }
+        pause(50000)
+    }
+}
+
+/// Whether all signals of a process are held back, as the C library does while
+/// it starts another one. `stat` is its line in `/proc`.
+fn is_starting(stat: str) -> bool {
+    let .Ok(at) = (try stat.rfind(") ")) else { return false }
+    let f = stat[at + 2..].clone().split(" ")
+    if f.len() < 30 { return false }
+    // SIGHUP, SIGUSR1, SIGUSR2 and SIGTERM.
+    let all: i64 = 18945
+    (parse_int(f[29]) ?? 0) & all == all
+}
+
+/// Makes a pipe whose ends are closed in programs.
+pub fn open_pipe() -> std.sys.PipePair needs { std.sys.ProcSys, std.os.Libc, Posix } fails { std.os.Errno } {
+    let p = std.sys.PipePair { read: -1, write: -1 }
+    if std.os.target() is .Wasm {
+        let ends: Vec<i32> = [-1, -1]
+        let bad = Posix.host_pipe(mut ends)
+        if bad != 0 { fail std.os.Errno { code: bad } }
+        return std.sys.PipePair { read: ends[0], write: ends[1] }
+    }
+    if std.os.target() is .Linux {
+        let _ = std.sys.ProcSys.pipe2(mut p, O_CLOEXEC)?
+        return p
+    }
+    let _ = std.sys.ProcSys.pipe(mut p)?
+    for fd in [p.read, p.write] { let _ = try std.os.Libc.fcntl(fd, 2, 1) }
+    p
+}
+
+/// Keeps the boundaries of writes to a pipe, where the system can.
+fn keep_writes_apart(fd: i32) needs { std.os.Libc, Posix } { if std.os.target() is .Linux || std.os.target() is .Wasm { let _ = try std.os.Libc.fcntl(fd, 4, if std.os.target() is .Linux && on_arm() { 65536 } else { 16384 }) } }
+
+/// Whether Linux uses the open flags of its arm ports.
+fn on_arm() -> bool needs { Posix } {
+    let names: Vec<u8> = std.Vec.zeroed_u8(1024)
+    if Posix.uname(mut names) != 0 { return false }
+    // The fifth field of 65 bytes names the machine.
+    std.bytes.starts_with(names[260..], "aarch64") || std.bytes.starts_with(names[260..], "arm")
+}
+
+fn directory_flag() -> i32 needs { Posix } { if std.os.target() is .MacOs || std.os.target() is .Wasm { 1048576 } else if on_arm() { 16384 } else { 65536 } }
+fn nofollow_flag() -> i32 needs { Posix } { if std.os.target() is .MacOs || std.os.target() is .Wasm { 256 } else if on_arm() { 32768 } else { 131072 } }
+
+/// Waits for a write lock on byte `at` of a file. The lock ends with the process.
+fn lock_byte(fd: i32, at: u64) needs { Posix } {
+    // `struct flock`: type, start and length on Linux; start, length, type on macOS.
+    let lock: Vec<u64> = if !(std.os.target() is .Linux) { [at, 1, 12884901888, 0] } else { [1, at, 1, 0] }
+    while true {
+        match (try Posix.lock_range(fd, if !(std.os.target() is .Linux) { 9 } else { 7 }, lock)) {
+            .Ok(_) => { return }
+            .Err(e) => { if e.code != std.os.EINTR { return } }
+        }
+    }
+}
+
+/// Takes the lock on byte `at` for this process, if no other process has it.
+/// Linux only, as is `free_byte`.
+fn take_byte(fd: i32, at: u64) -> bool needs { Posix } { (try Posix.lock_range(fd, 6, [1, at, 1, 0])) is .Ok(_) }
+
+fn free_byte(fd: i32, at: u64) needs { Posix } { let _ = try Posix.lock_range(fd, 6, [2, at, 1, 0]) }
+
+// ---------------------------------------------------------------------------
+// Entries of an open directory, wherever that directory is by now
+
+fn c_path(name: str) -> Vec<u8> {
+    let raw: Vec<u8> = std.bytes.of_str(name)
+    raw.push(0)
+    raw
+}
+
+fn open_inside(dir: i32, name: str, flags: i32) -> Result<i32, i32> needs { Posix } {
+    let all = flags | nofollow_flag() | O_CLOEXEC
+    while true {
+        match (try Posix.openat(dir, c_path(name), all, 384)) {
+            .Ok(fd) => { return .Ok(fd) }
+            .Err(e) => { if e.code != std.os.EINTR { return .Err(e.code) } }
+        }
+    }
+    .Err(EINVAL)
+}
+
+fn stat_inside(dir: i32, name: str) -> Result<Meta, i32> needs { Posix } {
+    let st = std.sys.zero_stat()
+    match (try Posix.fstatat(dir, c_path(name), mut st, if std.os.target() is .Linux { 256 } else { 32 })) {
+        .Ok(_) => .Ok(meta_of(st)),
+        .Err(e) => .Err(e.code),
+    }
+}
+
+fn link_inside(dir: i32, name: str) -> str needs { Posix } {
+    let buf: Vec<u8> = std.Vec.zeroed_u8(4096)
+    let n = Posix.readlinkat(dir, c_path(name), mut buf, 4096)
+    if n <= 0 { "" } else { std.bytes.to_str(buf[0..n.to_u64()]) ?? "" }
+}
+
+fn rename_inside(from: i32, name: str, to: i32, other: str) -> bool needs { Posix } { (try Posix.renameat(from, c_path(name), to, c_path(other))) is .Ok(_) }
+fn hard_link_inside(from: i32, name: str, to: i32, other: str) -> bool needs { Posix } { (try Posix.linkat(from, c_path(name), to, c_path(other), 0)) is .Ok(_) }
+fn unlink_inside(dir: i32, name: str) -> bool needs { Posix } { (try Posix.unlinkat(dir, c_path(name), 0)) is .Ok(_) }
+fn mkdir_inside(dir: i32, name: str) needs { Posix } { let _ = try Posix.mkdirat(dir, c_path(name), 493) }
+
+// ---------------------------------------------------------------------------
+// What a WebAssembly module asks its host for. `wasm/host.mjs` answers.
+
+/// A text the host knows: argument (0) or environment entry (1) number `at`,
+/// or entry `at` (2) of the directory listed last, after a byte for its kind.
+fn host_text(kind: i32, at: i32) -> Option<str> needs { Posix } {
+    let room: i32 = 4096
+    while true {
+        let buf: Vec<u8> = std.Vec.zeroed_u8(room.to_u64())
+        let n = Posix.host_text(kind, at, mut buf, room)
+        if n < 0 { return .None }
+        if n <= room { return .Some(std.text.from_utf8_lossy(buf[0..n.to_u64()])) }
+        room = n
+    }
+    .None
+}
+
+fn now_ns() -> u64 needs { std.sys.Clock, Posix } { if std.os.target() is .Wasm { Posix.host_clock(1).to_u64() } else { std.sys.Clock.now() } }
+fn wall_ns() -> i64 needs { std.sys.Clock, Posix } { if std.os.target() is .Wasm { Posix.host_clock(0) } else { std.sys.Clock.wall().ns } }
+
+fn pause(ns: u64) needs { Posix } {
+    let time: Vec<u64> = [ns / 1000000000, ns % 1000000000]
+    let _ = Posix.nanosleep(time, 0)
+}
+
+fn quit(status: i32) needs { std.sys.ProcSys, Posix } { if std.os.target() is .Wasm { Posix.host_exit(status) } else { std.sys.ProcSys._exit(status) } }
+fn send_signal(pid: i32, sig: i32) -> i32 needs { std.sys.ProcSys, Posix } { if std.os.target() is .Wasm { Posix.host_kill(pid, sig) } else { std.sys.ProcSys.kill(pid, sig) } }
+
+/// Gives a signal its usual effect (0) or none (1).
+fn on_signal(sig: i32, how: u64) -> u64 needs { std.sys.ProcSys, Posix } {
+    if std.os.target() is .Wasm {
+        let _ = Posix.host_signal(sig, how.to_i32())
+        return 0
+    }
+    std.sys.ProcSys.signal(sig, how)
+}
+
+fn own_pid() -> i64 needs { Posix } { if std.os.target() is .Wasm { Posix.host_pid().to_i64() } else { std.os.current_pid().to_i64() } }
+
+fn environment() -> Vec<std.bytes.Bytes> needs { std.sys.Env, Posix } {
+    if !(std.os.target() is .Wasm) { return std.os.environ_bytes() }
+    let all: Vec<std.bytes.Bytes> = []
+    let k: i32 = 0
+    while host_text(1, k) is .Some(s) {
+        let b = std.bytes.Bytes.new()
+        b.push_str(s)
+        all.push(b)
+        k += 1
+    }
+    all
+}
+
+fn env_value(name: str) -> Option<str> needs { std.sys.Env, Posix } {
+    if !(std.os.target() is .Wasm) { return std.sys.Env.var(name) }
+    let k: i32 = 0
+    while host_text(1, k) is .Some(s) {
+        if s.starts_with("$name=") { return .Some(s[name.len() + 1..].clone()) }
+        k += 1
+    }
+    .None
+}
+
+/// The program's name and arguments.
+fn arguments() -> Vec<str> needs { std.sys.Env, Posix } {
+    let all: Vec<str> = []
+    if std.os.target() is .Wasm {
+        while host_text(0, all.len().to_i32()) is .Some(s) { all.push(s) }
+        return all
+    }
+    all.push(if std.os.argv0_bytes() is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "kame" })
+    for a in std.os.args() { all.push(a.clone()) }
+    all
+}
+
+fn list_folder(path: str) -> Option<Vec<std.sys.DirEntry>> needs { std.os.Libc, Posix } {
+    if !(std.os.target() is .Wasm) { return (try std.os.list_dir(path)).ok() }
+    if Posix.host_list(c_path(path)) < 0 { return .None }
+    let all: Vec<std.sys.DirEntry> = []
+    let k: i32 = 0
+    while host_text(2, k) is .Some(s) {
+        let kind: std.sys.FileKind = match s.byte(0) {
+            'd' => .Dir,
+            'l' => .Symlink,
+            _ => .File,
+        }
+        all.push(std.sys.DirEntry { name: s[1..].clone(), kind })
+        k += 1
+    }
+    .Some(all)
+}
+
+/// Starts a program with three descriptors as its standard streams. Fails with
+/// the system's error code.
+fn start_program(path: str, dir: str, io: [i32], argv: Vec<str>, envp: Vec<str>) -> i32 needs { Posix } fails { std.os.Errno } {
+    let b = std.bytes.Bytes.new()
+    for s in [path.clone(), dir.clone(), "${io[0]}", "${io[1]}", "${io[2]}", "${argv.len()}"] {
+        b.push_str(s)
+        b.push_byte(0)
+    }
+    for s in argv {
+        b.push_str(s)
+        b.push_byte(0)
+    }
+    for s in envp {
+        b.push_str(s)
+        b.push_byte(0)
+    }
+    let pid = Posix.host_spawn(b.view_of(), b.len().to_i32())
+    if pid < 0 { fail std.os.Errno { code: -pid } }
+    pid
+}
+
+fn read_part(fd: i32, mut into: [u8]) -> i64 needs { std.os.Libc, Posix } fails { std.os.Errno } {
+    if !(std.os.target() is .Wasm) { return std.os.Libc.read(fd, mut into)? }
+    let n = Posix.host_read(fd, mut into, into.len.to_i32())
+    if n < 0 { fail std.os.Errno { code: -n } }
+    n.to_i64()
+}
+
+/// Writes what fits; negative when nothing does.
+fn write_part(fd: i32, data: [u8]) -> i64 needs { Posix } { if std.os.target() is .Wasm { Posix.host_write(fd, data, data.len.to_i32()).to_i64() } else { Posix.write_some(fd, data, data.len) } }
+
+/// Waits for any child.
+fn reap_any() -> (i32, Exit) needs { std.sys.ProcSys, Posix } fails { std.os.Errno } {
+    if std.os.target() is .Wasm {
+        let got = Posix.host_wait(-1, 0)
+        if got < 0 { fail std.os.Errno { code: (-got).to_i32() } }
+        return ((got >> 32).to_i32(), decode_status((got & 65535).to_i32()))
+    }
+    let st = std.sys.SpawnStatus { value: 0 }
+    let pid = std.sys.ProcSys.wait(-1, mut st, 0)?
+    (pid, decode_status(st.value))
+}

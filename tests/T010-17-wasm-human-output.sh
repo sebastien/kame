@@ -11,7 +11,7 @@ test-start "T010-17 wasm human build output"
 cd "$CLI_ROOT"
 
 test-step "build artifacts"
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
@@ -31,10 +31,10 @@ compare() {
 	local label="$1"
 	local native_status=0 wasm_status=0
 	shift
-	# Each backend starts without the output left by the other backend.
-	rm -f "$project/out.txt" "$project/bad.txt"
+	# Each backend starts without the output and records left by the other.
+	rm -rf "$project/.kame" "$project/out.txt" "$project/bad.txt"
 	(cd "$project" && "$CLI_BIN" --output text --color never "$@" >"$project/native.out" 2>"$project/native.err") || native_status=$?
-	rm -f "$project/out.txt" "$project/bad.txt"
+	rm -rf "$project/.kame" "$project/out.txt" "$project/bad.txt"
 	(cd "$project" && node "$wasm_runner" --output text --color never "$@" >"$project/wasm.out" 2>"$project/wasm.err") || wasm_status=$?
 	normalize <"$project/native.err" >"$project/native.err.n"
 	normalize <"$project/wasm.err" >"$project/wasm.err.n"

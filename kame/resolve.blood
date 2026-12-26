@@ -1,0 +1,859 @@
+// Static name resolution: assigns frame slots, closure captures and globals,
+// and decides which variables must live in shared cells.
+namespace kame
+
+/// Marks a binding whose value lives in a heap cell.
+pub const BOXED: u8 = 16
+/// A call that lends its scope: its list holds a record node and the arguments.
+pub const LENT: u8 = 64
+/// Marks a binding whose cell was created when its block was entered.
+pub const HOISTED: u8 = 32
+pub const BOXED_SLOT: u32 = 2147483648
+
+pub struct Globals {
+    ids: Map<u64, u32>
+    /// The scope around each iteration that includes sources.
+    parents: Map<u32, u32>
+    pub vals: Vec<Val>
+    /// Lazy definition (a `Lambda` node), or NONE.
+    pub lazy: Vec<u32>
+    /// Extra list contributions of `+=`.
+    pub more: Vec<Vec<u32>>
+    pub names: Vec<u32>
+    pub active: Vec<bool>
+    /// Declaring module of each global.
+    pub owners: Vec<u32>
+    /// Bound by `let`: reading one early is a mistake of its own.
+    pub eager: Vec<bool>
+    /// Entries of a session bind the same variable again.
+    session: bool = false
+    /// Definitions that a scope got from `source`.
+    sourced: Map<u64, u32> = Map.new()
+    /// Outside a session, every `set` of a global `let` and its position.
+    pub sets: Vec<(u32, u32)> = []
+    /// Global `let` bindings that functions read.
+    pub caught: Map<u32, bool> = Map.new()
+}
+
+pub fn Globals.new() -> Globals { Globals { ids: Map.new(), parents: Map.new(), vals: [], lazy: [], more: [], names: [], active: [], owners: [], eager: [] } }
+
+fn global_key(module: u32, name: u32) -> u64 { module.to_u64() * 4294967296 + name.to_u64() }
+
+pub fn Globals.find(g: Globals, module: u32, name: u32) -> Option<u32> { g.ids.lookup(global_key(module, name)) }
+
+/// Iterations number their scopes from here; modules stay below.
+const UNITS: u32 = 1073741824
+
+/// Opens the scope of one iteration inside `outer`.
+fn Globals.open_unit(mut g: Globals, outer: u32) -> u32 {
+    let m = UNITS + g.parents.len().to_u32()
+    g.parents.insert(m, outer)
+    m
+}
+
+fn Globals.known(g: Globals, k: u32) -> bool {
+    let i = k.to_u64()
+    !(g.vals[i] is .Unset && g.lazy[i] == NONE && g.more[i].is_empty())
+}
+
+/// The definition of `name` seen from `module`, through enclosing iterations.
+pub fn Globals.visible(g: Globals, module: u32, name: u32) -> Option<u32> {
+    let m = module
+    while m >= UNITS {
+        if g.find(m, name) is .Some(k) { if g.known(k) { return .Some(k) } }
+        m = g.parents.lookup(m) ?? 0
+    }
+    g.find(m, name)
+}
+
+/// As `visible`, but only what the iterations themselves define.
+fn Globals.gathered(g: Globals, module: u32, name: u32) -> Option<u32> {
+    let m = module
+    while m >= UNITS {
+        if g.find(m, name) is .Some(k) { if g.known(k) { return .Some(k) } }
+        m = g.parents.lookup(m) ?? 0
+    }
+    .None
+}
+
+pub fn Globals.declare(mut g: Globals, module: u32, name: u32) -> u32 {
+    if g.find(module, name) is .Some(k) { return k }
+    g.place(module, name)
+}
+
+/// Gives `name` a new binding; what refers to the old one keeps it.
+fn Globals.renew(mut g: Globals, module: u32, name: u32) { g.eager[g.place(module, name).to_u64()] = true }
+
+fn Globals.place(mut g: Globals, module: u32, name: u32) -> u32 {
+    let k = g.vals.len().to_u32()
+    g.ids.insert(global_key(module, name), k)
+    g.vals.push(Val.Unset)
+    g.owners.push(module)
+    g.eager.push(false)
+    g.lazy.push(NONE)
+    g.more.push([])
+    g.names.push(name)
+    g.active.push(false)
+    k
+}
+
+/// Makes `name` in one module refer to an existing global of another.
+pub fn Globals.alias(mut g: Globals, module: u32, name: u32, target: u32) { g.ids.insert(global_key(module, name), target) }
+
+struct Var { name: u32, slot: u32, level: u64, boxed: bool, refs: Vec<u32>, decl: u32, extra: u32, param: bool, lazy: bool, pending: bool, early: bool, hoists: bool }
+struct FnScope { proto: u32, next: u32, most: u32, cap_vars: Vec<u64>, caps: Vec<u32>, generator: bool }
+
+struct Resolver { vars: Vec<Var>, fns: Vec<FnScope>, module: u32, names: Known, hoists: bool, entries: Vec<u32>, bound: Vec<u32>, floor: u64 }
+
+@derive(Copy)
+struct Known { args: u32, item: u32, env: u32, std: u32, fields: u32, unit: u32 }
+
+/// Resolves a parsed program and returns its prototype index.
+pub fn resolve(mut code: Code, mut h: Heap, mut g: Globals, module: u32, root: u32) -> u32 {
+    resolve_with(mut code, mut h, mut g, module, root, [])
+}
+
+/// Resolves a body whose `params` are bound by the caller.
+pub fn resolve_with(mut code: Code, mut h: Heap, mut g: Globals, module: u32, root: u32, move params: Vec<u32>) -> u32 {
+    let main = h.name("main")
+    let source = (code.sources.len() - 1).to_u32()
+    code.protos.push(Proto { name: main, params, rest: false, block: true, generator: false, body: root, slots: 0, boxed: [], caps: [], source })
+    let id = (code.protos.len() - 1).to_u32()
+    let known = Known { args: h.name("args"), item: h.name("item"), env: h.name("env"), std: h.name("std"), fields: h.name("$$fields"), unit: h.name("$$unit") }
+    let r = Resolver { vars: [], fns: [], module, names: known, hoists: false, entries: [], bound: [], floor: g.vals.len() }
+    r.function(mut code, mut h, mut g, id)
+    id
+}
+
+fn Resolver.function(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, id: u32) {
+    let k = id.to_u64()
+    let mark = r.vars.len()
+    r.fns.push(FnScope { proto: id, next: 0, most: 0, cap_vars: [], caps: [], generator: false })
+    for p in 0..code.protos[k].params.len() {
+        let name = code.protos[k].params[p]
+        let _ = r.declare(name, NONE, NONE, true)
+    }
+    r.walk(mut code, mut h, mut g, code.protos[k].body)
+    r.pop(mut code, mark)
+    let .Some(f) = r.fns.try_pop() else { return }
+    code.protos[k].slots = f.most
+    code.protos[k].generator = f.generator
+    code.protos[k].caps = f.caps
+}
+
+fn Resolver.declare(mut r: Resolver, name: u32, decl: u32, extra: u32, param: bool) -> u32 {
+    let level = r.fns.len() - 1
+    let slot = r.fns[level].next
+    r.fns[level].next = slot + 1
+    if slot + 1 > r.fns[level].most { r.fns[level].most = slot + 1 }
+    r.vars.push(Var { name, slot, level, boxed: false, refs: [], decl, extra, param, lazy: false, pending: false, early: false, hoists: false })
+    slot
+}
+
+/// A frame slot with no name, for loop state.
+fn Resolver.hidden(mut r: Resolver) -> u32 { r.declare(NONE, NONE, NONE, false) }
+
+fn Resolver.pop(mut r: Resolver, mut code: Code, mark: u64) {
+    while r.vars.len() > mark {
+        let .Some(v) = r.vars.try_pop() else { return }
+        r.fns[v.level].next = v.slot
+        if v.early || (v.hoists && v.boxed) {
+            r.entries.push(if v.boxed { v.slot | BOXED_SLOT } else { v.slot })
+            if v.boxed && v.decl != NONE { code.nodes[v.decl.to_u64()].flag = code.nodes[v.decl.to_u64()].flag | HOISTED }
+        }
+        if !v.boxed { continue }
+        if v.param { code.protos[r.fns[v.level].proto.to_u64()].boxed.push(v.slot) }
+        if v.decl != NONE { code.nodes[v.decl.to_u64()].flag = code.nodes[v.decl.to_u64()].flag | BOXED }
+        if v.extra != NONE { code.extra[v.extra.to_u64()] = v.slot | BOXED_SLOT }
+        for n in v.refs {
+            let i = n.to_u64()
+            if code.nodes[i].op == Op.Local { code.nodes[i].op = Op.Boxed } else { code.nodes[i].flag = code.nodes[i].flag | BOXED }
+        }
+    }
+}
+
+fn Resolver.capture(mut r: Resolver, level: u64, v: u64) -> u32 {
+    for k in 0..r.fns[level].cap_vars.len() {
+        if r.fns[level].cap_vars[k] == v { return k.to_u32() }
+    }
+    let source = if r.vars[v].level + 1 == level { r.vars[v].slot * 2 } else { r.capture(level - 1, v) * 2 + 1 }
+    r.fns[level].cap_vars.push(v)
+    r.fns[level].caps.push(source)
+    (r.fns[level].caps.len() - 1).to_u32()
+}
+
+/// Rewrites `node` to read the variable `name`; false when it is not lexical.
+fn Resolver.bind(mut r: Resolver, mut code: Code, name: u32, node: u32) -> bool { r.bind_below(mut code, name, node, r.vars.len()) }
+
+fn Resolver.bind_below(mut r: Resolver, mut code: Code, name: u32, node: u32, limit: u64) -> bool {
+    let k = limit
+    let level = r.fns.len() - 1
+    while k > 0 {
+        k -= 1
+        if r.vars[k].name != name { continue }
+        let i = node.to_u64()
+        if r.vars[k].pending { r.vars[k].early = true }
+        if r.vars[k].level == level {
+            r.vars[k].refs.push(node)
+            code.nodes[i].op = Op.Local
+            code.nodes[i].a = r.vars[k].slot
+        } else {
+            r.vars[k].boxed = true
+            code.nodes[i].op = Op.Captured
+            code.nodes[i].a = r.capture(level, k)
+        }
+        return true
+    }
+    false
+}
+
+fn Resolver.top(r: Resolver) -> bool { r.fns.len() == 1 && r.vars.is_empty() }
+
+fn Resolver.name(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, node: u32) { r.name_below(mut code, mut h, mut g, node, r.vars.len()) }
+
+fn Resolver.name_below(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, node: u32, limit: u64) {
+    let i = node.to_u64()
+    let name = code.nodes[i].a
+    let k = limit
+    while k > 0 {
+        k -= 1
+        if r.vars[k].name == name { break }
+        if r.vars[k].name != r.names.fields { continue }
+        // A record opened by `@with` may define the name at run time.
+        let n = code.nodes[i]
+        code.nodes.push(Node { op: Op.Name, flag: 0, a: r.names.fields, b: 0, c: 0, pos: n.pos })
+        let record = (code.nodes.len() - 1).to_u32()
+        let _ = r.bind_below(mut code, r.names.fields, record, k + 1)
+        code.nodes.push(n)
+        let outer = (code.nodes.len() - 1).to_u32()
+        r.name_below(mut code, mut h, mut g, outer, k)
+        code.nodes[i] = Node { op: Op.WithName, flag: 0, a: record, b: outer, c: name, pos: n.pos }
+        return
+    }
+    if k < limit && r.vars[k].name == name && r.vars[k].lazy {
+        // A nested lazy definition is forced at its first use.
+        code.nodes.push(code.nodes[i])
+        let cell = (code.nodes.len() - 1).to_u32()
+        let _ = r.bind_below(mut code, name, cell, k + 1)
+        code.nodes[i] = Node { op: Op.Force, flag: 0, a: cell, b: 0, c: 0, pos: code.nodes[i].pos }
+        return
+    }
+    if r.bind_below(mut code, name, node, limit) { return }
+    if name != r.names.unit && lib_find(h.names[name.to_u64()]).is_none() && r.vars.any({ v => v.name == r.names.unit }) {
+        // Sources included by this iteration may define the name.
+        let n = code.nodes[i]
+        code.nodes.push(Node { op: Op.Name, flag: 0, a: r.names.unit, b: 0, c: 0, pos: n.pos })
+        let unit = (code.nodes.len() - 1).to_u32()
+        let _ = r.bind(mut code, r.names.unit, unit)
+        code.nodes.push(n)
+        let outer = (code.nodes.len() - 1).to_u32()
+        r.free_name(mut code, mut h, mut g, outer)
+        code.nodes[i] = Node { op: Op.Unitary, flag: 0, a: name, b: unit, c: outer, pos: n.pos }
+        return
+    }
+    r.free_name(mut code, mut h, mut g, node)
+}
+
+/// A name that no enclosing scope binds.
+fn Resolver.free_name(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, node: u32) {
+    let i = node.to_u64()
+    let name = code.nodes[i].a
+    if r.module >= UNITS && g.visible(r.module, name).is_some() {
+        code.nodes[i].b = r.module
+        return
+    }
+    // Unresolved names keep their module so later includes can define them.
+    if g.find(r.module, name) is .Some(k) {
+        code.nodes[i].op = Op.Global
+        code.nodes[i].a = k
+        if !g.session && r.fns.len() > 1 && g.eager[k.to_u64()] { g.caught.insert(k, true) }
+        return
+    }
+    if name == r.names.args {
+        code.nodes[i].flag = 4
+        return
+    }
+    if lib_find(h.names[name.to_u64()]) is .Some(op) {
+        code.operation(mut h, node, op)
+        return
+    }
+    code.nodes[i].b = r.module
+}
+
+/// Makes `id` the operation `op`. Forms that take unevaluated operands are not
+/// values, so they are refused unless a call restores them.
+fn Code.operation(mut code: Code, mut h: Heap, id: u32, op: Lib) {
+    let i = id.to_u64()
+    code.consts.push(Val.Op(op))
+    code.nodes[i].op = Op.Const
+    code.nodes[i].a = (code.consts.len() - 1).to_u32()
+    if !op.is_form() { return }
+    code.refuse(mut h, id, "special form is not a callable value: ${op.name()}")
+    code.nodes[i].b = (code.consts.len() - 2).to_u32()
+}
+
+fn Code.refuse(mut code: Code, mut h: Heap, id: u32, move message: str) {
+    code.consts.push(h.str(move message))
+    code.nodes[id.to_u64()].op = Op.Refuse
+    code.nodes[id.to_u64()].a = (code.consts.len() - 1).to_u32()
+    code.nodes[id.to_u64()].b = NONE
+}
+
+/// The node below parentheses.
+fn Code.inner(code: Code, id: u32) -> u32 {
+    let s = id
+    while code.nodes[s.to_u64()].op == Op.Group { s = code.nodes[s.to_u64()].a }
+    s
+}
+
+/// Checks the shape of a `run!` or `capture!` call; true when it is refused.
+fn Code.refuse_process(mut code: Code, mut h: Heap, id: u32, staged: bool) -> bool {
+    let n = code.nodes[id.to_u64()]
+    let count = code.count(n.b)
+    let capture = code.is_op(n.a, Lib.RunCapture)
+    if !capture && !code.is_op(n.a, Lib.Run) { return false }
+    if capture && count < 2 {
+        code.refuse(mut h, id, "capture! requires a policy and executable")
+        return true
+    }
+    let k: u64 = if capture { 1 } else { 0 }
+    let keys: Vec<str> = []
+    while k < count {
+        let at = code.item(n.b, k)
+        let x = code.nodes[at.to_u64()]
+        if x.op != Op.Const { return false }
+        let .Sym(s) = code.consts[x.a.to_u64()] else { return false }
+        let key = h.names[s.to_u64()].clone()
+        let problem = if !valid_setup(key) || ((staged || capture) && key == "async") { "invalid process setup key" } else if keys.contains(key) { "duplicate process setup key" } else if k + 1 == count { "process setup requires a value" } else { "" }
+        if !problem.is_empty() {
+            code.refuse(mut h, id, problem.clone())
+            code.nodes[id.to_u64()].pos = x.pos
+            code.nodes[id.to_u64()].c = 0
+            return true
+        }
+        keys.push(key)
+        k += 2
+    }
+    if k < count { return false }
+    code.refuse(mut h, id, "run! requires an executable")
+    true
+}
+
+fn valid_setup(key: str) -> bool {
+    if key == "accept-exit" { return true }
+    let b: [u8] = key
+    if b.len == 0 || std.text.is_ascii_digit(b[0]) { return false }
+    for c in b { if !std.text.is_ascii_alnum(c) && c != '_' { return false } }
+    true
+}
+
+/// The `run!` call `id` as a pipeline stage.
+fn Code.stage_of(mut code: Code, id: u32) -> u32 {
+    let n = code.nodes[id.to_u64()]
+    let items: Vec<u32> = []
+    let k: u64 = 0
+    while k < code.count(n.b) {
+        let at = code.item(n.b, k)
+        let x = code.nodes[at.to_u64()]
+        let name = NONE
+        if x.op == Op.Const { if code.consts[x.a.to_u64()] is .Sym(s) { name = s } }
+        if name == NONE { break }
+        items.push(ITEM_SET)
+        items.push(code.item(n.b, k + 1))
+        items.push(name)
+        k += 2
+    }
+    while k < code.count(n.b) {
+        // A literal program starts without an intermediate process.
+        let x = code.nodes[code.item(n.b, k).to_u64()]
+        let plain = x.op == Op.Const && code.consts[x.a.to_u64()] is .Str(_)
+        items.push(if plain { ITEM_TEXT } else { ITEM_SUB })
+        items.push(code.item(n.b, k))
+        items.push(0)
+        k += 1
+    }
+    let list = code.extra.len().to_u32()
+    code.extra.push(items.len().to_u32())
+    for x in items { code.extra.push(x) }
+    code.nodes.push(Node { op: Op.Cmd, flag: HEAD_EXEC, a: list, b: NONE, c: n.c, pos: n.pos })
+    (code.nodes.len() - 1).to_u32()
+}
+
+fn Code.is_op(c: Code, id: u32, op: Lib) -> bool {
+    let n = c.nodes[id.to_u64()]
+    n.op == Op.Const && c.consts[n.a.to_u64()] is .Op(o) && o == op
+}
+
+fn Resolver.list(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, at: u32) {
+    for k in 0..code.count(at) { r.walk(mut code, mut h, mut g, code.item(at, k)) }
+}
+
+fn Resolver.walk(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, id: u32) {
+    if id == NONE { return }
+    let i = id.to_u64()
+    let n = code.nodes[i]
+    match n.op {
+        .Const | .Local | .Boxed | .Captured | .Global | .Break | .Continue | .Nop | .Tilde | .Text | .Export | .Broken | .Refuse | .Enter => {}
+        .Name => r.name(mut code, mut h, mut g, id),
+        .Qual => {
+            code.nodes[i].c = r.module
+            if n.a == r.names.std {
+                if lib_find(h.names[n.b.to_u64()]) is .Some(op) {
+                    code.operation(mut h, id, op)
+                }
+            }
+        }
+        .ListE | .Interp | .PathE | .PatE | .Seq | .Pipe => r.list(mut code, mut h, mut g, n.a),
+        .RecE => {
+            let k: u64 = 1
+            while k < code.count(n.a) {
+                r.walk(mut code, mut h, mut g, code.item(n.a, k))
+                k += 2
+            }
+        }
+        .Spread | .Group | .Eval | .Capture | .Outcome | .Async | .Emit | .Background | .Defer | .Declare | .Generate | .Include | .Import | .FromImport => {
+            // Deferred work and captures run inside the current frame.
+            if n.op == Op.Include { code.nodes[i].b = r.scope_record(mut code, mut h, mut g, n.pos) }
+            code.nodes[i].c = if n.op == Op.Import { n.c } else if n.op == Op.Include || n.op == Op.FromImport { r.module } else { n.c }
+            r.walk(mut code, mut h, mut g, n.a)
+        }
+        .Accept | .CmdAnd | .CmdOr | .And | .Or | .Fallback | .Bin | .SetEnv => {
+            r.walk(mut code, mut h, mut g, n.a)
+            r.walk(mut code, mut h, mut g, n.b)
+        }
+        .While => {
+            r.walk(mut code, mut h, mut g, n.a)
+            r.walk(mut code, mut h, mut g, n.b)
+        }
+        .Call => {
+            r.walk(mut code, mut h, mut g, n.a)
+            r.list(mut code, mut h, mut g, n.b)
+            let f = code.nodes[n.a.to_u64()]
+            if f.op == Op.Refuse && f.b != NONE && code.count(n.b) > 0 {
+                code.nodes[n.a.to_u64()].op = Op.Const
+                code.nodes[n.a.to_u64()].a = f.b
+            }
+            if code.refuse_process(mut h, id, false) { return }
+            if code.is_op(n.a, Lib.EvalText) || code.is_op(n.a, Lib.Render) || code.is_op(n.a, Lib.IncludeText) {
+                r.lend_scope(mut code, mut h, mut g, id)
+                return
+            }
+            if code.is_op(n.a, Lib.PipeRun) {
+                if code.count(n.b) < 2 {
+                    code.refuse(mut h, id, "pipe! requires at least two run! stages")
+                    return
+                }
+                let stages: Vec<u32> = []
+                for k in 0..code.count(n.b) {
+                    let s = code.inner(code.item(n.b, k))
+                    let x = code.nodes[s.to_u64()]
+                    if x.op == Op.Refuse || (x.op == Op.Call && code.is_op(x.a, Lib.Run) && code.refuse_process(mut h, s, true)) {
+                        code.nodes[i] = code.nodes[s.to_u64()]
+                        return
+                    }
+                    if x.op != Op.Call || !code.is_op(x.a, Lib.Run) {
+                        code.refuse(mut h, id, "pipe! stages must be run! applications")
+                        code.nodes[i].pos = x.pos
+                        code.nodes[i].c = x.c
+                        return
+                    }
+                    stages.push(code.stage_of(s))
+                }
+                let list = code.extra.len().to_u32()
+                code.extra.push(stages.len().to_u32())
+                for s in stages { code.extra.push(s) }
+                code.nodes[i].op = Op.PipeE
+                code.nodes[i].flag = 0
+                code.nodes[i].a = list
+            }
+        }
+        .Field | .Return | .Exit => r.walk(mut code, mut h, mut g, n.a),
+        .Yield => {
+            r.fns[r.fns.len() - 1].generator = true
+            r.walk(mut code, mut h, mut g, n.a)
+        }
+        .If => {
+            r.walk(mut code, mut h, mut g, n.a)
+            r.scoped(mut code, mut h, mut g, n.b)
+            r.scoped(mut code, mut h, mut g, n.c)
+        }
+        .With => {
+            r.walk(mut code, mut h, mut g, n.a)
+            r.walk(mut code, mut h, mut g, n.b)
+            r.scoped(mut code, mut h, mut g, n.c)
+        }
+        .WithFields => {
+            r.walk(mut code, mut h, mut g, n.a)
+            let mark = r.vars.len()
+            code.nodes[i].c = r.declare(r.names.fields, id, NONE, false)
+            r.walk(mut code, mut h, mut g, n.b)
+            r.pop(mut code, mark)
+        }
+        .WithName | .Force | .PipeE | .Unitary => {}
+        .Unit => {
+            code.nodes[i].c = r.declare(r.names.unit, id, NONE, false)
+            r.walk(mut code, mut h, mut g, n.a)
+        }
+        .Lambda | .Section => r.function(mut code, mut h, mut g, n.a),
+        .MatchE => {
+            r.walk(mut code, mut h, mut g, n.a)
+            let k: u64 = 0
+            while k < code.count(n.b) {
+                r.walk(mut code, mut h, mut g, code.item(n.b, k))
+                let names = code.item(n.b, k + 1)
+                let mark = r.vars.len()
+                let bound: Vec<u32> = []
+                for j in 0..code.count(names) { bound.push(code.item(names, j)) }
+                r.conflicts(mut code, code.item(n.b, k + 2), bound, "DEF_INVALID", "body definition conflicts with a local binding")
+                for j in 0..code.count(names) {
+                    let at = names + 1 + j.to_u32()
+                    let slot = r.declare(code.extra[at.to_u64()], NONE, at, false)
+                    code.extra[at.to_u64()] = slot
+                }
+                r.walk(mut code, mut h, mut g, code.item(n.b, k + 2))
+                r.pop(mut code, mark)
+                k += 3
+            }
+        }
+        .Block => {
+            if n.flag & 1 != 0 && r.top() {
+                r.program(mut code, mut h, mut g, id)
+                return
+            }
+            r.block(mut code, mut h, mut g, id)
+        }
+        .Let => {
+            r.walk(mut code, mut h, mut g, n.b)
+            if r.top() {
+                // What was resolved so far keeps the binding that it saw.
+                let again = r.bound.contains(n.a)
+                if !g.session { if g.find(r.module, n.a) is .Some(k) { if g.eager[k.to_u64()] && k.to_u64() < r.floor { again = true } } }
+                if again { g.renew(r.module, n.a) }
+                r.bound.push(n.a)
+                r.global(mut code, mut g, id)
+            } else { code.nodes[i].c = r.reach(n.a, id) }
+        }
+        .Def => {
+            if r.top() { r.global(mut code, mut g, id) } else { code.nodes[i].c = r.reach(n.a, id) }
+            r.check_shadow(mut code, n.b)
+            r.walk(mut code, mut h, mut g, n.b)
+        }
+        .Lazy => {
+            if r.top() { r.global(mut code, mut g, id) } else {
+                code.nodes[i].c = r.reach(n.a, id)
+                r.vars[r.vars.len() - 1].lazy = r.vars[r.vars.len() - 1].lazy || r.vars[r.vars.len() - 1].decl == id
+            }
+            r.check_shadow(mut code, n.b)
+            if r.top() && code.nodes[n.b.to_u64()].op == Op.Lambda { code.protos[code.nodes[n.b.to_u64()].a.to_u64()].value = true }
+            r.walk(mut code, mut h, mut g, n.b)
+        }
+        .Set => {
+            r.walk(mut code, mut h, mut g, n.b)
+            if r.bind(mut code, n.a, id) {
+                // `bind` rewrote the node into a read; restore the write.
+                let b = code.nodes[i]
+                code.nodes[i].op = Op.Set
+                code.nodes[i].c = b.a
+                code.nodes[i].a = n.a
+                code.nodes[i].flag = if b.op == Op.Captured { 2 } else { 0 }
+            } else if g.find(r.module, n.a) is .Some(k) {
+                code.nodes[i].c = k
+                code.nodes[i].flag = 1
+                if !g.session && g.eager[k.to_u64()] { g.sets.push((k, n.pos)) }
+            } else { code.nodes[i].flag = 3 }
+        }
+        .For | .ForFrom => {
+            r.walk(mut code, mut h, mut g, code.item(n.a, 1))
+            if n.flag == 2 && n.op == Op.For { r.walk(mut code, mut h, mut g, code.item(n.a, 2)) }
+            let mark = r.vars.len()
+            let state = r.hidden()
+            let slot = r.declare(code.item(n.a, 0), id, NONE, false)
+            let _ = state
+            code.nodes[i].c = slot
+            if n.op == Op.For && code.includes(n.b) {
+                code.nodes.push(Node { op: Op.Unit, flag: 0, a: n.b, b: 0, c: 0, pos: n.pos })
+                n.b = (code.nodes.len() - 1).to_u32()
+                code.nodes[i].b = n.b
+            }
+            r.conflicts(mut code, n.b, [code.item(n.a, 0)], "PARSE_ERR", "body definition conflicts with loop binding")
+            r.scoped(mut code, mut h, mut g, n.b)
+            r.pop(mut code, mark)
+        }
+        .Stream => {}
+        .Conn => {
+            match n.flag & 15 {
+                0 | 1 | 2 | 3 => r.list(mut code, mut h, mut g, n.a),
+                4 => {
+                    let mark = r.vars.len()
+                    code.nodes[i].c = r.declare(r.names.item, id, NONE, false)
+                    r.walk(mut code, mut h, mut g, n.a)
+                    r.walk(mut code, mut h, mut g, n.b)
+                    r.pop(mut code, mark)
+                }
+                6 => {
+                    let mark = r.vars.len()
+                    code.nodes[i].c = r.declare(r.names.item, id, NONE, false)
+                    r.walk(mut code, mut h, mut g, n.a)
+                    r.pop(mut code, mark)
+                }
+                7 | 9 | 10 => r.walk(mut code, mut h, mut g, n.a),
+                _ => {}
+            }
+        }
+        .Cmd => r.command(mut code, mut h, mut g, id),
+        .RuleE => {
+            code.nodes[i].c = r.module
+            r.list(mut code, mut h, mut g, code.item(n.a, R_OUTPUTS))
+            r.walk(mut code, mut h, mut g, code.item(n.a, R_INPUTS))
+            r.walk(mut code, mut h, mut g, code.item(n.a, R_BODY))
+            r.walk(mut code, mut h, mut g, code.item(n.a, R_META))
+        }
+        .Default | .Append | .Drop => {}
+    }
+}
+
+/// Source compiled when a call runs sees the names in scope at the call: they
+/// are passed as a record before the arguments.
+fn Resolver.lend_scope(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, id: u32) {
+    let record = r.scope_record(mut code, mut h, mut g, code.nodes[id.to_u64()].pos)
+    if record == NONE { return }
+    let args = code.extra.len().to_u32()
+    code.extra.push(2)
+    code.extra.push(record)
+    code.extra.push(code.nodes[id.to_u64()].b)
+    code.nodes[id.to_u64()].b = args
+    code.nodes[id.to_u64()].flag = code.nodes[id.to_u64()].flag | LENT
+}
+
+/// A record of the names in scope, or `NONE` when there is none.
+fn Resolver.scope_record(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, pos: u32) -> u32 {
+    let fields: Vec<u32> = []
+    let seen: Vec<u32> = []
+    let k = r.vars.len()
+    while k > 0 {
+        k -= 1
+        let v = r.vars[k].name
+        if v == NONE || seen.contains(v) { continue }
+        seen.push(v)
+        if r.vars[k].lazy || r.vars[k].pending || (v != r.names.fields && h.names[v.to_u64()].starts_with("$$")) || h.names[v.to_u64()] == "changed-inputs" { continue }
+        code.nodes.push(Node { op: Op.Name, flag: 0, a: v, b: 0, c: 0, pos })
+        fields.push(v)
+        fields.push((code.nodes.len() - 1).to_u32())
+    }
+    if fields.is_empty() { return NONE }
+    let list = code.extra.len().to_u32()
+    code.extra.push(fields.len().to_u32())
+    for x in fields { code.extra.push(x) }
+    code.nodes.push(Node { op: Op.RecE, flag: 0, a: list, b: 0, c: 0, pos })
+    let record = (code.nodes.len() - 1).to_u32()
+    r.walk(mut code, mut h, mut g, record)
+    record
+}
+
+/// The slot a declaration binds: the one its block set aside, or a new one
+/// for a repeated `let`.
+fn Resolver.reach(mut r: Resolver, name: u32, id: u32) -> u32 {
+    let k = r.vars.len()
+    while k > 0 {
+        k -= 1
+        if r.vars[k].pending && r.vars[k].decl == id {
+            r.vars[k].pending = false
+            return r.vars[k].slot
+        }
+    }
+    let slot = r.declare(name, id, NONE, false)
+    r.vars[r.vars.len() - 1].hoists = r.hoists
+    slot
+}
+
+fn declares(op: Op) -> bool { op == Op.Let || op == Op.Def || op == Op.Lazy }
+
+/// Resolves a nested block. Its definitions are available throughout it, so
+/// they run first; a `let` read before it is reached is uninitialized.
+fn Resolver.block(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, id: u32) {
+    let list = code.nodes[id.to_u64()].a
+    let mark = r.vars.len()
+    let outer = r.hoists
+    let any = false
+    r.hoists = false
+    for k in 0..code.count(list) {
+        let op = code.nodes[code.item(list, k).to_u64()].op
+        if declares(op) { any = true }
+        if op == Op.Def || op == Op.Lazy { r.hoists = true }
+    }
+    if any { r.duplicates(mut code, list, mark) }
+    r.list(mut code, mut h, mut g, list)
+    r.pop(mut code, mark)
+    let entries = std.mem.take(mut r.entries)
+    if r.hoists || !entries.is_empty() {
+        let order: Vec<u32> = []
+        if !entries.is_empty() {
+            let at = code.extra.len().to_u32()
+            code.extra.push(entries.len().to_u32())
+            for e in entries { code.extra.push(e) }
+            code.nodes.push(Node { op: Op.Enter, flag: 0, a: at, b: 0, c: 0, pos: code.nodes[id.to_u64()].pos })
+            order.push((code.nodes.len() - 1).to_u32())
+        }
+        for pass in 0..2 { for k in 0..code.count(list) {
+            let s = code.item(list, k)
+            let op = code.nodes[s.to_u64()].op
+            if (op == Op.Def || op == Op.Lazy) == (pass == 0) { order.push(s) }
+        } }
+        code.reorder(id, order)
+    }
+    r.hoists = outer
+}
+
+fn Code.reorder(mut code: Code, id: u32, order: Vec<u32>) {
+    code.nodes[id.to_u64()].a = code.extra.len().to_u32()
+    code.extra.push(order.len().to_u32())
+    for s in order { code.extra.push(s) }
+}
+
+/// Whether the statements of `id` themselves include sources.
+fn Code.gathers(code: Code, id: u32) -> bool {
+    let n = code.nodes[id.to_u64()]
+    if n.op == Op.Unit { return code.gathers(n.a) }
+    if n.op != Op.Block { return n.op == Op.Include }
+    for k in 0..code.count(n.a) { if code.gathers(code.item(n.a, k)) { return true } }
+    false
+}
+
+/// Whether an iteration includes sources, directly or by a condition.
+fn Code.includes(code: Code, id: u32) -> bool {
+    if id == NONE { return false }
+    let n = code.nodes[id.to_u64()]
+    match n.op {
+        .Include => true,
+        .If => code.includes(n.b) || code.includes(n.c),
+        .Block => {
+            for k in 0..code.count(n.a) { if code.includes(code.item(n.a, k)) { return true } }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Sets the names of a block aside, and reports repeated definitions.
+fn Resolver.duplicates(mut r: Resolver, mut code: Code, list: u32, mark: u64) {
+    for k in 0..code.count(list) {
+        let id = code.item(list, k)
+        let s = code.nodes[id.to_u64()]
+        if !declares(s.op) { continue }
+        let known = false
+        for j in mark..r.vars.len() {
+            if r.vars[j].name != s.a { continue }
+            known = true
+            if s.op != Op.Let || code.nodes[r.vars[j].decl.to_u64()].op != Op.Let { code.faults.push(Fault { code: "PARSE_ERR", message: "duplicate Kash definition name", pos: s.pos }) }
+        }
+        if known { continue }
+        let _ = r.declare(s.a, id, NONE, false)
+        let last = r.vars.len() - 1
+        r.vars[last].pending = true
+        r.vars[last].hoists = r.hoists
+        r.vars[last].lazy = s.op == Op.Lazy
+    }
+}
+
+/// A source's top level. Definitions and includes come before statements.
+fn Resolver.program(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, id: u32) {
+    let list = code.nodes[id.to_u64()].a
+    let kame = code.nodes[id.to_u64()].flag & 2 != 0
+    let seen: Vec<(u32, bool)> = []
+    for k in 0..code.count(list) {
+        let s = code.nodes[code.item(list, k).to_u64()]
+        if !declares(s.op) { continue }
+        let slot = g.declare(r.module, s.a)
+        if s.op == Op.Let { g.eager[slot.to_u64()] = true }
+        if kame { continue }
+        for x in seen { if x.0 == s.a && (s.op != Op.Let || !x.1) { code.faults.push(Fault { code: "PARSE_ERR", message: "duplicate Kash definition name", pos: s.pos }) } }
+        seen.push((s.a, s.op == Op.Let))
+    }
+    r.list(mut code, mut h, mut g, list)
+    let order: Vec<u32> = []
+    for pass in 0..3 { for k in 0..code.count(list) {
+        let s = code.item(list, k)
+        let rank = match code.nodes[s.to_u64()].op {
+            .Include | .Import | .FromImport => if kame { 1 } else { 0 },
+            .Def | .Lazy | .Export | .Stream => 1,
+            .Declare | .Generate | .If | .For | .Nop | .Default | .Append | .Drop => if kame { 1 } else { 2 },
+            _ => 2,
+        }
+        if rank == pass { order.push(s) }
+    } }
+    code.reorder(id, order)
+}
+
+/// A function body may not redefine a parameter.
+fn Resolver.check_shadow(mut r: Resolver, mut code: Code, id: u32) {
+    let n = code.nodes[id.to_u64()]
+    if n.op != Op.Lambda { return }
+    let p = n.a.to_u64()
+    if code.protos[p].params.is_empty() { return }
+    r.conflicts(mut code, code.protos[p].body, code.protos[p].params.clone(), "PARSE_ERR", "body definition conflicts with function parameter")
+}
+
+fn Resolver.conflicts(r: Resolver, mut code: Code, body: u32, names: Vec<u32>, kind: str, message: str) {
+    if body == NONE || code.nodes[body.to_u64()].op != Op.Block { return }
+    let list = code.nodes[body.to_u64()].a
+    for k in 0..code.count(list) {
+        let s = code.nodes[code.item(list, k).to_u64()]
+        if declares(s.op) && names.contains(s.a) { code.faults.push(Fault { code: kind.clone(), message: message.clone(), pos: s.pos }) }
+    }
+}
+
+fn Resolver.scoped(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, id: u32) {
+    if id == NONE { return }
+    // A nested block at the top level must not publish globals.
+    let mark = r.vars.len()
+    if r.fns.len() == 1 && mark == 0 { let _ = r.hidden() }
+    r.walk(mut code, mut h, mut g, id)
+    r.pop(mut code, mark)
+}
+
+/// Top-level bindings: flag 1 selects the global slot in `c`.
+fn Resolver.global(mut r: Resolver, mut code: Code, mut g: Globals, id: u32) {
+    let i = id.to_u64()
+    code.nodes[i].c = g.declare(r.module, code.nodes[i].a)
+    code.nodes[i].flag = code.nodes[i].flag | 1
+    if code.nodes[i].op == Op.Lazy { code.nodes[i].flag = code.nodes[i].flag | 8 }
+}
+
+fn Resolver.command(mut r: Resolver, mut code: Code, mut h: Heap, mut g: Globals, id: u32) {
+    let i = id.to_u64()
+    let n = code.nodes[i]
+    let k: u64 = 0
+    let head = true
+    while k < code.count(n.a) {
+        let kind = code.item(n.a, k)
+        let node = code.item(n.a, k + 1)
+        let extra = code.item(n.a, k + 2)
+        if has_node(kind) {
+            if head && kind == ITEM_TEXT {
+                head = false
+                // An unquoted word naming a lexical binding calls it.
+                if extra == 0 && n.flag == HEAD_AUTO && n.b == NONE {
+                    let c = code.nodes[node.to_u64()]
+                    if c.op == Op.Const {
+                        if code.consts[c.a.to_u64()] is .Str(s) {
+                            let text = h.strs[s.to_u64()].clone()
+                            if is_name(text) || text.ends_with("?") || text.ends_with("!") {
+                                let name = h.name(text)
+                                code.nodes.push(Node { op: Op.Name, flag: 0, a: name, b: r.module, c: 0, pos: c.pos })
+                                let callee = (code.nodes.len() - 1).to_u32()
+                                if r.bind(mut code, name, callee) { code.nodes[i].b = callee } else if g.find(r.module, name) is .Some(slot) {
+                                    code.nodes[callee.to_u64()].op = Op.Global
+                                    code.nodes[callee.to_u64()].a = slot
+                                    code.nodes[i].b = callee
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if kind == ITEM_TEXT || kind == ITEM_SUB || kind == ITEM_SPREAD || kind == ITEM_GLOB { head = false }
+            r.walk(mut code, mut h, mut g, node)
+        }
+        k += 3
+    }
+    if n.b != NONE { r.walk(mut code, mut h, mut g, n.b) }
+}

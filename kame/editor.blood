@@ -1,0 +1,1912 @@
+// The line editor of an interactive session: keys, bindings, the edited entry
+// and how it is drawn. What is being edited lives in `Desk.edit`, so that a
+// paused task may go on meanwhile and leave the entry as it is.
+namespace kame
+
+/// Turns off reports that a program may have left on: mouse, focus, and keys
+/// in the kitty encoding.
+const QUIET_INPUT: str = "\u{1b}[?1000l\u{1b}[?1002l\u{1b}[?1003l\u{1b}[?1006l\u{1b}[?1015l\u{1b}[?1004l\u{1b}[=0;1u"
+
+const KEYS_EMACS: u8 = 0
+const KEYS_INSERT: u8 = 1
+const KEYS_COMMAND: u8 = 2
+const KEYS_SEARCH: u8 = 3
+const KEYS_MENU: u8 = 4
+
+struct Edit {
+    /// An entry is being edited; its text survives another task's turn.
+    on: bool = false
+    raw: bool = false
+    text: str = ""
+    at: u64 = 0
+    keys: Vec<u8> = []
+    pasting: bool = false
+    prompt: str = ""
+    right: str = ""
+    /// Rows between the first one drawn and the cursor.
+    up: u64 = 0
+    undone: Vec<(str, u64)> = []
+    typing: bool = false
+    kills: Vec<str> = []
+    killing: bool = false
+    /// The text last yanked: from, to and its place among the kills.
+    yanked: (u64, u64, u64)
+    yanking: bool = false
+    literal: bool = false
+    /// A pending command of vi mode, and the character search before it.
+    pending: str = ""
+    sought: (str, str)
+    /// Said below the entry until the next key.
+    note: str = ""
+    foot: bool = false
+    /// The shape of the cursor that vi mode asked for, or 0.
+    shape: u8 = 0
+    /// A space that completion added, which a typed one replaces.
+    spaced: bool = false
+    menu: Menu = Menu { items: [], from: 0, chosen: -1, old: "", old_at: 0 }
+    seek: Seek = Seek { on: false, back: true, wanted: "", old: "", old_at: 0, hits: [], pick: 0 }
+    /// Which entry of the history is shown; its length for the new one.
+    recall: u64 = 0
+    draft: str = ""
+    known: Vec<(str, bool)> = []
+    /// Settings read once.
+    ready: bool = false
+    dumb: bool = true
+    color: bool = false
+    /// The terminal does not tell where its cursor is.
+    mute: bool = false
+    paste_marks: bool = false
+    vi: bool = false
+    command: bool = false
+    screen: i32 = 1
+    binds: Option<Map<str, str>> = Option.None
+}
+
+fn fresh_edit() -> Edit { Edit { yanked: (0, 0, 0), sought: ("", "") } }
+
+struct Cand { text: str, shown: str = "", about: str = "", tag: str, style: str = "" }
+
+struct Menu { items: Vec<Cand>, from: u64, chosen: i64, old: str, old_at: u64 }
+
+struct Seek { on: bool, back: bool, wanted: str, old: str, old_at: u64, hits: Vec<(str, str)>, pick: u64 }
+
+// ---------------------------------------------------------------------------
+// Bindings
+
+fn usual_bindings() -> str {
+    "e ^A beginning-of-line|e ^B backward-char|e ^D delete-char-or-end|e ^E end-of-line|e ^F forward-char|e ^G abort|e ^H backward-delete-char|e ^? backward-delete-char|e ^K kill-line|e ^L clear-screen|e ^N next-history|e ^P previous-history|e ^R reverse-search-history|e ^S forward-search-history|e ^T transpose-chars|e ^U unix-line-discard|e ^V quoted-insert|e ^Q quoted-insert|e ^W unix-word-rubout|e ^Y yank|e ^_ undo|e ^X^U undo|e ^X^? backward-kill-line|e ^[b backward-word|e ^[f forward-word|e ^[d kill-word|e ^[^? backward-kill-word|e ^[^H backward-kill-word|e ^[y yank-pop|e ^[u upcase-word|e ^[l downcase-word|e ^[c capitalize-word|e ^[t transpose-words|e ^[. yank-last-arg|e ^[< beginning-of-history|e ^[> end-of-history|e ^[\\ delete-horizontal-space|e ^[r revert-line|e ^[# insert-comment|e ^X^R reverse-search-history|i ^D delete-char-or-end|i ^H backward-delete-char|i ^? backward-delete-char|i ^L clear-screen|i ^N next-history|i ^P previous-history|i ^R reverse-search-history|i ^S forward-search-history|i ^U unix-line-discard|i ^V quoted-insert|i ^W unix-word-rubout|i ^Y yank|i ^_ undo|i ^A beginning-of-line|i ^E end-of-line|i ^K kill-line|i ^[ vi-movement-mode|i ^G abort|c ^D delete-char-or-end|c ^L clear-screen|c ^N next-history|c ^P previous-history|c ^R reverse-search-history|c ^S forward-search-history|c ^U unix-line-discard|c ^W unix-word-rubout|c ^H backward-char|c ^? backward-char|c ^X^U undo|s ^R search-older|s ^S search-newer|s ^P search-older|s ^N search-newer|s ^G abort|s ^[ search-keep|s ^H backward-delete-char|s ^? backward-delete-char|s ^U unix-line-discard|s ^W unix-word-rubout|s ^[[A search-older|s ^[[B search-newer|s ^[OA search-older|s ^[OB search-newer|m ^I menu-next|m ^N menu-next|m ^P menu-previous|m ^[[Z menu-previous|m ^[[A menu-up|m ^[[B menu-down|m ^[OA menu-up|m ^[OB menu-down|m ^[OC menu-next|m ^[OD menu-previous|m ^[[C menu-next|m ^[[D menu-previous|m ^G abort|m ^[ abort|m ^L clear-screen"
+}
+
+fn moving_keys() -> str {
+    "^[[A previous-history|^[[B next-history|^[[C forward-char|^[[D backward-char|^[OA previous-history|^[OB next-history|^[OC forward-char|^[OD backward-char|^[[H beginning-of-line|^[[F end-of-line|^[OH beginning-of-line|^[OF end-of-line|^[[1~ beginning-of-line|^[[4~ end-of-line|^[[7~ beginning-of-line|^[[8~ end-of-line|^[[3~ delete-char|^[[5~ beginning-of-history|^[[6~ end-of-history|^[[1;5C forward-word|^[[1;5D backward-word|^[[1;3C forward-word|^[[1;3D backward-word|^[[200~ bracketed-paste-begin|^M accept-line|^J accept-line|^C interrupt|^Xh kash-history-toggle|^Xr kash-pick-history"
+}
+
+/// `^X` is a control character and `^?` is DEL.
+fn control_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < s.len() {
+        if s.byte(k) == '^' && k + 1 < s.len() {
+            out.push_byte(if s.byte(k + 1) == '?' { 127 } else { s.byte(k + 1) & 31 })
+            k += 2
+        } else {
+            out.push_byte(s.byte(k))
+            k += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn map_name(k: u8) -> str { match k { KEYS_INSERT => "i", KEYS_COMMAND => "c", KEYS_SEARCH => "s", KEYS_MENU => "m", _ => "e" } }
+
+/// Also records what the sequence begins with, so that reading goes on.
+fn bind_key(mut binds: Map<str, str>, keymap: str, keys: str, action: str) {
+    if keys.is_empty() { return }
+    binds.insert("$keymap$keys", action.clone())
+    let k: u64 = 1
+    while k < keys.len() {
+        // Keys are read byte by byte, but a name is only cut between characters.
+        if keys.byte(k) & 192 != 128 {
+            let part = "$keymap${keys[..k]}"
+            if !binds.contains_str(part) { binds.insert(part, "") }
+        }
+        k += 1
+    }
+}
+
+fn fresh_bindings() -> Map<str, str> {
+    let binds: Map<str, str> = Map.new()
+    for m in ["e", "i", "c", "s", "m"] {
+        for line in moving_keys().split("|") {
+            let at = line.find(" ") ?? 0
+            let action = line[at + 1..].clone()
+            if (m == "s" || m == "m") && !(action == "interrupt" || action == "accept-line" || action == "bracketed-paste-begin") { continue }
+            bind_key(mut binds, m, control_text(line[..at]), action)
+        }
+        if m == "e" || m == "i" {
+            bind_key(mut binds, m, "\t", "kash-complete-or-indent")
+            bind_key(mut binds, m, control_text("^X^M"), "kash-insert-newline")
+        }
+    }
+    for line in usual_bindings().split("|") {
+        let at = line[2..].find(" ") ?? 0
+        bind_key(mut binds, line[..1].clone(), control_text(line[2..2 + at].clone()), line[3 + at..].clone())
+    }
+    binds
+}
+
+/// Decodes the key sequence of an inputrc line.
+fn inputrc_keys(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    while k < s.len() {
+        let c = s.byte(k)
+        k += 1
+        if c != '\\' || k >= s.len() {
+            out.push_byte(c)
+            continue
+        }
+        let c = s.byte(k)
+        k += 1
+        if (c == 'C' || c == 'M') && k < s.len() && s.byte(k) == '-' {
+            k += 1
+            let meta = c == 'M'
+            if meta { out.push_byte(27) }
+            if k + 2 < s.len() && s[k..].starts_with("\\C-") {
+                k += 3
+                meta = false
+            }
+            if k >= s.len() { break }
+            let x = s.byte(k)
+            k += 1
+            out.push_byte(if meta { x } else if x == '?' { 127 } else { x & 31 })
+            continue
+        }
+        match c {
+            'e' => out.push_byte(27),
+            'a' => out.push_byte(7),
+            'b' => out.push_byte(8),
+            'd' => out.push_byte(127),
+            'f' => out.push_byte(12),
+            'n' => out.push_byte(10),
+            'r' => out.push_byte(13),
+            't' => out.push_byte(9),
+            'v' => out.push_byte(11),
+            'x' => {
+                let v: u32 = 0
+                let used: u64 = 0
+                while used < 2 && k < s.len() && hex_of(s.byte(k)) < 16 {
+                    v = v * 16 + hex_of(s.byte(k)).to_u32()
+                    k += 1
+                    used += 1
+                }
+                out.push_byte((v & 127).to_u8())
+            }
+            _ => out.push_byte(c),
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn hex_of(c: u8) -> u8 { if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 87 } else if c >= 'A' && c <= 'F' { c - 55 } else { 255 } }
+
+/// `Control-x`, `Meta-x` and `TAB` outside quotes.
+fn inputrc_name(s: str) -> str {
+    let low = std.text.lower(s)
+    let last = if s.is_empty() { "" } else { s[s.len() - 1..].clone() }
+    if low == "tab" { return "\t" }
+    if low == "return" || low == "ret" { return control_text("^M") }
+    if low == "escape" || low == "esc" { return control_text("^[") }
+    if low == "rubout" || low == "del" { return control_text("^?") }
+    if low == "space" || low == "spc" { return " " }
+    if low.starts_with("control-") || low.starts_with("c-") { return control_text("^$last") }
+    if low.starts_with("meta-") || low.starts_with("m-") { return "${control_text("^[")}$last" }
+    last
+}
+
+fn keymap_named(name: str) -> Option<str> {
+    match name {
+        "emacs" | "emacs-standard" | "emacs-meta" | "emacs-ctlx" => .Some("e"),
+        "vi-insert" => .Some("i"),
+        "vi" | "vi-command" | "vi-move" => .Some("c"),
+        "isearch" => .Some("s"),
+        "menu-select" => .Some("m"),
+        _ => .None,
+    }
+}
+
+/// Applies the sections of an inputrc file meant for this program.
+fn read_inputrc(path: str, mut e: Edit, mut binds: Map<str, str>, depth: u64) needs { std.os.Libc, Posix } {
+    let .Some(data) = slurp(path) else { return }
+    let keymap = "e"
+    let live: Vec<bool> = []
+    for line in std.text.from_utf8_lossy(data.view_of()).split("\n") {
+        let s = std.text.trim(line)
+        if s.is_empty() || s.starts_with("#") { continue }
+        if s.starts_with("$$") {
+            let w = std.text.split_whitespace(s)
+            let on = live.all({ x => x })
+            if w[0] == "$$if" {
+                let t = if w.len() > 1 { std.text.lower(w[1]) } else { "" }
+                live.push(on && (t == "kash" || t == "mode=${if e.vi { "vi" } else { "emacs" }}"))
+            } else if w[0] == "$$else" && !live.is_empty() {
+                live[live.len() - 1] = !live[live.len() - 1]
+            } else if w[0] == "$$endif" {
+                let _ = live.try_pop()
+            } else if w[0] == "$$include" && w.len() > 1 && on && depth < 8 { read_inputrc(w[1], mut e, mut binds, depth + 1) }
+            continue
+        }
+        if !live.all({ x => x }) { continue }
+        if s.starts_with("set ") {
+            let w = std.text.split_whitespace(s)
+            if w.len() < 3 { continue }
+            let value = std.text.lower(w[2])
+            if w[1] == "editing-mode" {
+                e.vi = value == "vi"
+                keymap = if e.vi { "i" } else { "e" }
+            } else if w[1] == "keymap" { if keymap_named(value) is .Some(m) { keymap = m } } else if w[1] == "enable-bracketed-paste" { e.paste_marks = value == "on" || value == "1" }
+            continue
+        }
+        let keys = ""
+        let rest = ""
+        if s.byte(0) == '"' {
+            let k: u64 = 1
+            while k < s.len() && s.byte(k) != '"' { k += if s.byte(k) == '\\' { 2 } else { 1 } }
+            if k >= s.len() { continue }
+            keys = inputrc_keys(s[1..k])
+            rest = std.text.trim(s[k + 1..]).clone()
+            if !rest.starts_with(":") { continue }
+            rest = std.text.trim(rest[1..].clone()).clone()
+        } else {
+            let k = s.find(":") ?? 0
+            if k == 0 { continue }
+            keys = inputrc_name(s[..k].clone())
+            rest = std.text.trim(s[k + 1..]).clone()
+        }
+        if rest.starts_with("\"") || rest.starts_with("'") {
+            // A macro types its text.
+            let end = rest.len()
+            if end > 1 { bind_key(mut binds, keymap, keys, "=${inputrc_keys(rest[1..end - 1])}") }
+        } else if !rest.is_empty() { bind_key(mut binds, keymap, keys, std.text.lower(std.text.split_whitespace(rest)[0])) }
+    }
+}
+
+/// Reads what the terminal and the user's settings ask of the editor.
+fn Vm.open_editor(mut vm: Vm) needs { std.sys.Env, std.os.Libc, Posix } {
+    let e = vm.desk.take_edit()
+    let term = env_value("TERM") ?? ""
+    e.dumb = term.is_empty() || term == "dumb"
+    e.color = !e.dumb && (env_value("NO_COLOR") ?? "").is_empty()
+    e.paste_marks = !e.dumb
+    e.mute = e.dumb
+    e.screen = if Posix.isatty(1) == 1 { 1 } else if Posix.isatty(2) == 1 { 2 } else { 0 }
+    let binds = fresh_bindings()
+    let given = env_value("INPUTRC") ?? ""
+    let home = env_value("HOME") ?? ""
+    let path = if !given.is_empty() { given } else if !home.is_empty() && exists("$home/.inputrc") { "$home/.inputrc" } else { "/etc/inputrc" }
+    read_inputrc(path, mut e, mut binds, 0)
+    // The search scope has a key unless the user gave it one.
+    let taken = false
+    for k in binds.keys() { if k.starts_with("s") && (binds.lookup_str(k) ?? "") == "kash-history-search-toggle" { taken = true } }
+    if !taken { bind_key(mut binds, "s", control_text("^[g"), "kash-history-search-toggle") }
+    e.binds = .Some(binds)
+    e.ready = true
+    vm.desk.edit = e
+}
+
+// ---------------------------------------------------------------------------
+// The entry
+
+fn Edit.keymap(e: Edit) -> u8 { if e.seek.on { KEYS_SEARCH } else if !e.menu.items.is_empty() { KEYS_MENU } else if !e.vi { KEYS_EMACS } else if e.command { KEYS_COMMAND } else { KEYS_INSERT } }
+
+fn Edit.put(mut e: Edit, move text: str, at: u64) {
+    e.text = text
+    e.at = at
+}
+
+/// Remembers the entry before a change; a run of typing is one step.
+fn Edit.save(mut e: Edit, typing: bool) {
+    if typing && e.typing && !e.undone.is_empty() { return }
+    e.undone.push((e.text.clone(), e.at))
+    if e.undone.len() > 1000 { let _ = try e.undone.remove(0) }
+    e.typing = typing
+}
+
+fn Edit.insert(mut e: Edit, s: str) {
+    let at = e.at
+    e.put("${e.text[..at]}$s${e.text[at..]}", at + s.len())
+}
+
+fn Edit.remove(mut e: Edit, from: u64, to: u64) -> str {
+    if to <= from { return "" }
+    let gone = e.text[from..to].clone()
+    let at = if e.at >= to { e.at - (to - from) } else if e.at > from { from } else { e.at }
+    e.put("${e.text[..from]}${e.text[to..]}", at)
+    gone
+}
+
+/// Removes text and keeps it for `yank`; kills in a row are joined.
+fn Edit.kill(mut e: Edit, from: u64, to: u64, back: bool) {
+    if to <= from { return }
+    e.save(false)
+    let gone = e.remove(from, to)
+    if e.killing && !e.kills.is_empty() {
+        let last = e.kills.len() - 1
+        e.kills[last] = if back { "$gone${e.kills[last]}" } else { "${e.kills[last]}$gone" }
+    } else {
+        e.kills.push(gone)
+        if e.kills.len() > 60 { let _ = try e.kills.remove(0) }
+    }
+}
+
+fn Edit.next(e: Edit, at: u64) -> u64 {
+    if at >= e.text.len() { return at }
+    let b = std.bytes.of_str(e.text)
+    let k = at + shape(b, at, 0).1
+    // Marks that combine with a character stay with it.
+    while k < b.len() && b[k] >= 128 && shape(b, k, 0).0 == 0 { k += shape(b, k, 0).1 }
+    std.num.min(k, b.len())
+}
+
+fn Edit.previous(e: Edit, at: u64) -> u64 {
+    let k = e.line_start(at)
+    if k == at { return if at > 0 { at - 1 } else { 0 } }
+    while true {
+        let n = e.next(k)
+        if n >= at || n == k { return k }
+        k = n
+    }
+    k
+}
+
+fn Edit.line_start(e: Edit, at: u64) -> u64 {
+    let k = at
+    while k > 0 && e.text.byte(k - 1) != '\n' { k -= 1 }
+    k
+}
+
+fn Edit.line_end(e: Edit, at: u64) -> u64 {
+    let k = at
+    while k < e.text.len() && e.text.byte(k) != '\n' { k += 1 }
+    k
+}
+
+fn wordy(c: u8) -> bool { c >= 128 || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+fn blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+fn Edit.word_right(e: Edit, at: u64) -> u64 {
+    let k = at
+    while k < e.text.len() && !wordy(e.text.byte(k)) { k += 1 }
+    while k < e.text.len() && wordy(e.text.byte(k)) { k += 1 }
+    k
+}
+
+fn Edit.word_left(e: Edit, at: u64) -> u64 {
+    let k = at
+    while k > 0 && !wordy(e.text.byte(k - 1)) { k -= 1 }
+    while k > 0 && wordy(e.text.byte(k - 1)) { k -= 1 }
+    k
+}
+
+fn Edit.blank_left(e: Edit, at: u64) -> u64 {
+    let k = at
+    while k > 0 && blank(e.text.byte(k - 1)) { k -= 1 }
+    while k > 0 && !blank(e.text.byte(k - 1)) { k -= 1 }
+    k
+}
+
+/// Kinds of characters that vi words are made of.
+fn vi_kind(c: u8, big: bool) -> u8 { if blank(c) { 0 } else if big || wordy(c) || c == '_' { 1 } else { 2 } }
+
+/// Where the bracket at or after the cursor has its other half.
+fn Edit.vi_match(e: Edit) -> Option<u64> {
+    let n = e.text.len()
+    let k = e.at
+    while k < n && !"()[]{}".contains(e.text[k..k + 1]) {
+        k = e.next(k)
+        if k >= n { return .None }
+    }
+    if k >= n { return .None }
+    let open = e.text.byte(k)
+    let ahead = open == '(' || open == '[' || open == '{'
+    let other: u8 = match open { '(' => ')', ')' => '(', '[' => ']', ']' => '[', '{' => '}', _ => '{' }
+    let deep: u64 = 0
+    while true {
+        let c = e.text.byte(k)
+        if c == open { deep += 1 } else if c == other { deep -= 1 }
+        if deep == 0 { return .Some(k) }
+        if ahead && k + 1 >= n || !ahead && k == 0 { return .None }
+        k = if ahead { k + 1 } else { k - 1 }
+    }
+    .None
+}
+
+/// The same motion `count` times, as far as it goes.
+fn Edit.vi_moves(mut e: Edit, key: str, wanted: str, count: u64) -> Option<(u64, bool)> {
+    let from = e.at
+    let found: Option<(u64, bool)> = .None
+    for k in 0..count {
+        // `t` stops before each; only the last one counts.
+        let way = if k + 1 < count && (key == "t" || key == "T") { if key == "t" { "f" } else { "F" } } else { key }
+        let step = e.vi_move(way, wanted)
+        let .Some(m) = step else {
+            if !wanted.is_empty() { found = .None }
+            break
+        }
+        found = step
+        if m.0 == e.at { break }
+        e.at = m.0
+    }
+    e.at = from
+    found
+}
+
+/// In command mode the cursor stays on a character.
+fn Edit.vi_rest(mut e: Edit) { if e.command && e.at > e.line_start(e.at) && e.at == e.line_end(e.at) { e.at = e.previous(e.at) } }
+
+fn Edit.vi_move(mut e: Edit, key: str, wanted: str) -> Option<(u64, bool)> {
+    let n = e.text.len()
+    let at = e.at
+    let big = key == "W" || key == "B" || key == "E"
+    match key {
+        "h" => .Some((if at > e.line_start(at) { e.previous(at) } else { at }, false)),
+        "l" | " " => .Some((if at < e.line_end(at) { e.next(at) } else { at }, false)),
+        "0" => .Some((e.line_start(at), false)),
+        "^" => {
+            let k = e.line_start(at)
+            while k < n && (e.text.byte(k) == ' ' || e.text.byte(k) == '\t') { k += 1 }
+            .Some((k, false))
+        }
+        "$$" => .Some((e.line_end(at), false)),
+        "%" => { if e.vi_match() is .Some(k) { .Some((k, true)) } else { .None } }
+        "w" | "W" => {
+            let k = at
+            if k < n {
+                let kind = vi_kind(e.text.byte(k), big)
+                while k < n && vi_kind(e.text.byte(k), big) == kind && kind != 0 { k += 1 }
+                while k < n && blank(e.text.byte(k)) { k += 1 }
+            }
+            .Some((k, false))
+        }
+        "b" | "B" => {
+            let k = at
+            while k > 0 && blank(e.text.byte(k - 1)) { k -= 1 }
+            if k > 0 {
+                let kind = vi_kind(e.text.byte(k - 1), big)
+                while k > 0 && vi_kind(e.text.byte(k - 1), big) == kind { k -= 1 }
+            }
+            .Some((k, false))
+        }
+        "e" | "E" => {
+            let k = e.next(at)
+            while k < n && blank(e.text.byte(k)) { k += 1 }
+            if k < n {
+                let kind = vi_kind(e.text.byte(k), big)
+                while k < n && vi_kind(e.text.byte(k), big) == kind { k += 1 }
+                k = e.previous(k)
+            }
+            .Some((k, true))
+        }
+        "f" | "t" => {
+            let k = e.next(at)
+            while k < n && !e.text[k..].starts_with(wanted) { k = e.next(k) }
+            if k >= n { .None } else { .Some((if key == "t" { e.previous(k) } else { k }, true)) }
+        }
+        "F" | "T" => {
+            let k = at
+            while k > 0 {
+                k = e.previous(k)
+                if e.text[k..].starts_with(wanted) { return .Some((if key == "T" { e.next(k) } else { k }, false)) }
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing
+
+/// Cells of text that may hold styles.
+fn styled_cells(s: str) -> u64 {
+    let b = std.bytes.of_str(s)
+    let k: u64 = 0
+    let n: u64 = 0
+    while k < b.len() {
+        if b[k] == 27 {
+            k = past_control(b, k)
+            continue
+        }
+        let g = shape(b, k, n)
+        if b[k] >= 32 || b[k] == '\t' { n += g.0 }
+        k += g.1
+    }
+    n
+}
+
+/// The end of the control sequence at `at` of a text for the terminal.
+fn past_control(b: [u8], at: u64) -> u64 {
+    let k = at + 1
+    if k >= b.len { return k }
+    // Text for the terminal itself, up to BEL or ST.
+    if b[k] == 'P' || b[k] == 'X' || b[k] == '^' || b[k] == '_' {
+        while k < b.len && b[k] != 7 && !(b[k] == '\\' && b[k - 1] == 27) { k += 1 }
+        return std.num.min(k + 1, b.len)
+    }
+    // As `ESC ( B`, which `tput sgr0` sends.
+    if b[k] >= 32 && b[k] < 48 {
+        while k < b.len && b[k] >= 32 && b[k] < 48 { k += 1 }
+        return std.num.min(k + 1, b.len)
+    }
+    past_escape(b, at)
+}
+
+/// The end of what a key sends from the Escape at `at`.
+fn past_escape(b: [u8], at: u64) -> u64 {
+    let k = at + 1
+    if k >= b.len { return k }
+    if b[k] == ']' {
+        while k < b.len && b[k] != 7 && !(b[k] == '\\' && b[k - 1] == 27) { k += 1 }
+        return std.num.min(k + 1, b.len)
+    }
+    if b[k] != '[' && b[k] != 'O' { return k + 1 }
+    k += 1
+    while k < b.len && (b[k] < 64 || b[k] > 126) { k += 1 }
+    std.num.min(k + 1, b.len)
+}
+
+/// Whether `keys` begins with all of what one key sends after Escape.
+fn whole_key(keys: Vec<u8>) -> bool {
+    if keys.len() < 3 { return false }
+    if keys[1] == 'O' { return keys[2] >= 'A' && keys[2] <= 'S' }
+    let end = past_escape(keys, 0)
+    keys[1] == '[' && end > 2 && keys[end - 1] >= 64 && keys[end - 1] <= 126
+}
+
+struct Lay { rows: Vec<std.bytes.Bytes>, soft: Vec<bool>, column: u64, width: u64, indent: str }
+
+fn Lay.row(mut l: Lay, soft: bool) {
+    l.rows.push(std.bytes.Bytes.new())
+    l.soft.push(soft)
+    l.column = 0
+}
+
+fn Lay.raw(mut l: Lay, s: str) {
+    let last = l.rows.len() - 1
+    l.rows[last].push_str(s)
+}
+
+fn Lay.cell(mut l: Lay, s: [u8], cells: u64) {
+    if l.column + cells > l.width { l.row(true) }
+    let last = l.rows.len() - 1
+    l.rows[last].push_bytes(s)
+    l.column += cells
+}
+
+fn Lay.plain(mut l: Lay, s: str) {
+    let b = std.bytes.of_str(s)
+    let k: u64 = 0
+    while k < b.len() {
+        if b[k] == 27 {
+            let end = past_control(b, k)
+            l.raw(std.text.from_utf8_lossy(b.view_of()[k..end]))
+            k = end
+        } else if b[k] == '\n' {
+            l.row(false)
+            k += 1
+        } else {
+            let g = shape(b, k, l.column)
+            if b[k] == '\t' { for _ in 0..g.0 { l.cell(std.bytes.of_str(" "), 1) } } else if b[k] >= 32 { l.cell(b.view_of()[k..k + g.1], g.0) }
+            k += g.1
+        }
+    }
+}
+
+/// The edited text, with `styles[k]` naming the style of byte `k`. Returns the
+/// row and column of byte `at`.
+fn Lay.entry(mut l: Lay, text: str, styles: Vec<u8>, wanted: u64) -> (u64, u64) {
+    let b = std.bytes.of_str(text)
+    let at = wanted
+    let place: (u64, u64) = (0, 0)
+    let now: u8 = 0
+    let k: u64 = 0
+    while k <= b.len() {
+        if k == at {
+            if l.column >= l.width { l.row(false) }
+            place = (l.rows.len() - 1, l.column)
+        }
+        if k == b.len() { break }
+        let want = if k < styles.len() && b[k] != '\n' { styles[k] } else { 0 }
+        if want != now {
+            if now != 0 { l.raw("\u{1b}[0m") }
+            if want != 0 { l.raw("\u{1b}[${token_style(want)}m") }
+            now = want
+        }
+        if b[k] == '\n' {
+            l.row(false)
+            l.plain(l.indent.clone())
+            k += 1
+            continue
+        }
+        let g = shape(b, k, l.column)
+        if b[k] == '\t' {
+            for _ in 0..g.0 { l.cell(std.bytes.of_str(" "), 1) }
+        } else if b[k] < 32 || b[k] == 127 {
+            l.cell(std.bytes.of_str("^"), 1)
+            let c = std.bytes.Bytes.new()
+            c.push_byte(b[k] ^ 64)
+            l.cell(c, 1)
+        } else { l.cell(b.view_of()[k..k + g.1], g.0) }
+        k += g.1
+        if at > k - g.1 && at < k { at = k }
+    }
+    if now != 0 { l.raw("\u{1b}[0m") }
+    place
+}
+
+fn Vm.screen_size(vm: Vm) -> (u64, u64) needs { std.os.Libc, Posix } {
+    let s = on_terminal(vm.desk.edit.screen)
+    if s.0 == 0 || s.1 == 0 { (80, 24) } else { s }
+}
+
+/// A group of candidates: `from..end` in rows of `widths.len()`.
+struct Block { from: u64, end: u64, told: bool, widths: Vec<u64> }
+
+fn Edit.menu_blocks(e: Edit, width: u64) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let k: u64 = 0
+    let all = e.menu.items.len()
+    while k < all {
+        let end = k
+        let widest: u64 = 0
+        let told = false
+        while end < all && e.menu.items[end].tag == e.menu.items[k].tag {
+            widest = std.num.max(widest, cells_of(e.menu.items[end].shown))
+            if !e.menu.items[end].about.is_empty() { told = true }
+            end += 1
+        }
+        let columns: u64 = if told { 1 } else { std.num.min(std.num.max(1, (width + 1) / (widest + 2)), end - k) }
+        let widths: Vec<u64> = [0 for _ in 0..columns]
+        for j in k..end { widths[(j - k) % columns] = std.num.max(widths[(j - k) % columns], cells_of(e.menu.items[j].shown)) }
+        out.push(Block { from: k, end, told, widths })
+        k = end
+    }
+    out
+}
+
+/// The candidate below or above the chosen one, across groups and around.
+fn Edit.menu_beside(e: Edit, width: u64, down: bool) -> u64 {
+    let blocks = e.menu_blocks(width)
+    let all = e.menu.items.len()
+    if e.menu.chosen < 0 { return if down { 0 } else { all - 1 } }
+    let now = e.menu.chosen.to_u64()
+    let at: u64 = 0
+    while blocks[at].end <= now { at += 1 }
+    let b = blocks[at]
+    let columns = b.widths.len()
+    let column = (now - b.from) % columns
+    let last = (b.end - 1 - b.from) / columns
+    if down {
+        if (now - b.from) / columns < last { return std.num.min(now + columns, b.end - 1) }
+        let next = blocks[(at + 1) % blocks.len()]
+        return next.from + std.num.min(column, next.widths.len() - 1)
+    }
+    if now >= b.from + columns { return now - columns }
+    let next = blocks[(at + blocks.len() - 1) % blocks.len()]
+    let row = (next.end - 1 - next.from) / next.widths.len()
+    std.num.min(next.from + row * next.widths.len() + column, next.end - 1)
+}
+
+/// Rows of the completion menu: a rule, then each group under its heading.
+fn Edit.menu_rows(e: Edit, width: u64, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if e.menu.items.is_empty() { return out }
+    let rule = ""
+    for _ in 1..width { rule.push(if e.dumb { "-" } else { "─" }) }
+    out.push(if e.color { "\u{1b}[2m$rule\u{1b}[0m" } else { rule })
+    let chosen: u64 = 0
+    let all = e.menu.items.len()
+    let room = width - 1
+    for block in e.menu_blocks(width) {
+        let tag = e.menu.items[block.from].tag.clone()
+        out.push(if e.color { "\u{1b}[1m$tag\u{1b}[0m" } else { tag })
+        let columns = block.widths.len()
+        let row = ""
+        let used: u64 = 0
+        for j in block.from..block.end {
+            let it = e.menu.items[j]
+            let column = (j - block.from) % columns
+            let shown = clipped(it.shown, room)
+            let cells = cells_of(shown)
+            if j.to_i64() == e.menu.chosen {
+                chosen = out.len()
+                row = "$row\u{1b}[39;49;7m$shown\u{1b}[0m"
+            } else if e.color && !it.style.is_empty() { row = "$row\u{1b}[${it.style}m$shown\u{1b}[0m" } else { row = "$row$shown" }
+            used += cells
+            if block.told && !it.about.is_empty() {
+                let gap = std.num.min(block.widths[0], room / 2)
+                for _ in cells..gap + 2 {
+                    row.push(" ")
+                    used += 1
+                }
+                if used + 4 < room {
+                    let about = clipped(it.about, room - used)
+                    row = if e.color { "$row\u{1b}[2m$about\u{1b}[0m" } else { "$row$about" }
+                }
+            }
+            if column + 1 == columns || j + 1 == block.end {
+                out.push(row)
+                row = ""
+                used = 0
+            } else { for _ in cells..block.widths[column] + 2 { row.push(" ") } }
+        }
+    }
+    if out.len() <= most || most < 3 {
+        out.truncate(std.num.max(most, 1))
+        return out
+    }
+    // Keep the rule and the chosen row in view.
+    let room = most - 2
+    let from = if chosen <= room { 1 } else { std.num.min(chosen - room / 2, out.len() - room) }
+    let part: Vec<str> = [out[0].clone()]
+    for r in from..std.num.min(from + room, out.len()) { part.push(out[r].clone()) }
+    part.push("… $all candidates")
+    part
+}
+
+fn Edit.seek_rows(e: Edit, width: u64, label: str) -> Vec<str> {
+    if !e.seek.on { return [] }
+    let none = e.seek.hits.is_empty() && !e.seek.wanted.is_empty()
+    let out: Vec<str> = [clipped("$label (inc-search)${if none { " (no matches)" } else { "" }}: ${e.seek.wanted}", width - 1)]
+    let from = if e.seek.pick < 5 { 0 } else { e.seek.pick - 4 }
+    for k in from..std.num.min(from + 5, e.seek.hits.len()) {
+        let hit = e.seek.hits[k]
+        let line = hit.0.replace("\n", " ")
+        let room = if width > cells_of(hit.1) + 4 { width - cells_of(hit.1) - 4 } else { 1 }
+        let shown = "${padded(line, std.num.min(room, 60), "", false)}  ${hit.1}"
+        out.push(if k == e.seek.pick { "\u{1b}[39;49;7m$shown\u{1b}[0m" } else { shown })
+    }
+    out
+}
+
+/// Vi mode shows a bar while inserting, a block for commands and an underline
+/// for a command that waits for more.
+fn Edit.wanted_shape(e: Edit) -> u8 {
+    if !e.vi || e.dumb { return 0 }
+    if e.keymap() != KEYS_COMMAND { return 5 }
+    if e.pending.is_empty() || e.pending.byte(e.pending.len() - 1) >= '0' && e.pending.byte(e.pending.len() - 1) <= '9' { 1 } else { 3 }
+}
+
+/// Draws the entry over its last picture. `over` leaves only what stays.
+fn Vm.draw(mut vm: Vm, over: bool, move tail: str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.flush()
+    let (width, height) = vm.screen_size()
+    let hint = if over || vm.desk.edit.dumb || vm.desk.edit.seek.on || !vm.desk.edit.menu.items.is_empty() { "" } else { vm.option_hint(vm.desk.edit.text[..vm.desk.edit.at].clone()) }
+    let styles: Vec<u8> = if vm.desk.edit.color { vm.entry_styles(vm.desk.edit.text.clone()) } else { [] }
+    let e = vm.desk.edit
+    let l = Lay { rows: [std.bytes.Bytes.new()], soft: [false], column: 0, width, indent: "   .. " }
+    l.plain(e.prompt)
+    // The lines of an entry stand below each other, if there is room.
+    if l.column > 0 && l.column <= width / 2 { l.indent = " ".repeat(l.column) }
+    let place = l.entry(e.text, styles, if over { e.text.len() } else { e.at })
+    if !e.right.is_empty() && l.column + styled_cells(e.right) < width {
+        for _ in l.column + styled_cells(e.right)..width { l.raw(" ") }
+        l.raw(e.right)
+    }
+    let foot: u64 = if hint.is_empty() { 0 } else { 1 }
+    let room = std.num.max(height, 2) - foot
+    // A tall entry shows the rows around the cursor.
+    let start: u64 = if l.rows.len() <= room { 0 } else if place.0 < room { 0 } else { place.0 + 1 - room }
+    let end = std.num.min(l.rows.len(), start + room)
+    let below: Vec<str> = []
+    if !over && end - start < room {
+        let left = room - (end - start)
+        if !e.note.is_empty() { below.push(clipped(e.note, width - 1)) }
+        for r in e.seek_rows(width, vm.search_label()) { below.push(r.clone()) }
+        for r in e.menu_rows(width, left) { below.push(r.clone()) }
+        below.truncate(left)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("\u{1b}[?25l")
+    if e.up > 0 { out.push_str("\u{1b}[${e.up}A") }
+    out.push_str("\u{1b}[1G\u{1b}[J")
+    for r in start..end {
+        if r > start && !l.soft[r] { out.push_str("\r\n") }
+        out.push_bytes(l.rows[r])
+    }
+    for r in below {
+        out.push_str("\r\n")
+        out.push_str(r)
+    }
+    let last = end - start + below.len() - 1
+    if foot == 1 {
+        out.push_str("\r\n")
+        last += 1
+    }
+    let row = place.0 - start
+    if last > row { out.push_str("\u{1b}[${last - row}A") }
+    out.push_str("\u{1b}[${std.num.min(place.1, width - 1) + 1}G")
+    if foot == 1 || e.foot {
+        out.push_str("\u{1b}7\u{1b}[$height;1H\u{1b}[2K")
+        if foot == 1 {
+            let shown = clipped("ⓘ $hint", width)
+            out.push_str(if e.color { "\u{1b}[36m$shown\u{1b}[0m" } else { shown })
+        }
+        out.push_str("\u{1b}8")
+    }
+    let want = if over { 0 } else { e.wanted_shape() }
+    if want != e.shape { out.push_str("\u{1b}[$want q") }
+    out.push_str("\u{1b}[?25h")
+    out.push_str(tail)
+    let _ = write_fd(e.screen, out)
+    vm.desk.edit.up = row
+    vm.desk.edit.shape = want
+    vm.desk.edit.foot = foot == 1
+}
+
+// ---------------------------------------------------------------------------
+// The terminal
+
+fn raw_modes(usual: Vec<u64>) -> Vec<u64> {
+    let m = usual.clone()
+    if std.os.target() is .MacOs {
+        m[0] = m[0] & ~818
+        m[3] = m[3] & ~1416
+        m[6] = m[6] & ~65535 | 1
+        return m
+    }
+    // Input: BRKINT, INPCK, ISTRIP, INLCR, IGNCR, ICRNL and IXON.
+    m[0] = m[0] & ~1522
+    m[1] = m[1] & ~((32779) << 32)
+    // One byte at least, without a timer.
+    m[2] = m[2] & 281474976710655 | (1 << 56)
+    m
+}
+
+fn Vm.enter_raw(mut vm: Vm) needs { Posix } {
+    if vm.desk.edit.raw || vm.desk.modes.is_empty() { return }
+    let _ = Posix.tcsetattr(0, 1, raw_modes(vm.desk.modes))
+    vm.desk.edit.raw = true
+}
+
+fn Vm.leave_raw(mut vm: Vm) needs { Posix, std.os.Libc } {
+    if !vm.desk.edit.raw { return }
+    if vm.desk.edit.paste_marks { let _ = write_fd(vm.desk.edit.screen, std.bytes.of_str("\u{1b}[?2004l")) }
+    if vm.desk.edit.shape != 0 {
+        let _ = write_fd(vm.desk.edit.screen, std.bytes.of_str("\u{1b}[0 q"))
+        vm.desk.edit.shape = 0
+    }
+    set_modes(vm.desk.modes)
+    vm.desk.edit.raw = false
+}
+
+fn Vm.more_keys(mut vm: Vm) -> bool needs { std.os.Libc, Posix } {
+    let b = std.bytes.Bytes.new()
+    if read_fd(0, mut b, 4096) == 0 { return false }
+    for c in b.view_of() { vm.desk.edit.keys.push(c) }
+    true
+}
+
+/// Asks where the cursor is, and starts a line of its own for the prompt.
+/// Keys typed meanwhile are kept.
+fn Vm.probe(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.desk.edit.mute { return }
+    let _ = write_fd(vm.desk.edit.screen, std.bytes.of_str("\u{1b}[6n"))
+    let until = now_ns() + 300000000
+    while true {
+        let keys = vm.desk.edit.keys.clone()
+        for k in 0..keys.len() {
+            if keys[k] != 27 || k + 1 >= keys.len() || keys[k + 1] != '[' { continue }
+            let j = k + 2
+            let column: u64 = 0
+            while j < keys.len() && (keys[j] >= '0' && keys[j] <= '9' || keys[j] == ';') {
+                column = if keys[j] == ';' { 0 } else { (column * 10 + (keys[j] - '0').to_u64()) & 65535 }
+                j += 1
+            }
+            if j >= keys.len() || keys[j] != 'R' { continue }
+            let rest: Vec<u8> = keys[..k].to_vec()
+            for x in j + 1..keys.len() { rest.push(keys[x]) }
+            vm.desk.edit.keys = rest
+            if column > 1 { let _ = write_fd(vm.desk.edit.screen, std.bytes.of_str("\r\n")) }
+            return
+        }
+        let now = now_ns()
+        if now >= until || vm.watch.stop != 0 || vm.desk.input_ended {
+            vm.desk.edit.mute = now >= until
+            return
+        }
+        if vm.watch.listen([0], ((until - now) / 1000000 + 1).to_i32())[0] && !vm.more_keys() { vm.desk.input_ended = true }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Prompts
+
+fn Vm.default_prompt(vm: Vm) -> str {
+    let home = vm.env.lookup_str("HOME") ?? ""
+    "kash ${if vm.dir == home { "~" } else if vm.dir == "/" { "/" } else { basename(vm.dir) }}> "
+}
+
+/// What a prompt function returns, or nothing unless that is a string.
+fn Vm.prompt_from(mut vm: Vm, name: str) -> Option<str> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let .Some(slot) = vm.defined(name) else { return .None }
+    let jobs: i64 = 0
+    for t in vm.desk.tasks { if t.id != 0 && t.state != DONE { jobs += 1 } }
+    let fields: Vec<(str, Val)> = [("status", Val.Int(vm.desk.status)), ("dir", vm.h.str(vm.dir.clone())), ("name", vm.h.str(basename(vm.dir))), ("jobs", Val.Int(jobs))]
+    let r = Rec { keys: [], vals: [] }
+    for x in fields {
+        r.keys.push(vm.h.name(x.0))
+        r.vals.push(x.1)
+    }
+    let info = vm.h.rec(move r)
+    let saved = vm.save()
+    let status = vm.desk.status
+    let f = try vm.global(slot, 0)
+    let made = if f is .Ok(v) { try vm.callback(v, info, Val.Unset, 0, 0) } else { f }
+    vm.desk.status = status
+    vm.watch.stop = 0
+    vm.watch.halt = false
+    match made {
+        .Ok(v) => { if v is .Str(k) { .Some(vm.h.strs[k.to_u64()].clone()) } else { .None } }
+        .Err(e) => {
+            vm.restore(saved)
+            if e.id < STOPPING { vm.report(e) }
+            .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading an entry
+
+/// Whether `text` is whole: open expressions go on, and a block goes on until
+/// a blank line or a final `&` line.
+fn entry_whole(text: str) -> bool {
+    let lines = [std.text.trim(l).clone() for l in text.split("\n")]
+    let last = lines.len() - 1
+    if last > 0 && lines[last] == "&" && !std.text.trim(text[..std.text.rfind(text, "\n") ?? 0]).is_empty() { return true }
+    let block = false
+    let end: u64 = 0
+    let k: u64 = 0
+    for l in text.split("\n") {
+        end += l.len()
+        if lines[k].is_empty() {
+            if block || k == last && std.text.trim(text).is_empty() { return true }
+        } else if !block {
+            match entry_state(text[..end]) {
+                2 => { block = true }
+                0 => { if k == last { return true } }
+                _ => {}
+            }
+        }
+        end += 1
+        k += 1
+    }
+    false
+}
+
+fn Vm.begin_edit(mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.history_refresh()
+    let prompt = vm.prompt_from("kash-prompt")
+    vm.desk.edit.prompt = prompt ?? vm.default_prompt()
+    vm.desk.edit.right = vm.prompt_from("kash-rprompt") ?? ""
+    vm.flush()
+    let e = vm.desk.take_edit()
+    e.on = true
+    e.text = ""
+    e.at = 0
+    e.up = 0
+    e.undone = []
+    e.typing = false
+    e.killing = false
+    e.yanking = false
+    e.command = false
+    e.pending = ""
+    e.note = ""
+    e.foot = false
+    e.spaced = false
+    e.known = []
+    e.draft = ""
+    e.recall = vm.desk.past.view.len()
+    vm.desk.edit = e
+    vm.enter_raw()
+    if !vm.desk.edit.dumb { let _ = write_fd(vm.desk.edit.screen, std.bytes.of_str(QUIET_INPUT)) }
+    vm.probe()
+    if vm.desk.edit.paste_marks { let _ = write_fd(vm.desk.edit.screen, std.bytes.of_str("\u{1b}[?2004h")) }
+    vm.draw(false, "")
+}
+
+/// Ends the picture of the entry and gives the terminal its usual modes.
+fn Vm.finish_edit(mut vm: Vm, tail: str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.desk.edit.menu.items = []
+    vm.desk.edit.seek.on = false
+    vm.desk.edit.note = ""
+    vm.draw(true, tail.clone())
+    vm.leave_raw()
+    vm.desk.edit.on = false
+}
+
+/// Edits an entry until it is submitted, interrupted or has to wait.
+fn Vm.edit_entry(mut vm: Vm, top: u64) -> Next needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !vm.desk.edit.on { vm.begin_edit() }
+    while true {
+        let drawn = vm.desk.edit.keys.is_empty()
+        while !vm.desk.edit.keys.is_empty() {
+            let used = vm.next_key()
+            if used == 0 {
+                // The rest of a sequence may be on its way.
+                match vm.wait_input(top, 500) {
+                    0 => { if vm.more_keys() { continue } }
+                    1 => { return .Resume }
+                    2 => { return vm.cut_short() }
+                    3 => {
+                        vm.finish_edit("\r\n")
+                        return .Signal(vm.watch.stop)
+                    }
+                    _ => {}
+                }
+                vm.settle_key()
+                continue
+            }
+            if vm.desk.edit.result() is .Some(done) {
+                vm.desk.edit.pending = ""
+                if done == "interrupt" { return vm.cut_short() }
+                if done == "end" {
+                    vm.finish_edit("\r\n")
+                    return .Ended
+                }
+                let text = vm.desk.edit.text.clone()
+                vm.finish_edit("\r\n")
+                vm.history_record(text)
+                let whole = std.text.trim_end(text).clone()
+                let cut = std.text.rfind(whole, "\n") ?? 0
+                if cut > 0 && std.text.trim(whole[cut..]) == "&" { return .Entry(std.text.trim_end(whole[..cut]).clone(), true) }
+                return .Entry(whole, false)
+            }
+        }
+        if !drawn { vm.draw(false, "") }
+        match vm.wait_input(top, -1) {
+            0 => {
+                if !vm.more_keys() {
+                    vm.finish_edit("\r\n")
+                    return .Ended
+                }
+            }
+            1 => { return .Resume }
+            2 => { return vm.cut_short() }
+            3 => {
+                vm.finish_edit("\r\n")
+                return .Signal(vm.watch.stop)
+            }
+            5 => { vm.draw(false, "") }
+            _ => {}
+        }
+    }
+    .Ended
+}
+
+fn Vm.cut_short(mut vm: Vm) -> Next needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.finish_edit("^C\r\n")
+    .Interrupt
+}
+
+/// What submits, interrupts or ends the entry is left in `pending` as `!`.
+fn Edit.result(e: Edit) -> Option<str> { if e.pending.starts_with("!") { .Some(e.pending[1..].clone()) } else { .None } }
+
+fn Edit.drop_keys(mut e: Edit, n: u64) { e.keys = e.keys[n..].to_vec() }
+
+/// Uses the keys of one action and returns their number, or 0 when more of
+/// them must come first.
+fn Vm.next_key(mut vm: Vm) -> u64 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let keys = vm.desk.edit.keys.clone()
+    if vm.desk.edit.pasting { return vm.paste() }
+    let k = vm.desk.edit.keymap()
+    let c = keys[0]
+    // One character.
+    let size: u64 = if c >= 240 { 4 } else if c >= 224 { 3 } else if c >= 192 { 2 } else { 1 }
+    if size > keys.len() { return 0 }
+    if vm.desk.edit.literal {
+        vm.desk.edit.drop_keys(size)
+        vm.desk.edit.literal = false
+        vm.desk.edit.save(false)
+        vm.desk.edit.insert(std.text.from_utf8_lossy(keys[..size]))
+        return size
+    }
+    if k == KEYS_COMMAND && !vm.desk.edit.pending.is_empty() {
+        if c >= 32 && c != 127 {
+            vm.desk.edit.drop_keys(size)
+            vm.vi_key(std.text.from_utf8_lossy(keys[..size]))
+            return size
+        }
+        // A control key gives up on a command that is not complete.
+        vm.desk.edit.pending = ""
+    }
+    let best: u64 = 0
+    let action = ""
+    let n: u64 = 1
+    while n <= keys.len() {
+        let .Ok(seq) = (try std.bytes.to_str(keys[..n])) else { break }
+        let found = vm.binding(k, seq)
+        let .Some(a) = found else { break }
+        if !a.is_empty() {
+            best = n
+            action = a
+        }
+        if n == keys.len() && vm.leads(k, seq) { return 0 }
+        n += 1
+    }
+    if best == 1 && c == 27 && whole_key(keys) {
+        // The key only begins like Escape: it ends a menu or search and counts
+        // after that, and means nothing in vi mode.
+        let end = past_escape(keys, 0)
+        vm.desk.edit.drop_keys(end)
+        if k == KEYS_MENU || k == KEYS_SEARCH { vm.leave_mode(keys[..end].to_vec()) }
+        return end
+    }
+    if best == 0 && c == 27 {
+        // An unknown sequence is not text.
+        let end = past_escape(keys, 0)
+        if end >= keys.len() && (keys.len() < 3 || keys[keys.len() - 1] < 64) { return 0 }
+        vm.desk.edit.drop_keys(end)
+        return end
+    }
+    if best > 0 {
+        vm.desk.edit.drop_keys(best)
+        vm.act(action)
+        return best
+    }
+    if c < 32 || c == 127 {
+        vm.desk.edit.drop_keys(1)
+        if k == KEYS_MENU || k == KEYS_SEARCH { vm.leave_mode(keys[..1].to_vec()) }
+        return 1
+    }
+    // A run of plain text is inserted at once.
+    let end = size
+    if k == KEYS_EMACS || k == KEYS_INSERT {
+        while end < keys.len() && keys[end] >= 32 && keys[end] != 127 && keys[end] < 128 && vm.binding(k, std.text.from_utf8_lossy(keys[end..end + 1])).is_none() { end += 1 }
+    }
+    vm.desk.edit.drop_keys(end)
+    vm.type_text(std.text.from_utf8_lossy(keys[..end]))
+    end
+}
+
+/// The binding of `seq`: empty when it only begins one.
+fn Vm.binding(vm: Vm, keymap: u8, seq: str) -> Option<str> {
+    let .Some(b) = vm.desk.edit.binds else { return .None }
+    b.lookup_str("${map_name(keymap)}$seq")
+}
+
+/// Whether a longer sequence begins with `seq`.
+fn Vm.leads(vm: Vm, keymap: u8, seq: str) -> bool {
+    let .Some(b) = vm.desk.edit.binds else { return false }
+    let name = "${map_name(keymap)}$seq"
+    if (b.lookup_str(name) ?? "x").is_empty() { return true }
+    if seq.byte(0) != 27 && seq.byte(0) != 24 { return false }
+    for k in b.keys_view() { if k.len() > name.len() && k.starts_with(name) { return true } }
+    false
+}
+
+/// No more keys came: the longest binding so far counts, or none.
+fn Vm.settle_key(mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let keys = vm.desk.edit.keys.clone()
+    if keys.is_empty() { return }
+    let k = vm.desk.edit.keymap()
+    for n in 0..keys.len() {
+        let size = keys.len() - n
+        let .Ok(seq) = (try std.bytes.to_str(keys[..size])) else { continue }
+        let a = vm.binding(k, seq) ?? ""
+        if a.is_empty() { continue }
+        vm.desk.edit.drop_keys(size)
+        vm.act(a)
+        return
+    }
+    vm.desk.edit.drop_keys(if keys[0] == 27 { keys.len() } else { 1 })
+}
+
+fn Vm.paste(mut vm: Vm) -> u64 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let keys = vm.desk.edit.keys.clone()
+    let stop = std.bytes.of_str("\u{1b}[201~")
+    let end = keys.len()
+    let ended = false
+    for k in 0..keys.len() {
+        if keys[k] != 27 { continue }
+        let same: u64 = 0
+        while same < stop.len() && k + same < keys.len() && keys[k + same] == stop[same] { same += 1 }
+        if same == stop.len() || k + same == keys.len() {
+            end = k
+            ended = same == stop.len()
+            break
+        }
+    }
+    if end == 0 && !ended { return 0 }
+    if end > 0 {
+        let whole = std.bytes.utf8_rewind_incomplete(keys, end)
+        if whole > 0 && !ended { end = whole }
+        vm.desk.edit.save(false)
+        vm.desk.edit.insert(std.text.from_utf8_lossy(keys[..end]).replace("\r\n", "\n").replace("\r", "\n"))
+    }
+    if ended { vm.desk.edit.pasting = false }
+    let used = if ended { end + stop.len() } else { end }
+    vm.desk.edit.drop_keys(used)
+    used
+}
+
+fn Vm.type_text(mut vm: Vm, s: str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    match vm.desk.edit.keymap() {
+        KEYS_SEARCH => {
+            vm.desk.edit.seek.wanted = "${vm.desk.edit.seek.wanted}$s"
+            vm.search_again()
+            return
+        }
+        KEYS_COMMAND => {
+            vm.vi_key(s)
+            return
+        }
+        KEYS_MENU => { vm.close_menu(true) }
+        _ => {}
+    }
+    vm.desk.edit.note = ""
+    vm.desk.edit.killing = false
+    vm.desk.edit.yanking = false
+    let drop = vm.desk.edit.spaced && s.starts_with(" ")
+    vm.desk.edit.spaced = false
+    vm.desk.edit.save(true)
+    vm.desk.edit.insert(if drop { s[1..].clone() } else { s.clone() })
+}
+
+/// A key without a meaning in a menu or search ends it and then counts.
+fn Vm.leave_mode(mut vm: Vm, move keys: Vec<u8>) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.desk.edit.seek.on { vm.close_search(true) } else { vm.close_menu(true) }
+    for k in vm.desk.edit.keys { keys.push(k) }
+    vm.desk.edit.keys = keys
+}
+
+// ---------------------------------------------------------------------------
+// Actions
+
+fn Vm.act(mut vm: Vm, action: str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if action.starts_with("=") {
+        let keys: Vec<u8> = std.bytes.of_str(action[1..].clone())
+        for k in vm.desk.edit.keys { keys.push(k) }
+        vm.desk.edit.keys = keys
+        return
+    }
+    let mode = vm.desk.edit.keymap()
+    if mode == KEYS_SEARCH && vm.search_act(action) { return }
+    if mode == KEYS_MENU && vm.menu_act(action) { return }
+    vm.expire_history()
+    let e = vm.desk.take_edit()
+    let killed = e.killing
+    let yanked = e.yanking
+    e.typing = false
+    e.note = ""
+    e.spaced = false
+    e.yanking = false
+    let at = e.at
+    let kills = true
+    match action {
+        "kill-line" => {
+            let end = e.line_end(at)
+            e.kill(at, if end == at { e.next(at) } else { end }, false)
+        }
+        "unix-line-discard" | "backward-kill-line" => {
+            let from = e.line_start(at)
+            e.kill(if from == at && at > 0 { at - 1 } else { from }, at, true)
+        }
+        "kill-whole-line" => {
+            let end = e.line_end(at)
+            let from = e.line_start(at)
+            e.at = from
+            e.kill(from, end, false)
+        }
+        "kill-word" => {
+            let end = e.word_right(at)
+            e.kill(at, end, false)
+        }
+        "backward-kill-word" => {
+            let from = e.word_left(at)
+            e.kill(from, at, true)
+        }
+        "unix-word-rubout" => {
+            let from = e.blank_left(at)
+            e.kill(from, at, true)
+        }
+        _ => { kills = false }
+    }
+    e.killing = kills && (killed || !e.kills.is_empty())
+    if !kills {
+        match action {
+            "beginning-of-line" => { e.at = e.line_start(at) }
+            "end-of-line" => { e.at = e.line_end(at) }
+            "forward-char" => { e.at = e.next(at) }
+            "backward-char" => { e.at = e.previous(at) }
+            "forward-word" => { e.at = e.word_right(at) }
+            "backward-word" => { e.at = e.word_left(at) }
+            "delete-char" | "delete-char-or-end" => {
+                if e.text.is_empty() && action == "delete-char-or-end" { e.pending = "!end" } else if at < e.text.len() {
+                    e.save(false)
+                    let end = e.next(at)
+                    let _ = e.remove(at, end)
+                }
+            }
+            "backward-delete-char" => {
+                if at > 0 {
+                    e.save(false)
+                    let from = e.previous(at)
+                    let _ = e.remove(from, at)
+                }
+            }
+            "delete-horizontal-space" => {
+                let from = at
+                let to = at
+                while from > 0 && (e.text.byte(from - 1) == ' ' || e.text.byte(from - 1) == '\t') { from -= 1 }
+                while to < e.text.len() && (e.text.byte(to) == ' ' || e.text.byte(to) == '\t') { to += 1 }
+                e.save(false)
+                let _ = e.remove(from, to)
+            }
+            "yank" => {
+                if e.kills.len() > 0 {
+                    let k = e.kills.len() - 1
+                    e.save(false)
+                    e.insert(e.kills[k].clone())
+                    e.yanked = (at, e.at, k)
+                    e.yanking = true
+                }
+            }
+            "yank-pop" => {
+                if yanked && !e.kills.is_empty() {
+                    let (from, to, k) = e.yanked
+                    k = if k == 0 { e.kills.len() - 1 } else { k - 1 }
+                    let _ = e.remove(from, to)
+                    e.at = from
+                    e.insert(e.kills[k].clone())
+                    e.yanked = (from, e.at, k)
+                    e.yanking = true
+                }
+            }
+            "transpose-chars" => {
+                let end = if at == e.text.len() { at } else { e.next(at) }
+                let mid = e.previous(end)
+                let from = e.previous(mid)
+                if mid > 0 && from < mid {
+                    e.save(false)
+                    e.put("${e.text[..from]}${e.text[mid..end]}${e.text[from..mid]}${e.text[end..]}", end)
+                }
+            }
+            "transpose-words" => {
+                let end = e.word_right(at)
+                let second = e.word_left(end)
+                let first = e.word_left(second)
+                let first_end = e.word_right(first)
+                if first < second && first_end <= second {
+                    e.save(false)
+                    e.put("${e.text[..first]}${e.text[second..end]}${e.text[first_end..second]}${e.text[first..first_end]}${e.text[end..]}", end)
+                }
+            }
+            "upcase-word" | "downcase-word" | "capitalize-word" => {
+                let end = e.word_right(at)
+                let from = at
+                while from < end && !wordy(e.text.byte(from)) { from += 1 }
+                let word = e.text[from..end].clone()
+                let made = if action == "upcase-word" { std.text.upper(word) } else { std.text.lower(word) }
+                if action == "capitalize-word" && !made.is_empty() && made.byte(0) < 128 { made = "${std.text.upper(made[..1])}${made[1..]}" }
+                e.save(false)
+                e.put("${e.text[..from]}$made${e.text[end..]}", from + made.len())
+            }
+            "undo" => {
+                if e.undone.try_pop() is .Some(old) { e.put(old.0, old.1) }
+            }
+            "revert-line" => {
+                if !e.undone.is_empty() {
+                    let old = e.undone[0].0.clone()
+                    e.undone = []
+                    let end = old.len()
+                    e.put(old, end)
+                }
+            }
+            "insert-comment" => {
+                e.save(false)
+                e.put("#${e.text}", e.at + 1)
+                e.pending = "!accept"
+            }
+            "quoted-insert" => { e.literal = true }
+            "bracketed-paste-begin" => { e.pasting = true }
+            "kash-insert-newline" => {
+                e.save(false)
+                e.insert("\n")
+            }
+            "vi-movement-mode" => {
+                e.command = true
+                if at > e.line_start(at) { e.at = e.previous(at) }
+            }
+            "vi-insertion-mode" => { e.command = false }
+            "interrupt" => { e.pending = "!interrupt" }
+            "accept-line" => {
+                if entry_whole(e.text) { e.pending = "!accept" } else {
+                    e.save(false)
+                    e.insert("\n")
+                }
+            }
+            _ => {}
+        }
+    }
+    vm.desk.edit = e
+    match action {
+        "previous-history" | "up-line-or-history" => vm.recall(-1),
+        "next-history" | "down-line-or-history" => vm.recall(1),
+        "beginning-of-history" => vm.recall_at(0),
+        "end-of-history" => vm.recall_at(vm.desk.past.view.len()),
+        "yank-last-arg" | "insert-last-argument" => {
+            if !vm.desk.past.view.is_empty() {
+                let k = vm.desk.past.view[vm.desk.past.view.len() - 1]
+                let words = std.text.split_whitespace(vm.desk.past.entries[k].text)
+                if !words.is_empty() {
+                    vm.desk.edit.save(false)
+                    vm.desk.edit.insert(words[words.len() - 1])
+                }
+            }
+        }
+        "reverse-search-history" => vm.open_search(true),
+        "forward-search-history" => vm.open_search(false),
+        "clear-screen" => {
+            let _ = write_fd(vm.desk.edit.screen, std.bytes.of_str("\u{1b}[H\u{1b}[2J"))
+            vm.desk.edit.up = 0
+        }
+        "complete" | "menu-complete" | "possible-completions" => vm.complete_here(),
+        "kash-complete-or-indent" => {
+            let e = vm.desk.edit
+            if std.text.trim(e.text[e.line_start(e.at)..e.at]).is_empty() {
+                vm.desk.edit.save(false)
+                vm.desk.edit.insert("\t")
+            } else { vm.complete_here() }
+        }
+        "kash-history-toggle" => {
+            vm.toggle_scope()
+            vm.desk.edit.recall = vm.desk.past.view.len()
+            vm.desk.edit.draft = vm.desk.edit.text.clone()
+            vm.desk.edit.note = "history: ${if vm.desk.past.global { "global" } else { "local" }}"
+        }
+        "kash-pick-history" => vm.pick_history(),
+        _ => {}
+    }
+}
+
+/// Shows an older (-1) or newer (1) entry; within an entry of several lines
+/// the cursor moves by lines first.
+fn Vm.recall(mut vm: Vm, step: i64) {
+    let e = vm.desk.edit
+    let from = e.line_start(e.at)
+    if step < 0 && from > 0 {
+        let above = e.line_start(from - 1)
+        vm.desk.edit.at = e.at_column(above, e.at - from)
+        return
+    }
+    let end = e.line_end(e.at)
+    if step > 0 && end < e.text.len() {
+        vm.desk.edit.at = e.at_column(end + 1, e.at - from)
+        return
+    }
+    let n = vm.desk.past.view.len()
+    if step < 0 && e.recall == 0 || step > 0 && e.recall >= n { return }
+    vm.recall_at(if step < 0 { e.recall - 1 } else { e.recall + 1 })
+}
+
+/// A place in the line that starts at `line`, not inside a character.
+fn Edit.at_column(e: Edit, line: u64, want: u64) -> u64 {
+    let end = e.line_end(line)
+    let k = line
+    while k < end && k < line + want { k = e.next(k) }
+    std.num.min(k, end)
+}
+
+fn Vm.recall_at(mut vm: Vm, k: u64) {
+    let n = vm.desk.past.view.len()
+    if n == 0 { return }
+    if vm.desk.edit.recall >= n { vm.desk.edit.draft = vm.desk.edit.text.clone() }
+    vm.desk.edit.recall = std.num.min(k, n)
+    let text = if k >= n { vm.desk.edit.draft.clone() } else { vm.desk.past.entries[vm.desk.past.view[k]].text.clone() }
+    vm.desk.edit.save(false)
+    let end = text.len()
+    vm.desk.edit.put(text, end)
+}
+
+/// A key of vi command mode, or the rest of a pending command.
+fn Vm.vi_key(mut vm: Vm, key: str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let e = vm.desk.take_edit()
+    let was = std.mem.replace(mut e.pending, "")
+    e.typing = false
+    e.note = ""
+    let recall: i64 = 0
+    let seek = false
+    let undo = false
+    // `was` holds what came before: `[COUNT][OPERATOR][COUNT][f|t|F|T]`.
+    let c = if key.len() == 1 { key.byte(0) } else { 0 }
+    let after = if was.is_empty() { 0 } else { was.byte(was.len() - 1) }
+    let seeks = after == 'f' || after == 't' || after == 'F' || after == 'T' || after == 'r'
+    if !seeks && (c >= '1' && c <= '9' || c == '0' && after >= '0' && after <= '9') {
+        e.pending = if was.len() < 12 { "$was$key" } else { was }
+        vm.desk.edit = e
+        return
+    }
+    let typed = was.clone()
+    let times: u64 = 1
+    let number: u64 = 0
+    let signs = std.bytes.Bytes.new()
+    for d in std.bytes.of_str(was) {
+        if d >= '0' && d <= '9' {
+            number = std.num.min(number * 10 + (d - '0').to_u64(), 9999)
+            continue
+        }
+        if number > 0 { times *= number }
+        number = 0
+        signs.push_byte(d)
+    }
+    if number > 0 { times *= number }
+    times = std.num.min(times, 9999)
+    was = std.text.from_utf8_lossy(signs.view_of())
+    let last = if was.is_empty() { "" } else { was[was.len() - 1..].clone() }
+    let operator = if was.starts_with("d") || was.starts_with("c") || was.starts_with("y") { was[..1].clone() } else { "" }
+    if last == "r" {
+        let at = e.at
+        let end = at
+        let room = true
+        for _ in 0..times {
+            if end >= e.line_end(at) { room = false }
+            end = e.next(end)
+        }
+        if room {
+            e.save(false)
+            let _ = e.remove(at, end)
+            for _ in 0..times { e.insert(key) }
+            e.at -= key.len()
+        }
+    } else if last.is_empty() && operator.is_empty() || !operator.is_empty() || last == "f" || last == "t" || last == "F" || last == "T" {
+        let way = key.clone()
+        let wanted = ""
+        if last == "f" || last == "t" || last == "F" || last == "T" {
+            way = last.clone()
+            wanted = key.clone()
+            e.sought = (way.clone(), wanted.clone())
+        } else if key == ";" {
+            way = e.sought.0.clone()
+            wanted = e.sought.1.clone()
+        } else if key == "," {
+            way = match e.sought.0 { "f" => "F", "F" => "f", "t" => "T", "T" => "t", _ => "" }
+            wanted = e.sought.1.clone()
+        } else if key == "f" || key == "t" || key == "F" || key == "T" {
+            e.pending = "$typed$key"
+            vm.desk.edit = e
+            return
+        }
+        let to: Option<(u64, u64)> = if !operator.is_empty() && key == operator && wanted.is_empty() { .Some((e.line_start(e.at), e.line_end(e.at))) } else if e.vi_moves(way, wanted, times) is .Some(m) {
+            // Changing a word leaves the blanks after it.
+            let end = m.0
+            if operator == "c" && (way == "w" || way == "W") { while end > e.at + 1 && blank(e.text.byte(end - 1)) { end -= 1 } }
+            if operator.is_empty() {
+                e.at = m.0
+                e.vi_rest()
+                vm.desk.edit = e
+                return
+            }
+            .Some(if end < e.at { (end, e.at) } else { (e.at, if m.1 { e.next(end) } else { end }) })
+        } else { .None }
+        if to is .Some(r) && !operator.is_empty() {
+            if operator == "y" { e.kills.push(e.text[r.0..r.1].clone()) } else {
+                e.killing = false
+                e.kill(r.0, r.1, false)
+                e.at = r.0
+            }
+            if operator == "c" { e.command = false }
+        } else if operator.is_empty() {
+            let at = e.at
+            match key {
+                "i" => { e.command = false }
+                "I" => {
+                    e.at = e.line_start(at)
+                    e.command = false
+                }
+                "a" => {
+                    if at < e.line_end(at) { e.at = e.next(at) }
+                    e.command = false
+                }
+                "A" => {
+                    e.at = e.line_end(at)
+                    e.command = false
+                }
+                "x" => {
+                    let end = at
+                    for _ in 0..times { if end < e.line_end(at) { end = e.next(end) } }
+                    if end > at { e.kill(at, end, false) }
+                }
+                "X" => {
+                    let from = at
+                    for _ in 0..times { if from > e.line_start(at) { from = e.previous(from) } }
+                    if from < at { e.kill(from, at, true) }
+                }
+                "s" => {
+                    let end = at
+                    for _ in 0..times { if end < e.line_end(at) { end = e.next(end) } }
+                    if end > at { e.kill(at, end, false) }
+                    e.command = false
+                }
+                "D" | "C" => {
+                    let end = e.line_end(at)
+                    e.kill(at, end, false)
+                    if key == "C" { e.command = false }
+                }
+                "S" => {
+                    let from = e.line_start(at)
+                    let end = e.line_end(at)
+                    e.kill(from, end, false)
+                    e.at = from
+                    e.command = false
+                }
+                "p" | "P" => {
+                    if e.kills.len() > 0 {
+                        e.save(false)
+                        if key == "p" { e.at = e.next(at) }
+                        for _ in 0..times { e.insert(e.kills[e.kills.len() - 1].clone()) }
+                        if e.at > 0 { e.at = e.previous(e.at) }
+                    }
+                }
+                "~" => {
+                    if at < e.text.len() { e.save(false) }
+                    for _ in 0..times {
+                        let from = e.at
+                        if from >= e.line_end(from) { break }
+                        let end = e.next(from)
+                        let c = e.text[from..end].clone()
+                        let up = std.text.upper(c)
+                        let made = if up == c { std.text.lower(c) } else { up }
+                        e.put("${e.text[..from]}$made${e.text[end..]}", from + made.len())
+                    }
+                }
+                "u" => { undo = true }
+                "k" | "-" => { recall = -times.to_i64() }
+                "j" | "+" => { recall = times.to_i64() }
+                "/" | "?" => { seek = true }
+                "d" | "c" | "y" | "r" => { e.pending = "$typed$key" }
+                _ => {}
+            }
+            e.killing = false
+        }
+    }
+    if !undo && recall == 0 { e.vi_rest() }
+    vm.desk.edit = e
+    if undo {
+        for _ in 0..times { vm.act("undo") }
+        vm.desk.edit.vi_rest()
+    }
+    while recall != 0 {
+        vm.recall(if recall < 0 { -1 } else { 1 })
+        recall += if recall < 0 { 1 } else { -1 }
+    }
+    if seek { vm.open_search(true) }
+}
+
+// ---------------------------------------------------------------------------
+// Searching the history
+
+fn Vm.search_label(vm: Vm) -> str { "history: ${if vm.desk.past.global { "global" } else { "local+global" }}" }
+
+fn Vm.open_search(mut vm: Vm, back: bool) needs { std.sys.Clock, Posix, std.os.Libc } {
+    let e = vm.desk.edit
+    vm.desk.edit.seek = Seek { on: true, back, wanted: "", old: e.text.clone(), old_at: e.at, hits: [], pick: 0 }
+}
+
+/// Finds the entries that hold the wanted text, the nearest ones first.
+fn Vm.search_again(mut vm: Vm) needs { std.sys.Clock, Posix, std.os.Libc } {
+    let wanted = vm.desk.edit.seek.wanted.clone()
+    let hits: Vec<(str, str)> = []
+    if !wanted.is_empty() {
+        let seen: Map<str, bool> = Map.new()
+        for k in vm.search_order(vm.desk.edit.seek.back) {
+            let x = vm.desk.past.entries[k]
+            if hits.len() >= 200 { break }
+            if !x.text.contains(wanted) || seen.contains_str(x.text) { continue }
+            seen.insert(x.text.clone(), true)
+            hits.push((x.text.clone(), local_time(x.time / 1000000000, "%Y-%m-%d %H:%M:%S %Z")))
+        }
+    }
+    vm.desk.edit.seek.hits = hits
+    vm.desk.edit.seek.pick = 0
+    vm.show_hit()
+}
+
+fn Vm.show_hit(mut vm: Vm) {
+    let s = vm.desk.edit.seek
+    if s.hits.is_empty() {
+        let (old, at) = (s.old.clone(), s.old_at)
+        vm.desk.edit.put(old, at)
+    } else {
+        let text = s.hits[s.pick].0.clone()
+        let at = text.find(s.wanted) ?? 0
+        vm.desk.edit.put(text, at)
+    }
+}
+
+fn Vm.close_search(mut vm: Vm, keep: bool) {
+    if keep && !vm.desk.edit.seek.hits.is_empty() {
+        let s = vm.desk.edit.seek
+        vm.desk.edit.undone.push((s.old.clone(), s.old_at))
+        vm.desk.edit.at = vm.desk.edit.text.len()
+    } else {
+        let (old, at) = (vm.desk.edit.seek.old.clone(), vm.desk.edit.seek.old_at)
+        vm.desk.edit.put(old, at)
+    }
+    vm.desk.edit.seek.on = false
+    vm.desk.edit.seek.hits = []
+}
+
+fn Vm.search_act(mut vm: Vm, action: str) -> bool needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    match action {
+        "search-older" | "search-newer" | "reverse-search-history" | "forward-search-history" => {
+            let n = vm.desk.edit.seek.hits.len()
+            let k = vm.desk.edit.seek.pick
+            if action == "search-older" || action == "reverse-search-history" { if k + 1 < n { vm.desk.edit.seek.pick = k + 1 } } else if k > 0 { vm.desk.edit.seek.pick = k - 1 }
+            vm.show_hit()
+        }
+        "backward-delete-char" => {
+            let w = vm.desk.edit.seek.wanted.clone()
+            let k = w.len()
+            while k > 0 {
+                k -= 1
+                if w.byte(k) & 192 != 128 { break }
+            }
+            vm.desk.edit.seek.wanted = w[..k].clone()
+            vm.search_again()
+        }
+        "unix-line-discard" | "unix-word-rubout" => {
+            vm.desk.edit.seek.wanted = ""
+            vm.search_again()
+        }
+        "abort" => vm.close_search(false),
+        "search-keep" => vm.close_search(true),
+        "kash-history-search-toggle" => {
+            vm.toggle_scope()
+            vm.search_again()
+        }
+        "bracketed-paste-begin" => { return false }
+        _ => {
+            vm.close_search(action != "interrupt")
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Completing
+
+fn common_start(items: Vec<Cand>) -> str {
+    let out = items[0].text.clone()
+    for it in items {
+        let k: u64 = 0
+        while k < out.len() && k < it.text.len() && out.byte(k) == it.text.byte(k) { k += 1 }
+        while k > 0 && k < out.len() && out.byte(k) & 192 == 128 { k -= 1 }
+        out = out[..k].clone()
+    }
+    out
+}
+
+fn Vm.complete_here(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let text = vm.desk.edit.text.clone()
+    let at = vm.desk.edit.at
+    let (from, items) = vm.completions(text, at)
+    if items.is_empty() { return }
+    let word = if items.len() == 1 { items[0].text.clone() } else { common_start(items) }
+    let one = items.len() == 1
+    let spaced = one && !word.ends_with("/")
+    if one || word.len() > at - from {
+        vm.desk.edit.save(false)
+        vm.desk.edit.put("${text[..from]}$word${if spaced { " " } else { "" }}${text[at..]}", from + word.len() + if spaced { 1 } else { 0 })
+        vm.desk.edit.spaced = spaced
+    }
+    if !one { vm.desk.edit.menu = Menu { items, from, chosen: -1, old: vm.desk.edit.text.clone(), old_at: vm.desk.edit.at } }
+}
+
+fn Vm.pick_candidate(mut vm: Vm, step: i64) {
+    let m = vm.desk.edit.menu
+    let n = m.items.len().to_i64()
+    vm.take_candidate(if m.chosen < 0 { if step > 0 { 0 } else { n - 1 } } else { (m.chosen + step + n) % n })
+}
+
+fn Vm.take_candidate(mut vm: Vm, k: i64) {
+    let m = vm.desk.edit.menu
+    let word = m.items[k.to_u64()].text.clone()
+    let (old, old_at, from) = (m.old.clone(), m.old_at, m.from)
+    vm.desk.edit.menu.chosen = k
+    let spaced = !word.ends_with("/")
+    vm.desk.edit.put("${old[..from]}$word${if spaced { " " } else { "" }}${old[old_at..]}", from + word.len() + if spaced { 1 } else { 0 })
+    vm.desk.edit.spaced = spaced
+}
+
+fn Vm.close_menu(mut vm: Vm, keep: bool) {
+    let (old, at) = (vm.desk.edit.menu.old.clone(), vm.desk.edit.menu.old_at)
+    if !keep { vm.desk.edit.put(old, at) } else if vm.desk.edit.menu.chosen >= 0 { vm.desk.edit.undone.push((old, at)) }
+    vm.desk.edit.menu.items = []
+}
+
+fn Vm.menu_act(mut vm: Vm, action: str) -> bool needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    match action {
+        "menu-next" => vm.pick_candidate(1),
+        "menu-previous" => vm.pick_candidate(-1),
+        "menu-up" | "menu-down" => {
+            let (width, _) = vm.screen_size()
+            vm.take_candidate(vm.desk.edit.menu_beside(width, action == "menu-down").to_i64())
+        }
+        "abort" => vm.close_menu(false),
+        "clear-screen" => { return false }
+        _ => {
+            vm.close_menu(true)
+            return false
+        }
+    }
+    true
+}
+
+/// Takes the editor out while it is changed; it is always put back.
+fn Desk.take_edit(mut d: Desk) -> Edit { std.mem.replace(mut d.edit, fresh_edit()) }
+
+fn goes(mut e: Edit, key: str, wanted: str, count: u64) -> i64 { if e.vi_moves(key, wanted, count) is .Some(m) { m.0.to_i64() } else { -1 } }
+
+test "vi motions repeat, match brackets and stay on characters" {
+    let e = fresh_edit()
+    e.command = true
+    e.put("echo a,b (c [d]) \u{1f422}", 0)
+    assert goes(mut e, "l", "", 3) == 3
+    assert goes(mut e, "w", "", 2) == 6
+    assert goes(mut e, "f", "c", 2) == 10
+    assert goes(mut e, "t", "c", 2) == 9
+    assert goes(mut e, "f", "c", 3) == -1
+    assert goes(mut e, "%", "", 1) == 15
+    e.at = 15
+    assert goes(mut e, "%", "", 1) == 9
+    e.at = e.text.len()
+    e.vi_rest()
+    assert e.at == 17
+}
+
+test "arrow keys follow the rows of the menu" {
+    let e = fresh_edit()
+    for k in 0..8 { e.menu.items.push(Cand { text: "f$k", shown: "f$k", about: "", tag: if k < 5 { "files" } else { "tools" }, style: "" }) }
+    // Three in a row: 0 1 2, 3 4, and then 5 6 7.
+    let below: Vec<u64> = [3, 4, 4, 5, 6, 0, 1, 2]
+    let above: Vec<u64> = [5, 6, 7, 0, 1, 3, 4, 4]
+    for k in 0..8 {
+        e.menu.chosen = k.to_i64()
+        assert e.menu_beside(12, true) == below[k]
+        assert e.menu_beside(12, false) == above[k]
+    }
+}
+
+test "a key is told from Escape and what is typed after it" {
+    assert whole_key(std.bytes.of_str("\u{1b}[15~x"))
+    assert whole_key(std.bytes.of_str("\u{1b}OP"))
+    assert !whole_key(std.bytes.of_str("\u{1b}[15"))
+    assert !whole_key(std.bytes.of_str("\u{1b}b"))
+    assert !whole_key(std.bytes.of_str("\u{1b}"))
+}
+
+test "control sequences of a prompt take no cells" {
+    // As from `tput sgr0`, `setaf` and `bold`, and a title.
+    assert styled_cells("\u{1b}(B\u{1b}[m\u{1b}[38;5;33mab\u{1b}(B\u{1b}[m ") == 3
+    assert styled_cells("\u{1b}]0;title\u{7}a\u{1b}Pq\u{1b}\\b\u{1b}7\u{1b}8\u{1b}=") == 2
+    let l = Lay { rows: [std.bytes.Bytes.new()], soft: [false], column: 0, width: 80, indent: "" }
+    l.plain("🧰 \u{1b}[7m x \u{1b}(B\u{1b}[m\u{1b}[38;5;33m▓▒░ ▷\u{1b}(B\u{1b}[m ")
+    assert l.column == 12
+}
+
+test "the cursor of vi mode shows its state" {
+    let e = fresh_edit()
+    e.dumb = false
+    assert e.wanted_shape() == 0
+    e.vi = true
+    assert e.wanted_shape() == 5
+    e.command = true
+    assert e.wanted_shape() == 1
+    e.pending = "3"
+    assert e.wanted_shape() == 1
+    e.pending = "3d"
+    assert e.wanted_shape() == 3
+}

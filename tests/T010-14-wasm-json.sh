@@ -36,6 +36,8 @@ normalizeProcessDisplay() {
 
 test-step "a successful primary build streams native JSON Lines"
 (cd "$project" && rm -f out.txt && node "$wasm_wrapper" --json ./out.txt) >"$project/wasm.jsonl" 2>"$project/wasm.err"
+# Both hosts share the records of a project; each starts without any.
+rm -rf "$project/.kame"
 (cd "$project" && rm -f out.txt && "$CLI_BIN" --json ./out.txt) >"$project/native.jsonl" 2>"$project/native.err"
 if [ ! -s "$project/wasm.err" ] && normalize <"$project/wasm.jsonl" >"$project/wasm.norm" && normalize <"$project/native.jsonl" >"$project/native.norm" && cmp -s "$project/wasm.norm" "$project/native.norm"; then
 	test-ok "wasm --json matches native and leaves stderr unused"

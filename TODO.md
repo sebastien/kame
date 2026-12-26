@@ -10,9 +10,13 @@ Completed work and historical audit results are not retained here.
   [distribution](docs/spec/015-distribution.md#release-artifacts). Verify setup
   and execution from the published assets, including offline reuse and rejection
   of assets that fail verification.
-- [ ] Run `make test-all` and `make test-wasm` at the stable release revision.
-  Verify Go pointer-check instrumentation and per-artifact build modes. See
+- [ ] Run `make test` and `make test-wasm` at the stable release revision. See
   [test requirements](docs/spec/013-tests.md).
+- [ ] Provide native macOS binaries. The arm64 build links but was never run; on
+  x86-64 Blood 0.0.19 emits relocations that the object format lacks. The
+  Homebrew formula is for Linux until then.
+- [ ] Run the Linux arm64 binary on real hardware, not only under QEMU.
+- [ ] Run CI with the CLI suites; the workflow covers builds and package tests.
 
 ## Remaining repository-review remediation
 

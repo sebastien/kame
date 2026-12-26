@@ -26,6 +26,9 @@ task default
 	$compiler
 	let resolved = tool computed
 	$resolved
+task planned
+	let found = (tool "kame-test-compiler")
+	$found
 task scoped ; {env: {PATH: "./scoped tools"}}
 	$compiler
 	let resolved = tool computed
@@ -37,10 +40,11 @@ for backend in native wasm; do
  if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_wrapper"); fi
  "${runner[@]}" -C "$project" --tool kame-test-compiler=./tool-a default >"$project/value" 2>"$project/error"
  if [ "$(cat "$project/value")" = tool-atool-a ]; then test-ok "$backend literal and computed tool reuse"; else test-fail "$backend tool recipe"; fi
-  "${runner[@]}" do plan --json -C "$project" --tool kame-test-compiler=./tool-a default >"$project/plan" 2>"$project/error"
+  "${runner[@]}" do plan --json -C "$project" --tool kame-test-compiler=./tool-a planned >"$project/plan" 2>"$project/error"
  if python3 - "$project/plan" "$project/tool-a" <<'PY'
 import json,sys
-assert json.load(open(sys.argv[1]))['producers'][0]['tools']['kame-test-compiler'] == sys.argv[2]
+# Spec 037: names known without running anything, with their first stage.
+assert json.load(open(sys.argv[1]))['tools'] == [{'name': 'kame-test-compiler', 'path': sys.argv[2], 'stage': 1}]
 PY
  then test-ok "$backend tool path in plan"; else test-fail "$backend tool plan"; fi
  "${runner[@]}" -C "$project" --tool kame-test-compiler=./tool-a --tool=kame-test-compiler=./tool-b default >"$project/value" 2>"$project/error"

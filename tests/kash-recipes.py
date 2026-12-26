@@ -11,7 +11,7 @@ part = sys.argv[4] if len(sys.argv) > 4 else 'all'
 if part not in ('all', 'values', 'lifecycle'):
     raise SystemExit('expected all, values or lifecycle')
 root = Path(root)
-command = [binary] if backend == 'native' else ['node', str(root / ('src/js/kame.js' if os.environ.get('KAME_WASM') else 'dist/kame.js'))]
+command = [binary] if backend == 'native' else ['node', str(root / ('dist/kame.js' if os.environ.get('KAME_WASM') else 'dist/kame.js'))]
 cases = 0
 with tempfile.TemporaryDirectory() as temporary:
     project = Path(temporary)

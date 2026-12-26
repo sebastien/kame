@@ -214,11 +214,11 @@ second read under the lock prevents duplicate cold execution across processes.
 POSIX process exit releases held advisory locks even after a crash. Stripe
 collisions only serialize unrelated keys; lock files are fixed in count.
 
-Forwarded JavaScript hosts acquire a per-key lock directory under
-`.kame/cache/locks/` before the cache read and keep it through execution and
-atomic publication. The owner PID allows a later host to reclaim a lock left
-by an exited process. Hits, failures, and host interruption release the lock;
-lock waiters can be cancelled with the invocation.
+Node has no advisory file locks. The Node runner writes an entry with its process
+ID in `FILE.held` beside the lock file and removes it on hits, failures and
+interruption. Entries of processes that are gone do not count. On Linux it also
+heeds the advisory locks of native runners, and native runners heed these entries,
+so both can share one project. Waiters can be cancelled with the invocation.
 
 ## Invalidations
 
@@ -230,10 +230,9 @@ These changes must cause a miss:
 - Dynamic dependency set or content.
 - Invoked operation version.
 - Explicit shell, cwd, timeout, or retry settings.
-- A recorded environment dependency's name or value, or any entry added,
-  removed or changed in a consumed effective child environment. Unread names
-  do not invalidate pure/declarative tasks. Merely selecting a shell does not
-  consume a process environment snapshot.
+- A recorded environment dependency's name or value, or any entry added, removed
+  or changed among the variables that a process-executing rule consumes
+  (`006-runtime.md`). Merely selecting a shell does not consume them.
 
 The process host has no implicit ambient environment. Kame display options
 do not participate. File and environment identity follow `006-runtime.md`.
@@ -245,8 +244,7 @@ runtime may configure a different positive limit. Each local cache backend
 retains at most 1024 regular records. A successful publication prunes the
 oldest records by modification time; equal timestamps are ordered by key bytes.
 Symlinks, directories, and atomic-write staging files are not eviction
-candidates. On the JavaScript host, forwarded task and file-context records
-share the host backend's limit.
+candidates. The Node runner has the same limits.
 
 ## Acceptance Tests
 

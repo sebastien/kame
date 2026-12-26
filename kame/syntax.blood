@@ -1,0 +1,2122 @@
+// Full-fidelity syntax tree for `do fmt`, `do parse` and authored inspection.
+// It keeps spans, spellings and comments, which the executable parser drops;
+// nothing here is loaded or run by a build or a Kash script.
+namespace kame.syntax
+
+/// Expression kinds. The spelling in the AST is `kind_name`.
+@derive(Copy, Eq)
+pub enum K {
+    Bool, Nil, Int, Float, String, Symbol, Name, Path, Ref, List, Record, App, Lambda, Hole, Section
+    Capture, Word, Stage, Redirect, Setup, Graph, CmdList, Recovery, Test, If, Branch, Defn, Comment, KMatch
+    EnvRef, VPipe, CmdGroup, Mux, Input, Stream, Reader, Writer, Operand, Defer, For, While, Spread, Func
+    Let, Exit, With, Break, Continue, Records, Group, Cond, Match, Arm, VBlock, Return, Set, Yield, RuleVal
+}
+
+/// The absent node.
+pub const NO: u32 = 4294967295
+
+pub const LINE: u8 = 0
+pub const DELIMITED: u8 = 1
+pub const COLLECTION: u8 = 2
+
+@derive(Copy, Eq)
+pub struct Sp { pub start: u64, pub end: u64 }
+
+pub struct Dg { pub code: str, pub warning: bool, pub message: str, pub span: Sp }
+
+/// A string, path or command word fragment.
+pub struct Part { pub text: str = "", pub span: Sp, pub node: u32 = NO, pub form: str = "", pub spelling: str = "" }
+pub struct RefPart { pub index: bool = false, pub text: str, pub spelling: str = "", pub span: Sp, pub quoted: bool = false }
+pub struct Fld {
+    pub key: str = "", pub spelling: str = "", pub span: Sp, pub value: u32 = NO
+    pub quoted: bool = false, pub shorthand: bool = false, pub spread: bool = false
+}
+pub struct Prm { pub name: str, pub span: Sp, pub rest: bool = false }
+pub struct ListOp { pub text: str, pub span: Sp, pub after_newline: bool }
+
+@derive(Copy, Eq)
+pub enum PK { Literal, Matcher, Reference, Interpolation, Glob }
+pub struct PPart { pub kind: PK, pub text: str = "", pub pattern: str = "", pub regex: bool = false, pub index: i64 = 0, pub span: Sp }
+pub struct Pat { pub parts: Vec<PPart> = [], pub matchers: u64 = 0, pub references: u64 = 0, pub globs: u64 = 0 }
+
+/// Comments and blank lines inside one expression, relative to its start.
+pub struct Trivia { pub text: str, pub indent: str, pub spans: Vec<Sp> }
+
+pub struct X {
+    pub kind: K
+    pub span: Sp
+    pub text: str = ""
+    pub infix: str = ""
+    pub exit: str = ""
+    pub prefix: str = ""
+    pub frame: str = ""
+    pub int: i64 = 0
+    pub float: f64 = 0.0
+    pub quotes: u64 = 0
+    pub indent: u64 = 0
+    pub parts: Vec<Part> = []
+    pub refs: Vec<RefPart> = []
+    pub items: Vec<u32> = []
+    pub fields: Vec<Fld> = []
+    pub params: Vec<Prm> = []
+    pub body: Vec<u32> = []
+    pub ops: Vec<ListOp> = []
+    pub channels: Vec<str> = []
+    pub pattern: Option<Pat> = Option.None
+    pub trivia: Option<Trivia> = Option.None
+    pub chunks: Option<Vec<str>> = Option.None
+    pub rule: u32 = NO
+    pub buffer_items: i64 = 0
+    pub overflow: u8 = 0
+    pub order: u8 = 0
+    pub failure: u8 = 0
+    pub flag: bool = false
+    pub kash: bool = false
+    pub accept: bool = false
+    pub async_: bool = false
+    pub captured: bool = false
+    pub condition: bool = false
+    pub juxta: bool = false
+    pub arrow: bool = false
+    pub raw: bool = false
+    pub verbatim: bool = false
+    pub glob: bool = false
+    pub home: bool = false
+    pub explicit: bool = false
+}
+
+pub struct Px {
+    pub s: Vec<u8>
+    /// End of the readable range.
+    pub n: u64
+    pub pos: u64
+    pub diags: Vec<Dg>
+    pub x: Vec<X>
+    pub rules: Vec<Rule>
+    pub trivia: Vec<Sp>
+    pub kash: bool
+    pub group: bool
+    pub layout: u8
+    pub stop_frame: bool
+    pub stop_sep: bool
+    pub implicit: bool
+    /// One-based start of a Kash value: only there does `;` end a path.
+    pub value_start: u64
+    pub indent: str
+    /// Indentation of the enclosing recipe.
+    pub structural: str
+    /// Whether `rule`, `task` and `service` start values here.
+    pub rule_values: bool
+    pub probe: bool
+    pub probe_failed: Set<u64>
+    pub probe_closings: Vec<u64>
+    pub probe_depth: u64
+    pub probe_shortfalls: u64
+    /// Only mistakes matter: statements are forgotten once they are read.
+    pub lean: bool = false
+    /// An entry of a session, which has these variables already.
+    pub session: bool = false
+    pub lets: Vec<str> = []
+}
+
+/// Parser state replaced while a nested construct is read on its own.
+pub struct Saved {
+    n: u64, pos: u64, diags: Vec<Dg>, trivia: Vec<Sp>, kash: bool, group: bool, layout: u8, stop_frame: bool, stop_sep: bool
+    implicit: bool, value_start: u64, indent: str
+}
+
+/// One construct read by a nested parse.
+pub struct Got { pub node: u32, pub end: u64, pub diags: Vec<Dg> }
+
+pub fn Px.new(move s: Vec<u8>) -> Px {
+    let n = s.len()
+    Px {
+        s, n, pos: 0, diags: [], x: [], rules: [], trivia: [], kash: false, group: false, layout: LINE, stop_frame: false, stop_sep: false,
+        implicit: false, value_start: 0, indent: "", structural: "", rule_values: false, probe: false, probe_failed: Set.new(),
+        probe_closings: [], probe_depth: 0, probe_shortfalls: 0,
+    }
+}
+
+pub fn Px.enter(mut p: Px, start: u64, end: u64, indent: str, kash: bool) -> Saved {
+    let old = Saved {
+        n: p.n, pos: p.pos, diags: std.mem.take(mut p.diags), trivia: std.mem.take(mut p.trivia), kash: p.kash, group: p.group, layout: p.layout,
+        stop_frame: p.stop_frame, stop_sep: p.stop_sep, implicit: p.implicit, value_start: p.value_start, indent: p.indent.clone(),
+    }
+    p.n = end
+    p.pos = start
+    p.kash = kash
+    p.group = false
+    p.layout = LINE
+    p.stop_frame = false
+    p.stop_sep = false
+    p.implicit = false
+    p.value_start = 0
+    p.indent = indent.clone()
+    old
+}
+
+pub fn Px.leave(mut p: Px, move old: Saved, node: u32) -> Got {
+    let got = Got { node, end: p.pos, diags: std.mem.take(mut p.diags) }
+    p.n = old.n
+    p.pos = old.pos
+    p.kash = old.kash
+    p.group = old.group
+    p.layout = old.layout
+    p.stop_frame = old.stop_frame
+    p.stop_sep = old.stop_sep
+    p.implicit = old.implicit
+    p.value_start = old.value_start
+    p.indent = old.indent
+    p.diags = old.diags
+    p.trivia = old.trivia
+    got
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+
+fn Px.finish_value(mut p: Px, move old: Saved, node: u32) -> Got {
+    if p.diags.is_empty() { p.check_holes(node) }
+    p.retain_trivia(node)
+    p.leave(move old, node)
+}
+
+/// Reads one complete value expression.
+pub fn Px.value_prefix(mut p: Px, start: u64, kash: bool) -> Got {
+    let indent = p.structural.clone()
+    let old = p.enter(start, p.n, indent, kash)
+    let e = p.value()
+    p.finish_value(move old, e)
+}
+
+/// Reads one operand, leaving any following expression.
+pub fn Px.postfix_range(mut p: Px, start: u64, end: u64) -> Got {
+    let indent = p.structural.clone()
+    let old = p.enter(start, end, indent, false)
+    let e = p.operand()
+    p.finish_value(move old, e)
+}
+
+pub fn Px.operand_prefix(mut p: Px, start: u64) -> Got {
+    let old = p.enter(start, p.n, "", false)
+    let e = p.operand()
+    p.finish_value(move old, e)
+}
+
+pub fn Px.template_loop(mut p: Px, start: u64, end: u64) -> Got {
+    let indent = p.structural.clone()
+    let old = p.enter(start, end, indent, false)
+    p.stop_sep = true
+    let e = p.value()
+    p.finish_value(move old, e)
+}
+
+/// Reads exactly one expression in a range.
+pub fn Px.range(mut p: Px, start: u64, end: u64, indent: str, implicit: bool) -> Got {
+    let own = if indent.is_empty() { p.structural.clone() } else { indent.clone() }
+    let old = p.enter(start, end, own, false)
+    p.implicit = implicit
+    p.skip()
+    let e = p.value()
+    p.skip()
+    if e != NO && p.pos != end { p.error(p.pos, p.pos + 1, "unexpected trailing input; expected one Kame expression") }
+    p.finish_value(move old, e)
+}
+
+pub fn Px.kash_interpolation(mut p: Px, start: u64) -> Got {
+    let indent = p.structural.clone()
+    let old = p.enter(start, p.n, indent, true)
+    let e = p.interpolate("$${")
+    p.finish_value(move old, e)
+}
+
+/// Leaves the framing word of a record loop unread.
+pub fn Px.record_source(mut p: Px, start: u64) -> Got {
+    let indent = p.structural.clone()
+    let old = p.enter(start, p.n, indent, true)
+    p.stop_frame = true
+    let e = p.value()
+    p.finish_value(move old, e)
+}
+
+pub fn Px.quoted_template(mut p: Px, start: u64) -> Got {
+    let old = p.enter(start, p.n, "", false)
+    if p.at(start) != '"' {
+        p.error(start, start, "expected quoted string")
+        return p.leave(move old, NO)
+    }
+    let e = p.quoted(false)
+    p.leave(move old, e)
+}
+
+/// Reads a template interpolation or value substitution; the flag tells
+/// whether its closing brace was found.
+pub fn Px.expansion(mut p: Px, start: u64) -> (Got, bool) {
+    let old = p.enter(start, p.n, "", false)
+    let opener = if p.at(start) == '$' { "$${" } else { "@{" }
+    let e = p.interpolation(opener)
+    let closed = p.pos > start + 2 && p.s[p.pos - 1] == '}'
+    for d in p.diags { if d.message.starts_with("unclosed") { closed = false } }
+    (p.leave(move old, e), closed)
+}
+
+/// Offset after a complete `@{…}` at `start`, without recovery.
+pub fn Px.probe_end(mut p: Px, start: u64) -> (u64, bool) {
+    if !p.probe {
+        p.probe_closings = [k for k in 0..p.n if p.s[k] == '}']
+        p.probe_failed = Set.new()
+    }
+    let old = p.enter(start, p.n, "", false)
+    p.probe = true
+    p.probe_depth = 0
+    p.probe_shortfalls = 0
+    let size = p.x.len()
+    let e = p.interpolation("@{")
+    let ok = e != NO && p.pos > start + 2 && p.s[p.pos - 1] == '}'
+    p.probe = false
+    p.x.truncate(size)
+    (p.leave(move old, e).end, ok)
+}
+
+pub fn Px.kash_operand(mut p: Px, start: u64) -> Got {
+    let old = p.enter(start, p.n, "", true)
+    let e = p.operand()
+    p.leave(move old, e)
+}
+
+pub fn Px.reference_prefix(mut p: Px, start: u64) -> Got {
+    let old = p.enter(start, p.n, "", false)
+    if !name_start(p.at(start)) {
+        p.error(start, start, "expected Kame reference")
+        return p.leave(move old, NO)
+    }
+    let name = p.name()
+    let e = p.reference_after(name, start, true)
+    p.leave(move old, e)
+}
+
+/// Reads one matcher under match-arm grammar.
+pub fn Px.match_pattern(mut p: Px, start: u64) -> Got {
+    let indent = p.structural.clone()
+    let old = p.enter(start, p.n, indent, false)
+    let e = p.arm_pattern()
+    if p.diags.is_empty() { p.check_holes(e) }
+    p.leave(move old, e)
+}
+
+/// Parses the whole source as one expression.
+pub fn Px.whole(mut p: Px) -> u32 {
+    p.skip()
+    let e = p.value()
+    p.skip()
+    if e != NO && p.pos != p.n { p.error(p.pos, p.pos + 1, "unexpected trailing input") }
+    if p.diags.is_empty() { p.check_holes(e) }
+    p.retain_trivia(e)
+    e
+}
+
+// ---------------------------------------------------------------------------
+// Scanning
+
+@inline
+pub fn Px.at(p: Px, k: u64) -> u8 { if k < p.n { p.s[k] } else { 0 } }
+
+pub fn Px.eof(p: Px) -> bool { p.pos >= p.n }
+
+pub fn Px.has(p: Px, k: u64, w: str) -> bool {
+    if k + w.len() > p.n { return false }
+    for j in 0..w.len() { if p.s[k + j] != w.byte(j) { return false } }
+    true
+}
+
+pub fn Px.slice(p: Px, from: u64, to: u64) -> str { std.text.from_utf8_lossy(p.s[from..to]) }
+
+pub fn Px.error_code(mut p: Px, code: str, start: u64, end: u64, message: str) {
+    p.diags.push(Dg { code: code.clone(), warning: false, message: message.clone(), span: Sp { start, end: std.num.min(end, p.n) } })
+}
+pub fn Px.error(mut p: Px, start: u64, end: u64, message: str) { p.error_code("PARSE_ERR", start, end, message) }
+
+pub fn Px.add(mut p: Px, kind: K, start: u64) -> u32 {
+    p.x.push(X { kind, span: Sp { start, end: p.pos }, kash: p.kash })
+    (p.x.len() - 1).to_u32()
+}
+
+pub fn blank(c: u8) -> bool { c == ' ' || c == '\t' }
+pub fn white(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+pub fn name_start(b: u8) -> bool { b == '_' || std.text.is_ascii_alpha(b) }
+pub fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+pub fn name_next(b: u8) -> bool { name_start(b) || digit(b) || b == '-' }
+pub fn one_of(set: str, c: u8) -> bool {
+    if c == 0 { return false }
+    for k in 0..set.len() { if set.byte(k) == c { return true } }
+    false
+}
+
+/// Position after an escaped line ending, or `pos`.
+pub fn continuation(s: [u8], pos: u64, end: u64) -> u64 {
+    if pos + 1 >= end || s[pos] != '\\' { return pos }
+    if s[pos + 1] == '\n' { return pos + 2 }
+    if pos + 2 < end && s[pos + 1] == '\r' && s[pos + 2] == '\n' { return pos + 3 }
+    pos
+}
+pub fn Px.cont(p: Px, pos: u64) -> u64 { continuation(p.s, pos, p.n) }
+
+/// Skips white space, comments and continuations.
+pub fn Px.skip(mut p: Px) -> bool {
+    let newline = false
+    let line: Option<u64> = .None
+    while p.pos < p.n {
+        let next = p.cont(p.pos)
+        if next != p.pos {
+            p.pos = next
+            line = .None
+            continue
+        }
+        let b = p.s[p.pos]
+        if b == '#' {
+            p.line_comment()
+            line = .None
+            continue
+        }
+        if !white(b) { break }
+        if b == '\n' {
+            newline = true
+            if line is .Some(at) { p.trivia.push(Sp { start: at, end: p.pos }) }
+            line = .Some(p.pos + 1)
+        }
+        p.pos += 1
+    }
+    newline
+}
+
+pub fn Px.line_comment(mut p: Px) {
+    let start = p.pos
+    while p.pos < p.n && p.s[p.pos] != '\n' && p.s[p.pos] != '\r' { p.pos += 1 }
+    p.trivia.push(Sp { start, end: p.pos })
+}
+
+pub fn Px.inline_space(mut p: Px) {
+    while p.pos < p.n {
+        let next = p.cont(p.pos)
+        if next != p.pos { p.pos = next } else if blank(p.s[p.pos]) { p.pos += 1 } else { break }
+    }
+}
+
+fn Px.value_space(mut p: Px) { if p.layout == DELIMITED { let _ = p.skip() } else { p.inline_space() } }
+
+/// Display columns of `s` starting at `column`, with tabs of eight.
+pub fn columns(s: [u8], column: u64) -> u64 {
+    let c = column
+    for b in s { if b == '\t' { c += 8 - c % 8 } else if b == '\n' { c = 0 } else if b & 192 != 128 { c += 1 } }
+    c
+}
+
+pub fn Px.line_start(p: Px, at: u64) -> u64 {
+    let k = at
+    while k > 0 && p.s[k - 1] != '\n' { k -= 1 }
+    k
+}
+
+fn Px.operator_space(mut p: Px, start: u64) {
+    p.value_space()
+    if p.layout == DELIMITED { return }
+    if p.at(p.pos) == '#' { p.line_comment() }
+    let next = p.pos
+    if p.has(next, "\r\n") { next += 2 } else if p.at(next) == '\n' { next += 1 } else { return }
+    let i = next
+    while i < p.n && blank(p.s[i]) { i += 1 }
+    let base = p.line_start(start)
+    let end = base
+    while end < start && blank(p.s[end]) { end += 1 }
+    if columns(p.s[next..i], 0) > columns(p.s[base..end], 0) { p.pos = i }
+}
+
+/// Reads a name, or nothing: the result is then empty.
+pub fn Px.name(mut p: Px) -> str {
+    let start = p.pos
+    if !name_start(p.at(p.pos)) { return "" }
+    p.pos += 1
+    while p.pos < p.n && name_next(p.s[p.pos]) { p.pos += 1 }
+    if (p.at(p.pos) == '?' || p.at(p.pos) == '!') && !p.has(p.pos, "??") && !p.has(p.pos, "!=") { p.pos += 1 }
+    p.slice(start, p.pos)
+}
+
+pub fn Px.keyword(mut p: Px, w: str) -> bool {
+    let start = p.pos
+    if p.has(start, w) && p.name() == w { return true }
+    p.pos = start
+    false
+}
+
+fn Px.branch_word(mut p: Px) -> bool {
+    let start = p.pos
+    let w = p.name()
+    p.pos = start
+    w == "then" || w == "elif" || w == "else"
+}
+
+// ---------------------------------------------------------------------------
+// Values
+
+pub fn Px.value(mut p: Px) -> u32 {
+    let start = p.pos
+    if p.branch_word() {
+        p.error(start, start + 1, "expected value before branch keyword")
+        return NO
+    }
+    if !p.keyword("if") {
+        let l = p.lambda()
+        if l != NO { return l }
+        let left = p.infix(1)
+        return p.value_pipe(left)
+    }
+    let e = p.add(K.Cond, start)
+    while true {
+        if !p.branch_value(e) || !p.branch_keyword("then") {
+            p.error(p.pos, p.pos, "expected 'then' after condition")
+            break
+        }
+        if !p.branch_value(e) { break }
+        if p.branch_keyword("elif") { continue }
+        if p.branch_keyword("else") { let _ = p.branch_value(e) } else { p.error(p.pos, p.pos, "expected 'elif' or 'else' after branch") }
+        break
+    }
+    e
+}
+
+pub fn Px.child(mut p: Px, e: u32, item: u32) {
+    p.x[e.to_u64()].items.push(item)
+}
+pub fn Px.end_of(p: Px, e: u32) -> u64 { p.x[e.to_u64()].span.end }
+pub fn Px.start_of(p: Px, e: u32) -> u64 { p.x[e.to_u64()].span.start }
+pub fn Px.kind(p: Px, e: u32) -> K { p.x[e.to_u64()].kind }
+pub fn Px.close(mut p: Px, e: u32, end: u64) { p.x[e.to_u64()].span.end = end }
+
+fn Px.branch_value(mut p: Px, e: u32) -> bool {
+    if p.layout == COLLECTION { let _ = p.skip() } else { p.value_space() }
+    let before = p.diags.len()
+    let v = p.value()
+    if v == NO { return false }
+    p.child(e, v)
+    p.close(e, p.end_of(v))
+    p.value_space()
+    p.diags.len() == before
+}
+
+fn Px.branch_keyword(mut p: Px, w: str) -> bool {
+    if p.layout != COLLECTION { return p.keyword(w) }
+    let at = p.pos
+    let size = p.trivia.len()
+    p.skip()
+    if p.keyword(w) { return true }
+    p.pos = at
+    p.trivia.truncate(size)
+    false
+}
+
+fn Px.spread(mut p: Px, values: bool, subject: str) -> u32 {
+    let start = p.pos
+    p.pos += 3
+    let e = p.add(K.Spread, start)
+    if p.eof() || one_of(" \t\r\n,)]}#", p.at(p.pos)) {
+        p.error(start, p.pos, "$subject spread requires an adjacent expression")
+        return e
+    }
+    let v = if values { p.value() } else { p.operand() }
+    if v != NO {
+        p.child(e, v)
+        p.close(e, p.end_of(v))
+    }
+    e
+}
+
+fn Px.at_sep(p: Px) -> bool {
+    p.stop_sep && p.layout == LINE && p.has(p.pos, "sep") && (p.pos + 3 == p.n || blank(p.at(p.pos + 3)))
+}
+
+fn Px.at_frame(p: Px) -> bool {
+    for w in [":lines", ":nul"] {
+        if !p.has(p.pos, w) { continue }
+        let k = p.pos + w.len()
+        while k < p.n && (blank(p.s[k]) || p.s[k] == '\r') { k += 1 }
+        if k == p.n || one_of("\n#;", p.at(k)) { return true }
+    }
+    false
+}
+
+pub fn Px.application(mut p: Px) -> u32 {
+    let head = p.operand()
+    if head == NO || !p.diags.is_empty() { return head }
+    let call = NO
+    while true {
+        let end = p.pos
+        p.value_space()
+        if p.pos == end || p.eof() || !p.binary_operator().0.is_empty() || p.at_sep() || p.branch_word() || one_of("\r\n,)]}#;=|", p.at(p.pos)) {
+            p.pos = end
+            break
+        }
+        if p.stop_frame && p.layout == LINE && p.at_frame() { break }
+        if p.has(p.pos, "()") {
+            let start = p.pos
+            p.pos += 2
+            if call != NO {
+                p.error(start, p.pos, "() must be the sole argument")
+                break
+            }
+            call = p.call(head)
+            break
+        }
+        let arg = if p.has(p.pos, "...") { p.spread(false, "argument") } else { p.operand() }
+        if arg == NO { break }
+        if call == NO { call = p.call(head) }
+        p.child(call, arg)
+        p.close(call, p.pos)
+        if !p.diags.is_empty() { break }
+    }
+    if call != NO { call } else { head }
+}
+
+fn Px.call(mut p: Px, head: u32) -> u32 {
+    let call = p.add(K.App, p.start_of(head))
+    p.x[call.to_u64()].juxta = true
+    p.child(call, head)
+    call
+}
+
+/// Spelling and operation name of the binary operator here, or empty.
+fn Px.binary_operator(p: Px) -> (str, str) {
+    let at = p.pos
+    match p.at(at) {
+        '?' => { if p.at(at + 1) == '?' { return ("??", "??") } }
+        'o' | 'a' => {
+            let w = if p.at(at) == 'o' { "or" } else { "and" }
+            let after = p.at(at + w.len())
+            if p.has(at, w) && !name_next(after) && !one_of("?!/", after) { return (w.clone(), w) }
+        }
+        '=' | '!' | '<' | '>' => {
+            if p.at(at + 1) == '=' { return (p.slice(at, at + 2), p.slice(at, at + 2)) }
+            if p.at(at) == '<' || p.at(at) == '>' { return (p.slice(at, at + 1), p.slice(at, at + 1)) }
+        }
+        '+' => { return ("+", "add") }
+        '*' => { return ("*", "mul") }
+        '%' => { return ("%", "mod") }
+        '-' | '/' => {
+            if at > 0 && at + 1 < p.n && white(p.s[at - 1]) && (white(p.at(at + 1)) || p.cont(at + 1) != at + 1) {
+                return if p.at(at) == '-' { ("-", "sub") } else { ("/", "div") }
+            }
+        }
+        _ => {}
+    }
+    ("", "")
+}
+
+pub fn precedence(op: str) -> u64 {
+    match op {
+        "??" => 1, "or" => 2, "and" => 3, "==" | "!=" | "<" | ">" | "<=" | ">=" => 4, "+" | "-" => 5, "*" | "/" | "%" => 6, _ => 0,
+    }
+}
+
+fn Px.infix(mut p: Px, least: u64) -> u32 {
+    let start = p.pos
+    let left = p.application()
+    p.infix_tail(left, least, start)
+}
+
+fn Px.infix_tail(mut p: Px, first: u32, least: u64, start: u64) -> u32 {
+    let left = first
+    let compared = false
+    while left != NO && p.diags.is_empty() {
+        let end = p.pos
+        p.operator_space(start)
+        let op = p.binary_operator()
+        let level = precedence(op.0)
+        if level < least {
+            p.pos = end
+            break
+        }
+        let from = p.pos
+        p.pos += op.0.len()
+        if compared && level == 4 {
+            p.error(from, p.pos, "comparisons do not chain")
+            break
+        }
+        compared = level == 4
+        let head = p.add(K.Name, from)
+        p.x[head.to_u64()].text = op.1.clone()
+        p.skip()
+        let operand = p.application()
+        let right = p.infix_tail(operand, if op.0 == "??" { level } else { level + 1 }, start)
+        if right == NO { break }
+        let call = p.add(K.App, p.start_of(left))
+        p.x[call.to_u64()].infix = op.0.clone()
+        p.x[call.to_u64()].items = [head, left, right]
+        left = call
+    }
+    left
+}
+
+fn Px.value_pipe(mut p: Px, left: u32) -> u32 {
+    let pipe = NO
+    while left != NO && p.diags.is_empty() {
+        let end = p.pos
+        p.operator_space(p.start_of(left))
+        if !p.has(p.pos, "|>") {
+            p.pos = end
+            break
+        }
+        p.pos += 2
+        p.skip()
+        let stage = p.application()
+        if stage == NO { break }
+        let at = p.x[stage.to_u64()].span
+        match p.kind(stage) {
+            .Name | .Ref | .EnvRef => { p.pipe_hole(stage) }
+            .App => {
+                if !p.x[stage.to_u64()].juxta { p.error(at.start, at.end, "expected a pipe stage name or application") }
+                for k in p.x[stage.to_u64()].items.clone() { p.pipe_hole(k) }
+            }
+            _ => { p.error(at.start, at.end, "expected a pipe stage name or application") }
+        }
+        if pipe == NO {
+            pipe = p.add(K.VPipe, p.start_of(left))
+            p.child(pipe, left)
+        }
+        p.child(pipe, stage)
+        p.close(pipe, p.pos)
+    }
+    if pipe != NO { pipe } else { left }
+}
+
+fn Px.pipe_hole(mut p: Px, e: u32) {
+    let i = e.to_u64()
+    let kind = p.x[i].kind
+    if (kind == K.Spread || kind == K.Ref) && p.x[i].items.len() == 1 { return p.pipe_hole(p.x[i].items[0]) }
+    if kind != K.Name || hole_index(p.x[i].text) < 0 { return }
+    if p.x[i].text != "_" {
+        let at = p.x[i].span
+        return p.error(at.start, at.end, "only '_' is valid at the top level of a pipe stage")
+    }
+    p.x[i].kind = K.Hole
+}
+
+/// One atom with its field path.
+pub fn Px.operand(mut p: Px) -> u32 {
+    let base = p.atom()
+    if base == NO || p.at(p.pos) != '.' { return base }
+    let e = p.add(K.Ref, p.start_of(base))
+    p.child(e, base)
+    p.reference_fields(e)
+    e
+}
+
+pub fn action_prefix(p: Px, at: u64) -> str {
+    if p.at(at) != '$' { return "" }
+    if p.at(at + 1) == '(' { return "$(" }
+    if p.at(at + 2) == '(' && (p.at(at + 1) == '?' || p.at(at + 1) == '&') { return p.slice(at, at + 3) }
+    ""
+}
+
+fn Px.atom(mut p: Px) -> u32 {
+    let start = p.pos
+    if p.eof() {
+        p.error(start, start, "expected expression")
+        return NO
+    }
+    let c = p.s[start]
+    match c {
+        '(' => { return p.paren() }
+        '[' => { return p.list() }
+        '{' => { return p.record() }
+        '"' => {
+            let n: u64 = 0
+            while p.at(start + n) == '"' { n += 1 }
+            return if n >= 3 { p.verbatim(n) } else { p.quoted(false) }
+        }
+        '\'' => { return p.raw_string() }
+        ':' => { return p.symbol() }
+        '$' => {
+            if p.at(start + 1) == '{' { return p.path() }
+            if !action_prefix(p, start).is_empty() { return p.command_capture() }
+        }
+        _ => {}
+    }
+    if name_start(c) {
+        let name = p.name()
+        match name {
+            "true" | "false" => {
+                let e = p.add(K.Bool, start)
+                p.x[e.to_u64()].flag = name == "true"
+                return e
+            }
+            "match" => { return p.match_value(start) }
+            "rule" | "task" | "service" => {
+                if p.rule_values {
+                    let e = p.add(K.RuleVal, start)
+                    let r = p.rule_value(start, p.layout != LINE)
+                    p.x[e.to_u64()].rule = r
+                    p.close(e, p.pos)
+                    p.x[e.to_u64()].text = p.slice(start, p.pos)
+                    return e
+                }
+            }
+            "nil" => { return p.add(K.Nil, start) }
+            _ => {}
+        }
+        if reserved(name) {
+            p.error(start, p.pos, "expected a value expression")
+            return NO
+        }
+        if hole_index(name) >= 0 { return p.named(name, start) }
+        return p.reference_after(name, start, true)
+    }
+    if c == '/' || p.has(start, "./") || p.has(start, "../") || p.has(start, "~/") { return p.path() }
+    if c == '-' || digit(c) { return p.number() }
+    p.error(start, start + 1, "expected expression")
+    NO
+}
+
+fn Px.named(mut p: Px, name: str, start: u64) -> u32 {
+    let e = p.add(K.Name, start)
+    p.x[e.to_u64()].text = name.clone()
+    e
+}
+
+fn Px.path(mut p: Px) -> u32 {
+    let e = p.path_atom()
+    p.classify_path(e, false)
+    e
+}
+
+fn Px.path_atom(mut p: Px) -> u32 {
+    let start = p.pos
+    let e = p.add(K.Path, start)
+    let parts: Vec<Part> = []
+    let from = start
+    let depth: u64 = 0
+    let parens: u64 = 0
+    let class: Option<u64> = .None
+    while p.pos < p.n && p.cont(p.pos) == p.pos {
+        let b = p.s[p.pos]
+        if b == '$' && p.at(p.pos + 1) == '{' {
+            if depth != 0 { p.error(p.pos, p.pos + 2, "pattern groups must be fully authored; interpolation inside a group is invalid") }
+            if from < p.pos { parts.push(Part { text: p.slice(from, p.pos), span: Sp { start: from, end: p.pos } }) }
+            let open = p.pos
+            let inner = p.interpolation("$${")
+            if inner == NO { break }
+            parts.push(Part { node: inner, form: "$${", span: Sp { start: open, end: p.pos } })
+            from = p.pos
+            if open == start && p.at(p.pos) != '/' {
+                p.error(start, p.pos, "a leading path expansion requires / after it")
+                break
+            }
+            continue
+        }
+        if b == '\\' && p.pos + 1 < p.n {
+            p.pos += 2
+            continue
+        }
+        if class is .Some(open) {
+            if white(b) { break }
+            if b == ']' {
+                if !valid_class(p.s[open + 1..p.pos]) { p.error(open, p.pos + 1, "invalid glob character class") }
+                class = .None
+            }
+            p.pos += 1
+            continue
+        }
+        if depth == 0 && (b == '*' || b == '?' || b == '[') { p.x[e.to_u64()].glob = true }
+        if b == '[' && depth == 0 {
+            class = .Some(p.pos)
+            p.pos += 1
+            continue
+        }
+        if (p.value_start == start + 1 || (p.kash && p.layout == LINE)) && b == ';' && depth == 0 { break }
+        if b == '{' {
+            depth += 1
+            p.pos += 1
+            continue
+        }
+        if b == '}' && depth > 0 {
+            depth -= 1
+            p.pos += 1
+            continue
+        }
+        if white(b) { break }
+        if depth == 0 {
+            if parens == 0 && (b == ',' || b == ')' || b == ']' || b == '}') { break }
+            if b == '(' { parens += 1 } else if b == ')' { parens -= 1 }
+        }
+        p.pos += 1
+    }
+    if class is .Some(open) { p.error(open, p.pos, "unclosed glob character class") }
+    if !parts.is_empty() && from < p.pos { parts.push(Part { text: p.slice(from, p.pos), span: Sp { start: from, end: p.pos } }) }
+    p.close(e, p.pos)
+    p.x[e.to_u64()].text = p.slice(start, p.pos)
+    p.x[e.to_u64()].parts = move parts
+    e
+}
+
+fn dedent(s: str, indent: str) -> str { if indent.is_empty() { s.clone() } else { s.replace("\n$indent", "\n") } }
+
+fn Px.raw_string(mut p: Px) -> u32 {
+    let start = p.pos
+    p.pos += 1
+    let from = p.pos
+    while p.pos < p.n && p.s[p.pos] != '\'' { p.pos += 1 }
+    if p.eof() {
+        p.error(start, p.pos, "unclosed raw string")
+        return NO
+    }
+    let to = p.pos
+    p.pos += 1
+    let e = p.add(K.String, start)
+    p.x[e.to_u64()].raw = true
+    p.x[e.to_u64()].parts = [Part { text: dedent(p.slice(from, to), p.indent), span: Sp { start: from, end: to } }]
+    e
+}
+
+fn Px.verbatim(mut p: Px, n: u64) -> u32 {
+    let start = p.pos
+    p.pos += n
+    let from = p.pos
+    while p.pos < p.n {
+        if p.s[p.pos] != '"' {
+            p.pos += 1
+            continue
+        }
+        let run: u64 = 0
+        while p.at(p.pos + run) == '"' { run += 1 }
+        if run == n {
+            let to = p.pos
+            let e = p.add(K.String, start)
+            p.x[e.to_u64()].verbatim = true
+            p.x[e.to_u64()].quotes = n
+            if to > from { p.x[e.to_u64()].parts = [Part { text: dedent(p.slice(from, to), p.indent), span: Sp { start: from, end: to } }] }
+            p.pos += n
+            p.close(e, p.pos)
+            return e
+        }
+        p.pos += run
+    }
+    p.error_code("TPL_PARSE", start, p.pos, "unclosed verbatim literal")
+    let e = p.add(K.String, start)
+    p.x[e.to_u64()].verbatim = true
+    p.x[e.to_u64()].quotes = n
+    e
+}
+
+fn Px.classify_path(mut p: Px, e: u32, arm: bool) {
+    let i = e.to_u64()
+    let whole: Vec<Part> = if p.x[i].parts.is_empty() { [Part { text: p.x[i].text.clone(), span: p.x[i].span }] } else { p.x[i].parts.clone() }
+    let grouped = false
+    for x in whole { if x.node == NO && x.text.contains("{") { grouped = true } }
+    if !grouped { return }
+    let r = path_parts(whole)
+    if !r.1.is_empty() {
+        for d in move r.1 { p.diags.push(d) }
+        return
+    }
+    let pat = r.0
+    if pat.matchers == 0 && pat.references == 0 && pat.globs == 0 { return }
+    if pat.references != 0 && (arm || pat.matchers != 0 || pat.globs != 0) {
+        if pat.promote() is .Some(at) {
+            let message = "positional reference is not valid in a path pattern"
+            return p.error_code(if arm { "PAT_INVALID" } else { "PARSE_ERR" }, at.start, at.end, message)
+        }
+    }
+    if p.implicit && pat.matchers == 0 && pat.globs == 0 { return p.path_references(e, pat) }
+    p.x[i].pattern = .Some(pat)
+}
+
+// Reference-only value paths become ordinary interpolations.
+fn Px.path_references(mut p: Px, e: u32, pat: Pat) {
+    let inserted: Vec<Part> = []
+    for x in p.x[e.to_u64()].parts { if x.node != NO { inserted.push(x.clone()) } }
+    let parts: Vec<Part> = []
+    let next: u64 = 0
+    for x in pat.parts {
+        if x.kind == PK.Interpolation {
+            parts.push(inserted[next].clone())
+            next += 1
+        } else if x.kind == PK.Reference {
+            let name = p.add(K.Name, x.span.start)
+            p.close(name, x.span.end)
+            p.x[name.to_u64()].kash = false
+            p.x[name.to_u64()].text = p.slice(x.span.start + 1, x.span.end - 1)
+            parts.push(Part { node: name, form: "{", span: x.span })
+        } else { parts.push(Part { text: p.slice(x.span.start, x.span.end), span: x.span }) }
+    }
+    p.x[e.to_u64()].parts = move parts
+}
+
+fn Px.symbol(mut p: Px) -> u32 {
+    let start = p.pos
+    p.pos += 1
+    let from = p.pos
+    if p.at(p.pos) == '+' || p.at(p.pos) == '-' { p.pos += 1 }
+    if p.name().is_empty() {
+        p.error(start, p.pos, "expected symbol name")
+        return NO
+    }
+    let e = p.add(K.Symbol, start)
+    p.x[e.to_u64()].text = p.slice(from, p.pos)
+    e
+}
+
+fn Px.number(mut p: Px) -> u32 {
+    let start = p.pos
+    let from = if p.s[start] == '-' { start + 1 } else { start }
+    let based = p.has(from, "0x") || p.has(from, "0o") || p.has(from, "0b")
+    while p.pos < p.n && !one_of(" \t\n\r()[]\"|,};", p.s[p.pos]) && p.cont(p.pos) == p.pos {
+        if p.pos > start {
+            let b = p.s[p.pos]
+            let last = p.s[p.pos - 1]
+            if one_of("*%<>=!", b) || p.has(p.pos, "??") || (b == '+' && (based || (last != 'e' && last != 'E'))) { break }
+        }
+        p.pos += 1
+    }
+    let text = p.slice(start, p.pos)
+    if !valid_number(text) {
+        p.error(start, p.pos, "invalid number")
+        return NO
+    }
+    if has_float(text) {
+        let v = std.num.parse_f64(text.replace("_", "")) ?? 0.0
+        if v - v != 0.0 || text.contains("_") {
+            p.error(start, p.pos, "numeric overflow")
+            return NO
+        }
+        let e = p.add(K.Float, start)
+        p.x[e.to_u64()].float = v
+        p.x[e.to_u64()].text = move text
+        return e
+    }
+    let minus = text.byte(0) == '-'
+    let base: u64 = if p.has(from, "0x") { 16 } else if p.has(from, "0o") { 8 } else if p.has(from, "0b") { 2 } else { 10 }
+    let limit: u64 = if minus { 9223372036854775808 } else { 9223372036854775807 }
+    let v: u64 = 0
+    for k in (if base == 10 { from } else { from + 2 })..p.pos {
+        if p.s[k] == '_' { continue }
+        let d = digit_value(p.s[k])
+        if v > (limit - d) / base {
+            p.error(start, p.pos, "numeric overflow")
+            return NO
+        }
+        v = v * base + d
+    }
+    let e = p.add(K.Int, start)
+    p.x[e.to_u64()].text = move text
+    p.x[e.to_u64()].int = if !minus { v.to_i64() } else if v == limit { -9223372036854775807 - 1 } else { -(v.to_i64()) }
+    e
+}
+
+fn digit_value(b: u8) -> u64 {
+    if digit(b) { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { 99 }
+}
+
+fn valid_digits(s: str, base: u64) -> bool {
+    if s.is_empty() || s.byte(0) == '_' || s.byte(s.len() - 1) == '_' || s.contains("__") { return false }
+    for k in 0..s.len() { if s.byte(k) != '_' && digit_value(s.byte(k)) >= base { return false } }
+    true
+}
+
+fn number_base(s: str) -> u64 { if s.starts_with("0x") { 16 } else if s.starts_with("0o") { 8 } else if s.starts_with("0b") { 2 } else { 10 } }
+
+fn unsigned(s: str) -> str { if s.starts_with("-") { s[1..].clone() } else { s.clone() } }
+
+fn has_float(s: str) -> bool { number_base(unsigned(s)) == 10 && (s.contains(".") || s.contains("e") || s.contains("E")) }
+
+fn valid_number(text: str) -> bool {
+    let s = unsigned(text)
+    if s.is_empty() { return false }
+    if s.len() > 2 && number_base(s) != 10 { return valid_digits(s[2..].clone(), number_base(s)) }
+    if !has_float(s) { return valid_digits(s, 10) && (s.len() == 1 || s.byte(0) != '0') }
+    let dot: Option<u64> = .None
+    let exp: Option<u64> = .None
+    for k in 0..s.len() {
+        let c = s.byte(k)
+        if c == '.' {
+            if dot.is_some() { return false }
+            dot = .Some(k)
+        }
+        if c == 'e' || c == 'E' {
+            if exp.is_some() { return false }
+            exp = .Some(k)
+        }
+    }
+    let end = exp ?? s.len()
+    if exp is .Some(x) {
+        let k = x + 1
+        if k < s.len() && (s.byte(k) == '+' || s.byte(k) == '-') { k += 1 }
+        if !valid_digits(s[k..].clone(), 10) { return false }
+    }
+    if dot is .Some(d) { return d < end && valid_digits(s[..d].clone(), 10) && valid_digits(s[d + 1..end].clone(), 10) }
+    valid_digits(s[..end].clone(), 10)
+}
+
+/// Continues a reference whose first name was read.
+pub fn Px.reference_after(mut p: Px, first: str, start: u64, qualified: bool) -> u32 {
+    let text = first.clone()
+    let quoted = false
+    let spelling = ""
+    let env = NO
+    let end = start + first.len()
+    if qualified && p.at(p.pos) == '/' {
+        quoted = p.at(p.pos + 1) == '"'
+        p.pos += 1
+        let from = p.pos
+        let segment = ""
+        if quoted {
+            let key = p.quoted_key()
+            segment = key.0
+            spelling = key.1
+            text = "$first/$segment"
+            end = p.pos
+        } else {
+            segment = p.name()
+            if segment.is_empty() { p.error(start, p.pos, "expected reference name after /") } else {
+                text = p.slice(start, p.pos)
+                end = p.pos
+            }
+        }
+        if first == "env" && quoted && segment.is_empty() { p.error(from, p.pos, "environment namespace requires a variable name") }
+        if first == "env" && !segment.is_empty() {
+            env = p.add(K.String, from)
+            let at = p.x[env.to_u64()].span
+            p.x[env.to_u64()].kash = false
+            p.x[env.to_u64()].parts = [Part { text: segment.clone(), span: at }]
+        }
+    }
+    if env == NO && !quoted && p.at(p.pos) != '.' { return p.named(text, start) }
+    let e = p.add(K.Ref, start)
+    p.x[e.to_u64()].refs.push(RefPart { text, spelling, span: Sp { start, end }, quoted })
+    p.reference_fields(e)
+    if env != NO {
+        p.x[e.to_u64()].kind = K.EnvRef
+        p.child(e, env)
+    }
+    e
+}
+
+fn Px.reference_fields(mut p: Px, e: u32) {
+    while p.at(p.pos) == '.' {
+        let from = p.pos
+        p.pos += 1
+        if p.at(p.pos) == '"' {
+            let key = p.quoted_key()
+            p.x[e.to_u64()].refs.push(RefPart { text: key.0, spelling: key.1, span: Sp { start: from, end: p.pos }, quoted: true })
+            continue
+        }
+        let at = p.pos
+        let index = digit(p.at(at)) || p.at(at) == '-'
+        if index {
+            if p.at(at) == '-' { p.pos += 1 }
+            while digit(p.at(p.pos)) { p.pos += 1 }
+            if !valid_digits(unsigned(p.slice(at, p.pos)), 10) {
+                p.error(from, p.pos, "expected field name or index")
+                break
+            }
+        } else if p.name().is_empty() {
+            p.error(from, p.pos + 1, "expected field name, quoted key, or index")
+            break
+        }
+        p.x[e.to_u64()].refs.push(RefPart { index, text: p.slice(at, p.pos), span: Sp { start: from, end: p.pos } })
+    }
+    p.close(e, p.pos)
+}
+
+fn Px.quoted_key(mut p: Px) -> (str, str) {
+    let start = p.pos
+    let key = p.quoted(false).to_u64()
+    if p.x[key].parts.len() == 1 && p.x[key].parts[0].node == NO { return (p.x[key].parts[0].text.clone(), p.x[key].parts[0].spelling.clone()) }
+    if !p.x[key].parts.is_empty() { p.error(start, p.pos, "quoted reference segment must be literal text") }
+    ("", "")
+}
+
+/// Whether `s` can name a user binding.
+pub fn binding_name(s: str) -> bool { valid_name(s) && hole_index(s) < 0 && !reserved(s) }
+
+pub fn valid_name(s: str) -> bool {
+    if s.is_empty() || !name_start(s.byte(0)) { return false }
+    let k: u64 = 1
+    while k < s.len() && name_next(s.byte(k)) { k += 1 }
+    if k < s.len() && (s.byte(k) == '?' || s.byte(k) == '!') { k += 1 }
+    k == s.len()
+}
+
+pub fn reserved(s: str) -> bool {
+    match s {
+        "def" | "let" | "set" | "rule" | "task" | "service" | "always" | "cached" | "generate" | "if" | "then" | "elif" | "else" | "match"
+        | "for" | "in" | "while" | "break" | "continue" | "return" | "yield" | "exit" | "defer" | "with" | "stream" | "import" | "from" | "as"
+        | "export" | "include" | "include?" | "and" | "or" | "true" | "false" | "nil" => true,
+        _ => false,
+    }
+}
+
+fn Px.record(mut p: Px) -> u32 {
+    let before = p.layout
+    p.layout = COLLECTION
+    let e = p.record_body()
+    p.layout = before
+    e
+}
+
+fn Px.record_body(mut p: Px) -> u32 {
+    let start = p.pos
+    p.pos += 1
+    let e = p.add(K.Record, start)
+    let keys: Set<str> = Set.new()
+    p.skip()
+    while p.pos < p.n {
+        if p.s[p.pos] == '}' {
+            p.pos += 1
+            p.close(e, p.pos)
+            return e
+        }
+        let at = p.pos
+        let f = Fld { span: Sp { start: at, end: 0 } }
+        if p.has(at, "...") {
+            f.spread = true
+            p.pos += 3
+            f.span.end = p.pos
+            if p.eof() || white(p.at(p.pos)) { p.error(at, p.pos, "record spread requires an adjacent expression") } else {
+                f.value = p.value()
+                if f.value != NO && p.kind(f.value) == K.List {
+                    let s = p.x[f.value.to_u64()].span
+                    p.error(s.start, s.end, "record spread requires a record")
+                }
+            }
+        } else {
+            if p.s[at] == '"' {
+                let key = p.quoted_key()
+                f.key = key.0
+                f.spelling = key.1
+                f.quoted = true
+            } else {
+                f.key = p.name()
+                if f.key.is_empty() || hole_index(f.key) >= 0 {
+                    p.error(at, p.pos + 1, "expected record field name")
+                    break
+                }
+            }
+            f.span.end = p.pos
+            if !keys.insert(f.key.clone()) { p.error(at, f.span.end, "duplicate record field") }
+            p.inline_space()
+            if p.at(p.pos) == ':' {
+                p.pos += 1
+                p.skip()
+                f.value = p.value()
+            } else if f.quoted { p.error(at, f.span.end, "quoted record key needs a value") } else if reserved(f.key) {
+                p.error(at, f.span.end, "record shorthand requires a value name")
+            } else {
+                f.shorthand = true
+                f.value = p.named(f.key, at)
+                p.close(f.value, f.span.end)
+            }
+        }
+        p.x[e.to_u64()].fields.push(move f)
+        if !p.separator('}') { break }
+        p.skip()
+    }
+    p.error(start, p.pos, "unclosed record; expected ',' or '}'")
+    p.close(e, p.pos)
+    e
+}
+
+fn Px.list(mut p: Px) -> u32 {
+    let before = p.layout
+    p.layout = COLLECTION
+    let e = p.list_body()
+    p.layout = before
+    p.close(e, p.pos)
+    e
+}
+
+fn Px.list_body(mut p: Px) -> u32 {
+    let start = p.pos
+    p.pos += 1
+    let e = p.add(K.List, start)
+    p.skip()
+    while p.pos < p.n {
+        if p.s[p.pos] == ']' {
+            p.pos += 1
+            return e
+        }
+        let before = p.diags.len()
+        let item = NO
+        if p.has(p.pos, "...") {
+            item = p.spread(true, "list")
+            if !p.x[item.to_u64()].items.is_empty() {
+                let v = p.x[item.to_u64()].items[0]
+                let s = p.x[v.to_u64()].span
+                if p.kind(v) == K.Record { p.error(s.start, s.end, "list spread requires a list") }
+            }
+        } else { item = p.value() }
+        if item != NO { p.child(e, item) }
+        if item == NO || p.diags.len() != before { return e }
+        if p.separator(']') {
+            p.skip()
+            continue
+        }
+        if p.eof() { break }
+        p.error(p.pos, p.pos + 1, "expected ',' or ']' after list item")
+        return e
+    }
+    p.error(start, p.pos, "unclosed list; expected ']'")
+    e
+}
+
+fn Px.separator(mut p: Px, close: u8) -> bool {
+    let newline = p.skip()
+    if p.eof() { return false }
+    if p.s[p.pos] == ',' {
+        p.pos += 1
+        return true
+    }
+    newline || p.s[p.pos] == close
+}
+
+fn Px.classify_section(mut p: Px, app: u32) -> u32 {
+    let body = p.x[app.to_u64()].items[0]
+    if p.kind(body) == K.Section || !p.has_hole(body) { return app }
+    let arity: i64 = 0
+    p.fill_holes(body, mut arity)
+    if arity > 4096 {
+        let s = p.x[body.to_u64()].span
+        p.error(s.start, s.end, "placeholder section exceeds 4096 parameters")
+        return app
+    }
+    let i = app.to_u64()
+    p.x[i].kind = K.Section
+    p.x[i].items = []
+    p.x[i].body = [body]
+    p.x[i].int = arity
+    app
+}
+
+/// Nodes directly below `e`, in the order placeholders are looked up.
+fn Px.below(p: Px, e: u32, holes: bool) -> Vec<u32> {
+    let i = e.to_u64()
+    let out = p.x[i].items.clone()
+    for k in p.x[i].body { out.push(k) }
+    for f in p.x[i].fields { if f.value != NO { out.push(f.value) } }
+    for x in p.x[i].parts { if x.node != NO && !(holes && x.form == "{") { out.push(x.node) } }
+    out
+}
+
+fn Px.section_level(p: Px, e: u32) -> bool {
+    match p.kind(e) {
+        .Section | .Group | .Lambda | .List | .Record | .Capture | .CmdList | .VPipe => false,
+        .App => p.x[e.to_u64()].juxta || !p.x[e.to_u64()].infix.is_empty(),
+        _ => true,
+    }
+}
+
+fn Px.has_hole(p: Px, e: u32) -> bool {
+    if !p.section_level(e) { return false }
+    if p.kind(e) == K.Name && hole_index(p.x[e.to_u64()].text) >= 0 { return true }
+    for k in p.below(e, true) { if p.has_hole(k) { return true } }
+    false
+}
+
+fn Px.fill_holes(mut p: Px, e: u32, mut arity: i64) {
+    if !p.section_level(e) { return }
+    if p.kind(e) == K.Name {
+        let k = hole_index(p.x[e.to_u64()].text)
+        if k >= 0 {
+            p.x[e.to_u64()].kind = K.Hole
+            p.x[e.to_u64()].int = k
+            arity = std.num.max(arity, k + 1)
+            return
+        }
+    }
+    for k in p.below(e, true) { p.fill_holes(k, mut arity) }
+}
+
+fn Px.check_holes(mut p: Px, e: u32) {
+    if e == NO { return }
+    let s = p.x[e.to_u64()].span
+    if p.kind(e) == K.Name && hole_index(p.x[e.to_u64()].text) >= 0 {
+        p.error(s.start, s.end, "placeholder outside a section or value pipe stage")
+    }
+    for k in p.below(e, true) { p.check_holes(k) }
+}
+
+/// Index of a placeholder name, or -1 for an ordinary name.
+pub fn hole_index(s: str) -> i64 {
+    if !s.starts_with("_") { return -1 }
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == '_' { n += 1 }
+    if n == s.len() { return std.num.min(n - 1, 4096).to_i64() }
+    if n != 1 || (s.len() > 2 && s.byte(1) == '0') { return -1 }
+    let v: i64 = 0
+    for k in 1..s.len() {
+        if !digit(s.byte(k)) { return -1 }
+        v = std.num.min(v * 10 + (s.byte(k) - '0').to_i64(), 4096)
+    }
+    v
+}
+
+pub fn Px.paren(mut p: Px) -> u32 {
+    let before = p.layout
+    p.layout = DELIMITED
+    let e = p.paren_body()
+    p.layout = before
+    e
+}
+
+fn Px.paren_body(mut p: Px) -> u32 {
+    let start = p.pos
+    p.pos += 1
+    p.skip()
+    if p.eof() {
+        p.error(start, start + 1, "unclosed expression group; expected a value and ')'")
+        return NO
+    }
+    if p.s[p.pos] == ')' {
+        p.pos += 1
+        p.error(start, p.pos, "empty expression group")
+        return NO
+    }
+    let body = p.value()
+    p.skip()
+    if p.at(p.pos) == ')' { p.pos += 1 } else if p.diags.is_empty() { p.error(start, p.pos, "unclosed expression group; expected ')'") }
+    if body == NO { return NO }
+    let g = p.add(K.Group, start)
+    p.child(g, body)
+    p.classify_section(g)
+}
+
+fn Px.lambda(mut p: Px) -> u32 {
+    let start = p.pos
+    let params: Vec<Prm> = []
+    if p.has(start, "()") {
+        p.pos += 2
+        p.inline_space()
+    } else {
+        while true {
+            let from = p.pos
+            let name = p.name()
+            if name.is_empty() { break }
+            let span = Sp { start: from, end: p.pos }
+            let rest = p.has(p.pos, "...")
+            if rest { p.pos += 3 }
+            params.push(Prm { name, span, rest })
+            let end = p.pos
+            p.inline_space()
+            if p.pos == end { break }
+        }
+        if params.is_empty() {
+            p.pos = start
+            return NO
+        }
+    }
+    if !p.has(p.pos, "=>") {
+        p.pos = start
+        return NO
+    }
+    p.pos += 2
+    let e = p.add(K.Lambda, start)
+    let seen: Set<str> = Set.new()
+    for k in 0..params.len() {
+        let s = params[k].span
+        if !seen.insert(params[k].name.clone()) { p.error(s.start, s.end, "duplicate lambda parameter") }
+        if params[k].rest && k + 1 != params.len() { p.error(s.start, s.end, "rest parameter must be last") }
+        if !binding_name(params[k].name) { p.error(s.start, s.end, "expected a parameter name") }
+    }
+    p.x[e.to_u64()].arrow = true
+    p.x[e.to_u64()].params = move params
+    p.skip()
+    let body = p.value()
+    if body != NO { p.x[e.to_u64()].body = [body] }
+    p.close(e, p.pos)
+    e
+}
+
+// ---------------------------------------------------------------------------
+// Quoted strings
+
+pub fn Px.quoted(mut p: Px, patterns: bool) -> u32 {
+    let start = p.pos
+    p.pos += 1
+    let e = p.add(K.String, start)
+    let pat = patterns
+    let text = std.bytes.Bytes.new()
+    let from = p.pos
+    while p.pos < p.n {
+        let b = p.s[p.pos]
+        if b == '"' {
+            p.text_part(e, mut text, from, p.pos)
+            if pat { p.classify_string(e, start, p.pos) }
+            p.pos += 1
+            p.close(e, p.pos)
+            return e
+        }
+        if b == '\\' {
+            if p.pos + 1 == p.n {
+                p.error(p.pos, p.pos + 1, "unfinished escape")
+                break
+            }
+            p.pos += 1
+            let c = p.s[p.pos]
+            match c {
+                'n' => { text.push_byte('\n') }
+                'r' => { text.push_byte('\r') }
+                't' => { text.push_byte('\t') }
+                _ => {
+                    if c == '$' && p.at(p.pos + 1) == '{' { pat = false }
+                    if !one_of("\"\\{@$", c) { p.error(p.pos - 1, p.pos + 1, "invalid string escape") }
+                    text.push_byte(c)
+                }
+            }
+            p.pos += 1
+            continue
+        }
+        if b == '@' && p.at(p.pos + 1) == '{' { pat = false }
+        if b == '$' && p.at(p.pos + 1) == '{' {
+            p.text_part(e, mut text, from, p.pos)
+            let open = p.pos
+            let before = p.diags.len()
+            let inner = p.interpolation("$${")
+            if inner != NO { p.x[e.to_u64()].parts.push(Part { node: inner, form: "$${", span: Sp { start: open, end: p.pos } }) }
+            if inner == NO || (p.eof() && p.diags.len() > before) {
+                p.close(e, p.pos)
+                return e
+            }
+            from = p.pos
+            continue
+        }
+        text.push_byte(b)
+        p.pos += 1
+        if b == '\n' && !p.indent.is_empty() && p.has(p.pos, p.indent) { p.pos += p.indent.len() }
+    }
+    p.error(start, p.pos, "unclosed string")
+    e
+}
+
+pub fn Px.text_part(mut p: Px, e: u32, mut text: std.bytes.Bytes, start: u64, end: u64) {
+    if text.is_empty() { return }
+    let decoded = std.text.from_utf8_lossy(text.view_of())
+    text.clear()
+    let spelling = ""
+    if p.kind(e) == K.String {
+        let authored = dedent(p.slice(start, end), p.indent)
+        if authored != decoded || authored.contains("@") || authored.contains("\n") || authored.contains("\r") || authored.contains("\t") { spelling = move authored }
+    }
+    p.x[e.to_u64()].parts.push(Part { text: decoded, span: Sp { start, end }, spelling })
+}
+
+pub fn Px.interpolation(mut p: Px, opener: str) -> u32 {
+    if !p.probe { return p.interpolate(opener) }
+    if !p.diags.is_empty() { return NO }
+    let start = p.pos
+    let message = "unclosed reference expansion; expected '}'"
+    if p.probe_failed.contains(start) {
+        p.error(start, start + 2, message)
+        return NO
+    }
+    // Every open expansion needs its own closing brace.
+    let need = p.probe_depth + 1
+    if p.probe_closings.len() < need || p.probe_closings[p.probe_closings.len() - need] <= start {
+        p.probe_shortfalls += 1
+        p.error(start, start + 2, message)
+        return NO
+    }
+    let shortfalls = p.probe_shortfalls
+    p.probe_depth += 1
+    let v = p.interpolate(opener)
+    p.probe_depth -= 1
+    if v == NO && (p.probe_depth == 0 || p.probe_shortfalls == shortfalls) { p.probe_failed.insert(start) }
+    v
+}
+
+fn Px.interpolate(mut p: Px, opener: str) -> u32 {
+    let open = p.pos
+    if !p.has(open, opener) {
+        p.error(open, open + 1, "expected ${opener}expression}")
+        return NO
+    }
+    let before = p.layout
+    p.layout = DELIMITED
+    let v = p.interpolate_body(open)
+    p.layout = before
+    v
+}
+
+fn Px.interpolate_body(mut p: Px, open: u64) -> u32 {
+    p.pos += 2
+    p.skip()
+    let known = p.diags.len()
+    let inner = p.value()
+    p.skip()
+    if p.pos < p.n && p.s[p.pos] != '}' {
+        p.error(p.pos, p.pos + 1, "expected '}' after interpolation expression")
+        if p.probe { return NO }
+        while p.pos < p.n && p.s[p.pos] != '}' {
+            let at = p.pos
+            let _ = p.operand()
+            if p.pos == at { p.pos += 1 }
+            p.skip()
+        }
+    }
+    if p.eof() {
+        p.diags.truncate(known)
+        p.error(open, p.pos, "unclosed reference expansion; expected '}'")
+        return NO
+    }
+    p.pos += 1
+    inner
+}
+
+// Recognizes groups in a quoted match arm, on its decoded text.
+fn Px.classify_string(mut p: Px, e: u32, start: u64, end: u64) {
+    let i = e.to_u64()
+    let text = ""
+    for x in p.x[i].parts {
+        if x.node != NO { return }
+        text.push(x.text)
+    }
+    if !text.contains("{") { return }
+    // Source range of each decoded byte.
+    let map: Vec<Sp> = []
+    let k = start + 1
+    while k < end {
+        let from = k
+        k += if k + 1 < end && p.s[k] == '\\' { 2 } else { 1 }
+        map.push(Sp { start: from, end: k })
+        if p.s[from] == '\n' && !p.indent.is_empty() && p.has(k, p.indent) { k += p.indent.len() }
+    }
+    let r = pattern_text(text, 0)
+    let pat = r.0
+    let diags = r.1
+    for k in 0..pat.parts.len() {
+        let s = pat.parts[k].span
+        if s.end > s.start && s.end <= map.len() { pat.parts[k].span = Sp { start: map[s.start].start, end: map[s.end - 1].end } }
+    }
+    if !diags.is_empty() {
+        if regex_marker(text) {
+            for d in move diags {
+                let s = d.span
+                if s.start < map.len() {
+                    let at = map[s.start].start
+                    d.span = Sp { start: at, end: if s.end > s.start && s.end <= map.len() { map[s.end - 1].end } else { at } }
+                }
+                p.diags.push(d)
+            }
+        }
+        return
+    }
+    if pat.matchers == 0 && pat.references == 0 { return }
+    if pat.references != 0 {
+        if pat.promote() is .Some(s) { return p.error_code("PAT_INVALID", s.start, s.end, "positional reference is not valid in a match pattern") }
+    }
+    p.x[i].text = canonical_pattern(pat)
+    p.x[i].pattern = .Some(pat)
+}
+
+fn regex_marker(s: str) -> bool {
+    let k: u64 = 0
+    while k < s.len() {
+        if s.byte(k) == '\\' { k += 1 } else if s.byte(k) == '{' {
+            let j = k + 1
+            if j < s.len() && s.byte(j) == '~' { return true }
+            while j < s.len() && name_next(s.byte(j)) { j += 1 }
+            if j + 1 < s.len() && s.byte(j) == ':' && s.byte(j + 1) == '~' { return true }
+        }
+        k += 1
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Match expressions
+
+fn Px.match_value(mut p: Px, start: u64) -> u32 {
+    let before = p.layout
+    p.layout = LINE
+    let e = p.match_body(start)
+    p.layout = before
+    e
+}
+
+fn Px.match_body(mut p: Px, start: u64) -> u32 {
+    let e = p.add(K.Match, start)
+    p.inline_space()
+    let subject = p.value()
+    if subject == NO { return e }
+    p.x[e.to_u64()].body = [subject]
+    p.close(e, p.end_of(subject))
+    let head = p.line_start(start)
+    let k = head
+    while k < start && blank(p.s[k]) { k += 1 }
+    let base = p.slice(head, k)
+    let own = ""
+    while p.diags.is_empty() {
+        let end = p.pos
+        p.skip()
+        let line = p.line_start(p.pos)
+        let indent = p.slice(line, p.pos)
+        let clean = true
+        for j in 0..indent.len() { if !blank(indent.byte(j)) { clean = false } }
+        if p.eof() || line <= end || indent.len() <= base.len() || !indent.starts_with(base) || !clean || one_of(")]},", p.at(p.pos)) {
+            p.pos = end
+            break
+        }
+        if own.is_empty() { own = indent.clone() }
+        if indent != own || (indent.contains(" ") && indent.contains("\t")) {
+            p.error(line, p.pos, "inconsistent match arm indentation")
+            break
+        }
+        let n = p.x[e.to_u64()].items.len()
+        if n > 0 && p.x[p.x[e.to_u64()].items[n - 1].to_u64()].items.is_empty() {
+            p.error(p.pos, p.pos + 1, "'else' must be the last match arm")
+            break
+        }
+        let arm = p.match_arm(own)
+        p.child(e, arm)
+        p.close(e, p.end_of(arm))
+    }
+    if p.x[e.to_u64()].items.is_empty() && p.diags.is_empty() { p.error(p.pos, p.pos, "match needs an indented arm") }
+    e
+}
+
+fn Px.match_arm(mut p: Px, indent: str) -> u32 {
+    let arm = p.add(K.Arm, p.pos)
+    if !p.keyword("else") {
+        let pat = p.arm_pattern()
+        if pat == NO { return arm }
+        p.child(arm, pat)
+    }
+    p.inline_space()
+    if !p.has(p.pos, "=>") {
+        p.error(p.pos, p.pos + 1, "expected '=>' after match pattern")
+        return arm
+    }
+    p.pos += 2
+    let after = p.pos
+    p.skip()
+    let line = p.line_start(p.pos)
+    if line > after {
+        let own = p.slice(line, p.pos)
+        if own.len() <= indent.len() || !own.starts_with(indent) {
+            p.error(p.pos, p.pos + 1, "expected an indented match arm result")
+            return arm
+        }
+    }
+    let result = p.value()
+    if result != NO {
+        p.x[arm.to_u64()].body = [result]
+        let s = p.x[result.to_u64()].span
+        p.close(arm, s.end)
+        if p.bare_lambda(result) { p.error(s.start, s.end, "parenthesize a lambda in a match arm") }
+    }
+    arm
+}
+
+fn Px.arm_pattern(mut p: Px) -> u32 {
+    let start = p.pos
+    let e = NO
+    if p.at(start) == '"' && !p.has(start, "\"\"\"") { e = p.quoted(true) } else if p.has(start, "./") || p.has(start, "../") || p.at(start) == '/' || p.has(start, "~/") || p.has(start, "$${") {
+        e = p.path_atom()
+        p.classify_path(e, true)
+    } else { e = p.atom() }
+    if e == NO { return NO }
+    match p.kind(e) {
+        .Path | .String | .Bool | .Nil | .Int | .Float | .Symbol => {}
+        _ => { p.error(start, p.pos, "expected a literal or pattern in match arm") }
+    }
+    e
+}
+
+fn Px.bare_lambda(p: Px, e: u32) -> bool {
+    let i = e.to_u64()
+    match p.x[i].kind {
+        .Lambda => { return true }
+        .Group | .Section | .Match => { return false }
+        .App => { if !p.x[i].juxta && p.x[i].infix.is_empty() { return false } }
+        _ => {}
+    }
+    for k in p.x[i].items { if p.bare_lambda(k) { return true } }
+    for f in p.x[i].fields { if f.value != NO && p.bare_lambda(f.value) { return true } }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Patterns
+
+struct Pp { s: Vec<u8>, offset: u64, pos: u64, diags: Vec<Dg>, path: bool }
+
+fn Pp.fail_at(mut p: Pp, start: u64, end: u64, message: str) {
+    p.diags.push(Dg { code: "PARSE_ERR", warning: false, message: message.clone(), span: Sp { start: p.offset + start, end: p.offset + end } })
+}
+fn Pp.text(p: Pp, from: u64, to: u64) -> str { std.text.from_utf8_lossy(p.s[from..to]) }
+fn Pp.span(p: Pp, from: u64, to: u64) -> Sp { Sp { start: p.offset + from, end: p.offset + to } }
+
+pub fn pattern_text(text: str, offset: u64) -> (Pat, Vec<Dg>) {
+    let p = Pp { s: std.bytes.of_str(text), offset, pos: 0, diags: [], path: false }
+    let out: Pat = Pat { parts: [] }
+    p.parse(mut out)
+    if p.pos < p.s.len() { p.fail_at(p.pos, p.s.len(), "invalid pattern") }
+    out.count()
+    (out, move p.diags)
+}
+
+/// Parses authored chunks; each group lies within one text part.
+pub fn path_parts(parts: Vec<Part>) -> (Pat, Vec<Dg>) {
+    let p = Pp { s: [], offset: 0, pos: 0, diags: [], path: true }
+    let out: Pat = Pat { parts: [] }
+    let next: i64 = 0
+    for x in parts {
+        if x.node != NO {
+            out.parts.push(PPart { kind: PK.Interpolation, index: next, span: x.span })
+            next += 1
+            continue
+        }
+        p.s = std.bytes.of_str(x.text)
+        p.offset = x.span.start
+        p.pos = 0
+        p.parse(mut out)
+        if !p.diags.is_empty() { break }
+    }
+    out.count()
+    (out, move p.diags)
+}
+
+fn Pat.count(mut p: Pat) {
+    p.matchers = 0
+    p.references = 0
+    for x in p.parts { if x.kind == PK.Matcher { p.matchers += 1 } else if x.kind == PK.Reference { p.references += 1 } }
+}
+
+// Turns named references into captures; a positional one is returned.
+fn Pat.promote(mut p: Pat) -> Option<Sp> {
+    for x in p.parts { if x.kind == PK.Reference && x.text.is_empty() { return .Some(x.span) } }
+    let n: i64 = 0
+    for k in 0..p.parts.len() {
+        if p.parts[k].kind == PK.Reference {
+            p.parts[k].kind = PK.Matcher
+            p.parts[k].pattern = "*"
+        }
+        if p.parts[k].kind == PK.Matcher {
+            p.parts[k].index = n
+            n += 1
+        }
+    }
+    p.count()
+    .None
+}
+
+fn Pp.flush(mut p: Pp, mut out: Pat, mut lit: std.bytes.Bytes, from: u64) {
+    if lit.is_empty() && from == p.pos { return }
+    out.parts.push(PPart { kind: PK.Literal, text: std.text.from_utf8_lossy(lit.view_of()), span: p.span(from, p.pos) })
+    lit.clear()
+}
+
+fn Pp.parse(mut p: Pp, mut out: Pat) {
+    let lit = std.bytes.Bytes.new()
+    let from = p.pos
+    let n = p.s.len()
+    while p.pos < n {
+        let b = p.s[p.pos]
+        if b == '\\' {
+            if p.pos + 1 == n {
+                p.fail_at(p.pos, p.pos + 1, "unfinished pattern escape")
+                break
+            }
+            lit.push_byte(p.s[p.pos + 1])
+            p.pos += 2
+            continue
+        }
+        if p.path && (b == '*' || b == '?' || b == '[') {
+            p.flush(mut out, mut lit, from)
+            let start = p.pos
+            p.pos += 1
+            if b == '*' && p.pos < n && p.s[p.pos] == '*' { p.pos += 1 }
+            if b == '[' {
+                while p.pos < n && p.s[p.pos] != ']' { p.pos += if p.s[p.pos] == '\\' && p.pos + 1 < n { 2 } else { 1 } }
+                if p.pos >= n { return p.fail_at(start, p.pos, "unclosed path glob class") }
+                if !valid_class(p.s[start + 1..p.pos]) { return p.fail_at(start, p.pos + 1, "invalid glob character class") }
+                p.pos += 1
+            }
+            out.parts.push(PPart { kind: PK.Glob, text: p.text(start, p.pos), span: p.span(start, p.pos) })
+            out.globs += 1
+            from = p.pos
+            continue
+        }
+        if b == '{' {
+            p.flush(mut out, mut lit, from)
+            if !p.capture_group(mut out) { return }
+            from = p.pos
+            continue
+        }
+        lit.push_byte(b)
+        p.pos += 1
+    }
+    p.flush(mut out, mut lit, from)
+}
+
+fn Pp.matcher(mut p: Pp, mut out: Pat, start: u64, name: str, pattern: str, regex: bool) -> bool {
+    out.count()
+    out.parts.push(PPart { kind: PK.Matcher, text: name.clone(), pattern: pattern.clone(), regex, index: out.matchers.to_i64(), span: p.span(start, p.pos) })
+    true
+}
+
+fn Pp.capture_group(mut p: Pp, mut out: Pat) -> bool {
+    let n = p.s.len()
+    let start = p.pos
+    p.pos += 1
+    let c: u8 = if p.pos < n { p.s[p.pos] } else { 0 }
+    if c == '~' { return p.regex(mut out, "", start) }
+    if c == '*' {
+        let end = p.pos + 1
+        let cross = end < n && p.s[end] == '*'
+        if cross { end += 1 }
+        if end == n || p.s[end] != '}' {
+            p.fail_at(start, end + 1, "invalid anonymous matcher")
+            p.pos = end
+            return false
+        }
+        p.pos = end + 1
+        return p.matcher(mut out, start, "", if cross { "**" } else { "*" }, false)
+    }
+    if c == '_' && p.positional(p.pos + 1) {
+        let end = p.pos + 1
+        let v: i64 = 0
+        while end < n && digit(p.s[end]) {
+            if v > 900000000000000000 {
+                p.fail_at(start, end, "pattern position exceeds integer range")
+                return false
+            }
+            v = v * 10 + (p.s[end] - '0').to_i64()
+            end += 1
+        }
+        p.pos = end
+        if end == n || p.s[end] != '}' {
+            p.fail_at(start, end + 1, "unclosed pattern group")
+            return false
+        }
+        p.pos = end + 1
+        out.parts.push(PPart { kind: PK.Reference, index: v, span: p.span(start, p.pos) })
+        return true
+    }
+    let from = p.pos
+    while p.pos < n && name_next(p.s[p.pos]) { p.pos += 1 }
+    let name = p.text(from, p.pos)
+    if name.is_empty() {
+        p.fail_at(start, p.pos + 1, "empty pattern group")
+        return false
+    }
+    if p.pos < n && p.s[p.pos] == ':' {
+        p.pos += 1
+        if p.pos < n && p.s[p.pos] == '~' { return p.regex(mut out, name, start) }
+        let at = p.pos
+        while p.pos < n && p.s[p.pos] != '}' {
+            if p.s[p.pos] == '\\' {
+                if p.pos + 1 == n {
+                    p.fail_at(p.pos, p.pos + 1, "unfinished pattern escape")
+                    p.pos = n
+                    return false
+                }
+                p.pos += 1
+            }
+            p.pos += 1
+        }
+        if p.pos == n {
+            p.fail_at(start, p.pos, "unclosed pattern group")
+            return false
+        }
+        if !valid_glob(p.s[at..p.pos]) {
+            p.fail_at(at, p.pos, "invalid capture pattern")
+            return false
+        }
+        let glob = p.text(at, p.pos)
+        p.pos += 1
+        return p.matcher(mut out, start, name, glob, false)
+    }
+    if p.pos == n || p.s[p.pos] != '}' {
+        p.fail_at(start, p.pos + 1, "unclosed pattern group")
+        return false
+    }
+    if !name_start(name.byte(0)) {
+        p.fail_at(from, p.pos, "invalid reference name")
+        return false
+    }
+    p.pos += 1
+    out.parts.push(PPart { kind: PK.Reference, text: name, index: -1, span: p.span(start, p.pos) })
+    true
+}
+
+fn Pp.positional(p: Pp, at: u64) -> bool {
+    if at >= p.s.len() || !digit(p.s[at]) { return false }
+    p.s[at] != '0' || (at + 1 < p.s.len() && p.s[at + 1] == '}')
+}
+
+fn Pp.regex(mut p: Pp, mut out: Pat, name: str, start: u64) -> bool {
+    let n = p.s.len()
+    p.pos += 1
+    let from = p.pos
+    while p.pos < n && p.s[p.pos] != '}' { p.pos += if p.s[p.pos] == '\\' { 2 } else { 1 } }
+    if p.pos >= n {
+        p.pos = n
+        p.fail_at(start, n, "unclosed regular-expression matcher")
+        return false
+    }
+    if regex_error(p.s, from, p.pos) is .Some(at) {
+        let counted = at < n && p.s[at] == '{'
+        p.fail_at(at, at + 1, if counted { "counted repetition is not supported in a regular-expression matcher; use ?, * or +, or repeat the item" } else { "invalid regular-expression matcher" })
+        p.pos = n
+        return false
+    }
+    let source = p.text(from, p.pos)
+    p.pos += 1
+    p.matcher(mut out, start, name, source, true)
+}
+
+pub fn valid_class(s: [u8]) -> bool {
+    let k: u64 = if s.len > 0 && s[0] == '!' { 1 } else { 0 }
+    if k == s.len { return false }
+    while k < s.len {
+        if s[k] == '\\' && k + 1 < s.len { k += 1 }
+        let first = s[k]
+        k += 1
+        if k + 1 < s.len && s[k] == '-' {
+            k += 1
+            if s[k] == '\\' && k + 1 < s.len { k += 1 }
+            if first > s[k] { return false }
+            k += 1
+        }
+    }
+    true
+}
+
+pub fn valid_glob(s: [u8]) -> bool {
+    if s.len == 0 { return false }
+    let k: u64 = 0
+    while k < s.len {
+        let c = s[k]
+        if c == '{' || c == '}' || c == ':' { return false }
+        if c == '\\' {
+            k += 1
+            if k == s.len { return false }
+        }
+        if c == '[' {
+            let end = k + 1
+            if end < s.len && s[end] == '!' { end += 1 }
+            if end == s.len || s[end] == ']' { return false }
+            while end < s.len && s[end] != ']' { end += if s[end] == '\\' && end + 1 < s.len { 2 } else { 1 } }
+            if end >= s.len || !valid_class(s[k + 1..end]) { return false }
+            k = end
+        }
+        k += 1
+    }
+    true
+}
+
+struct Rx { s: Vec<u8>, pos: u64, end: u64, depth: u64, bad: Option<u64> }
+
+/// Offset of the first error in the regular expression `s[from..to]`.
+pub fn regex_error(s: Vec<u8>, from: u64, to: u64) -> Option<u64> {
+    if from == to || to - from > 256 { return .Some(from) }
+    let r = Rx { s: s.clone(), pos: from, end: to, depth: 0, bad: .None }
+    if r.either() && r.bad.is_none() && r.pos == to { return .None }
+    .Some(r.bad ?? r.pos)
+}
+fn Rx.stop(mut r: Rx, at: u64) -> bool {
+    if r.bad.is_none() { r.bad = .Some(at) }
+    false
+}
+fn Rx.either(mut r: Rx) -> bool {
+    if !r.run() { return false }
+    while r.pos < r.end && r.s[r.pos] == '|' {
+        let bar = r.pos
+        r.pos += 1
+        if !r.run() { return r.stop(bar) }
+    }
+    true
+}
+fn Rx.run(mut r: Rx) -> bool {
+    let any = false
+    while r.pos < r.end && r.s[r.pos] != '|' && r.s[r.pos] != ')' {
+        if !r.item() { return false }
+        any = true
+        if r.pos < r.end && one_of("?*+", r.s[r.pos]) {
+            r.pos += 1
+            if r.pos < r.end && one_of("?*+", r.s[r.pos]) { return r.stop(r.pos) }
+        }
+    }
+    any
+}
+fn Rx.item(mut r: Rx) -> bool {
+    let start = r.pos
+    let b = r.s[start]
+    r.pos += 1
+    if one_of(")|?*+{}", b) { return r.stop(start) }
+    if b == '(' {
+        r.depth += 1
+        if r.depth > 64 { return r.stop(start) }
+        let ok = r.either()
+        r.depth -= 1
+        if !ok || r.pos >= r.end || r.s[r.pos] != ')' { return r.stop(start) }
+        r.pos += 1
+    } else if b == '[' {
+        let k = start + 1
+        if k < r.end && r.s[k] == '!' { k += 1 }
+        let from = k
+        while k < r.end && r.s[k] != ']' {
+            if r.s[k] == '{' || r.s[k] == '}' { return r.stop(start) }
+            k += if r.s[k] == '\\' { 2 } else { 1 }
+        }
+        if k >= r.end || k == from || !valid_class(r.s[start + 1..k]) { return r.stop(start) }
+        r.pos = k + 1
+    } else if b == '\\' {
+        if r.pos >= r.end { return r.stop(start) }
+        r.pos += 1
+        if (r.s[r.pos - 1] == 'p' || r.s[r.pos - 1] == 'P') && r.pos < r.end && r.s[r.pos] == '{' { return r.stop(start) }
+    }
+    true
+}
+
+pub fn canonical_pattern(p: Pat) -> str {
+    let b = std.bytes.Bytes.new()
+    for x in p.parts {
+        if x.kind == PK.Literal {
+            for k in 0..x.text.len() {
+                if one_of("\\{}", x.text.byte(k)) { b.push_byte('\\') }
+                b.push_byte(x.text.byte(k))
+            }
+            continue
+        }
+        if x.kind == PK.Glob {
+            b.push_str(x.text)
+            continue
+        }
+        b.push_byte('{')
+        if x.kind == PK.Matcher {
+            if !x.text.is_empty() {
+                b.push_str(x.text)
+                b.push_byte(':')
+            }
+            if x.regex { b.push_byte('~') }
+            b.push_str(x.pattern)
+        } else if !x.text.is_empty() { b.push_str(x.text) } else { b.push_str("_${x.index}") }
+        b.push_byte('}')
+    }
+    b.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Comments inside expressions
+
+fn Px.retain_trivia(mut p: Px, e: u32) {
+    if e == NO || !p.diags.is_empty() || p.trivia.is_empty() { return }
+    let own = p.x[e.to_u64()].span
+    let all = p.trivia.clone()
+    all.sort_by_key { t => t.start }
+    let spans: Vec<Sp> = []
+    for t in all {
+        if t.start < own.start || t.end > own.end { continue }
+        let r = Sp { start: t.start - own.start, end: t.end - own.start }
+        if spans.is_empty() || spans[spans.len() - 1] != r { spans.push(r) }
+    }
+    if !spans.is_empty() { p.x[e.to_u64()].trivia = .Some(Trivia { text: p.slice(own.start, own.end), indent: p.indent.clone(), spans }) }
+}

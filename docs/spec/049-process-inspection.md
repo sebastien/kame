@@ -127,11 +127,8 @@ content/metadata tracking and existing internal-read authority stay intact.
 
 ## Host contract and checks
 
-Native and Node/WASM implement the same supported behavior. Configured single
-process requests carry a normalized `capture` record alongside stage setup.
-Native completion transports bytes directly. Node uses the additive
-`kame_wasm_complete_capture` ABI to supply JSON metadata and two raw byte buffers;
-payload bytes never expand into JSON value arrays or pass through text decoding.
+Native and Node/WASM implement the same supported behavior. Payload
+bytes never expand into value arrays or pass through text decoding.
 Bounds apply to retained payload, not all transport or runtime allocations.
 
 Conformance covers binary/empty output, simultaneous streams, independent bounds,

@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T046-01 Kash scripting and publication"
 cli_build
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
@@ -144,42 +144,4 @@ KAME
 	invoke "$work/Makefile.km" default >"$work/out" 2>"$work/err"
 	if [ "$(cat "$work/first")" = first ] && [ "$(cat "$work/second")" = second ]; then test-ok "$backend loop recipe retains deferred writes"; else test-fail "$backend loop recipe lost effects"; fi
 done
-test-step "embedding publication wire outcomes and callback grants"
-if KAME_ROOT="$CLI_ROOT" KAME_RUNNER="$wasm_runner" node --input-type=module - <<'NODE'; then test-ok "publication callback protocol"; else test-fail "publication callback protocol"; fi
-import assert from 'node:assert/strict';
-import { pathToFileURL } from 'node:url';
-import { join } from 'node:path';
-const root = process.env.KAME_ROOT;
-const { Kame } = await import(pathToFileURL(process.env.KAME_RUNNER));
-const kame = await Kame.create({ wasmPath: process.env.KAME_WASM || join(root, 'dist/kame.wasm') });
-try {
-  const program = await kame.compile('');
-  let calls = 0;
-  let outcome = { code: '', published: true, stagedRemoved: true };
-  const options = {
-    cwd: root,
-    grants: [{ capability: 'read', names: ['./virtual-stage'] }, { capability: 'write', names: ['./virtual-stage', './virtual-final'] }],
-    hostRequest: async request => {
-      calls++;
-      assert.equal(request.kind, 39);
-      assert.equal(request.capability, 'write');
-      const payload = JSON.parse(request.payload);
-      assert.equal(payload.staged, join(root, 'virtual-stage'));
-      assert.equal(payload.destination, join(root, 'virtual-final'));
-      return { type: 'json', value: outcome };
-    },
-  };
-  const source = '(publish! "./virtual-stage" "./virtual-final")';
-  assert.match(await program.evaluate(source, options), /published: true/);
-  assert.equal(calls, 1);
-  await assert.rejects(program.evaluate(source, {
-    ...options, grants: [{ capability: 'read' }, { capability: 'write', names: ['./virtual-final'] }],
-  }), error => error.code === 'CAP_DENIED');
-  assert.equal(calls, 1, 'denied publication reached the callback');
-  outcome = { code: 'FS_PUBLISHED', published: true, stagedRemoved: false };
-  await assert.rejects(program.evaluate(source, options), error => error.code === 'FS_PUBLISHED');
-  outcome = { code: '', published: false, stagedRemoved: false };
-  await assert.rejects(program.evaluate(source, options), error => error.code === 'HOST_FAIL');
-} finally { await kame.dispose(); }
-NODE
 test-end

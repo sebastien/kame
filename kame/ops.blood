@@ -1,0 +1,421 @@
+// Library operation identities. Generated names map one-to-one to operations.
+namespace kame
+
+@derive(Copy, Eq)
+pub enum Lib {
+    Not
+    Bool
+    Neg
+    Str
+    Json
+    Count
+    Get
+    First
+    Nth
+    Apply
+    Finally
+    ListOf
+    Items
+    Put
+    Merge
+    IsNil
+    IsBool
+    IsInt
+    IsFloat
+    IsNumber
+    IsString
+    IsBytes
+    IsList
+    IsRecord
+    IsCallable
+    IsPath
+    IsSymbol
+    IsPattern
+    IsProcess
+    IsEmpty
+    IsBlank
+    HasKey
+    IsSuccess
+    Digest
+    Fmt
+    EvalText
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Eq
+    Ne
+    Lt
+    Gt
+    Gte
+    Lte
+    Map
+    Flatmap
+    Filter
+    FilterOut
+    In
+    Reduce
+    Collect
+    Indexed
+    Concat
+    Slice
+    Sorted
+    Unique
+    Join
+    Split
+    Strip
+    Line
+    Includes
+    Starts
+    Ends
+    Subst
+    IsMatch
+    Capture
+    Bind
+    Pattern
+    PathOf
+    Upper
+    Lower
+    Black
+    Red
+    Green
+    Yellow
+    Blue
+    Magenta
+    Cyan
+    White
+    Bold
+    Dim
+    Basename
+    Dirname
+    Splitext
+    Ext
+    Joinpath
+    Relpath
+    Abspath
+    Read
+    WriteFile
+    Exists
+    Stat
+    Lstat
+    Wildcard
+    Files
+    Dirs
+    Out
+    ErrOut
+    Nop
+    Now
+    Monotonic
+    Fail
+    Run
+    RunCapture
+    Sh
+    Text
+    ParseJson
+    Render
+    /// `@include`: a render whose source is a path beside the template.
+    IncludeText
+    TemplateCat
+    Env
+    IsResource
+    Readlink
+    Publish
+    ShellTemplate
+    ResourceOf
+    Tool
+    SourceDir
+    RegexMatch
+    RegexGroup
+    Resub
+    SubToken
+    ParseUsage
+    RenderUsage
+    MergeUsage
+    ParseMan
+    ManRedirect
+    ParseFish
+    Await
+    PipeRun
+    ParseArgs
+}
+
+pub fn lib_find(name: str) -> Option<Lib> {
+    .Some(match name {
+        "not" => Lib.Not,
+        "bool" => Lib.Bool,
+        "neg" => Lib.Neg,
+        "str" => Lib.Str,
+        "json" => Lib.Json,
+        "count" => Lib.Count,
+        "get" => Lib.Get,
+        "first" => Lib.First,
+        "nth" => Lib.Nth,
+        "apply" => Lib.Apply,
+        "finally!" => Lib.Finally,
+        "list" => Lib.ListOf,
+        "items" => Lib.Items,
+        "put" => Lib.Put,
+        "merge" => Lib.Merge,
+        "nil?" => Lib.IsNil,
+        "bool?" => Lib.IsBool,
+        "int?" => Lib.IsInt,
+        "float?" => Lib.IsFloat,
+        "number?" => Lib.IsNumber,
+        "string?" => Lib.IsString,
+        "bytes?" => Lib.IsBytes,
+        "list?" => Lib.IsList,
+        "record?" => Lib.IsRecord,
+        "callable?" => Lib.IsCallable,
+        "path?" => Lib.IsPath,
+        "symbol?" => Lib.IsSymbol,
+        "pattern?" => Lib.IsPattern,
+        "process?" => Lib.IsProcess,
+        "empty?" => Lib.IsEmpty,
+        "blank?" => Lib.IsBlank,
+        "has-key?" => Lib.HasKey,
+        "success?" => Lib.IsSuccess,
+        "digest" => Lib.Digest,
+        "fmt" => Lib.Fmt,
+        "eval" => Lib.EvalText,
+        "add" => Lib.Add,
+        "sub" => Lib.Sub,
+        "mul" => Lib.Mul,
+        "div" => Lib.Div,
+        "mod" => Lib.Mod,
+        "eq?" => Lib.Eq,
+        "ne?" => Lib.Ne,
+        "lt?" => Lib.Lt,
+        "gt?" => Lib.Gt,
+        "gte?" => Lib.Gte,
+        "lte?" => Lib.Lte,
+        "map" => Lib.Map,
+        "flatmap" => Lib.Flatmap,
+        "filter" => Lib.Filter,
+        "filter-out" => Lib.FilterOut,
+        "in?" => Lib.In,
+        "reduce" => Lib.Reduce,
+        "collect!" => Lib.Collect,
+        "indexed" => Lib.Indexed,
+        "concat" => Lib.Concat,
+        "slice" => Lib.Slice,
+        "sorted" => Lib.Sorted,
+        "unique" => Lib.Unique,
+        "join" => Lib.Join,
+        "split" => Lib.Split,
+        "strip" => Lib.Strip,
+        "line" => Lib.Line,
+        "includes?" => Lib.Includes,
+        "starts?" => Lib.Starts,
+        "ends?" => Lib.Ends,
+        "subst" => Lib.Subst,
+        "match?" => Lib.IsMatch,
+        "capture" => Lib.Capture,
+        "bind" => Lib.Bind,
+        "pattern" => Lib.Pattern,
+        "path" => Lib.PathOf,
+        "uppercase" => Lib.Upper,
+        "lowercase" => Lib.Lower,
+        "black" => Lib.Black,
+        "red" => Lib.Red,
+        "green" => Lib.Green,
+        "yellow" => Lib.Yellow,
+        "blue" => Lib.Blue,
+        "magenta" => Lib.Magenta,
+        "cyan" => Lib.Cyan,
+        "white" => Lib.White,
+        "bold" => Lib.Bold,
+        "dim" => Lib.Dim,
+        "basename" => Lib.Basename,
+        "dirname" => Lib.Dirname,
+        "splitext" => Lib.Splitext,
+        "ext" => Lib.Ext,
+        "joinpath" => Lib.Joinpath,
+        "relpath" => Lib.Relpath,
+        "abspath" => Lib.Abspath,
+        "read" => Lib.Read,
+        "write!" => Lib.WriteFile,
+        "exists?" => Lib.Exists,
+        "stat" => Lib.Stat,
+        "lstat" => Lib.Lstat,
+        "wildcard" => Lib.Wildcard,
+        "files" => Lib.Files,
+        "dirs" => Lib.Dirs,
+        "out!" => Lib.Out,
+        "err!" => Lib.ErrOut,
+        "nop" => Lib.Nop,
+        "now" => Lib.Now,
+        "monotonic" => Lib.Monotonic,
+        "fail!" => Lib.Fail,
+        "run!" => Lib.Run,
+        "capture!" => Lib.RunCapture,
+        "sh!" => Lib.Sh,
+        "text" => Lib.Text,
+        "parse-json" => Lib.ParseJson,
+        "render" => Lib.Render,
+        "template-cat" => Lib.TemplateCat,
+        "env" => Lib.Env,
+        "resource?" => Lib.IsResource,
+        "readlink" => Lib.Readlink,
+        "publish!" => Lib.Publish,
+        "shell-template!" => Lib.ShellTemplate,
+        "resource" => Lib.ResourceOf,
+        "tool" => Lib.Tool,
+        "source-dir" => Lib.SourceDir,
+        "regex-match" => Lib.RegexMatch,
+        "regex-group" => Lib.RegexGroup,
+        "resub" => Lib.Resub,
+        "sub-token" => Lib.SubToken,
+        "parse-usage" => Lib.ParseUsage,
+        "render-usage" => Lib.RenderUsage,
+        "merge-usage" => Lib.MergeUsage,
+        "parse-man" => Lib.ParseMan,
+        "man-redirect" => Lib.ManRedirect,
+        "parse-fish-completions" => Lib.ParseFish,
+        "await" => Lib.Await,
+        "pipe!" => Lib.PipeRun,
+        "parse-args" => Lib.ParseArgs,
+        _ => { return .None }
+    })
+}
+
+/// Forms consume unevaluated operands.
+pub fn Lib.is_form(op: Lib) -> bool { op == Lib.Run || op == Lib.RunCapture || op == Lib.PipeRun || op == Lib.Await }
+
+pub fn Lib.name(op: Lib) -> str {
+    match op {
+        .Not => "not",
+        .Bool => "bool",
+        .Neg => "neg",
+        .Str => "str",
+        .Json => "json",
+        .Count => "count",
+        .Get => "get",
+        .First => "first",
+        .Nth => "nth",
+        .Apply => "apply",
+        .Finally => "finally!",
+        .ListOf => "list",
+        .Items => "items",
+        .Put => "put",
+        .Merge => "merge",
+        .IsNil => "nil?",
+        .IsBool => "bool?",
+        .IsInt => "int?",
+        .IsFloat => "float?",
+        .IsNumber => "number?",
+        .IsString => "string?",
+        .IsBytes => "bytes?",
+        .IsList => "list?",
+        .IsRecord => "record?",
+        .IsCallable => "callable?",
+        .IsPath => "path?",
+        .IsSymbol => "symbol?",
+        .IsPattern => "pattern?",
+        .IsProcess => "process?",
+        .IsEmpty => "empty?",
+        .IsBlank => "blank?",
+        .HasKey => "has-key?",
+        .IsSuccess => "success?",
+        .Digest => "digest",
+        .Fmt => "fmt",
+        .EvalText => "eval",
+        .Add => "add",
+        .Sub => "sub",
+        .Mul => "mul",
+        .Div => "div",
+        .Mod => "mod",
+        .Eq => "eq?",
+        .Ne => "ne?",
+        .Lt => "lt?",
+        .Gt => "gt?",
+        .Gte => "gte?",
+        .Lte => "lte?",
+        .Map => "map",
+        .Flatmap => "flatmap",
+        .Filter => "filter",
+        .FilterOut => "filter-out",
+        .In => "in?",
+        .Reduce => "reduce",
+        .Collect => "collect!",
+        .Indexed => "indexed",
+        .Concat => "concat",
+        .Slice => "slice",
+        .Sorted => "sorted",
+        .Unique => "unique",
+        .Join => "join",
+        .Split => "split",
+        .Strip => "strip",
+        .Line => "line",
+        .Includes => "includes?",
+        .Starts => "starts?",
+        .Ends => "ends?",
+        .Subst => "subst",
+        .IsMatch => "match?",
+        .Capture => "capture",
+        .Bind => "bind",
+        .Pattern => "pattern",
+        .PathOf => "path",
+        .Upper => "uppercase",
+        .Lower => "lowercase",
+        .Black => "black",
+        .Red => "red",
+        .Green => "green",
+        .Yellow => "yellow",
+        .Blue => "blue",
+        .Magenta => "magenta",
+        .Cyan => "cyan",
+        .White => "white",
+        .Bold => "bold",
+        .Dim => "dim",
+        .Basename => "basename",
+        .Dirname => "dirname",
+        .Splitext => "splitext",
+        .Ext => "ext",
+        .Joinpath => "joinpath",
+        .Relpath => "relpath",
+        .Abspath => "abspath",
+        .Read => "read",
+        .WriteFile => "write!",
+        .Exists => "exists?",
+        .Stat => "stat",
+        .Lstat => "lstat",
+        .Wildcard => "wildcard",
+        .Files => "files",
+        .Dirs => "dirs",
+        .Out => "out!",
+        .ErrOut => "err!",
+        .Nop => "nop",
+        .Now => "now",
+        .Monotonic => "monotonic",
+        .Fail => "fail!",
+        .Run => "run!",
+        .RunCapture => "capture!",
+        .Sh => "sh!",
+        .Text => "text",
+        .ParseJson => "parse-json",
+        .Render | .IncludeText => "render",
+        .TemplateCat => "template-cat",
+        .Env => "env",
+        .IsResource => "resource?",
+        .Readlink => "readlink",
+        .Publish => "publish!",
+        .ShellTemplate => "shell-template!",
+        .ResourceOf => "resource",
+        .Tool => "tool",
+        .SourceDir => "source-dir",
+        .RegexMatch => "regex-match",
+        .RegexGroup => "regex-group",
+        .Resub => "resub",
+        .SubToken => "sub-token",
+        .ParseUsage => "parse-usage",
+        .RenderUsage => "render-usage",
+        .MergeUsage => "merge-usage",
+        .ParseMan => "parse-man",
+        .ManRedirect => "man-redirect",
+        .ParseFish => "parse-fish-completions",
+        .Await => "await",
+        .PipeRun => "pipe!",
+        .ParseArgs => "parse-args",
+    }
+}

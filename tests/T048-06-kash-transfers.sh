@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T048-06 Kash break and continue"
 cli_build
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
@@ -56,7 +56,7 @@ for backend in native wasm; do
 		reject "def runner ()"$'\n\t'"$transfer"$'\nfor item in [1]\n\t(runner ())'
 	done
 	status=0
-	# Allow the Go WASM reactor to resolve and arm the defer before testing loop cancellation.
+	# Allow the Node runner to resolve and arm the defer before testing loop cancellation.
 	invoke --timeout 500 -l kash -c $'defer printf D\nwhile true\n\tcontinue' >"$work/out" 2>"$work/err" || status=$?
 	if [ "$status" = 1 ] && [ "$(cat "$work/out")" = D ] && grep -q RECIPE_TIMEOUT "$work/err"; then test-ok "$backend continue loop obeys deadlines and finalizes"; else test-fail "$backend continue deadline ($status)"; cat "$work/out" "$work/err"; fi
 	"${runner[@]}" do run -C "$work" -l kash -c $'for item in [1]\n\tbreak' >"$work/out" 2>"$work/err"

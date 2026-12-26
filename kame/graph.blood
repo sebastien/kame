@@ -1,0 +1,1449 @@
+// Process graphs: pipelines, groups, fan-out, merging, filters and channels.
+//
+// Every connection is a kernel pipe. External stages are spawned directly;
+// only stages that run Kash code or a multiplexer fork. A failing member
+// cancels its graph unless `:failure collect` was requested.
+namespace kame
+
+/// The members of a running graph.
+struct Graph {
+    pids: Vec<i32>
+    exits: Vec<Exit>
+    done: Vec<bool>
+    /// Ended by cancellation, so its status says nothing.
+    killed: Vec<bool>
+    accepts: Vec<Vec<i64>>
+    nodes: Vec<u32>
+    failed: bool
+    /// When the graph passed its deadline, or 0.
+    late: u64 = 0
+    /// Program nodes of the members of a group.
+    ids: Vec<u32>
+    /// A failure leaves the other members running.
+    patient: bool = false
+}
+
+fn Graph.new() -> Graph { Graph { pids: [], exits: [], done: [], killed: [], accepts: [], nodes: [], failed: false, ids: [] } }
+
+fn Graph.add(mut g: Graph, pid: i32, exit: Exit, move accept: Vec<i64>, node: u32) {
+    g.pids.push(pid)
+    g.exits.push(exit)
+    g.done.push(pid <= 0)
+    g.killed.push(false)
+    g.accepts.push(accept)
+    g.nodes.push(node)
+}
+
+fn Graph.running(g: Graph) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for k in 0..g.pids.len() { if !g.done[k] && g.pids[k] > 0 { out.push(g.pids[k]) } }
+    out
+}
+
+fn Graph.live(g: Graph) -> bool {
+    for d in g.done { if !d { return true } }
+    false
+}
+
+/// Ends every unfinished member and its descendants.
+fn Graph.cancel(mut g: Graph) needs { Posix, std.os.Libc, std.sys.ProcSys } {
+    for k in 0..g.pids.len() {
+        if g.done[k] { continue }
+        if reap(g.pids[k], false) is .Some(e) {
+            g.done[k] = true
+            g.exits[k] = e
+            continue
+        }
+        g.killed[k] = true
+        kill_tree(g.pids[k], 15)
+    }
+}
+
+/// Records one finished member; the first failure cancels the others.
+fn Vm.member_done(mut vm: Vm, mut g: Graph, k: u64, e: Exit) needs { Posix, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    g.done[k] = true
+    if g.killed[k] { return }
+    let x = vm.judge(g, k, e)
+    g.exits[k] = x
+    if x.status == 0 && e.signal == 13 { g.killed[k] = true }
+    if e.signal == FATAL.to_i64() {
+        g.failed = true
+        vm.fatal = true
+        g.cancel()
+        return
+    }
+    if x.status == 0 || g.failed { return }
+    g.failed = true
+    if !g.patient && (!vm.collecting || x.signal != 0) { vm.wind_down(mut g) }
+}
+
+/// Cancels the members of a failed graph, after what the failed one wrote has
+/// passed through the operators behind it.
+fn Vm.wind_down(mut vm: Vm, mut g: Graph) needs { Posix, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    vm.collect_members(mut g, 20)
+    let kept: Vec<u64> = []
+    for k in 0..g.pids.len() {
+        if g.done[k] || g.nodes[k] == NONE { continue }
+        let n = vm.code.nodes[g.nodes[k].to_u64()]
+        if n.op == Op.Conn && (n.flag & 15 == G_TEE || n.flag & 15 == G_FRAME) { kept.push(k) }
+    }
+    if !kept.is_empty() {
+        // These only copy: they end by themselves once their writers have.
+        for k in 0..g.pids.len() {
+            if g.done[k] || kept.contains(k) { continue }
+            g.killed[k] = true
+            kill_tree(g.pids[k], 15)
+        }
+        vm.collect_members(mut g, 500)
+    }
+    g.cancel()
+}
+
+/// Takes note of members that end within `limit` milliseconds.
+fn Vm.collect_members(mut vm: Vm, mut g: Graph, limit: u64) needs { Posix, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    let until = now_ns() + limit * 1000000
+    while g.live() && !vm.fatal {
+        for k in 0..g.pids.len() { if !g.done[k] && reap(g.pids[k], false) is .Some(e) { vm.member_done(mut g, k, e) } }
+        if !g.live() || now_ns() >= until { return }
+        pause(200000)
+    }
+}
+
+fn Vm.judge(vm: Vm, g: Graph, k: u64, e: Exit) -> Exit {
+    if e.status == 0 { return e }
+    if e.signal == FATAL.to_i64() { return Exit { status: 1, signal: 0, raw: 0 } }
+    if e.signal == 0 && g.accepts[k].contains(e.status) { return Exit { status: 0, signal: 0, raw: e.status } }
+    // A function stage whose reader closed early was cancelled, not failed.
+    if e.signal == 13 && g.nodes[k] != NONE {
+        let n = vm.code.nodes[g.nodes[k].to_u64()]
+        if n.op == Op.Cmd && n.b != NONE { return Exit { status: 0, signal: 0, raw: 0 } }
+    }
+    e
+}
+
+/// Reads captured output, then waits for every member in completion order.
+fn Vm.finish_graph(mut vm: Vm, mut g: Graph, memory: i32) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    for k in 0..g.pids.len() { if g.pids[k] <= 0 && g.exits[k].status != 0 { vm.member_done(mut g, k, g.exits[k]) } }
+    if memory >= 0 {
+        while true {
+            vm.sample()
+            if vm.graph_late(mut g) { break }
+            if vm.out.len() > vm.capture_limit {
+                g.cancel()
+                break
+            }
+            if vm.desk.on && !vm.cleaning {
+                vm.tend(g.running())
+                if vm.watch.stop != 0 {
+                    g.cancel()
+                    break
+                }
+            }
+            if g.live() && !readable(memory, 50) {
+                for k in 0..g.pids.len() {
+                    if g.done[k] { continue }
+                    if reap(g.pids[k], false) is .Some(e) { vm.member_done(mut g, k, e) }
+                }
+                continue
+            }
+            if read_fd(memory, mut vm.out, 65536) == 0 { break }
+        }
+        let _ = Posix.close(memory)
+    }
+    while g.live() {
+        if vm.stage_held && !vm.in_stage && (!vm.cleaning || vm.desk.on) {
+            if vm.desk.on {
+                vm.tend(g.running())
+                for k in 0..g.pids.len() { if !g.done[k] && reap(g.pids[k], false) is .Some(e) { vm.member_done(mut g, k, e) } }
+                if !g.live() { break }
+            }
+            // A signal cancels the graph, and leaves time for cleanup.
+            let fds: Vec<i32> = []
+            for k in 0..g.pids.len() { if !g.done[k] { fds.push(child_door(g.pids[k])) } }
+            let _ = vm.watch.listen(fds, if vm.deadline > 0 || vm.gauge.live || g.late > 0 || vm.watch.stop != 0 || fds.contains(-1) { ASK_MS } else { 1000 })
+            for fd in fds { if fd >= 0 { let _ = Posix.close(fd) } }
+            if vm.watch.stop != 0 && !vm.cleaning {
+                if g.late == 0 {
+                    g.late = now_ns()
+                    g.cancel()
+                } else if now_ns() > g.late + (if vm.desk.on && !vm.watch.again { GRACE_NS } else { 100000000 }) { for k in 0..g.pids.len() { if !g.done[k] { kill_tree(g.pids[k], 9) } } }
+            }
+            vm.sample()
+            let _ = vm.graph_late(mut g)
+            for k in 0..g.pids.len() { if !g.done[k] && reap(g.pids[k], false) is .Some(e) { vm.member_done(mut g, k, e) } }
+            continue
+        }
+        if vm.deadline > 0 || vm.gauge.live && vm.gauge.own < 0 {
+            vm.sample()
+            let _ = vm.graph_late(mut g)
+            let ended = false
+            for k in 0..g.pids.len() {
+                if !g.done[k] && reap(g.pids[k], false) is .Some(e) {
+                    vm.member_done(mut g, k, e)
+                    ended = true
+                }
+            }
+            if !ended { pause((if g.late > 0 { 1 } else { 5 }) * 1000000) }
+            continue
+        }
+        match (try reap_any()) {
+            .Ok((pid, e)) => {
+                let known = false
+                for k in 0..g.pids.len() {
+                    if g.pids[k] == pid && !g.done[k] {
+                        vm.member_done(mut g, k, e)
+                        known = true
+                    }
+                }
+                if known { continue }
+                for k in 0..vm.jobs.len() {
+                    if vm.jobs[k].pid == pid && !vm.jobs[k].done {
+                        vm.jobs[k].done = true
+                        vm.jobs[k].exit = e
+                    }
+                }
+            }
+            .Err(e) => { if e.code != 4 { break } }
+        }
+    }
+    let result = Exit { status: 0, signal: 0, raw: 0 }
+    if g.late > 0 { return Exit { status: TIMED_OUT, signal: 0, raw: 0 } }
+    for k in 0..g.pids.len() {
+        let e = if g.killed[k] { Exit { status: 0, signal: 0, raw: 0 } } else { vm.judge(g, k, g.exits[k]) }
+        vm.gauge_exit(if g.nodes[k] != NONE { g.nodes[k] } else if k < g.ids.len() { g.ids[k] } else { NONE }, g.exits[k], g.killed[k])
+        g.exits[k] = e
+        if e.status != 0 {
+            result = e
+            if g.nodes[k] != NONE { vm.fault_at = vm.code.nodes[g.nodes[k].to_u64()].pos }
+        }
+        if e.status == 0 && e.raw != 0 && result.status == 0 { result = e }
+    }
+    result
+}
+
+/// Ends a graph that passed its deadline, by force if it lingers.
+fn Vm.graph_late(vm: Vm, mut g: Graph) -> bool needs { Posix, std.os.Libc, std.sys.ProcSys, std.sys.Clock } {
+    if vm.deadline == 0 { return false }
+    let now = now_ns()
+    if now < vm.deadline { return false }
+    if g.late == 0 {
+        g.late = now
+        g.cancel()
+    } else if now > g.late + 100000000 { for k in 0..g.pids.len() { if !g.done[k] { kill_tree(g.pids[k], 9) } } }
+    true
+}
+
+/// The end of the last stage of a pipeline.
+fn Vm.pipe_end(vm: Vm, n: Node) -> u32 {
+    let last = vm.code.nodes[vm.code.item(n.a, vm.code.count(n.a) - 1).to_u64()]
+    if last.op == Op.Conn && last.flag & 15 == G_EACH { last = vm.code.nodes[last.a.to_u64()] }
+    let s = vm.source_of(last.pos)
+    let base = vm.code.sources[s].base
+    base + vm.span_end(s, (last.pos - base).to_u64()).to_u32()
+}
+
+/// Whether a stage is a plain external command, which needs no fork.
+fn Vm.external(vm: Vm, id: u32) -> bool {
+    let n = vm.code.nodes[id.to_u64()]
+    if n.op != Op.Cmd || n.b != NONE { return false }
+    let external: Option<bool> = .None
+    let k: u64 = 0
+    while k < vm.code.count(n.a) {
+        let kind = vm.code.item(n.a, k)
+        if kind == ITEM_SET && vm.h.names[vm.code.item(n.a, k + 2).to_u64()] == "timeout" { return false }
+        // Whoever starts a producer also waits for it.
+        if kind == ITEM_PROC { return false }
+        if is_word_item(kind) && external.is_none() {
+            if kind != ITEM_TEXT { return false }
+            let c = vm.code.nodes[vm.code.item(n.a, k + 1).to_u64()]
+            external = .Some(true)
+            if c.op == Op.Const {
+                if vm.code.consts[c.a.to_u64()] is .Str(s) {
+                    let name = vm.h.strs[s.to_u64()]
+                    if vm.h.name_ids_find(name) is .Some(id) { if vm.find_name(vm.module_at(n.pos), id).is_some() { return false } }
+                    if name == "wait" || name == "cd" { return false }
+                }
+            }
+        }
+        k += 3
+    }
+    external ?? false
+}
+
+// ---------------------------------------------------------------------------
+// Failure reports from forked stages
+
+/// Opens the pipe on which forked stages describe their failure.
+fn Vm.open_reports(mut vm: Vm) -> (i32, i32, i32) needs { Posix, std.os.Libc, std.sys.ProcSys } {
+    let old = vm.report_fd
+    let p = (try open_pipe()).ok() ?? std.sys.PipePair { read: -1, write: -1 }
+    vm.report_fd = p.write
+    (p.read, p.write, old)
+}
+
+fn Vm.close_reports(mut vm: Vm, r: (i32, i32, i32)) needs { Posix } {
+    if vm.report_fd == r.1 && r.1 >= 0 { let _ = Posix.close(r.1) }
+    vm.report_fd = r.2
+}
+
+/// Sends a failure to the owning process, or prints it when there is none.
+fn Vm.tell(mut vm: Vm, e: Err) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if e.id == EXITING && vm.report_fd >= 0 {
+        // `exit` inside a stage leaves the whole script.
+        let place: u32 = 0
+        let cause = ""
+        if vm.exit_cause is .Some(c) {
+            place = vm.errs.all[c.id.to_u64()].pos
+            cause = "${vm.errs.all[c.id.to_u64()].code}\u{2}${vm.errs.all[c.id.to_u64()].message.replace("\n", "\u{1}")}"
+        }
+        let _ = write_fd(vm.report_fd, "!exit\t$place\t${vm.exit_code}\t0\t$cause\n")
+        return
+    }
+    if e.id >= vm.errs.all.len().to_u32() { return }
+    if vm.report_fd < 0 {
+        vm.report(e)
+        return
+    }
+    let i = vm.errs.all[e.id.to_u64()]
+    let message = i.message.replace("\n", "\u{1}")
+    let _ = write_fd(vm.report_fd, "${i.code}\t${i.pos}\t${i.status}\t${i.signal}\t$message\n")
+}
+
+/// Tells the owner of a graph which part of the one at `from` failed.
+fn Vm.point_out(vm: Vm, from: u32, to: u32) needs { std.os.Libc, Posix } { if vm.forked && vm.report_fd >= 0 && from != to { let _ = write_fd(vm.report_fd, "!at\t$from\t$to\n") } }
+
+/// Ends the graph of a group.
+fn Vm.finish_members(mut vm: Vm, mut g: Graph, n: Node) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let e = vm.finish_graph(mut g, -1)
+    let failed = NONE
+    for k in 0..g.ids.len() { if g.exits[k].status != 0 { failed = g.ids[k] } }
+    if e.status != 0 && failed != NONE { vm.point_out(n.pos, vm.code.nodes[failed.to_u64()].pos) }
+    e
+}
+
+/// The first failure reported by a stage, after every writer has ended.
+fn Vm.read_report(mut vm: Vm, fd: i32) -> Option<Err> needs { std.os.Libc, Posix } {
+    if fd < 0 { return .None }
+    let b = std.bytes.Bytes.new()
+    // Detached descendants may still hold the pipe, so never block on it.
+    while readable(fd, 0) { if read_fd(fd, mut b, 65536) == 0 { break } }
+    let _ = Posix.close(fd)
+    let text = b.to_str() ?? ""
+    let line = ""
+    let places: Vec<(u32, u32)> = []
+    for l in text.lines() {
+        if l.starts_with("!at\t") {
+            let at = l.split("\t")
+            if at.len() == 3 { places.push(((parse_int(at[1]) ?? 0).to_u32(), (parse_int(at[2]) ?? 0).to_u32())) }
+        } else if line.is_empty() { line = l.clone() }
+    }
+    // Inner graphs end first, so the way to the failed program starts at the end.
+    for k in 0..places.len() {
+        let at = places[places.len() - 1 - k]
+        if at.0 == vm.fault_at { vm.fault_at = at.1 }
+    }
+    if line.is_empty() { return .None }
+    let parts: Vec<str> = []
+    for s in line.split("\t") { parts.push(s.clone()) }
+    if parts.len() < 5 { return .None }
+    if parts[0] == "!exit" {
+        vm.exit_code = parse_int(parts[2]) ?? 0
+        let cause = parts[4].split("\u{2}")
+        if cause.len() == 2 {
+            let message = cause[1].replace("\u{1}", "\n")
+            vm.exit_cause = .Some(vm.err(cause[0], move message, (parse_int(parts[1]) ?? 0).to_u32()))
+        }
+        return .Some(Err { id: EXITING })
+    }
+    let message = parts[4].replace("\u{1}", "\n")
+    let e = vm.err(parts[0], move message, (parse_int(parts[1]) ?? 0).to_u32())
+    vm.errs.all[e.id.to_u64()].status = parse_int(parts[2]) ?? 0
+    vm.errs.all[e.id.to_u64()].signal = parse_int(parts[3]) ?? 0
+    .Some(e)
+}
+
+// ---------------------------------------------------------------------------
+// Pipelines
+
+fn Vm.pipeline(mut vm: Vm, n: Node) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let count = vm.code.count(n.a)
+    if !vm.shells.is_empty() {
+        for k in 0..count {
+            let s = vm.code.nodes[vm.code.item(n.a, k).to_u64()]
+            if s.op != Op.Cmd || vm.code.count(s.a) == 0 || vm.code.item(s.a, 0) != ITEM_TEXT { continue }
+            if vm.is_foreign(vm.word(vm.code.item(s.a, 1))?) { fail vm.foreign_refusal(s.pos) }
+        }
+    }
+    if vm.dry {
+        // Stages still evaluate their words and check their grants.
+        for k in 0..count { if vm.code.nodes[vm.code.item(n.a, k).to_u64()].op == Op.Cmd { let _ = vm.run(vm.code.item(n.a, k))? } }
+        return Exit { status: 0, signal: 0, raw: 0 }
+    }
+    if !vm.caps.run.all {
+        // Every plain stage is authorized before the first one starts.
+        for k in 0..count {
+            let id = vm.code.item(n.a, k)
+            if !vm.external(id) || vm.code.item(vm.code.nodes[id.to_u64()].a, 0) != ITEM_TEXT { continue }
+            let head = vm.word(vm.code.item(vm.code.nodes[id.to_u64()].a, 1))?
+            vm.need_run(head, vm.code.nodes[id.to_u64()].pos)?
+        }
+    }
+    for k in 0..count {
+        let s = vm.code.nodes[vm.code.item(n.a, k).to_u64()]
+        if s.op == Op.Cmd && vm.code.count(s.a) > 1 && vm.code.item(s.a, 0) == ITEM_TEXT {
+            let c = vm.code.nodes[vm.code.item(s.a, 1).to_u64()]
+            if c.op == Op.Const && vm.code.consts[c.a.to_u64()] is .Str(w) && vm.h.strs[w.to_u64()] == "source" {
+                let e = vm.err("FEATURE_UNSUP", "native source requires a direct foreground command", n.pos)
+                vm.errs.all[e.id.to_u64()].past = vm.pipe_end(n)
+                fail e
+            }
+        }
+        vm.joined(vm.code.item(n.a, k), false, false)?
+    }
+    if !vm.in_stage { vm.measure(n) }
+    vm.survey(vm.code.nodes.len().to_u32(), n, n.pos)?
+    if vm.stdin.len() > vm.stdin_at { vm.hand_off(n.pos)? }
+    let g = Graph.new()
+    let input = vm.in_fd
+    let final = vm.out_fd
+    let memory: i32 = -1
+    let outer = vm.graph_out
+    let collecting = vm.collecting
+    if n.flag & 1 != 0 { vm.collecting = true }
+    let reads: Vec<i32> = []
+    let writes: Vec<i32> = []
+    let held = vm.graph_fds.len()
+    let trouble: Option<Err> = .None
+    let forks = false
+    vm.flush()
+    vm.stages.clear()
+    for k in 0..count {
+        if !vm.external(vm.code.item(n.a, k)) { forks = true }
+        if k + 1 < count {
+            let pair = vm.pipe(n.pos)?
+            reads.push(pair.read)
+            writes.push(pair.write)
+        }
+    }
+    g.patient = !forks
+    if final == MEMORY {
+        let pair = vm.pipe(n.pos)?
+        final = pair.write
+        memory = pair.read
+        vm.graph_fds.push(memory)
+        vm.graph_fds.push(final)
+    }
+    for fd in reads { vm.graph_fds.push(fd) }
+    for fd in writes { vm.graph_fds.push(fd) }
+    let reports: (i32, i32, i32) = if forks { vm.open_reports() } else { (-1, -1, vm.report_fd) }
+    vm.graph_out = final
+    // Programs are ready to start before the first one does, so that nothing
+    // runs when a later stage turns out to be invalid.
+    let ready: Vec<Option<Prepared>> = [.None for _ in 0..count]
+    for turn in 0..2 {
+        for k in 0..count {
+            let id = vm.code.item(n.a, k)
+            if trouble.is_some() || !vm.external(id) || vm.is_live(id) { continue }
+            if turn == 0 {
+                let output = if k + 1 < count { writes[k] } else { final }
+                let io = Io { input: if k == 0 { input } else { reads[k - 1] }, output, error: if vm.err_fd == MEMORY { output } else { vm.err_fd } }
+                match (try vm.ready_words(id, io)) {
+                    .Ok(p) => { ready[k] = .Some(move p) }
+                    .Err(e) => { trouble = .Some(e) }
+                }
+            } else if std.mem.take(mut ready[k]) is .Some(p) {
+                if (try vm.ready_streams(id, mut p)) is .Err(e) { trouble = .Some(e) }
+                for fd in p.opened { vm.graph_fds.push(fd) }
+                ready[k] = .Some(move p)
+            }
+        }
+    }
+    let front: i64 = -1
+    let asked = false
+    for r in ready { if r is .Some(p) { if p.setup.tty == WANTED || p.setup.front == WANTED { asked = true } } }
+    if trouble.is_none() {
+        for k in 0..count { if ready[k].is_none() && vm.asks_terminal(vm.code.item(n.a, k)) { trouble = .Some(vm.graph_err("KASH_TERMINAL_UNSUPPORTED", "callable graph stages require process ports", n.pos, vm.pipe_end(n))) } }
+        if trouble.is_none() && (vm.loan.tty || asked) { match (try vm.borrow(mut ready, Io { input, output: final, error: vm.err_fd }, n.pos, vm.pipe_end(n))) {
+            .Ok(k) => { front = k }
+            .Err(e) => { trouble = .Some(e) }
+        } }
+    }
+    for k in 0..count {
+        if trouble.is_some() { break }
+        let id = vm.code.item(n.a, k)
+        vm.loan.apart = front == k.to_i64()
+        let output = if k + 1 < count { writes[k] } else { final }
+        let io = Io { input: if k == 0 { input } else { reads[k - 1] }, output, error: if vm.err_fd == MEMORY { output } else { vm.err_fd } }
+        vm.rejoin = output
+        let last = k
+        while last + 1 < count && vm.is_filter(vm.code.item(n.a, last + 1)) { last += 1 }
+        vm.bypass = if last + 1 < count { writes[last] } else { final }
+        vm.stage_accept = []
+        if !vm.who.is_empty() && k > 0 { vm.words.push("|") }
+        match (try vm.start_stage(id, io, k == 0, std.mem.take(mut ready[k]))) {
+            .Ok(s) => g.add(s.0, s.1, vm.stage_accept.clone(), id),
+            .Err(e) => {
+                trouble = .Some(e)
+                break
+            }
+        }
+    }
+    for r in ready { if r is .Some(p) { vm.close_all(p.opened) } }
+    vm.graph_out = outer
+    vm.graph_fds.truncate(held)
+    // Every stage holds its own copies of the channel ends it uses.
+    vm.drop_channels()
+    for fd in reads { let _ = Posix.close(fd) }
+    for fd in writes { let _ = Posix.close(fd) }
+    if memory >= 0 { let _ = Posix.close(final) }
+    if forks { vm.close_reports(reports) }
+    vm.loan.apart = false
+    if trouble is .Some(e) {
+        g.cancel()
+        if memory >= 0 { let _ = Posix.close(memory) }
+        let _ = vm.finish_graph(mut g, -1)
+        vm.give_back()
+        if reports.0 >= 0 { let _ = Posix.close(reports.0) }
+        vm.collecting = collecting
+        return vm.start_failure(e)?
+    }
+    let shown: Option<Shown> = if vm.who.is_empty() { .None } else { .Some(vm.command_started(std.mem.take(mut vm.words))) }
+    let result = vm.finish_graph(mut g, memory)
+    vm.give_back()
+    if shown is .Some(s) { vm.command_ended(s) }
+    vm.collecting = collecting
+    if vm.stage_held && !vm.in_stage && vm.watch.stop != 0 && !vm.cleaning {
+        if reports.0 >= 0 { let _ = Posix.close(reports.0) }
+        vm.interrupted()?
+    }
+    for e in g.exits { vm.stages.push(e) }
+    if result.status == TIMED_OUT {
+        if reports.0 >= 0 { let _ = Posix.close(reports.0) }
+        let e = vm.err("RECIPE_TIMEOUT", "recipe timed out", n.pos)
+        vm.timed_at(e, n.pos, vm.pipe_end(n))
+        vm.fault = .Some(e)
+        vm.stages.clear()
+        return Exit { status: 1, signal: 0, raw: 0 }
+    }
+    if forks { vm.adopt_report(result, reports.0)? }
+    if result.status != 0 && vm.fault is .Some(f) { vm.timed_at(f, n.pos, vm.pipe_end(n)) }
+    if result.status != 0 && vm.fault.is_none() { vm.point_out(n.pos, vm.fault_at) }
+    result
+}
+
+/// Attaches the reported cause to a failed graph.
+fn Vm.adopt_report(mut vm: Vm, e: Exit, fd: i32) needs { std.os.Libc, Posix } fails { Err } {
+    let cause = vm.read_report(fd)
+    if cause is .Some(c) && c.id == EXITING && e.status != 0 { fail c }
+    if e.status != 0 { vm.fault = cause }
+}
+
+fn Vm.is_filter(vm: Vm, id: u32) -> bool {
+    let n = vm.code.nodes[id.to_u64()]
+    n.op == Op.Conn && n.flag & 15 == G_FILTER
+}
+
+/// Closes inherited graph descriptors a forked stage does not use.
+fn Vm.release(mut vm: Vm, io: Io) needs { Posix } {
+    for fd in vm.graph_fds {
+        if fd != io.input && fd != io.output && fd != io.error && fd != vm.graph_out && fd != vm.rejoin && fd != vm.bypass { let _ = Posix.close(fd) }
+    }
+    vm.graph_fds.clear()
+}
+
+/// How many programs of a graph no other one feeds.
+fn Vm.roots(vm: Vm, id: u32) -> u64 {
+    let n = vm.code.nodes[id.to_u64()]
+    if n.op == Op.Pipe { return vm.roots(vm.code.item(n.a, 0)) }
+    if n.op != Op.Conn { return 1 }
+    match n.flag & 15 {
+        0 | 1 => {
+            let sum: u64 = 0
+            for k in 0..vm.code.count(n.a) { sum += vm.roots(vm.code.item(n.a, k)) }
+            sum
+        }
+        8 => 0,
+        10 => vm.roots(n.a),
+        _ => 1,
+    }
+}
+
+/// Refuses members of groups that redirect what the graph connects.
+fn Vm.joined(mut vm: Vm, id: u32, fed: bool, read: bool) fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    let count = if n.op == Op.Pipe || n.op == Op.Conn && n.flag & 15 <= G_BALANCE || n.op == Op.Cmd { vm.code.count(n.a) } else { 0 }
+    match n.op {
+        .Pipe => { for k in 0..count { vm.joined(vm.code.item(n.a, k), fed && k == 0, read && k + 1 == count)? } }
+        .Conn => {
+            let kind = n.flag & 15
+            let from = fed || kind == G_BROADCAST || kind == G_BALANCE
+            let to = read || kind == G_MERGE || from && n.b & P_MERGED != 0
+            for k in 0..count { vm.joined(vm.code.item(n.a, k), from, to)? }
+        }
+        .Cmd if (fed || read) && !(fed && vm.is_live(id)) => {
+            for k in 0..count / 3 {
+                let kind = vm.code.item(n.a, k * 3)
+                let out = kind == ITEM_OUT || kind == ITEM_APPEND
+                if !(fed && kind == ITEM_IN || read && out) { continue }
+                let at = vm.code.nodes[vm.code.item(n.a, k * 3 + 1).to_u64()].pos
+                let s = vm.source_of(at)
+                let base = vm.code.sources[s].base
+                let end = vm.span_end(s, (at - base).to_u64())
+                let text = vm.code.sources[s].text.view_of()
+                let from = (at - base).to_u64()
+                while from > 0 && (text[from - 1] == ' ' || text[from - 1] == '\t') { from -= 1 }
+                while from > 0 && (text[from - 1] == '<' || text[from - 1] == '>') { from -= 1 }
+                let e = vm.err("KASH_DOUBLE_CONSUME", if out { "stdout redirection conflicts with graph output" } else { "stdin redirection conflicts with graph input" }, base + from.to_u32())
+                vm.errs.all[e.id.to_u64()].past = base + end.to_u32()
+                fail e
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Checks the programs and files a graph names literally before any of it
+/// starts, so that a mistake in one member never truncates another's output.
+fn Vm.survey(mut vm: Vm, id: u32, n: Node, pos: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    match n.op {
+        .Pipe => { for k in 0..vm.code.count(n.a) { vm.survey(vm.code.item(n.a, k), vm.code.nodes[vm.code.item(n.a, k).to_u64()], pos)? } }
+        .Conn => match n.flag & 15 {
+            0 | 1 | 2 | 3 => { for k in 0..vm.code.count(n.a) { vm.survey(vm.code.item(n.a, k), vm.code.nodes[vm.code.item(n.a, k).to_u64()], pos)? } }
+            4 => vm.survey(n.b, vm.code.nodes[n.b.to_u64()], pos)?,
+            6 | 9 => vm.survey(n.a, vm.code.nodes[n.a.to_u64()], pos)?,
+            _ => {}
+        },
+        .Cmd => {
+            let k: u64 = 0
+            let moved = false
+            let first = NONE
+            while k < vm.code.count(n.a) {
+                let kind = vm.code.item(n.a, k)
+                if kind == ITEM_SET || kind == ITEM_ENV { moved = true }
+                if first == NONE && is_word_item(kind) { first = vm.code.item(n.a, k + 1) }
+                k += 3
+            }
+            if moved { return }
+            if vm.caps.run.all && vm.external(id) {
+                let head = vm.word(first)?
+                if vm.desk.alias(head) < vm.desk.aliases.len() || vm.desk.edit.ready && head == "history" { return }
+                if (if head.contains("/") { !exists(head) } else { vm.executable(head).is_none() }) { fail vm.missing_tool(head, n.pos) }
+            }
+            k = 0
+            while k < vm.code.count(n.a) {
+                let kind = vm.code.item(n.a, k)
+                let c = vm.code.nodes[vm.code.item(n.a, k + 1).to_u64()]
+                k += 3
+                if !is_file_item(kind) || c.op != Op.Const { continue }
+                let .Str(s) = vm.code.consts[c.a.to_u64()] else { continue }
+                let path = vm.h.strs[s.to_u64()].clone()
+                if path.is_empty() || path.contains("\0") { continue }
+                if kind == 5 {
+                    if (try vm.need_read(path, "", c.pos)) is .Ok(_) && !exists(path) && !vm.deferred(path) { fail vm.err("HOST_FAIL", "cannot open graph input", pos) }
+                } else if (try vm.need_write(path, "", c.pos)) is .Ok(_) && (is_dir(path) || !is_dir(dirname(path))) { fail vm.err("HOST_FAIL", "cannot open graph output", pos) }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a program reads its input through an argument, which it then holds.
+fn Vm.is_live(vm: Vm, id: u32) -> bool {
+    let n = vm.code.nodes[id.to_u64()]
+    for k in 0..vm.code.count(n.a) / 3 { if vm.code.item(n.a, k * 3) == ITEM_LIVE { return true } }
+    false
+}
+
+/// Evaluates the words of a program and checks that it may and can run.
+fn Vm.ready_words(mut vm: Vm, id: u32, io: Io) -> Prepared needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    let p = vm.prepared()
+    p.io = io
+    let k: u64 = 0
+    vm.busy += 1
+    while k < vm.code.count(n.a) {
+        let kind = vm.code.item(n.a, k)
+        if kind == ITEM_SET && vm.h.names[vm.code.item(n.a, k + 2).to_u64()] == "cwd" {
+            p.setup.dir = vm.word_for(vm.code.item(n.a, k + 1), "setup cwd:")?
+            vm.stage_dir = p.setup.dir.clone()
+        }
+        if is_word_item(kind) { vm.push_item(n, k, mut p)? }
+        k += 3
+    }
+    if !vm.desk.aliases.is_empty() { vm.expand_alias(n, mut p) }
+    if vm.is_foreign(p.argv[0]) { fail vm.foreign_refusal(n.pos) }
+    vm.need_run(p.argv[0], n.pos)?
+    vm.note_env([])
+    vm.busy -= 1
+    p
+}
+
+/// Evaluates the settings of a program and opens its files.
+fn Vm.ready_streams(mut vm: Vm, id: u32, mut p: Prepared) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.busy += 1
+    vm.redirects(vm.code.nodes[id.to_u64()], mut p, true)?
+    vm.busy -= 1
+}
+
+/// Starts one stage; returns its pid, or -1 and an immediate exit.
+fn Vm.start_stage(mut vm: Vm, id: u32, io: Io, first: bool, move ready: Option<Prepared>) -> (i32, Exit) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    let ok = Exit { status: 0, signal: 0, raw: 0 }
+    if vm.desk.edit.ready && vm.history_stage(id)? is .Some(rows) {
+        vm.flush()
+        let pid = vm.fork(n.pos)?
+        if pid != 0 { return (pid, ok) }
+        let _ = write_fd(io.output, rows)
+        quit(0)
+    }
+    if vm.external(id) {
+        let p = if ready is .Some(r) { move r } else {
+            let made = vm.ready_words(id, io)?
+            vm.ready_streams(id, mut made)?
+            made
+        }
+        vm.stage_accept = p.setup.accept.clone()
+        if !vm.who.is_empty() {
+            for w in p.argv { vm.words.push(w.clone()) }
+            if p.setup.aside { vm.words = graph_words(std.mem.take(mut vm.words)) }
+        }
+        // A small in-process result fits an empty pipe without blocking.
+        if first && n.flag == HEAD_AUTO && !p.setup.used && p.opened.is_empty() {
+            let held = std.mem.take(mut vm.out)
+            let old = vm.out_fd
+            vm.out_fd = MEMORY
+            let r = vm.builtin(p.argv, Io { input: io.input, output: MEMORY, error: io.error })
+            vm.out_fd = old
+            let made = std.mem.replace(mut vm.out, move held)
+            if r is .Some(_) && vm.gauge.fd >= 0 { vm.gauge_program(vm.gauge.find(id * 2), p.argv[0]) }
+            if r is .Some(status) {
+                if made.len() <= 32768 {
+                    let _ = write_fd(p.io.output, made.view_of())
+                    return (-1, Exit { status, signal: 0, raw: 0 })
+                }
+            }
+        }
+        if vm.gauge.fd >= 0 { vm.gauge_program(vm.gauge.find(id * 2), p.argv[0]) }
+        let r = try vm.spawn(p.argv, p.io, p.setup, n.pos)
+        vm.close_all(p.opened)
+        return (r?, ok)
+    }
+    let pid = vm.fork(n.pos)?
+    if pid != 0 { return (pid, ok) }
+    // Every other stage has a pipe of its own, also inside a first one.
+    vm.shared_in = first
+    vm.adopt(io)
+    let filter = vm.is_filter(id)
+    if !filter {
+        vm.graph_out = io.output
+        vm.rejoin = -1
+        vm.bypass = -1
+    }
+    vm.release(io)
+    vm.keep_channels(id)
+    let r = try vm.stage_body(id)
+    vm.finish_fork(r)
+    (0, ok)
+}
+
+/// Runs a stage inside a forked child.
+fn Vm.stage_body(mut vm: Vm, id: u32) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.in_stage = vm.forked
+    let n = vm.code.nodes[id.to_u64()]
+    let ok = Exit { status: 0, signal: 0, raw: 0 }
+    if vm.in_stage { vm.gauge_enter(id * 2 + (if n.op == Op.Conn && n.flag & 15 == G_MERGE { 1 } else { 0 })) }
+    if n.op != Op.Conn {
+        // Functions clean up when they are cancelled.
+        let call = n.op != Op.Cmd || (n.b != NONE && vm.code.nodes[n.b.to_u64()].op != Op.Qual)
+        if call { vm.hold_stage() }
+        vm.last_value = Val.Unset
+        let e = vm.run(id)?
+        if vm.gauge.own >= 0 {
+            vm.flush()
+            vm.gauge_result(if e.status != 0 { vm.fault } else { .None }, vm.last_value)
+        }
+        // Nobody reads any more: that ends the stage quietly.
+        if vm.in_stage && e.status == 141 {
+            vm.io_error = true
+            vm.fault = .None
+            return e
+        }
+        if vm.fault is .Some(f) && e.status != 0 { vm.tell(f) }
+        return e
+    }
+    match n.flag & 15 {
+        0 | 1 => vm.group_stage(n)?,
+        2 | 3 => vm.fan_out(n)?,
+        4 => vm.filter_stage(n)?,
+        5 => {
+            if n.b == 1 {
+                vm.copy_input(vm.in_fd)
+                return ok
+            }
+            while vm.next_record('\n')? is .Some(line) {
+                if !((try line.to_str()) is .Ok(_)) { fail vm.err("KASH_FRAME_ENCODING", "line frame is not valid UTF-8", n.pos) }
+                if vm.terminated { line.push_byte('\n') }
+                vm.emit(line.view_of())
+                if vm.io_error { break }
+            }
+            ok
+        }
+        6 => vm.each_stage(n)?,
+        7 => {
+            let path = vm.word(n.a)?
+            vm.need_write(path, "", n.pos)?
+            let fd = vm.open(path, O_WRONLY | O_CREAT | (if n.b == 1 { O_APPEND } else { O_TRUNC }), n.pos)?
+            let buf = std.bytes.Bytes.new()
+            while true {
+                vm.gauge.wait(S_INPUT)
+                let got = read_fd(vm.in_fd, mut buf, 65536)
+                if got == 0 { break }
+                vm.gauge.got(0, got)
+                if !write_fd(fd, buf.view_of()) { return Exit { status: 1, signal: 0, raw: 0 } }
+                vm.emit(buf.view_of())
+                if vm.io_error { break }
+                buf.clear()
+            }
+            ok
+        }
+        8 => {
+            let .Some(c) = vm.channel(n.a) else { fail vm.unbound(n.pos) }
+            vm.copy_input(c.1)
+            ok
+        }
+        9 => {
+            let p = vm.prepared()
+            vm.redirects(vm.code.nodes[n.a.to_u64()], mut p, true)?
+            vm.out_fd = p.io.output
+            vm.copy_input(vm.in_fd)
+            ok
+        }
+        11 => {
+            vm.hold_stage()
+            let v = vm.eval(n.a)?
+            vm.flush()
+            vm.gauge_result(.None, v)
+            ok
+        }
+        _ => vm.channel_graph(n)?,
+    }
+}
+
+fn Vm.copy_input(mut vm: Vm, fd: i32) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    while !vm.io_error && read_fd(fd, mut buf, 65536) > 0 {
+        vm.emit(buf.view_of())
+        vm.flush()
+        buf.clear()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Named channels
+
+fn Vm.unbound(mut vm: Vm, pos: u32) -> Err { vm.err("KASH_CHANNEL_UNBOUND", "channel is not declared in this graph's lexical scope", pos) }
+
+/// The `(name, read, write)` entry of a channel in scope.
+fn Vm.channel(vm: Vm, name: u32) -> Option<(u32, i32, i32)> {
+    let k = vm.channels.len()
+    while k > 0 {
+        k -= 1
+        if vm.channels[k].0 == name { return .Some(vm.channels[k]) }
+    }
+    .None
+}
+
+/// How many readers and writers of a channel a graph contains.
+fn Vm.channel_use(vm: Vm, id: u32, name: u32) -> (u64, u64) {
+    let n = vm.code.nodes[id.to_u64()]
+    let r: u64 = 0
+    let w: u64 = 0
+    match n.op {
+        .Cmd => {
+            let k: u64 = 0
+            while k < vm.code.count(n.a) {
+                let kind = vm.code.item(n.a, k)
+                if vm.code.item(n.a, k + 2) == name {
+                    if kind == ITEM_CHANNEL { w += 1 }
+                    if kind == ITEM_LIVE { r += 1 }
+                }
+                k += 3
+            }
+        }
+        .Pipe => {
+            for k in 0..vm.code.count(n.a) {
+                let u = vm.channel_use(vm.code.item(n.a, k), name)
+                r += u.0
+                w += u.1
+            }
+        }
+        .Conn => match n.flag & 15 {
+            0 | 1 | 2 | 3 => {
+                for k in 0..vm.code.count(n.a) {
+                    let u = vm.channel_use(vm.code.item(n.a, k), name)
+                    r += u.0
+                    w += u.1
+                }
+            }
+            4 => { return vm.channel_use(n.b, name) }
+            6 | 9 => { return vm.channel_use(n.a, name) }
+            8 => { if n.a == name { r += 1 } }
+            _ => {}
+        },
+        _ => {}
+    }
+    (r, w)
+}
+
+/// Creates the channels of one graph and runs it.
+fn Vm.channel_graph(mut vm: Vm, n: Node) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    for k in 0..vm.code.count(n.b) {
+        let name = vm.code.item(n.b, k)
+        let u = vm.channel_use(n.a, name)
+        if u.0 > 1 { fail vm.err("KASH_CHANNEL_DUP_READER", "channel has more than one reader; use broadcast", n.pos) }
+        if u.1 > 1 { fail vm.err("KASH_CHANNEL_DUP_WRITER", "channel has more than one writer; use merge", n.pos) }
+        if u.0 != 1 || u.1 != 1 { fail vm.err("KASH_CHANNEL_UNBOUND", "both channel endpoints must belong to the same constructed graph", n.pos) }
+        let pair = vm.pipe(n.pos)?
+        vm.channels.push((name, pair.read, pair.write))
+    }
+    if vm.feedback(n) { fail vm.err("KASH_GRAPH_CYCLE", "named channels introduce unsupported feedback", n.pos) }
+    let e = vm.run(n.a)?
+    if vm.fault is .Some(f) && e.status != 0 { vm.tell(f) }
+    e
+}
+
+/// Whether channels make some concurrent member wait for itself. Members are
+/// compared as wholes: a member that reads a channel depends on its writer.
+fn Vm.feedback(vm: Vm, n: Node) -> bool {
+    let members: Vec<u32> = []
+    vm.members_of(n.a, mut members)
+    let count = members.len()
+    let reach: Vec<Vec<bool>> = []
+    for a in 0..count {
+        let row: Vec<bool> = []
+        for b in 0..count {
+            let linked = false
+            for k in 0..vm.code.count(n.b) {
+                let name = vm.code.item(n.b, k)
+                if vm.channel_use(members[a], name).1 > 0 && vm.channel_use(members[b], name).0 > 0 { linked = true }
+            }
+            row.push(linked)
+        }
+        reach.push(row)
+    }
+    for k in 0..count {
+        for a in 0..count { for b in 0..count { if reach[a][k] && reach[k][b] { reach[a][b] = true } } }
+    }
+    for k in 0..count { if reach[k][k] { return true } }
+    false
+}
+
+fn Vm.members_of(vm: Vm, id: u32, mut out: Vec<u32>) {
+    let n = vm.code.nodes[id.to_u64()]
+    if n.op == Op.Conn && n.flag & 15 <= G_BALANCE {
+        for k in 0..vm.code.count(n.a) { vm.members_of(vm.code.item(n.a, k), mut out) }
+        return
+    }
+    if n.op == Op.Pipe && vm.code.count(n.a) == 1 {
+        vm.members_of(vm.code.item(n.a, 0), mut out)
+        return
+    }
+    out.push(id)
+}
+
+/// Closes channel ends that the stage `id` does not use, so readers see EOF.
+/// Closed ends become -1: their numbers may be reused by later pipes.
+fn Vm.keep_channels(mut vm: Vm, id: u32) needs { Posix } {
+    for k in 0..vm.channels.len() {
+        let c = vm.channels[k]
+        let u = vm.channel_use(id, c.0)
+        if u.0 == 0 && c.1 >= 0 {
+            let _ = Posix.close(c.1)
+            c.1 = -1
+        }
+        if u.1 == 0 && c.2 >= 0 {
+            let _ = Posix.close(c.2)
+            c.2 = -1
+        }
+        vm.channels[k] = c
+    }
+}
+
+/// Closes every channel end once all members hold their own copies.
+fn Vm.drop_channels(mut vm: Vm) needs { Posix } {
+    for c in vm.channels {
+        if c.1 >= 0 { let _ = Posix.close(c.1) }
+        if c.2 >= 0 { let _ = Posix.close(c.2) }
+    }
+    vm.channels.clear()
+}
+
+// ---------------------------------------------------------------------------
+// Groups and multiplexers
+
+/// Whether a member is a program with fixed words, which reads files at most.
+fn Vm.is_fixed(vm: Vm, id: u32) -> bool {
+    if !vm.forked || vm.gauge.fd >= 0 || vm.gauge.own >= 0 || !vm.who.is_empty() || !vm.desk.aliases.is_empty() || vm.err_fd == MEMORY || vm.stdin.len() > vm.stdin_at || !vm.external(id) { return false }
+    let n = vm.code.nodes[id.to_u64()]
+    for k in 0..vm.code.count(n.a) / 3 {
+        let kind = vm.code.item(n.a, k * 3)
+        if kind != ITEM_TEXT && kind != ITEM_IN || vm.code.nodes[vm.code.item(n.a, k * 3 + 1).to_u64()].op != Op.Const { return false }
+    }
+    true
+}
+
+/// Starts such a program without a fork, so that it is under way before the
+/// next member. None leaves it, and any failure to report, to a fork.
+fn Vm.start_fixed(mut vm: Vm, id: u32, io: Io, pos: u32) -> Option<i32> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let busy = vm.busy
+    let pid: Option<i32> = .None
+    if (try vm.ready_words(id, io)) is .Ok(p) {
+        let inside = match p.argv[0] {
+            "true" | "false" | "echo" | "printf" | "test" | "[" | "source" | "kill" => true,
+            _ => false,
+        }
+        if !inside && (try vm.ready_streams(id, mut p)) is .Ok(_) && (try vm.spawn(p.argv, p.io, p.setup, pos)) is .Ok(made) { pid = .Some(made) }
+        vm.close_all(p.opened)
+    }
+    vm.busy = busy
+    pid
+}
+
+/// Forks one member with its own streams.
+fn Vm.start_member(mut vm: Vm, id: u32, io: Io, spare: Vec<i32>, pos: u32) -> i32 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if vm.is_fixed(id) && vm.start_fixed(id, io, vm.code.nodes[id.to_u64()].pos) is .Some(pid) { return pid }
+    let pid = vm.fork(pos)?
+    if pid != 0 { return pid }
+    for fd in spare { let _ = Posix.close(fd) }
+    vm.adopt(io)
+    vm.graph_out = io.output
+    vm.keep_channels(id)
+    let r = try vm.stage_body(id)
+    vm.finish_fork(r)
+    0
+}
+
+/// Runs every member concurrently and merges their output by complete lines,
+/// so that concurrent records never interleave.
+fn Vm.group_stage(mut vm: Vm, n: Node) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let g = Graph.new()
+    let reads: Vec<i32> = []
+    // When several members could read the input, none of them gets it.
+    let outer = vm.in_fd
+    let roots: u64 = 0
+    for k in 0..vm.code.count(n.a) { roots += vm.roots(vm.code.item(n.a, k)) }
+    let closed = vm.open("/dev/null", O_RDONLY, n.pos)?
+    if roots != 1 { vm.in_fd = closed }
+    for k in 0..vm.code.count(n.a) {
+        let pair = vm.pipe(n.pos)?
+        reads.push(pair.read)
+        let id = vm.code.item(n.a, k)
+        let io = Io { input: vm.in_fd, output: pair.write, error: vm.err_fd }
+        let pid = vm.start_member(id, io, reads, n.pos)?
+        let _ = Posix.close(pair.write)
+        g.add(pid, Exit { status: 0, signal: 0, raw: 0 }, [], NONE)
+        g.ids.push(id)
+    }
+    vm.in_fd = outer
+    let _ = Posix.close(closed)
+    vm.drop_channels()
+    vm.merge(mut reads, n, mut g)?
+    vm.gauge_done()
+    vm.finish_members(mut g, n)
+}
+
+/// The length of the longest record in `data`.
+fn longest(data: [u8]) -> u64 {
+    let most: u64 = 0
+    let from: u64 = 0
+    while from < data.len {
+        let end = std.num.min(std.bytes.find_byte(data, from, data.len, '\n') + 1, data.len)
+        most = std.num.max(most, end - from)
+        from = end
+    }
+    most
+}
+
+fn Vm.over_budget(mut vm: Vm, n: Node) -> Err { vm.err("KASH_BUFFER_LIMIT", "complete line frame exceeds the configured operator byte budget", if n.c > 0 && n.c != NONE { n.c } else { n.pos }) }
+
+/// Forwards records from several pipes, in ready order or strict rotation;
+/// bytes without frames go on as they arrive.
+/// Member `k` of `g` writes `fds[k]`.
+fn Vm.merge(mut vm: Vm, mut fds: Vec<i32>, n: Node, mut g: Graph) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let rotate = n.b & P_ROTATE != 0
+    let raw = n.c == NONE
+    // Records of a framed merge fit its buffer.
+    let budget = if (n.b >> 5) & 2047 == 1 && (n.b >> 3) & 3 == 0 { (n.b >> 16).to_u64() } else { 0 }
+    let bufs: Vec<std.bytes.Bytes> = []
+    let live: u64 = fds.len()
+    for _ in 0..fds.len() { bufs.push(std.bytes.Bytes.new()) }
+    let turn: u64 = 0
+    while live > 0 && !vm.io_error {
+        if rotate {
+            // Read from the member whose turn it is until it has a record.
+            if fds[turn] < 0 && bufs[turn].is_empty() {
+                turn = (turn + 1) % fds.len()
+                continue
+            }
+            let end = std.bytes.find_byte(bufs[turn].view_of(), 0, bufs[turn].len(), '\n')
+            if end == bufs[turn].len() && fds[turn] >= 0 {
+                vm.flush()
+                vm.gauge.wait(S_INPUT)
+                let got = read_fd(fds[turn], mut bufs[turn], 65536)
+                vm.gauge.got(turn, got)
+                if got == 0 {
+                    vm.member_closed(mut fds, turn, mut g)
+                    if bufs[turn].is_empty() { live -= 1 }
+                }
+                continue
+            }
+            let take = std.num.min(end + 1, bufs[turn].len())
+            if budget > 0 && take > budget { fail vm.over_budget(n) }
+            vm.emit(bufs[turn].view_range(0, take))
+            bufs[turn].consume(take)
+            if bufs[turn].is_empty() && fds[turn] < 0 { live -= 1 }
+            turn = (turn + 1) % fds.len()
+            continue
+        }
+        let batch = std.os.poll_batch(-1, 1)
+        let most = std.num.min(fds.len(), 16)
+        for k in 0..most { batch.items[k] = std.os.PollFd { fd: fds[k], events: 1, revents: 0 } }
+        vm.flush()
+        vm.gauge.wait(S_INPUT)
+        let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(most), -1)
+        for k in 0..most {
+            if fds[k] < 0 || batch.items[k].revents == 0 { continue }
+            let got = read_fd(fds[k], mut bufs[k], 65536)
+            vm.gauge.got(k, got)
+            if budget > 0 && longest(bufs[k].view_of()) > budget { fail vm.over_budget(n) }
+            if got == 0 {
+                vm.emit(bufs[k].view_of())
+                bufs[k].clear()
+                vm.member_closed(mut fds, k, mut g)
+                live -= 1
+                continue
+            }
+            if raw {
+                vm.emit(bufs[k].view_of())
+                bufs[k].clear()
+            } else if std.bytes.rfind_byte(bufs[k].view_of(), '\n') is .Some(at) {
+                vm.emit(bufs[k].view_range(0, at + 1))
+                bufs[k].consume(at + 1)
+            }
+        }
+    }
+    for fd in fds { if fd >= 0 { let _ = Posix.close(fd) } }
+    vm.flush()
+}
+
+fn Vm.member_closed(mut vm: Vm, mut fds: Vec<i32>, k: u64, mut g: Graph) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let _ = Posix.close(fds[k])
+    fds[k] = -1
+    if k < g.pids.len() && !g.done[k] {
+        // A member normally ends right after closing its output.
+        let tries: u64 = 0
+        while tries < 100 {
+            if reap(g.pids[k], false) is .Some(e) {
+                vm.member_done(mut g, k, e)
+                return
+            }
+            tries += 1
+            pause(200000)
+        }
+    }
+}
+
+/// `|(broadcast)` copies input to every member; `|(balance)` deals records.
+fn Vm.fan_out(mut vm: Vm, n: Node) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let g = Graph.new()
+    let writes: Vec<i32> = []
+    let reads: Vec<i32> = []
+    let spare: Vec<i32> = []
+    let merged = n.b & 4 != 0
+    for k in 0..vm.code.count(n.a) {
+        let feed = vm.pipe(n.pos)?
+        let id = vm.code.item(n.a, k)
+        let io = Io { input: feed.read, output: vm.out_fd, error: vm.err_fd }
+        spare.push(feed.write)
+        if merged {
+            let made = vm.pipe(n.pos)?
+            io.output = made.write
+            reads.push(made.read)
+            spare.push(made.read)
+        }
+        let pid = vm.start_member(id, io, spare, n.pos)?
+        let _ = Posix.close(feed.read)
+        if merged { let _ = Posix.close(io.output) }
+        g.add(pid, Exit { status: 0, signal: 0, raw: 0 }, [], NONE)
+        g.ids.push(id)
+        writes.push(feed.write)
+    }
+    vm.drop_channels()
+    if merged {
+        // One process feeds the members while this one merges their output.
+        let pid = vm.fork(n.pos)?
+        if pid == 0 {
+            for fd in reads { let _ = Posix.close(fd) }
+            let r = try vm.distribute(n, mut writes)
+            if r is .Ok(_) { vm.gauge_done() }
+            let e: Result<Exit, Err> = match r {
+                .Ok(_) => .Ok(Exit { status: 0, signal: 0, raw: 0 }),
+                .Err(e) => .Err(e),
+            }
+            vm.finish_fork(e)
+        }
+        g.add(pid, Exit { status: 0, signal: 0, raw: 0 }, [], NONE)
+        for fd in writes { let _ = Posix.close(fd) }
+        vm.gauge.own = vm.gauge.find(vm.gauge.keys_of() + 1)
+        vm.merge(mut reads, n, mut g)?
+        vm.gauge_done()
+        return vm.finish_members(mut g, n)
+    }
+    let closed = vm.distribute(n, mut writes)?
+    vm.gauge_done()
+    if closed is .Some(k) {
+        // A member that stopped reading fails the graph.
+        let e = reap(g.pids[k], true) ?? Exit { status: 141, signal: 13, raw: 0 }
+        if e.status == 0 { e = Exit { status: 141, signal: 13, raw: 0 } }
+        vm.member_done(mut g, k, e)
+    }
+    vm.finish_members(mut g, n)
+}
+
+/// Copies or deals the input; returns the member that closed early.
+fn Vm.distribute(mut vm: Vm, n: Node, mut writes: Vec<i32>) -> Option<u64> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let closed: Option<u64> = .None
+    let _ = on_signal(13, 1)
+    if (n.b >> 3) & 3 != 0 { return vm.shed(n, mut writes)? }
+    let budget = if (n.b >> 5) & 2047 == 1 && n.b & P_MERGED == 0 { (n.b >> 16).to_u64() } else { 0 }
+    if n.flag & 15 == G_BROADCAST && budget == 0 {
+        let buf = std.bytes.Bytes.new()
+        while closed.is_none() {
+            vm.gauge.wait(S_INPUT)
+            let got = read_fd(vm.in_fd, mut buf, 65536)
+            if got == 0 { break }
+            vm.gauge.got(0, got)
+            vm.gauge.wait(S_OUTPUT)
+            for k in 0..writes.len() { if !write_fd(writes[k], buf.view_of()) { closed = .Some(k) } else { vm.gauge.sent(k, buf.view_of()) } }
+            buf.clear()
+        }
+    } else {
+        let turn: u64 = 0
+        while closed.is_none() && vm.next_record('\n')? is .Some(line) {
+            if vm.terminated { line.push_byte('\n') }
+            if budget > 0 && line.len() > budget { fail vm.over_budget(n) }
+            vm.gauge.wait(S_OUTPUT)
+            if n.flag & 15 == G_BROADCAST {
+                for k in 0..writes.len() { if !write_fd(writes[k], line.view_of()) { closed = .Some(k) } else { vm.gauge.sent(k, line.view_of()) } }
+                continue
+            }
+            if !write_fd(writes[turn], line.view_of()) { closed = .Some(turn) } else { vm.gauge.sent(turn, line.view_of()) }
+            turn = (turn + 1) % writes.len()
+        }
+    }
+    for fd in writes { let _ = Posix.close(fd) }
+    closed
+}
+
+/// One output of a lossy broadcast: its waiting records and the one that is
+/// being written, which is never given up.
+struct Outlet { fd: i32, waiting: std.VecDeque<Vec<u8>>, bytes: u64, now: Vec<u8>, at: u64 }
+
+/// Broadcasts records without waiting for slow members: each has a bounded
+/// queue that sheds records by the `:overflow` policy.
+fn Vm.shed(mut vm: Vm, n: Node, mut writes: Vec<i32>) -> Option<u64> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let policy = (n.b >> 3) & 3
+    let budget = (n.b >> 16).to_u64()
+    if budget == 0 { budget = 65536 }
+    let items = ((n.b >> 5) & 2047).to_u64()
+    if items == 0 { items = 64 }
+    if policy == P_LATEST { items = 1 }
+    let outs: Vec<Outlet> = []
+    for fd in writes {
+        let _ = try std.os.Libc.fcntl(fd, 4, O_NONBLOCK)
+        outs.push(Outlet { fd, waiting: std.VecDeque.new(), bytes: 0, now: [], at: 0 })
+    }
+    let closed: Option<u64> = .None
+    let open = true
+    while closed.is_none() {
+        // Records that are already read are dealt first.
+        while open && std.bytes.find_byte(vm.stdin.view_of(), vm.stdin_at, vm.stdin.len(), '\n') < vm.stdin.len() {
+            if vm.next_record('\n')? is .Some(line) { vm.deal(n, mut outs, mut line, policy, budget, items)? }
+        }
+        for k in 0..outs.len() { if closed.is_none() && !vm.pour(mut outs, k) { closed = .Some(k) } }
+        if closed.is_some() { break }
+        // A finished member sees the end without waiting for the others.
+        if !open {
+            for k in 0..outs.len() {
+                if outs[k].fd >= 0 && outs[k].now.is_empty() && outs[k].waiting.is_empty() {
+                    let _ = Posix.close(outs[k].fd)
+                    outs[k].fd = -1
+                }
+            }
+        }
+        let batch: Vec<u64> = [poll_entry(if open { vm.in_fd } else { -1 })]
+        let busy = false
+        for o in outs {
+            if o.now.is_empty() { batch.push(4294967295) } else {
+                busy = true
+                batch.push(o.fd.to_u64() | 17179869184)
+            }
+        }
+        if !open && !busy { break }
+        vm.gauge.wait(if busy { S_OUTPUT } else { S_INPUT })
+        let count = batch.len()
+        let _ = Posix.poll_fds(mut batch, std.ffi.CNfds.from_u64(count), -1)
+        if open && batch[0] >> 48 != 0 {
+            if vm.next_record('\n')? is .Some(line) { vm.deal(n, mut outs, mut line, policy, budget, items)? } else {
+                open = false
+            }
+        }
+    }
+    for o in outs { if o.fd >= 0 { let _ = Posix.close(o.fd) } }
+    closed
+}
+
+/// Queues one record on every output, shedding by the policy.
+fn Vm.deal(mut vm: Vm, n: Node, mut outs: Vec<Outlet>, mut line: std.bytes.Bytes, policy: u32, budget: u64, items: u64) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if vm.terminated { line.push_byte('\n') }
+    if line.len() > budget { fail vm.over_budget(n) }
+    for k in 0..outs.len() {
+        if outs[k].fd < 0 { continue }
+        let dropped: u64 = 0
+        if policy == P_DROP_NEW && (outs[k].waiting.len() >= items || outs[k].bytes + line.len() > budget) {
+            vm.gauge.queued(k, 0, 0, 1)
+            continue
+        }
+        while !outs[k].waiting.is_empty() && (outs[k].waiting.len() >= items || outs[k].bytes + line.len() > budget || policy == P_LATEST) {
+            if outs[k].waiting.pop_front() is .Some(old) { outs[k].bytes -= old.len() }
+            dropped += 1
+        }
+        outs[k].bytes += line.len()
+        outs[k].waiting.push_back(line.view_of().to_vec())
+        vm.gauge.queued(k, std.num.min(outs[k].bytes, budget), outs[k].waiting.len(), dropped)
+        let _ = vm.pour(mut outs, k)
+    }
+}
+
+/// Writes what an output takes without waiting; false when it is closed.
+fn Vm.pour(mut vm: Vm, mut outs: Vec<Outlet>, k: u64) -> bool needs { std.os.Libc, Posix } {
+    while outs[k].fd >= 0 {
+        if outs[k].now.is_empty() {
+            let .Some(next) = outs[k].waiting.pop_front() else { return true }
+            outs[k].bytes -= next.len()
+            outs[k].now = next
+            outs[k].at = 0
+        }
+        let wrote = write_part(outs[k].fd, outs[k].now[outs[k].at..])
+        if wrote < 0 { return !broken(outs[k].fd) }
+        outs[k].at += wrote.to_u64()
+        if outs[k].at == outs[k].now.len() {
+            vm.gauge.sent(k, outs[k].now)
+            outs[k].now = []
+        }
+    }
+    true
+}
+
+/// Whether the readers of a pipe have left.
+fn broken(fd: i32) -> bool needs { Posix } {
+    let batch: Vec<u64> = [fd.to_u64()]
+    Posix.poll_fds(mut batch, std.ffi.CNfds.from_u64(1), 0) > 0 && (batch[0] >> 48) & 8 != 0
+}
+
+/// Selected records enter the branch; the remainder continues downstream.
+fn Vm.filter_stage(mut vm: Vm, n: Node) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let pair = vm.pipe(n.pos)?
+    let pid = vm.fork(n.pos)?
+    if pid == 0 {
+        let _ = Posix.close(pair.write)
+        // Without a rejoin the branch is a terminal side branch.
+        let output = match n.flag & EXITS {
+            32 => vm.rejoin,
+            64 => vm.bypass,
+            _ => vm.graph_out,
+        }
+        vm.adopt(Io { input: pair.read, output, error: vm.err_fd })
+        vm.keep_channels(n.b)
+        let r = try vm.stage_body(n.b)
+        vm.finish_fork(r)
+    }
+    let _ = Posix.close(pair.read)
+    vm.drop_channels()
+    if vm.graph_out != vm.out_fd { let _ = Posix.close(vm.graph_out) }
+    if vm.bypass != vm.out_fd && vm.bypass != vm.graph_out { let _ = Posix.close(vm.bypass) }
+    let _ = on_signal(13, 1)
+    let slot = vm.base + n.c.to_u64()
+    vm.gauge.main = 1
+    let r = try vm.filter_records(n, slot, pair.write)
+    let _ = Posix.close(pair.write)
+    vm.flush()
+    if r is .Err(_) { kill_tree(pid, 15) }
+    if r is .Ok(_) { vm.gauge_done() }
+    let e = reap(pid, true) ?? Exit { status: 1, signal: 0, raw: 0 }
+    vm.gauge_exit(n.b, e, r is .Err(_))
+    r?
+    e
+}
+
+fn Vm.predicate(mut vm: Vm, n: Node, v: Val) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let p = vm.eval(n.a)?
+    if p is .Func(_) || p is .Op(_) { p = vm.callback(p, v, Val.Nil, 0, n.pos)? }
+    p
+}
+
+/// A failure of the whole operator `|(...)` at `pos`.
+fn Vm.at_operator(mut vm: Vm, code: str, message: str, pos: u32) -> Err {
+    let e = vm.err(code, message.clone(), pos)
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let text = vm.code.sources[s].text.view_of()
+    let k = (pos - base).to_u64()
+    let depth: u64 = 0
+    let quote: u8 = 0
+    while k < text.len {
+        let c = text[k]
+        if quote != 0 {
+            if c == '\\' { k += 1 } else if c == quote { quote = 0 }
+        } else if c == '"' || c == '\'' { quote = c } else if c == '(' { depth += 1 } else if c == ')' {
+            if depth <= 1 {
+                k += 1
+                let next = k
+                while next < text.len && is_blank(text[next]) { next += 1 }
+                vm.errs.all[e.id.to_u64()].past = base + (if next < text.len && text[next] == '|' { next } else { k }).to_u32()
+                return e
+            }
+            depth -= 1
+        }
+        k += 1
+    }
+    e
+}
+
+fn Vm.filter_records(mut vm: Vm, n: Node, slot: u64, branch: i32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    while vm.next_record('\n')? is .Some(line) {
+        // The predicate sees the text of the line; the branch gets its bytes.
+        let text = line.to_str() ?? std.text.from_utf8_lossy(line)
+        if text.ends_with("\r") { text = text.strip_suffix("\r") ?? text }
+        let v = vm.h.str(move text)
+        vm.stack[slot] = if n.flag & BOXED != 0 { vm.h.cell(v) } else { v }
+        let ended = vm.terminated
+        vm.pure += 1
+        let pure = vm.pure
+        let p = match (try vm.predicate(n, v)) {
+            .Ok(p) => p,
+            .Err(e) => {
+                if e.id >= STOPPING || vm.watch.stop > 0 { fail e }
+                vm.pure = pure
+                if vm.errs.all[e.id.to_u64()].code == "KASH_PREDICATE_EFFECT" { fail e }
+                fail vm.at_operator("KASH_PREDICATE_FAILED", "stream predicate evaluation failed", n.pos)
+            }
+        }
+        vm.pure -= 1
+        let .Bool(hit) = p else { fail vm.at_operator("KASH_PREDICATE_BOOLEAN", "stream predicate must return a Boolean", n.pos) }
+        if ended { line.push_byte('\n') }
+        if hit { if write_fd(branch, line.view_of()) { vm.gauge.sent(0, line.view_of()) } } else { vm.emit(line.view_of()) }
+        vm.idle()?
+        if vm.io_error { return }
+    }
+}

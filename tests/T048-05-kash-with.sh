@@ -4,7 +4,7 @@ set -euo pipefail
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T048-05 Kash owned with scopes"
 cli_build
-wasm_runner="$CLI_ROOT/src/js/kame.js"
+wasm_runner="$CLI_ROOT/dist/kame.js"
 if [ -z "${KAME_WASM:-}" ]; then
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_runner="$CLI_ROOT/dist/kame.js"
@@ -25,7 +25,8 @@ for backend in native wasm; do
 	}
 	reject() {
 		local code="$1" text="$2" status=0
-		invoke -l kash -c "$text" >"$work/out" 2>"$work/err" || status=$?
+		shift 2
+		invoke "$@" -l kash -c "$text" >"$work/out" 2>"$work/err" || status=$?
 		if [ "$status" = 1 ] && grep -q "$code" "$work/err" && [ ! -s "$work/out" ]; then test-ok "$backend rejects $code before body effects";
 		else test-fail "$backend expected $code ($status)"; cat "$work/out" "$work/err"; fi
 	}
@@ -68,7 +69,8 @@ KASH
 	reject EXPR_INVALID $'with env: "text"\n\tprintf forbidden'
 	reject EXPR_INVALID $'let exports = {MODE: 1}\nwith env: $exports\n\tprintf forbidden'
 	reject EXPR_INVALID $'let exports = {"BAD-NAME": "value"}\nwith env: $exports\n\tprintf forbidden'
-	reject CAP_DENIED $'let exports = {MODE: "value"}\nwith env: $exports\n\t(out! env/MODE)'
+	# Kash reads any variable by default; only a limit denies one.
+	reject CAP_DENIED $'let exports = {MODE: "value"}\nwith env: $exports\n\t(out! env/MODE)' --allow-env=KAME_WITH_ALLOWED
 	for header in 'with' 'with cwd:' 'with env:' 'with timeout: 1' 'with cwd: ./a cwd: ./b' 'with env: $one env: $two' 'with cwd: ./a ?? ./b' 'with cwd: ./a &' 'with cwd: ./a > ./executed'; do
 		if [ "$header" = with ]; then reject PARSE_ERR "$header"; else reject PARSE_ERR "printf forbidden"$'\n'"$header"$'\n\tprintf forbidden'; fi
 	done

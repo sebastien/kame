@@ -1,0 +1,567 @@
+// Downstream inspection: what a change to a resource may affect.
+//
+// The catalogue starts from every concrete declaration, then instantiates
+// pattern rules from inputs already known, and keeps what the requested
+// resources reach.
+namespace kame
+
+const CATALOGUE_LIMIT: u64 = 16384
+
+/// Capture names of a target pattern; anonymous ones are "".
+fn goal_names(text: str) -> Vec<str> {
+    let g = kame.syntax.goal(text, true).0
+    [p.name.clone() for p in g.parts if p.capture]
+}
+
+/// Output captures implied by input captures, when all are bound.
+fn reverse_captures(output: Vec<str>, inputs: Vec<(str, str)>) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = [(n.clone(), "") for n in output]
+    let bound: Vec<bool> = [false for _ in output]
+    for i in 0..inputs.len() {
+        let at = out.len()
+        if inputs[i].0.is_empty() { at = i } else {
+            for j in 0..out.len() { if at == out.len() && out[j].0 == inputs[i].0 { at = j } }
+            if at == out.len() && positional(inputs[i].0) is .Some(n) { at = n }
+        }
+        if at >= out.len() { continue }
+        for j in 0..out.len() {
+            if j != at && (out[at].0.is_empty() || out[j].0 != out[at].0) { continue }
+            if bound[j] && out[j].1 != inputs[i].1 { return .None }
+            out[j].1 = inputs[i].1.clone()
+            bound[j] = true
+        }
+    }
+    for b in bound { if !b { return .None } }
+    .Some(out)
+}
+
+struct LForm { text: str, order: bool, pattern: bool, computed: bool, last: bool }
+
+fn Look.forms(g: Look, vm: Vm, rule: u32) -> Vec<LForm> {
+    let at = g.authored(vm, rule)
+    if at.1 == NONE { return [] }
+    let .Some(t) = g.trees[at.0] else { return [] }
+    [LForm { text: vm.home_pattern(x.text), order: x.order_only, pattern: x.goal.is_some(), computed: computes(x.kind), last: x.sequence_end } for x in t.px.rules[at.1.to_u64()].inputs]
+}
+
+fn templated(s: str) -> bool { has_glob(s) }
+
+fn Look.keep_failure(mut g: Look, resource: u64, input: bool, err: Err) {
+    g.fails.push(LFail { resource, input, err, target: g.target.clone(), stack: g.stack.clone() })
+}
+
+fn Look.raise<T>(mut g: Look, x: LFail) -> T fails { Err } {
+    g.target = x.target.clone()
+    g.stack = x.stack.clone()
+    fail x.err
+}
+
+/// Records the authored edges of a producer without evaluating anything.
+fn Look.declare_rule(mut g: Look, mut vm: Vm, id: u64, inst: u32) needs { std.os.Libc } fails { Err } {
+    let i = inst.to_u64()
+    let p = g.res[id - 1].producer
+    if p == 0 {
+        p = g.produce(vm, inst, id)
+        g.claim_outputs(vm, p, 0)
+    }
+    let group: i64 = 1
+    let caps: Vec<(str, str)> = [g.b.insts[i].scope[j].clone() for j in 0..g.b.insts[i].caps]
+    for x in g.forms(vm, g.b.insts[i].rule) {
+        if !x.computed {
+            let s = if has_braces(x.text) { vm.fill(x.text, caps, vm.rules[g.b.insts[i].rule.to_u64()].pos)? } else { unescape(x.text) }
+            let r = g.add_request(mut vm, s, 1)
+            let _ = g.depend(p, r, "declared", x.order, group)
+        }
+        if x.last { group += 1 }
+    }
+}
+
+fn Look.declare(mut g: Look, mut vm: Vm, id: u64) needs { std.os.Libc } {
+    let request = g.res[id - 1].request.clone()
+    if (try g.select(mut vm, request)) is .Ok(inst) && inst != NONE { let _ = try g.declare_rule(mut vm, id, inst) }
+}
+
+/// An instance of `rule` for captures that selection could not settle.
+fn Look.forced(mut g: Look, mut vm: Vm, rule: u32, caps: Vec<(str, str)>, name: str) -> u32 fails { Err } {
+    let key = "rule $rule"
+    for x in caps { key.push("\t${escape(x.0)}=${escape(x.1)}") }
+    if g.b.index.lookup_str(key) is .Some(i) { return i }
+    let outputs: Vec<str> = []
+    for s in vm.rules[rule.to_u64()].outputs.clone() { outputs.push(if templated(s) { vm.fill(s, caps, vm.rules[rule.to_u64()].pos)? } else { unescape(s) }) }
+    let _ = g.b.add(mut g.e, key, name, rule, caps.clone(), NONE)
+    let i = g.b.insts.len() - 1
+    g.b.insts[i].outputs = outputs
+    g.b.insts[i].caps = caps.len()
+    i.to_u32()
+}
+
+fn Look.seed(mut g: Look, mut vm: Vm) needs { std.os.Libc } fails { Err } {
+    for k in 0..g.res.len() {
+        let request = g.res[k].request.clone()
+        let picked = try g.select(mut vm, request)
+        let inst = g.checked(picked, k + 1)?
+        if inst == NONE && g.res[k].kind != "file" && !Look.known_name(vm, request) { fail g.refuse(mut vm, "TGT_NO_RULE", "no rule for target: $request", k + 1) }
+    }
+    for rule in vm.declared.clone() {
+        let r = rule.to_u64()
+        let required = false
+        for d in vm.rules[r].defaults { if d is .Unset { required = true } }
+        let forms = g.forms(vm, rule)
+        let outputs = vm.rules[r].outputs.clone()
+        for s in outputs {
+            let shaped = templated(s)
+            if shaped {
+                let names = goal_names(s)
+                let bound = false
+                for x in forms { if x.pattern { if reverse_captures(names, [(n.clone(), "") for n in goal_names(x.text)]).is_some() { bound = true } } }
+                if !bound {
+                    let id = g.resource(vm, "target", s, s, 0)
+                    g.res[id - 1].potential = true
+                    g.gap(0, id, "pattern-captures-unbound")
+                }
+            }
+            if shaped || required { continue }
+            let _ = g.add_request(mut vm, unescape(s), 0)
+        }
+        if required {
+            let id = g.add_request(mut vm, outputs[0], 0)
+            g.res[id - 1].potential = true
+            g.gap(0, id, "target-arguments-required")
+        }
+    }
+}
+
+/// Instances of pattern rules that consume resource `id`.
+fn Look.instantiate(mut g: Look, mut vm: Vm, id: u64) needs { std.os.Libc } fails { Err } {
+    while g.sorted < vm.declared.len() {
+        let rule = vm.declared[g.sorted]
+        g.sorted += 1
+        let any = false
+        for s in vm.rules[rule.to_u64()].outputs { if templated(s) { any = true } }
+        if any { g.shaped.push(rule) }
+    }
+    for rule in g.shaped.clone() {
+        let outputs = vm.rules[rule.to_u64()].outputs.clone()
+        for x in g.forms(vm, rule) {
+            if !x.pattern || x.order { continue }
+            let name = if x.text.starts_with("/") { g.res[id - 1].name.clone() } else { g.res[id - 1].display.clone() }
+            let .Some(m) = match_pattern(x.text, name, true) else { continue }
+            let caps = captures_of(x.text, name, m)
+            for s in outputs {
+                if !templated(s) { continue }
+                let .Some(back) = reverse_captures(goal_names(s), caps) else {
+                    let at = g.resource(vm, "target", s, s, 0)
+                    g.res[at - 1].potential = true
+                    g.gap(0, at, "pattern-captures-unbound")
+                    continue
+                }
+                let made = vm.fill(s, back, vm.rules[rule.to_u64()].pos)?
+                match (try g.select(mut vm, made)) {
+                    .Ok(inst) => { if inst != NONE && g.b.insts[inst.to_u64()].rule == rule { let _ = g.add_request(mut vm, made, 0) } }
+                    .Err(e) => {
+                        let at = g.add_request(mut vm, made, 0)
+                        g.blame(at)
+                        g.keep_failure(at, false, e)
+                        let inst = g.forced(mut vm, rule, back, made)?
+                        g.declare_rule(mut vm, at, inst)?
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Consumer hops from the roots, per producer and per resource.
+fn Look.distances(g: Look) -> (Vec<i64>, Vec<i64>) {
+    let near: Vec<i64> = [if r.root { 0 } else { -1 } for r in g.res]
+    let hops: Vec<i64> = [-1 for _ in g.prods]
+    let changed = true
+    while changed {
+        changed = false
+        for d in g.deps {
+            if d.order || near[d.resource - 1] < 0 { continue }
+            let depth = near[d.resource - 1] + 1
+            let p = d.producer - 1
+            if hops[p] >= 0 && hops[p] <= depth { continue }
+            hops[p] = depth
+            changed = true
+            let r = g.prods[p].resource - 1
+            if near[r] < 0 || near[r] > depth { near[r] = depth }
+            for o in g.prods[p].outputs { if near[o - 1] < 0 || near[o - 1] > depth { near[o - 1] = depth } }
+        }
+    }
+    (hops, near)
+}
+
+fn Look.scan(mut g: Look, mut vm: Vm, mut at: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    while at < g.res.len() {
+        let id = at + 1
+        at += 1
+        if !g.res[id - 1].config && (!g.res[id - 1].potential || g.res[id - 1].root) {
+            if g.res[id - 1].root || g.depth == 0 { g.declare(mut vm, id) } else if (try g.visit(mut vm, id, -1)) is .Err(e) {
+                let target = g.target.clone()
+                let stack = g.stack.clone()
+                g.declare(mut vm, id)
+                g.target = target
+                g.stack = stack
+                g.keep_failure(id, false, e)
+            }
+        }
+        match g.res[id - 1].kind { "file" | "definition" | "target" | "task" | "service" => {}, _ => { continue } }
+        g.instantiate(mut vm, id)?
+        if g.res.len() > CATALOGUE_LIMIT {
+            g.gap(0, id, "consumer-instance-limit")
+            break
+        }
+    }
+}
+
+fn Look.discover(mut g: Look, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    g.seed(mut vm)?
+    let at: u64 = 0
+    while true {
+        g.scan(mut vm, mut at)?
+        // A glob may gain a declared file that does not exist yet.
+        for k in 0..g.deps.len() {
+            let d = g.deps[k].clone()
+            if g.res[d.resource - 1].kind != "glob" { continue }
+            let pattern = g.res[d.resource - 1].name.clone()
+            for j in 0..g.res.len() {
+                if g.res[j].kind != "file" || match_pattern(pattern, g.res[j].name, true).is_none() { continue }
+                let known = false
+                for x in g.deps { if x.producer == d.producer && x.resource == j + 1 && x.origin != "configuration" && (!x.order || d.order) { known = true } }
+                if !known && g.depend(d.producer, j + 1, "computed", d.order, d.group) { g.deps[g.deps.len() - 1].potential = true }
+            }
+        }
+        let hops = g.distances().0
+        for x in std.mem.take(mut g.fails) {
+            let p = g.res[x.resource - 1].producer
+            if p != 0 {
+                if hops[p - 1] >= 0 && (g.depth == -1 || hops[p - 1] <= g.depth) { return g.raise(x)? }
+                g.gap(0, x.resource, "consumer-inputs-unavailable")
+                continue
+            }
+            for d in g.deps { if d.resource == x.resource && hops[d.producer - 1] >= 0 && (g.depth == -1 || hops[d.producer - 1] <= g.depth) { return g.raise(x)? } }
+        }
+        // A requested resource may itself be downstream of another one.
+        for p in 0..g.prods.len() {
+            if !g.res[g.prods[p].resource - 1].root || hops[p] < 0 || (g.depth != -1 && hops[p] > g.depth) { continue }
+            let seen: Vec<Seen> = []
+            let request = g.prods[p].target.clone()
+            let r = try g.resolve_inputs(mut vm, g.prods[p].inst, request, mut seen)
+            let plan = g.checked(r, g.prods[p].resource)?
+            g.observed(mut vm, p + 1, seen, 1)
+            g.link_inputs(mut vm, p + 1, plan, 1)
+            g.configuration(vm, p + 1, 1)
+            g.defer_body(vm, p + 1)
+        }
+        if at >= g.res.len() || g.res.len() > CATALOGUE_LIMIT { return }
+    }
+}
+
+/// Keeps the consumers within `limit` hops, with their direct inputs.
+fn Look.project(mut g: Look, limit: i64) {
+    let d = g.distances()
+    let hops = d.0.clone()
+    let near = d.1.clone()
+    if limit != -1 {
+        for k in 0..hops.len() {
+            if hops[k] > limit {
+                hops[k] = -1
+                g.truncated = true
+            }
+        }
+        for k in 0..near.len() { if near[k] > limit { near[k] = -1 } }
+    }
+    let keep: Vec<bool> = [n >= 0 for n in near]
+    for x in g.deps { if hops[x.producer - 1] >= 0 { keep[x.resource - 1] = true } }
+    if limit != 0 { for x in g.gaps { if x.producer == 0 && x.resource != 0 { keep[x.resource - 1] = true } } }
+    let res = std.mem.take(mut g.res)
+    let prods = std.mem.take(mut g.prods)
+    let deps = std.mem.take(mut g.deps)
+    let gaps = std.mem.take(mut g.gaps)
+    g.index = Map.new()
+    g.known = Map.new()
+    g.downstream = true
+    let at: Vec<u64> = []
+    for k in 0..res.len() {
+        if !keep[k] {
+            at.push(0)
+            continue
+        }
+        let r = res[k].clone()
+        r.input = r.root
+        r.potential = r.potential || (r.producer != 0 && hops[r.producer - 1] < 0)
+        r.producer = 0
+        r.artifact = false
+        r.depth = near[k]
+        g.res.push(r)
+        at.push(g.res.len())
+    }
+    let made: Vec<u64> = []
+    for k in 0..prods.len() {
+        if hops[k] < 0 {
+            made.push(0)
+            continue
+        }
+        let p = prods[k].clone()
+        p.resource = at[p.resource - 1]
+        for j in 0..p.outputs.len() { p.outputs[j] = at[p.outputs[j] - 1] }
+        g.prods.push(p.clone())
+        let id = g.prods.len()
+        made.push(id)
+        g.res[p.resource - 1].producer = id
+        for o in p.outputs {
+            g.res[o - 1].producer = id
+            g.res[o - 1].artifact = true
+        }
+    }
+    for x in deps {
+        if made[x.producer - 1] == 0 { continue }
+        if g.depend(made[x.producer - 1], at[x.resource - 1], x.origin, x.order, x.group) { g.deps[g.deps.len() - 1].potential = x.potential }
+    }
+    for x in gaps {
+        let p: u64 = if x.producer == 0 { 0 } else { made[x.producer - 1] }
+        if x.producer != 0 && p == 0 { continue }
+        g.gap(p, if x.resource == 0 { 0 } else { at[x.resource - 1] }, x.reason)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+struct Query { depth: i64, expand: bool, affected: bool, verbose: bool }
+
+/// Reports a failure of the graph, with the request chain that led to it.
+fn Look.complain(g: Look, mut vm: Vm, e: Err, root: str, json: bool) needs { std.os.Libc, Posix } {
+    let target = if g.target.is_empty() { root.clone() } else { g.target.clone() }
+    let stack = g.stack.clone()
+    if stack.is_empty() || stack[0] != root {
+        stack = [root.clone()]
+        for x in g.stack { stack.push(x.clone()) }
+    }
+    if json {
+        let _ = write_fd(1, "{\"schema\":1,\"type\":\"diagnostic\",\"diagnostic\":${vm.failure_json(e, ",\"target\":${json_text(target)},\"targetStack\":${json_list(stack)}")}}\n")
+        return
+    }
+    let extra = if stack.len() > 1 { "  required by ${std.text.join(stack, " -> ")}\n" } else { "" }
+    let _ = write_fd(2, vm.diagnostic(e, "[$target] ", extra))
+}
+
+fn request_text(r: (str, Vec<(str, str)>)) -> str {
+    let s = r.0.clone()
+    for a in r.1 { s.push(" ${a.0}=${a.1}") }
+    s
+}
+
+/// Runs an inspection command over the loaded program.
+fn Vm.inspect(mut vm: Vm, q: Request, roots: Vec<(str, Vec<(str, str)>)>) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let targets: Vec<str> = [request_text(r) for r in roots]
+    let b = Build.new(q.options(true))
+    b.load()
+    let kind = if q.command == "plan" && q.query.affected { "affected" } else { q.command.clone() }
+    let g = Look.new(b, vm, kind, q.query.depth)
+    for t in q.typed {
+        let out = std.bytes.Bytes.new()
+        if vm.overrides.lookup_str(t.0) is .Some(v) { vm.h.push_literal(mut out, v) } else { push_json_text(mut out, t.1) }
+        let value = out.to_str() ?? "null"
+        g.settings.push((t.0.clone(), value))
+    }
+    for d in q.defines { g.settings.push((d.0.clone(), json_text(d.1))) }
+    if q.command != "tools" || !q.check { vm.tone(q) }
+    if q.command == "tools" { return vm.inspect_tools(q, mut g, targets) }
+    if targets.len() != 1 && q.command != "plan" {
+        let _ = write_fd(2, "error[OPT_VALUE_INVALID]: ${q.command} requires exactly one target\n")
+        vm.exit_code = 2
+        fail Err { id: EXITING }
+    }
+    g.targets = targets.clone()
+    let r = if q.command == "span" { try g.span(mut vm, targets[0], q.query) } else { try g.query(mut vm) }
+    if r is .Err(e) {
+        if e.id >= STOPPING { fail e }
+        g.complain(mut vm, e, targets[0], q.json)
+        return false
+    }
+    let text = if q.command == "span" { r.ok() ?? "" } else if q.json { g.document(mut vm) } else { g.outline(mut vm, q.query.verbose) }
+    if q.command == "span" && !q.json {
+        let at: u64 = 0
+        let out = std.bytes.Bytes.new()
+        out.push_str("${vm.toned("1", "span ${targets[0]} · depth ${q.query.depth}")}\n")
+        let v = vm.json_value(text, mut at, 0)?
+        vm.report_value(mut out, v, "", 1, true)
+        text = out.into_str_lossy()
+    }
+    vm.emit(std.bytes.of_str(text))
+    true
+}
+
+fn Look.query(mut g: Look, mut vm: Vm) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    for t in g.targets.clone() {
+        let id = g.add_request(mut vm, t, 0)
+        g.res[id - 1].root = true
+    }
+    if g.kind == "outputs" || g.kind == "affected" {
+        g.discover(mut vm)?
+        g.project(g.depth)
+    } else {
+        // Breadth first: shared resources get their shortest distance.
+        let k: u64 = 0
+        while k < g.res.len() {
+            if !g.res[k].config { g.visit(mut vm, k + 1, g.depth)? }
+            k += 1
+        }
+    }
+    g.settle(mut vm)?
+    ""
+}
+
+/// Static and dynamic inputs of a target, as one JSON object.
+fn Look.span(mut g: Look, mut vm: Vm, target: str, q: Query) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let fixed: Vec<str> = []
+    let moving: Vec<str> = []
+    let outputs: Vec<str> = []
+    let todo: Vec<(str, i64)> = if q.depth == 0 { [] } else { [(target.clone(), 0)] }
+    let done: Vec<str> = []
+    let k: u64 = 0
+    while k < todo.len() {
+        let name = todo[k].0.clone()
+        let depth = todo[k].1
+        k += 1
+        if done.contains(name) { continue }
+        done.push(name.clone())
+        let inst = match (try g.select(mut vm, name)) {
+            .Ok(i) => i,
+            .Err(e) => {
+                if depth == 0 { fail e }
+                continue
+            }
+        }
+        if inst == NONE {
+            if depth == 0 && !Look.known_name(vm, name) { fail vm.err("TGT_NO_RULE", "no rule for target: $name", 0) }
+            continue
+        }
+        let seen: Vec<Seen> = []
+        let plan = match (if q.expand { try g.resolve_inputs(mut vm, inst, name, mut seen) } else { try g.inputs(mut vm, inst, false) }) {
+            .Ok(p) => p,
+            .Err(e) => {
+                if depth == 0 { fail e }
+                continue
+            }
+        }
+        for x in plan.inputs {
+            if x.computed {
+                if q.expand && !moving.contains(x.text) { moving.push(x.text.clone()) }
+                continue
+            }
+            if !fixed.contains(x.text) { fixed.push(x.text.clone()) }
+        }
+        for s in g.b.insts[inst.to_u64()].outputs { if !outputs.contains(s) { outputs.push(s.clone()) } }
+        if q.depth != -1 && depth + 1 >= q.depth { continue }
+        for x in plan.inputs {
+            if x.computed || done.contains(x.text) { continue }
+            if Look.known_name(vm, x.text) || ((try g.select(mut vm, x.text)).ok() ?? NONE) != NONE { todo.push((x.text.clone(), depth + 1)) }
+        }
+    }
+    "{\"schema\":1,\"type\":\"span\",\"static\":{\"inputs\":${json_list(fixed)},\"outputs\":${json_list(outputs)}},\"dynamic\":${json_list(moving)},\"expanded\":${q.expand}}\n"
+}
+
+struct LNeed { name: str, source: u64, start: u64, end: u64, target: str, stack: Vec<str> }
+
+fn Look.collect_tools(mut g: Look, mut vm: Vm, name: str, mut done: Vec<str>, mut path: Vec<str>, mut out: Vec<LNeed>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if path.contains(name) {
+        g.target = name.clone()
+        g.stack = path.clone()
+        g.stack.push(name.clone())
+        fail vm.err("DEP_CYCLE", "dependency cycle while checking tools: $name", 0)
+    }
+    if done.contains(name) { return }
+    path.push(name.clone())
+    let picked = try g.select(mut vm, name)
+    if picked is .Err(e) {
+        g.target = name.clone()
+        g.stack = path.clone()
+        fail e
+    }
+    let inst = picked.ok() ?? NONE
+    if inst == NONE {
+        if !Look.known_name(vm, name) && (path.len() == 1 || !pathlike(name)) {
+            g.target = name.clone()
+            g.stack = path.clone()
+            fail vm.err("TGT_NO_RULE", "no rule for target: $name", 0)
+        }
+        path.truncate(path.len() - 1)
+        return
+    }
+    let seen: Vec<Seen> = []
+    let r = try g.resolve_inputs(mut vm, inst, name, mut seen)
+    if r is .Err(e) {
+        g.target = name.clone()
+        g.stack = path.clone()
+        fail e
+    }
+    let plan = r.ok() ?? LPlan { inputs: [], computed: false }
+    let at = g.authored(vm, g.b.insts[inst.to_u64()].rule)
+    if at.1 != NONE {
+        g.copy_trees()
+        let kash = g.kash
+        let all = tool_uses(kash, mut g.work[at.0], at.1, true)
+        if g.work[at.0].recipe_script(at.1, kash, true) is .Some(s) { script_tools(g.work[at.0], s, true, mut all) }
+        for u in all {
+            let known = u.name.is_empty()
+            for x in out { if x.name == u.name { known = true } }
+            if !known { out.push(LNeed { name: u.name.clone(), source: at.0, start: u.start, end: u.end, target: name.clone(), stack: path.clone() }) }
+        }
+    }
+    for own in [false, true] { for x in plan.inputs { if x.computed == own { g.collect_tools(mut vm, x.text, mut done, mut path, mut out)? } } }
+    path.truncate(path.len() - 1)
+    done.push(name.clone())
+}
+
+/// `do tools` lists declared tools; `do tools check` verifies a target's.
+fn Vm.inspect_tools(mut vm: Vm, q: Request, mut g: Look, targets: Vec<str>) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !q.check {
+        let names = g.declared_tools(vm)
+        let out = if q.json { "[" } else { "${vm.toned("1", "tools")}\n" }
+        for k in 0..names.len() {
+            let path = vm.tool_path(names[k])
+            if q.json { out.push("${if k > 0 { "," } else { "" }}{\"name\":${json_text(names[k])},\"path\":${json_text(path)}}") } else {
+                out.push("  ${vm.toned("1", "name")}: ${report_text(names[k])}\n  ${vm.toned("1", "path")}: ${vm.toned("36", if path.is_empty() { "unavailable" } else { report_text(path) })}\n")
+            }
+        }
+        if q.json { out.push("]\n") } else if names.is_empty() { out.push("  no referenced tools\n") }
+        vm.emit(std.bytes.of_str(out))
+        return true
+    }
+    let good = true
+    for t in targets {
+        let needs_: Vec<LNeed> = []
+        let done: Vec<str> = []
+        let path: Vec<str> = []
+        g.target = ""
+        g.stack = []
+        let r = try g.collect_tools(mut vm, t, mut done, mut path, mut needs_)
+        let fine = true
+        if r is .Err(e) {
+            g.complain(mut vm, e, t, q.json)
+            fine = false
+        } else {
+            for u in needs_ {
+                if !vm.tool_path(u.name).is_empty() { continue }
+                fine = false
+                g.target = u.target.clone()
+                g.stack = u.stack.clone()
+                let e = vm.err("TOOL_MISSING", "required tool not found or not executable: ${u.name}", vm.code.sources[u.source].base + u.start.to_u32())
+                vm.errs.all[e.id.to_u64()].past = vm.code.sources[u.source].base + u.end.to_u32()
+                vm.errs.all[e.id.to_u64()].tips.push("install the tool or add its executable directory to PATH")
+                g.complain(mut vm, e, t, q.json)
+            }
+        }
+        if q.json {
+            let out = "{\"schema\":1,\"type\":\"tools-check-result\",\"target\":${json_text(t)},\"tools\":["
+            for k in 0..needs_.len() { out.push("${if k > 0 { "," } else { "" }}{\"name\":${json_text(needs_[k].name)},\"available\":${!vm.tool_path(needs_[k].name).is_empty()}}") }
+            let _ = write_fd(1, "$out]}\n")
+        } else if fine { let _ = write_fd(2, "${vm.toned("32", "done ")}tools check $t\n") }
+        if !fine { good = false }
+    }
+    good
+}

@@ -1,0 +1,165 @@
+// What a person sees while a build runs: terminal colours, the line-by-line
+// `--output text` progress, and the commands that recipes start.
+namespace kame
+
+const PROCESS_BYTES: u64 = 160
+const PROCESS_STAGES: u64 = 4
+
+fn paint(style: str, s: str) -> str { "\u{1b}[${style}m$s\u{1b}[0m" }
+
+fn Vm.tint(vm: Vm, style: str, s: str) -> str { if vm.color { paint(style, s) } else { s.clone() } }
+
+/// A target name in brackets: a path dims its directory.
+fn Vm.badge(vm: Vm, name: str) -> str { badge_of(vm.color, name) }
+
+fn badge_of(color: bool, name: str) -> str {
+    if !color { return "[$name]" }
+    let dim = paint("2", "[")
+    let end = paint("2", "]")
+    if !pathlike(name) { return "$dim${paint("35", name)}$end" }
+    let cut: u64 = 0
+    for k in 0..name.len() { if name.byte(k) == '/' { cut = k + 1 } }
+    "$dim${if cut > 0 { paint("2", name[..cut].clone()) } else { "" }}${paint("1", name[cut..].clone())}$end"
+}
+
+fn Vm.mark_of(vm: Vm, good: bool) -> str { if good { vm.tint("32", "✓") } else { vm.tint("1;31", "failed") } }
+
+/// Adds colour to a rendered diagnostic, line by line.
+fn painted(text: str) -> str {
+    let out = ""
+    let first = true
+    for line in text.lines() {
+        if !first { out.push("\n") }
+        first = false
+        if line.starts_with("error[") {
+            let end = line.find("]") ?? 6
+            out.push("${paint("1;31", "error")}[${paint("1", line[6..end].clone())}${line[end..]}")
+        } else if line == "Trace (innermost first)" { out.push(paint("1", line)) } else if line.starts_with("  ╭─ ") {
+            out.push("${paint("2", "  ╭─ ")}${paint("36", line["  ╭─ ".len()..].clone())}")
+        } else if line.starts_with("  ╰─ #") || line.starts_with("  ├─ #") { out.push(painted_frame(line)) } else if line.starts_with("     │ ") && !line.contains("╰") && !line.contains("╵") {
+            out.push("${paint("2", "     │ ")}${line["     │ ".len()..]}")
+        } else if line.starts_with(" ") && (try line.find("│ ")) is .Ok(bar) {
+            let at = bar + "│ ".len()
+            let rest = line[at..].clone()
+            let mark = rest.trim_start()
+            if (mark.starts_with("╰") || mark.starts_with("╵")) && line[..bar].trim().is_empty() {
+                out.push("  ${paint("2", line[2..at].clone())}${rest[..rest.len() - mark.len()]}${paint("1;31", mark)}")
+            } else { out.push("${paint("2", line[..at].clone())}$rest") }
+        } else { out.push(line) }
+    }
+    if text.ends_with("\n") { out.push("\n") }
+    out
+}
+
+/// `  ╰─ #0  KIND LABEL · PLACE`
+fn painted_frame(line: str) -> str {
+    let head = "  ╰─ ".len()
+    let gap = (line[head..].find("  ") ?? 0) + head + 2
+    let out = "${paint("2", line[..head].clone())}${paint("2", line[head..gap].clone())}"
+    let rest = line[gap..].clone()
+    let place = ""
+    if (try rest.find(" · ")) is .Ok(k) {
+        place = "${paint("2", " · ")}${paint("36", rest[k + " · ".len()..].clone())}"
+        rest = rest[..k].clone()
+    }
+    let k = rest.find(" ") ?? 0
+    if k > 0 { out.push(paint("2", rest[..k + 1].clone())) }
+    out.push(paint(if rest.starts_with("definition ") { "35" } else { "33" }, rest[(if k > 0 { k + 1 } else { 0 })..].clone()))
+    out.push(place)
+    out
+}
+
+/// One command as shown to people: its words, bounded in size.
+struct Shown { words: Vec<str>, cut: bool, id: u32, from: u64 }
+
+/// Commands whose result goes to the error stream are shown as a graph.
+fn graph_words(words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["graph"]
+    for w in words { out.push(if w == "|" { ";" } else { w.clone() }) }
+    out.push(";")
+    out.push("err")
+    out
+}
+
+/// Announces a command; `words` separates pipeline stages with `|`.
+fn Vm.command_started(mut vm: Vm, words: Vec<str>) -> Shown needs { std.sys.ProcSys, std.os.Libc, Posix, std.sys.Clock } {
+    vm.commands += 1
+    let s = Shown { words: [], cut: false, id: vm.commands, from: now_ns() }
+    let used: u64 = 0
+    let stages: u64 = 1
+    let head = true
+    for w in words {
+        if w == "|" {
+            stages += 1
+            if stages > PROCESS_STAGES {
+                s.cut = true
+                break
+            }
+        }
+        let text = w.clone()
+        if head && !vm.verbatim && !w.contains("/") { text = vm.executable(w) ?? w.clone() }
+        head = w == "|" || w == ";" || (head && w == "graph" && s.words.is_empty())
+        if s.words.len() == 9 || used >= PROCESS_BYTES {
+            s.cut = true
+            break
+        }
+        let left = PROCESS_BYTES - used
+        if text.len() > left {
+            let end = if left > 3 { left - 3 } else { 0 }
+            while end > 0 && text.byte(end) & 192 == 128 { end -= 1 }
+            text = "${text[..end]}${if left > 3 { "..." } else { "" }}"
+            s.cut = true
+        }
+        used += text.len()
+        s.words.push(text)
+        if s.cut { break }
+    }
+    if s.words.is_empty() { return s }
+    vm.flush()
+    vm.shown_id = s.id.to_u64()
+    if vm.showing {
+        // The build shows it in the row of this recipe.
+        let _ = write_fd(vm.trace.link, "P\t${escape(s.words[0])}\n")
+    } else if vm.json && vm.marks_fd >= 0 && !vm.hushed {
+        if !vm.verbatim {
+            let first = true
+            for w in s.words {
+                if first && w.starts_with("/") {
+                    vm.tell_need(w, if vm.known.contains(w) { 1 } else { 2 })
+                    vm.known.insert(w.clone())
+                }
+                first = w == "|" || w == ";" || w == "graph"
+            }
+        }
+        vm.mark("{\"schema\":1,\"type\":\"process-started\"${vm.command_fields(s, "")}}\n=,\"request\":${s.id}\n")
+    } else if vm.json { vm.event("process-started", vm.command_fields(s, "")) } else {
+        let line = "${vm.tint("36", "process ")}[${vm.who}] process"
+        for w in s.words { line.push(" $w") }
+        let _ = write_fd(2, "$line${if s.cut { " …" } else { "" }}\n")
+    }
+    s
+}
+
+/// Shell recipes show the shell as it was written.
+fn Vm.shell_started(mut vm: Vm, words: Vec<str>) -> Shown needs { std.sys.ProcSys, std.os.Libc, Posix, std.sys.Clock } {
+    vm.verbatim = true
+    let s = vm.command_started(words)
+    vm.verbatim = false
+    s
+}
+
+fn Vm.command_fields(vm: Vm, s: Shown, rest: str) -> str {
+    let args: Vec<str> = []
+    for k in 1..s.words.len() { args.push(s.words[k].clone()) }
+    "${vm.who},\"request\":${s.id},\"program\":${json_text(s.words[0])},\"argv\":${json_list(args)}$rest${if s.cut { ",\"displayTruncated\":true" } else { "" }}"
+}
+
+fn Vm.command_ended(mut vm: Vm, s: Shown) needs { std.sys.ProcSys, Posix, std.os.Libc, std.sys.Clock } {
+    if s.words.is_empty() { return }
+    vm.flush()
+    vm.shown_id = 0
+    let ms = (now_ns() - s.from) / 1000000
+    if vm.showing {
+        let _ = write_fd(vm.trace.link, "Q\n")
+    } else if vm.json && vm.marks_fd >= 0 && !vm.hushed { vm.mark("=\n{\"schema\":1,\"type\":\"process-exited\"${vm.command_fields(s, ",\"runtimeMS\":$ms")}}\n") } else if vm.json { vm.event("process-exited", vm.command_fields(s, ",\"runtimeMS\":$ms")) } else { let _ = write_fd(2, "process [${vm.who}] finished in ${ms}ms\n") }
+}

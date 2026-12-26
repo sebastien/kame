@@ -1,0 +1,238 @@
+namespace kame
+
+/// Runs a Kash script and returns its output, or `error CODE`.
+fn kash(src: str) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock, std.sys.Env } {
+    let vm = Vm.new()
+    vm.out_fd = MEMORY
+    vm.capture_limit = 1048576
+    vm.caps = Grants.open()
+    let r = try vm.script("<test>", std.bytes.of_str(src))
+    let out = std.text.from_utf8_lossy(vm.out.view_of())
+    if r is .Err(e) {
+        if e.id == EXITING { return "${out}exit ${vm.exit_code}" }
+        return "${out}error ${vm.errs.all[e.id.to_u64()].code}"
+    }
+    out
+}
+
+/// As `kash`, with output that nothing captures.
+fn kash_apart(src: str) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock, std.sys.Env } {
+    let vm = Vm.new()
+    vm.out_fd = memory_file()
+    vm.caps = Grants.open()
+    let r = try vm.script("<test>", std.bytes.of_str(src))
+    vm.flush()
+    vm.close_shells()
+    if r is .Err(e) { return "error ${vm.errs.all[e.id.to_u64()].code}" }
+    if slurp("/proc/self/fd/${vm.out_fd}") is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+}
+
+fn pairs(pat: str, text: str) -> str {
+    let .Some(m) = match_pattern(pat, text, false) else { return "no" }
+    let out = "yes"
+    for c in captures_of(pat, text, m) { out.push(" ${c.0}=${c.1}") }
+    out
+}
+
+test "patterns bind captures" {
+    assert pairs("./src/{name:*}.c", "./src/a.c") == "yes name=a"
+    assert pairs("./src/{name:*}.c", "./src/sub/a.c") == "no"
+    assert pairs("{a:*}-{b:*}", "x-y-z") == "yes a=x-y b=z" || pairs("{a:*}-{b:*}", "x-y-z") == "yes a=x b=y-z"
+}
+
+test "values and control flow" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("def add a b = a + b\n(out! (add 2 40))\n") == "42"
+        assert kash("for x in [1, 2, 3]\n\tif x == 2\n\t\tcontinue\n\t(out! x)\n") == "13"
+        assert kash("let xs = (map (x => x * 2) [1, 2])\n(out! xs)\n") == "[2,4]"
+        assert kash("(out! (gt? 9007199254740993 9007199254740992.0))\n") == "true"
+        assert kash("(out! ({a: 1}.b ?? \"none\"))\n") == "none"
+        assert kash("(fail! \"no\")\n") == "error USER_ERROR"
+        assert kash("exit 3\n") == "exit 3"
+    }
+}
+
+test "generators have one consumer" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("def two ()\n\tyield 1\n\tyield 2\nlet s = two ()\nfor x in s\n\t(out! x)\n") == "12"
+        assert kash("def two ()\n\tyield 1\nlet s = two ()\nfor x in s\n\t(out! x)\nfor x in s\n\t(out! x)\n") == "1error EXPR_INVALID"
+    }
+}
+
+test "pipelines and captures" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("printf \"b\\na\\n\" | sort\n") == "a\nb\n"
+        assert kash("let v = $$(printf hi | tr a-z A-Z)\nout! $$v\n") == "HI"
+        assert kash("sh -c \"exit 3\"\n") == "error RECIPE_FAIL"
+        assert kash("let r = $$?(sh -c \"exit 3\")\n(out! r.status)\n") == "3"
+        assert kash("sh -c \"exit 3\" ? printf rescued\n") == "rescued"
+        assert kash("let v = $((printf a, printf b))\n") == "error KASH_AMBIGUOUS_CAPTURE"
+    }
+}
+
+// Captured text of an enclosing scope once leaked into forked stages.
+test "forked stages do not repeat captured output" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("def f ()\n\tprintf x\ndef g ()\n\tprintf a\n\tf | cat\nlet v = $$(g)\nout! $$v\n") == "ax"
+    }
+}
+
+test "graphs merge, broadcast and filter records" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("(printf \"a\\n\", printf \"b\\n\") |(merge) sort\n") == "a\nb\n"
+        assert kash("printf \"a\\nb\\nc\\n\" |(frame :lines) |(filter (eq? item \"b\") | cat > /dev/null) | cat\n") == "a\nc\n"
+        assert kash("printf \"a\\nb\\n\" |(frame :lines) |(each) tr a-z A-Z\n") == "A\nB\n"
+        assert kash("printf a |(broadcast) (cat > /dev/null, tr a b)\n") == "b"
+    }
+}
+
+// The filter's record variable had no slot inside a channel graph.
+test "channels connect members of one graph" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let src = "stream e\n(printf \"a\\nb\\n\" |(frame :lines) |(filter (eq? \"a\" item) | cat >&e) | cat > /dev/null, &e | tr a-z A-Z)\n"
+        assert kash(src) == "A\n"
+        assert kash("stream p\nstream q\n(&p | cat >&q, &q | cat >&p)\n") == "error KASH_GRAPH_CYCLE"
+    }
+}
+
+test "an endless producer is cancelled" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("let r = $$?(timeout: 0.05 sleep 30)\n(out! r.error.code)\n") == "RECIPE_TIMEOUT"
+    }
+}
+
+test "parse-args reads options" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let schema = "let s = {out: {names: [\"-o\"], arity: :one, repeat: :reject}, v: {names: [\"-v\"], arity: :flag, repeat: :replace}}\n"
+        assert kash("${schema}let p = parse-args s [\"-o\", \"x\", \"-v\", \"y\"]\n(out! p)\n") == "{\"operands\":[\"y\"],\"options\":{\"out\":[\"x\"],\"v\":true}}"
+        assert kash("${schema}parse-args s [\"-o\"]\n") == "error ARGS_INVALID" || kash("${schema}(parse-args s [\"-o\"])\n") == "error ARGS_INVALID"
+    }
+}
+
+test "input left by a record loop reaches the next command" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let src = "def f ()\n\tfor line from :stdin :lines\n\t\tout! \"[\" $$line \"]\"\n\t\tbreak\n\tcat\nprintf \"a\\nb\\nc\\n\" | f | cat\n"
+        assert kash(src) == "[a]b\nc\n"
+    }
+}
+
+test "a denied redirection does not truncate" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let path = "${t.path()}/keep"
+        let _ = write_atomic(path, std.bytes.of_str("old"))
+        let vm = Vm.new()
+        vm.caps = Grants.open()
+        vm.caps.run = Grant.none()
+        let r = try vm.script("<test>", std.bytes.of_str("printf new > $path\n"))
+        assert r is .Err(_)
+        assert (if slurp(path) is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }) == "old"
+        t.close()?
+    }
+}
+
+test "a failing producer loses no output" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let log = "${t.path()}/log"
+        for _ in 0..20 {
+            let _ = kash("sh -c 'printf out; exit 7' |(tee $log)\n")
+            assert text_at(log) == "out"
+        }
+        t.close()?
+    }
+}
+
+test "a byte merge forwards pieces of lines as they come" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("(sh -c 'printf a; sleep 0.2; printf b', sh -c 'sleep 0.1; printf c') |(merge) cat\n") == "acb"
+    }
+}
+
+test "a record loop sees what its body writes" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let path = "${t.path()}/lines"
+        let _ = write_atomic(path, std.bytes.of_str("one\nold\n"))
+        assert kash("for line from \"$path\" :lines\n\tif line == \"one\"\n\t\tsh -c 'printf \"one\\nnew\\n\" > $path'\n\tprintf \"%s;\" $$line\n") == "one;new;"
+        t.close()?
+    }
+}
+
+// Marks of `def NAME = EXPR` once told that a local binding was in a cell.
+test "a function may hold definitions of values only" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("def f ()\n\tdef k = 3\n\tout! $$k\nf\n") == "3"
+        assert kash("def f ()\n\tdef k = $$(printf a)\n\tlet g = (x => k)\n\tout! (g 1)\nf\n") == "a"
+        assert kash("def f ()\n\tdef k = (x => x)\n\tout! (k 1)\nf\n") == "error EXPR_INVALID"
+        assert kash("def g x = x\ndef k = g\nout! (k 1)\n") == "error EXPR_INVALID"
+    }
+}
+
+test "a kept shell shares functions and variables" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let file = "${t.path()}/tools.sh"
+        let _ = write_atomic(file, std.bytes.of_str("export KEPT=1\nbump() { export KEPT=$$1; return 3; }\ngone() { unset KEPT HOME; }\n"))
+        let source = "source bash $file as sh\n"
+        assert kash_apart("${source}sh/bump 7 || true\nout! $$KEPT\n") == "7"
+        assert kash_apart("${source}sh/nothing\n") == "error REF_MISSING"
+        assert kash_apart("${source}sh/gone\n") == "error CAP_DENIED"
+        assert kash_apart("${source}sh/bump 1 | cat\n") == "error FEATURE_UNSUP"
+        assert kash_apart("${source}${source}") == "error DEF_INVALID"
+        t.close()?
+    }
+}
+
+test "a failing filter says what kind of failure it is" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("printf a |(frame :lines) |(filter (read ./missing) | cat) | cat\n") == "error KASH_PREDICATE_EFFECT"
+        assert kash("printf a |(frame :lines) |(filter $$(printf x) | cat) | cat\n") == "error KASH_PREDICATE_EFFECT"
+        assert kash("printf a |(frame :lines) |(filter 3 | cat) | cat\n") == "error KASH_PREDICATE_BOOLEAN"
+        assert kash("printf a |(frame :lines) |(filter nope | cat) | cat\n") == "error KASH_PREDICATE_FAILED"
+    }
+}
+
+test "a path is not compared with text" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        for x in ["(eq? ./a \"./a\")", "(ne? \"a\" ./a)", "(eq? [1, ./a] [1, \"./a\"])", "(eq? {p: ./a} {p: \"./a\"})", "(in? \"a\" [./a, ./b])", "(in? ./a [\"./a\"])"] { assert kash("out! (json $x)\n") == "error EXPR_INVALID" }
+        // Emptiness checks, matches and other lengths have an answer.
+        for x in ["(ne? ./a \"\")", "(not (in? \"\" [./a]))", "(in? \"b\" [./a, \"b\"])", "(eq? ./a ./a)", "(eq? (str ./a) \"./a\")", "(ne? [./a] [\"./a\", 1])"] { assert kash("out! (json $x)\n") == "true" }
+        assert kash("out! (json {p: ./a, l: [./b]})\nout! (join \" \" [./c, \"d\"])\n") == "{\"l\":[\"./b\"],\"p\":\"./a\"}./c d"
+    }
+}
+
+test "ordinary recursion fits the depth limit" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("def sum value = if value == 0 then 0 else 1 + (sum (value - 1))\nout! (str (sum 60))\n") == "60"
+        assert kash("def endless value = endless value\nout! (str (endless 1))\n") == "error EVAL_DEPTH"
+    }
+}
+
+// `@{` and `{` mean something in other texts, so strings may escape them.
+test "a string may escape at signs and braces" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("echo (join \"\" [\"a\\@(b)\", \"\\{c}\"])\n") == "a@(b){c}\n"
+    }
+}
+
+// A captured result must not hide that a cleanup was not permitted.
+test "a denied cleanup is no outcome, also after another failed" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let vm = Vm.new()
+        vm.out_fd = MEMORY
+        vm.capture_limit = 1048576
+        vm.caps = Grants.open()
+        vm.caps.env = Grant.none()
+        let r = try vm.script("<test>", std.bytes.of_str("def stop ()\n\tdefer (env \"KD\")\n\tdefer (fail! \"cleanup\")\n\texit 0\nlet result = $$?(stop)\nprintf forbidden\n"))
+        assert r is .Err(_)
+        assert std.text.from_utf8_lossy(vm.out.view_of()) == ""
+    }
+}
+
+test "x/ takes a quoted executable name" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash_apart("x/\"sh\" -c 'printf ran'\n") == "ran"
+        assert kash("x/\"no-such.tool\"\n") == "error TOOL_MISSING"
+    }
+}

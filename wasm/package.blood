@@ -1,0 +1,8 @@
+Package {
+    name: "kame_wasm"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "kame", source: .Path { path: "../kame" }, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["kame_language"] }
+}

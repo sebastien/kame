@@ -1,0 +1,2740 @@
+// Commands: argument expansion, redirection, spawning, pipelines, captures
+// and in-process builtins. External programs start with `posix_spawn`; only
+// stages that run Kash code fork.
+namespace kame
+
+@derive(Copy)
+struct Io { input: i32, output: i32, error: i32 }
+
+struct Setup { dir: str, vars: Vec<(str, Option<str>)>, timeout: f64, used: bool, accept: Vec<i64>, aside: bool = false, tty: u8 = 0, front: u8 = 0, lent: bool = false }
+
+struct Prepared { argv: Vec<str>, io: Io, opened: Vec<i32>, setup: Setup, helpers: Vec<(i32, u32)> }
+
+const MEMORY: i32 = -1
+
+/// The status `wait_for` reports when a time limit ends a process.
+const TIMED_OUT: i64 = 1024
+
+// ---------------------------------------------------------------------------
+// Output
+
+pub fn Vm.flush(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.out_fd == MEMORY || vm.out.is_empty() { return }
+    if !vm.watch.screen.rows.is_empty() || !vm.watch.screen.queue.is_empty() { vm.watch.screen.make_room() }
+    let counted = vm.gauge.own >= 0 && vm.out_fd == vm.gauge.to
+    if counted { vm.gauge.wait(S_OUTPUT) }
+    if !vm.send(vm.out_fd, vm.out.view_of()) { vm.io_error = true } else if counted { vm.gauge.sent(vm.gauge.main, vm.out.view_of()) }
+    if counted { vm.gauge.wait(S_RUNNING) }
+    vm.out.clear()
+}
+
+/// Makes everything written to `fd` disappear.
+fn silence(fd: i32) needs { std.os.Libc, Posix } {
+    if (try std.os.Libc.open("/dev/null", O_WRONLY | O_CLOEXEC, 0)) is .Ok(none) {
+        let _ = try Posix.dup2(none, fd)
+        let _ = Posix.close(none)
+    }
+}
+
+/// Writes within the current time limit. A reader that never comes loses what
+/// follows, so that the invocation can still end.
+fn Vm.send(vm: Vm, fd: i32, bytes: [u8]) -> bool needs { std.sys.Clock, std.os.Libc, Posix } {
+    if vm.deadline == 0 { return write_fd(fd, bytes) }
+    let at: u64 = 0
+    while at < bytes.len {
+        let now = now_ns()
+        if now >= vm.deadline {
+            silence(fd)
+            return true
+        }
+        if !writable(fd, std.num.min((vm.deadline - now) / 1000000 + 1, 1000).to_i32()) { continue }
+        // A pipe that is ready takes this much without blocking.
+        let n = std.num.min(bytes.len - at, 4096)
+        if !write_fd(fd, bytes[at..at + n]) { return false }
+        at += n
+    }
+    true
+}
+
+/// Writes to the current stdout through the shared buffer.
+/// Prints what operands wrote; a capture leaves it to the command around it.
+pub fn Vm.print_held(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.out_fd == MEMORY { return }
+    let all = std.mem.take(mut vm.held)
+    for x in all {
+        vm.printing(x.0, x.1.view_of(), x.2)
+        if x.0 {
+            vm.flush()
+            let _ = write_fd(vm.err_fd, x.1.view_of())
+        } else { vm.emit(x.1.view_of()) }
+        vm.printed()
+    }
+}
+
+pub fn Vm.emit(mut vm: Vm, bytes: [u8]) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.out.push_bytes(bytes)
+    if vm.out_fd == MEMORY { return }
+    if vm.tty || vm.out.len() > 32768 {
+        vm.flush()
+        return
+    }
+    // Slow producers still stream: never hold output longer than a moment.
+    let now = now_ns()
+    if now > vm.flushed_at + 8000000 {
+        vm.flushed_at = now
+        vm.flush()
+    }
+}
+
+fn Vm.write_to(mut vm: Vm, fd: i32, bytes: [u8]) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if fd == vm.out_fd { vm.emit(bytes) } else {
+        if fd == vm.err_fd { vm.flush() }
+        let _ = write_fd(fd, bytes)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+
+/// Widens a failed pipeline stage to the space between its connectors.
+fn Vm.stage_span(mut vm: Vm, i: u64) {
+    let pos = vm.errs.all[i].pos
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let text = vm.code.sources[s].text.view_of()
+    if pos < base { return }
+    let at = (pos - base).to_u64()
+    let known = false
+    for n in vm.code.nodes { if n.pos == pos && n.op == Op.Cmd { known = true } }
+    if !known || at >= text.len { return }
+    let k = at
+    while k > 0 && (text[k - 1] == ' ' || text[k - 1] == '\t') { k -= 1 }
+    let end = vm.span_end(s, at)
+    let j = end
+    while j < text.len && (text[j] == ' ' || text[j] == '\t') { j += 1 }
+    let piped = j < text.len && text[j] == '|' && !(j + 1 < text.len && text[j + 1] == '|')
+    if piped { vm.errs.all[i].past = base + j.to_u32() }
+    if k > 1 && k < at && text[k - 1] == '|' && text[k - 2] != '|' {
+        vm.errs.all[i].pos = base + k.to_u32()
+        if !piped { vm.errs.all[i].past = base + end.to_u32() }
+    }
+}
+
+pub fn Vm.exit_error(mut vm: Vm, e: Exit, pos: u32) -> Err {
+    let made = vm.err("RECIPE_FAIL", "command substitution exited unsuccessfully", pos)
+    vm.stage_span(made.id.to_u64())
+    vm.errs.all[made.id.to_u64()].status = e.status
+    vm.errs.all[made.id.to_u64()].signal = e.signal
+    made
+}
+
+/// The command `id` with its words evaluated now, for a deferred command.
+fn Vm.settled(mut vm: Vm, id: u32) -> u32 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    if n.op != Op.Cmd && n.op != Op.Pipe { return id }
+    let items: Vec<u32> = []
+    if n.op == Op.Pipe { for k in 0..vm.code.count(n.a) { items.push(vm.settled(vm.code.item(n.a, k))?) } } else {
+        let k: u64 = 0
+        while k < vm.code.count(n.a) {
+            let kind = vm.code.item(n.a, k)
+            let node = vm.code.item(n.a, k + 1)
+            let extra = vm.code.item(n.a, k + 2)
+            k += 3
+            let c = if has_node(kind) { vm.code.nodes[node.to_u64()] } else { n }
+            if !has_node(kind) || kind == ITEM_PROC || c.op == Op.Const && kind != ITEM_GLOB {
+                items.push(kind)
+                items.push(node)
+                items.push(extra)
+                continue
+            }
+            let mark = vm.stack.len()
+            if kind <= ITEM_GLOB && kind != ITEM_TEXT { vm.push_word(kind, node)? } else {
+                let s = vm.word(node)?
+                let v = vm.h.str(move s)
+                vm.stack.push(v)
+            }
+            for j in mark..vm.stack.len() {
+                vm.code.consts.push(vm.stack[j])
+                vm.code.nodes.push(Node { op: Op.Const, flag: 0, a: (vm.code.consts.len() - 1).to_u32(), b: 0, c: 0, pos: c.pos })
+                items.push(if kind == ITEM_SPREAD || kind == ITEM_GLOB { ITEM_SUB } else { kind })
+                items.push((vm.code.nodes.len() - 1).to_u32())
+                items.push(extra)
+            }
+            vm.stack.truncate(mark)
+        }
+    }
+    let list = vm.code.extra.len().to_u32()
+    vm.code.extra.push(items.len().to_u32())
+    for x in items { vm.code.extra.push(x) }
+    vm.code.nodes.push(Node { op: n.op, flag: n.flag, a: list, b: n.b, c: n.c, pos: n.pos })
+    (vm.code.nodes.len() - 1).to_u32()
+}
+
+/// Runs a command as a statement: an unaccepted failure raises.
+/// A captured command alone in a statement runs, and its output is dropped.
+fn Vm.lone_capture(vm: Vm, id: u32) -> bool {
+    let n = vm.code.nodes[id.to_u64()]
+    n.op == Op.Cmd && n.b == NONE && vm.code.count(n.a) == 3 && vm.code.item(n.a, 0) == ITEM_SUB && vm.code.nodes[vm.code.item(n.a, 1).to_u64()].op == Op.Capture
+}
+
+fn Vm.command_statement(mut vm: Vm, id: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if vm.lone_capture(id) {
+        let _ = vm.eval(vm.code.item(vm.code.nodes[id.to_u64()].a, 1))?
+        return
+    }
+    let e = vm.run(id)?
+    if e.status == 0 { return }
+    if vm.fault is .Some(f) {
+        vm.fault = .None
+        fail f
+    }
+    fail vm.exit_error(e, vm.fault_at)
+}
+
+/// Runs a command list. Failures of called functions become statuses so that
+/// `||`, `&&` and `?` can handle them; the original failure stays in `fault`.
+fn Vm.run(mut vm: Vm, id: u32) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    if vm.pure > 0 { fail vm.err("KASH_PREDICATE_EFFECT", "stream predicates cannot execute processes", n.pos) }
+    if vm.planning && vm.selecting_sources {
+        let e = vm.err("PHASE_INVALID", "configuration conditions must be pure; runtime effects are not allowed", n.pos)
+        vm.errs.all[e.id.to_u64()].tips.push("move effects into runtime statements or rule recipes")
+        fail e
+    }
+    if vm.planning && !vm.inert && !vm.deciding { fail vm.err("PHASE_INVALID", if n.op == Op.CmdAnd || n.op == Op.CmdOr { "command lists require an action phase" } else { "commands require an action phase" }, n.pos) }
+    if vm.inert || vm.planning || vm.deciding { fail vm.err("PHASE_INVALID", "process execution is invalid in this phase", n.pos) }
+    match n.op {
+        .Cmd => {
+            let lent = vm.desk.terminal && n.b == NONE && vm.lend()
+            let r = try vm.simple(id, n)
+            if lent { vm.regain() }
+            let e = r?
+            if !std.mem.replace(mut vm.valued, false) { vm.last_value = Val.Unset }
+            if e.status != 0 {
+                vm.fault_at = if vm.fault_from != 0 { vm.fault_from } else { n.pos }
+                vm.fault_from = 0
+            }
+            vm.last_exit = e
+            e
+        }
+        .Pipe => {
+            let lent = vm.desk.terminal && vm.lend()
+            let r = try vm.pipeline(n)
+            if lent { vm.regain() }
+            let e = r?
+            vm.last_exit = e
+            vm.last_value = Val.Unset
+            e
+        }
+        .Conn => {
+            // Only reached inside a stage that already forked.
+            vm.stage_body(id)?
+        }
+        .CmdAnd => {
+            let e = vm.run(n.a)?
+            if e.status == 0 { vm.run(n.b)? } else { e }
+        }
+        .CmdOr => {
+            let e = vm.run(n.a)?
+            // Only processes that ran and failed select the alternative.
+            if e.status == 0 || vm.unstarted || vm.expired() { return e }
+            vm.fault = .None
+            vm.run(n.b)?
+        }
+        .Accept => {
+            let mark = vm.out.len()
+            let e = vm.run(n.a)?
+            if e.status == 0 { return e }
+            // Only an exit of the process itself can be accepted.
+            if vm.expired() { return e }
+            if n.b == NONE {
+                if e.status == TIMED_OUT || vm.unstarted { return e }
+                if vm.fault is .Some(f) && f.id < STOPPING && vm.errs.all[f.id.to_u64()].code != "RECIPE_FAIL" { return e }
+            }
+            // Captured output of a recovered graph is discarded.
+            if vm.out_fd == MEMORY && n.b != NONE { vm.out.truncate(mark) }
+            vm.fault = .None
+            vm.unstarted = false
+            if n.b != NONE { return vm.run(n.b)? }
+            Exit { status: 0, signal: e.signal, raw: e.status }
+        }
+        .Background => {
+            let _ = vm.background(n.a, n.pos, false)?
+            Exit { status: 0, signal: 0, raw: 0 }
+        }
+        _ => {
+            let _ = vm.exec(id)?
+            Exit { status: 0, signal: 0, raw: 0 }
+        }
+    }
+}
+
+pub fn Vm.status_of(vm: Vm, e: Err) -> Exit {
+    if e.id >= vm.errs.all.len().to_u32() { return Exit { status: vm.exit_code, signal: 0, raw: 0 } }
+    let i = vm.errs.all[e.id.to_u64()]
+    Exit { status: if i.code == "OPT_VALUE_INVALID" { 2 } else if i.status == 0 { 1 } else { i.status }, signal: i.signal, raw: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Preparation
+
+fn Vm.word(mut vm: Vm, id: u32) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    if n.op == Op.Const {
+        if vm.code.consts[n.a.to_u64()] is .Str(s) { return vm.h.strs[s.to_u64()].clone() }
+    }
+    if n.op == Op.Interp {
+        let buf = std.bytes.Bytes.new()
+        vm.interp_into(n, mut buf)?
+        let text = (try buf.to_str()).ok() ?? std.text.from_utf8_lossy(buf)
+        return if n.c == 1 { vm.homed(text) } else { text }
+    }
+    let v = vm.eval(id)?
+    vm.text_of(v, n.pos)?
+}
+
+/// A failure of the command word at `pos`.
+/// Whether words from `k` on are calls or captures.
+fn Vm.effects_among(vm: Vm, n: Node, from: u64) -> bool {
+    let k = from
+    while k < vm.code.count(n.a) {
+        if vm.code.item(n.a, k) == ITEM_SUB { match vm.code.nodes[vm.code.item(n.a, k + 1).to_u64()].op {
+            .Const | .Name | .Local | .Global | .Captured | .Boxed | .Field | .Interp | .Qual | .Tilde | .PathE => {}
+            _ => { return true }
+        } }
+        k += 3
+    }
+    false
+}
+
+/// The end of the word that names a command.
+fn Vm.head_end(vm: Vm, pos: u32) -> u32 {
+    let s = vm.source_of(pos)
+    let text = vm.code.sources[s].text.view_of()
+    let k = (pos - vm.code.sources[s].base).to_u64()
+    while k < text.len && !is_white(text[k]) && !kame.syntax.one_of(";|&)", text[k]) { k += 1 }
+    vm.code.sources[s].base + k.to_u32()
+}
+
+fn Vm.word_err(mut vm: Vm, message: str, pos: u32) -> Err {
+    let e = vm.err("EXPR_INVALID", message.clone(), pos)
+    let s = vm.source_of(pos)
+    let text = vm.code.sources[s].text.view_of()
+    let from = (pos - vm.code.sources[s].base).to_u64()
+    let k = from
+    while k < text.len && !is_white(text[k]) && text[k] != '(' && text[k] != ')' { k += 1 }
+    if k > from && k < text.len && text[from] == '$' && text[k] != '(' { vm.errs.all[e.id.to_u64()].past = pos + (k - from).to_u32() }
+    e
+}
+
+/// A word used as `what`, which a failure to form it names.
+fn Vm.word_for(mut vm: Vm, id: u32, what: str) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let r = try vm.word(id)
+    if r is .Err(e) { vm.word_role(e, what) }
+    r?
+}
+
+/// Names what a word is for in a complaint about its value.
+fn Vm.word_role(mut vm: Vm, e: Err, what: str) {
+    if e.id >= STOPPING || !vm.errs.all[e.id.to_u64()].message.starts_with("argument word requires") { return }
+    vm.errs.all[e.id.to_u64()].message = "$what${vm.errs.all[e.id.to_u64()].message.strip_prefix("argument") ?? ""}"
+}
+
+/// The value of a setting that is not always text.
+fn Vm.setup_value(mut vm: Vm, key: str, node: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let r = try vm.eval(node)
+    if r is .Err(e) { vm.word_role(e, "setup $key:") }
+    r?
+}
+
+/// Pushes typed argument values for a word item onto the stack.
+fn Vm.push_word(mut vm: Vm, kind: u32, node: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let pos = vm.code.nodes[node.to_u64()].pos
+    if kind == ITEM_GLOB {
+        let pat = vm.word(node)?
+        let found: Vec<str> = []
+        vm.command_glob(pat, pos, mut found)?
+        if found.is_empty() { fail vm.err("GLOB_NO_MATCH", "no paths match the command argument", pos) }
+        for s in found {
+            let v = vm.h.str(s.clone())
+            vm.stack.push(v)
+        }
+        return
+    }
+    let v = vm.eval(node)?
+    if kind == ITEM_SPREAD {
+        match v {
+            .List(id) => { for k in 0..vm.h.lists[id.to_u64()].len() { vm.stack.push(vm.h.lists[id.to_u64()][k]) } }
+            _ => { fail vm.word_err("list spread requires a flat list of scalar arguments", pos) }
+        }
+    } else { vm.stack.push(v) }
+}
+
+/// Finds the paths that a word of a command names. They are shown from the root
+/// of the project, or in full when the command runs elsewhere.
+fn Vm.command_glob(mut vm: Vm, pat: str, pos: u32, mut out: Vec<str>) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let wild = false
+    for s in pat.split("/") {
+        if wild && s == ".." { fail vm.err("PAT_INVALID", "parent directory cannot follow a command wildcard", pos) }
+        wild = wild || has_glob(s)
+    }
+    let folders = pat.ends_with("/") || pat.ends_with("/.")
+    let base = if !vm.caps.start.is_empty() { vm.caps.start.clone() } else if vm.base_dir.is_empty() { vm.dir.clone() } else { vm.base_dir.clone() }
+    let here = normalize(absolute(cwd(), vm.stage_dir))
+    let full = normalize(if pat.starts_with("/") { pat.clone() } else { "${escape_glob(here)}/$pat" })
+    let root = escape_glob(base)
+    let inside = full.starts_with("$root/")
+    let shown = if inside { "./${full[root.len() + 1..]}" } else { full }
+    vm.need_read(glob_root(shown), "wildcard", pos)?
+    vm.watch_for('g', shown, shown)
+    vm.note('g', shown)
+    let found: Vec<str> = []
+    search(if inside { "./" } else { "/" }, base, if inside { shown[2..].clone() } else { full[1..].clone() }, mut found)
+    for s in found {
+        if folders && !is_dir(absolute(base, s)) { continue }
+        let name = if inside && here != base { normalize(absolute(base, s)) } else { s.clone() }
+        out.push(if folders { "$name/" } else { name.clone() })
+    }
+    out.sort_by { x, y => std.text.cmp(x, y) }
+    out.dedup()
+}
+
+pub fn Vm.expand_glob(mut vm: Vm, pat: str, all: bool, mut out: Vec<str>) needs { Posix, std.os.Libc } {
+    vm.watch_for('g', pat, pat)
+    vm.note('g', pat)
+    if vm.frozen == 0 {
+        glob(pat, "", all, mut out)
+        return
+    }
+    // Rules planned in one pass often share their patterns.
+    let key = if all { "a$pat" } else { "v$pat" }
+    if vm.globs.lookup_str(key) is .Some(found) {
+        for s in found { out.push(s.clone()) }
+        return
+    }
+    let made: Vec<str> = []
+    glob(pat, "", all, mut made)
+    for s in made { out.push(s.clone()) }
+    vm.globs.insert(key, made)
+}
+
+fn Vm.push_argv(mut vm: Vm, kind: u32, node: u32, mut argv: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if kind == ITEM_TEXT {
+        argv.push(if argv.is_empty() { vm.word_for(node, "command head")? } else { vm.word(node)? })
+        return
+    }
+    if kind == ITEM_PROC { return }
+    let pos = vm.code.nodes[node.to_u64()].pos
+    let first = argv.len()
+    let mark = vm.stack.len()
+    vm.push_word(kind, node)?
+    for k in mark..vm.stack.len() {
+        match vm.stack[k] {
+            .List(id) => {
+                if kind == ITEM_SPREAD { fail vm.word_err("command argument requires a scalar without NUL bytes", pos) }
+                for j in 0..vm.h.lists[id.to_u64()].len() {
+                    let x = vm.h.lists[id.to_u64()][j]
+                    argv.push(vm.text_of(x, pos)?)
+                }
+            }
+            .Nil => { if kind == ITEM_SPREAD { fail vm.word_err("command argument requires a scalar without NUL bytes", pos) } }
+            .Job(j) => {
+                if argv.is_empty() || (argv[0] != "wait" && argv[0] != "kill") { fail vm.word_err("command argument requires a scalar without NUL bytes", pos) }
+                argv.push("job:$j")
+            }
+            _ => {
+                let x = vm.stack[k]
+                if kind == ITEM_SPREAD && argv.is_empty() && !((x is .Str(_) || x is .Path(_)) && !vm.text_of(x, pos)?.is_empty()) {
+                    fail vm.word_err("executable requires one nonempty string or path without NUL", pos)
+                }
+                argv.push(vm.text_of(x, pos)?)
+            }
+        }
+    }
+    // The value of an unquoted `$name` may start at the home directory.
+    if kind == ITEM_SUB && argv.len() == first + 1 && argv[first].starts_with("~") && vm.dollar_at(pos) { argv[first] = vm.at_home(argv[first]) }
+    vm.stack.truncate(mark)
+}
+
+fn Vm.open(mut vm: Vm, path: str, flags: i32, pos: u32) -> i32 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    match (try std.os.Libc.open(path, flags | O_CLOEXEC, 438)) {
+        .Ok(fd) => fd,
+        .Err(_) => { fail vm.err("HOST_FAIL", if vm.lone { "cannot start process" } else if flags & 3 == O_RDONLY { "cannot open graph input" } else { "cannot open graph output" }, pos) }
+    }
+}
+
+fn Vm.dollar_at(vm: Vm, pos: u32) -> bool {
+    let s = vm.source_of(pos)
+    let at = (pos - vm.code.sources[s].base).to_u64()
+    let text = vm.code.sources[s].text.view_of()
+    at < text.len && (text[at] == '$' && !(at + 1 < text.len && text[at + 1] == '(') || at > 0 && text[at - 1] == '$' || at > 1 && text[at - 1] == '{' && text[at - 2] == '$')
+}
+
+/// `accept-exit: [N...]`: statuses that count as success.
+fn Vm.accept_list(mut vm: Vm, v: Val, pos: u32) -> Vec<i64> fails { Err } {
+    let out: Vec<i64> = []
+    let good = v is .List(_)
+    if v is .List(id) {
+        for x in vm.h.lists[id.to_u64()] {
+            if x is .Int(k) && k >= 1 && k <= 255 && !out.contains(k) { out.push(k) } else { good = false }
+        }
+    }
+    if !good { fail vm.err("EXPR_INVALID", "accept-exit requires distinct integers from 1 through 255", pos) }
+    out
+}
+
+/// Validates an environment record and appends its entries.
+pub fn Vm.env_pairs(mut vm: Vm, r: Val, what: str, mut out: Vec<(str, Option<str>)>, pos: u32) fails { Err } {
+    let good = r is .Rec(_)
+    if r is .Rec(id) {
+        for k in 0..vm.h.recs[id.to_u64()].keys.len() {
+            let name = vm.h.names[vm.h.recs[id.to_u64()].keys[k].to_u64()].clone()
+            let b: [u8] = name
+            let valid = b.len > 0 && !std.text.is_ascii_digit(b[0])
+            for c in b { if !std.text.is_ascii_alnum(c) && c != '_' { valid = false } }
+            // A dry run does not know denied variables.
+            if valid && vm.dry && vm.guessed && vm.h.recs[id.to_u64()].vals[k] is .Nil { continue }
+            if valid && vm.h.recs[id.to_u64()].vals[k] is .Str(s) && !vm.h.strs[s.to_u64()].contains("\0") { out.push((name, .Some(vm.h.strs[s.to_u64()].clone()))) } else { good = false }
+        }
+    }
+    if !good { fail vm.err("EXPR_INVALID", "$what env requires a record of valid environment names and string values without NUL", pos) }
+}
+
+/// Whether an item redirects a stream to or from a file.
+fn is_file_item(kind: u32) -> bool { kind >= 5 && kind <= 9 }
+
+/// Evaluates and authorizes the files of a command before any is opened, so a
+/// denied command never truncates one.
+fn Vm.redirect_paths(mut vm: Vm, n: Node, mut p: Prepared) -> Vec<str> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let out: Vec<str> = []
+    let k: u64 = 0
+    let files = false
+    while k < vm.code.count(n.a) {
+        if is_file_item(vm.code.item(n.a, k)) { files = true }
+        k += 3
+    }
+    if !files { return out }
+    // Files belong to the directory of the stage, wherever it is given.
+    k = 0
+    while k < vm.code.count(n.a) {
+        if vm.code.item(n.a, k) == ITEM_SET && vm.h.names[vm.code.item(n.a, k + 2).to_u64()] == "cwd" {
+            p.setup.dir = vm.word_for(vm.code.item(n.a, k + 1), "setup cwd:")?
+            if p.setup.dir.is_empty() { fail vm.err("EXPR_INVALID", "stage cwd must not be empty", n.pos) }
+            if !vm.dry && !is_dir(p.setup.dir) { fail vm.no_directory(p.setup.dir, n.pos) }
+        }
+        k += 3
+    }
+    k = 0
+    while k < vm.code.count(n.a) {
+        let kind = vm.code.item(n.a, k)
+        let node = vm.code.item(n.a, k + 1)
+        k += 3
+        if !is_file_item(kind) { continue }
+        let at = vm.code.nodes[node.to_u64()].pos
+        let path = match (try vm.word_for(node, "redirection")) {
+            .Ok(s) => s,
+            .Err(e) => {
+                if e.id < STOPPING && vm.errs.all[e.id.to_u64()].message == "command argument requires a scalar without NUL bytes" { "" } else { fail e }
+            }
+        }
+        if path.is_empty() { fail vm.err("EXPR_INVALID", "redirection requires one nonempty scalar path without NUL bytes", at) }
+        if !p.setup.dir.is_empty() && !path.starts_with("/") { path = absolute(p.setup.dir, path) }
+        if kind == 5 { vm.need_read(path, "", at)? } else { vm.need_write(path, "", at)? }
+        out.push(path)
+    }
+    out
+}
+
+/// Applies the redirection items of a command over the current streams.
+fn Vm.redirects(mut vm: Vm, n: Node, mut p: Prepared, streams: bool) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let k: u64 = 0
+    let paths: Vec<str> = if streams { vm.redirect_paths(n, mut p)? } else { [] }
+    let at_path: u64 = 0
+    while k < vm.code.count(n.a) {
+        let kind = vm.code.item(n.a, k)
+        let node = vm.code.item(n.a, k + 1)
+        let extra = vm.code.item(n.a, k + 2)
+        k += 3
+        // `|(each)` opens its streams once, before the first record.
+        if !streams && kind != ITEM_SET && kind != ITEM_ENV { continue }
+        match kind {
+            4 => {
+                let key = vm.h.names[extra.to_u64()].clone()
+                if key == "accept-exit" {
+                    if vm.dry { continue }
+                    let v = vm.eval(node)?
+                    p.setup.accept = vm.accept_list(v, n.pos)?
+                    continue
+                }
+                p.setup.used = true
+                if key == "cwd" && !p.setup.dir.is_empty() { continue }
+                if key == "timeout" || key == "tty" || key == "foreground" {
+                    let v = vm.setup_value(key, node)?
+                    if key == "timeout" { p.setup.timeout = vm.seconds_of(v, node)? } else if key == "tty" { p.setup.tty = vm.terminal_setting(key, v, node)? } else { p.setup.front = vm.terminal_setting(key, v, node)? }
+                    continue
+                }
+                let text = vm.word_for(node, "setup $key:")?
+                match key {
+                    "cwd" => {
+                        if text.is_empty() { fail vm.err("EXPR_INVALID", "stage cwd must not be empty", n.pos) }
+                        p.setup.dir = text
+                    }
+                    _ => p.setup.vars.push((key, .Some(text))),
+                }
+            }
+            13 => {
+                p.setup.used = true
+                let r = vm.eval(node)?
+                let paired = try vm.env_pairs(r, "stage", mut p.setup.vars, n.pos)
+                if paired is .Err(e) && e.id < STOPPING && vm.errs.all[e.id.to_u64()].pos == n.pos { vm.at_setting(e, "env", node) }
+                paired?
+            }
+            5 | 6 | 7 | 8 | 9 => {
+                let path = paths[at_path].clone()
+                at_path += 1
+                if vm.dry { continue }
+                let flags = match kind {
+                    5 => O_RDONLY,
+                    6 | 8 => O_WRONLY | O_CREAT | O_TRUNC,
+                    _ => O_WRONLY | O_CREAT | O_APPEND,
+                }
+                if kind == 5 {
+                    vm.known.insert(normalize(absolute(vm.dir, path)))
+                    vm.note_read(path)?
+                } else {
+                    if vm.reports() { vm.effects.push(vm.effect_fields("process-write", normalize(absolute(vm.dir, path)), 0)) }
+                    vm.note_write(path)
+                }
+                if vm.probing { vm.probed_files.push((path.clone(), flags)) }
+                // A program that has run already keeps what it wrote.
+                let fd = if vm.probing { -99 - vm.probed_files.len().to_i32() } else { try { vm.open(if vm.replay.is_some() || vm.ran > 0 { "/dev/null" } else { path }, flags, vm.code.nodes[node.to_u64()].pos)? } catch { e => {
+                    vm.close_all(p.opened)
+                    fail e
+                } } }
+                if fd >= 0 { p.opened.push(fd) }
+                if kind == 5 { p.io.input = fd } else if kind == 6 || kind == 7 { p.io.output = fd } else { p.io.error = fd }
+            }
+            10 => { p.io.error = p.io.output }
+            11 => { p.io.output = if vm.forked && vm.graph_out >= 0 { vm.graph_out } else { vm.out_fd } }
+            12 => {
+                p.io.output = p.io.error
+                p.setup.aside = true
+            }
+            14 => {
+                let .Some(c) = vm.channel(extra) else { fail vm.unbound(n.pos) }
+                p.io.output = c.2
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Appends the argument item at `k`, opening live inputs.
+/// Evaluates an operand of a program; what it prints follows the program.
+fn Vm.push_operand(mut vm: Vm, kind: u32, node: u32, mut argv: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let held = vm.held.len()
+    let preparing = std.mem.replace(mut vm.preparing, true)
+    let r = try vm.push_argv(kind, node, mut argv)
+    vm.preparing = preparing
+    if r is .Err(_) { vm.held.truncate(held) }
+    r?
+}
+
+fn Vm.push_item(mut vm: Vm, n: Node, k: u64, mut p: Prepared) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let kind = vm.code.item(n.a, k)
+    let node = vm.code.item(n.a, k + 1)
+    if kind == ITEM_PROC {
+        p.argv.push(vm.process_source(node, mut p, n.pos)?)
+        return
+    }
+    if kind != ITEM_LIVE {
+        vm.push_operand(kind, node, mut p.argv)?
+        return
+    }
+    let name = vm.code.item(n.a, k + 2)
+    let from = p.io.input
+    if name != NONE {
+        let .Some(c) = vm.channel(name) else { fail vm.unbound(n.pos) }
+        from = c.1
+    }
+    let fd = (try Posix.dup(from)).ok() ?? -1
+    p.opened.push(fd)
+    p.argv.push("/dev/fd/$fd")
+    if name == NONE {
+        // The argument claims the input instead of stdin.
+        if p.io.input == from {
+            p.io.input = vm.open("/dev/null", O_RDONLY, n.pos)?
+            p.opened.push(p.io.input)
+        }
+    }
+}
+
+/// Starts `<(PIPELINE)` and returns the path naming its output.
+fn Vm.process_source(mut vm: Vm, node: u32, mut p: Prepared, pos: u32) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.survey(node, vm.code.nodes[node.to_u64()], pos)?
+    let pair = vm.pipe(pos)?
+    let pid = vm.fork(pos)?
+    if pid == 0 {
+        let _ = Posix.close(pair.read)
+        // Only the main graph reads the input of the script.
+        vm.adopt(Io { input: (try vm.open("/dev/null", O_RDONLY, pos)).ok() ?? vm.in_fd, output: pair.write, error: vm.err_fd })
+        vm.shared_in = false
+        vm.graph_out = pair.write
+        let r = try vm.stage_body(node)
+        vm.finish_fork(r)
+    }
+    let _ = Posix.close(pair.write)
+    // `dup` clears close-on-exec, so the command inherits the descriptor.
+    let fd = (try Posix.dup(pair.read)).ok() ?? -1
+    let _ = Posix.close(pair.read)
+    p.opened.push(fd)
+    p.helpers.push((pid, node))
+    "/dev/fd/$fd"
+}
+
+fn Vm.close_all(vm: Vm, fds: Vec<i32>) needs { Posix } {
+    let _ = vm.busy
+    for fd in fds { let _ = Posix.close(fd) }
+}
+
+/// Finds an executable, caching `PATH` hits.
+fn Vm.executable(mut vm: Vm, name: str) -> Option<str> needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !vm.tools.is_empty() {
+        if vm.tools.lookup_str(name) is .Some(p) {
+            vm.note('t', p)
+            return if meta(p) is .Some(m) && m.is_file() && m.mode & 73 != 0 { .Some(p.clone()) } else { .None }
+        }
+    }
+    if name.contains("/") {
+        vm.note('t', name)
+        return .Some(name.clone())
+    }
+    if vm.desk.on { return vm.desk_tool(name) }
+    if vm.paths.lookup_str(name) is .Some(p) {
+        vm.note('t', p)
+        return .Some(p)
+    }
+    let path = vm.search ?? "/usr/local/bin:/usr/bin:/bin"
+    let b: [u8] = path
+    let k: u64 = 0
+    while k <= b.len && b.len > 0 {
+        let e = std.bytes.find_byte(b, k, b.len, ':')
+        let d = std.bytes.to_str(b[k..e]) ?? ""
+        if !d.starts_with("/") && !vm.search_dir.is_empty() && vm.search_dir != vm.dir { d = if d.is_empty() { vm.search_dir.clone() } else { "${vm.search_dir}/$d" } }
+        let full = if d.is_empty() { "./$name" } else { "$d/$name" }
+        if meta(full) is .Some(m) {
+            if m.is_file() && m.mode & 73 != 0 {
+                vm.paths.insert(name.clone(), full.clone())
+                vm.note('t', full)
+                return .Some(full)
+            }
+        }
+        k = e + 1
+    }
+    .None
+}
+
+fn Vm.refresh_env(mut vm: Vm) {
+    if !vm.env_dirty { return }
+    vm.envp.clear()
+    vm.env.for_each { k, v => vm.envp.push("$k=$v") }
+    vm.env_dirty = false
+}
+
+/// The name of a missing program, at the word that gives it.
+fn Vm.missing_tool(mut vm: Vm, name: str, pos: u32) -> Err {
+    let at = vm.word_pos(pos, 0)
+    if name.is_empty() { return vm.word_err("executable requires one nonempty string or path without NUL", pos) }
+    let shown = if name.contains("/") && !name.starts_with("/") && !name.starts_with(".") { absolute(vm.dir, name) } else { name.clone() }
+    let e = vm.err("TOOL_MISSING", "cannot resolve executable: $shown", at)
+    if vm.word_pos(pos, 1) != pos || at != pos || name.contains("=") || vm.word_width(at) > 1 && vm.starts_capture(at) { vm.errs.all[e.id.to_u64()].past = at + vm.word_width(at) }
+    e
+}
+
+/// Whether the word at `pos` is a command substitution.
+fn Vm.starts_capture(vm: Vm, pos: u32) -> bool {
+    let s = vm.source_of(pos)
+    let text = vm.code.sources[s].text.view_of()
+    let k = (pos - vm.code.sources[s].base).to_u64()
+    k + 1 < text.len && text[k] == '$' && text[k + 1] == '('
+}
+
+fn Vm.word_width(vm: Vm, pos: u32) -> u32 {
+    let s = vm.source_of(pos)
+    let text = vm.code.sources[s].text.view_of()
+    let from = (pos - vm.code.sources[s].base).to_u64()
+    let k = from
+    if from + 1 < text.len && text[from] == '$' && text[from + 1] == '(' {
+        // A substitution ends with its own parenthesis.
+        let depth: u64 = 0
+        while k < text.len {
+            if text[k] == '(' { depth += 1 }
+            if text[k] == ')' {
+                depth -= 1
+                if depth == 0 { return (k + 1 - from).to_u32() }
+            }
+            k += 1
+        }
+        return (k - from).to_u32()
+    }
+    while k < text.len && !is_white(text[k]) && text[k] != ')' && text[k] != ';' { k += 1 }
+    (k - from).to_u32()
+}
+
+/// Starts a program and returns its pid. `MEMORY` streams must be mapped to
+/// pipes by the caller.
+fn Vm.spawn(mut vm: Vm, argv: Vec<str>, io: Io, setup: Setup, pos: u32) -> i32 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let name = argv[0].clone()
+    let .Some(path) = vm.executable(name) else { fail vm.missing_tool(name, pos) }
+    vm.refresh_env()
+    vm.flush()
+    if !vm.watch.screen.rows.is_empty() || !vm.watch.screen.queue.is_empty() { vm.watch.screen.make_room() }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let plain = io.input == 0 && io.output == 1 && io.error == 2 && setup.dir.is_empty()
+    if !plain && !(std.os.target() is .Wasm) {
+        let _ = std.sys.ProcSys.actions_init(mut actions)
+        // Move stderr first when it aliases a descriptor about to be replaced.
+        if io.error != 2 && io.output != 2 {
+            let _ = std.sys.ProcSys.actions_dup(mut actions, io.error, 2)
+            if io.output != 1 { let _ = std.sys.ProcSys.actions_dup(mut actions, io.output, 1) }
+        } else {
+            if io.output != 1 { let _ = std.sys.ProcSys.actions_dup(mut actions, io.output, 1) }
+            if io.error != 2 { let _ = std.sys.ProcSys.actions_dup(mut actions, io.error, 2) }
+        }
+        if io.input != 0 { let _ = std.sys.ProcSys.actions_dup(mut actions, io.input, 0) }
+        if !setup.dir.is_empty() { let _ = try std.sys.ProcSys.actions_dir(mut actions, setup.dir) }
+    }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let env: Vec<str> = []
+    if !setup.vars.is_empty() {
+        for e in vm.envp {
+            let keep = true
+            for v in setup.vars { if e.starts_with(v.0) && e.len() > v.0.len() && e.byte(v.0.len()) == '=' { keep = false } }
+            if keep { env.push(e.clone()) }
+        }
+        for k in 0..setup.vars.len() {
+            let last = true
+            for j in k + 1..setup.vars.len() { if setup.vars[j].0 == setup.vars[k].0 { last = false } }
+            if !last { continue }
+            if setup.vars[k].1 is .Some(text) { env.push("${setup.vars[k].0}=$text") }
+        }
+    }
+    if std.os.target() is .Wasm {
+        // The host keeps what is held back to this process.
+        let r = try start_program(path, setup.dir, [io.input, io.output, io.error], argv, if setup.vars.is_empty() { vm.envp.clone() } else { env })
+        match r {
+            .Ok(made) => {
+                vm.service_begun()
+                return made
+            }
+            .Err(e) => {
+                if !setup.dir.is_empty() && !is_dir(setup.dir) { fail vm.no_directory(setup.dir, pos) }
+                if name.contains("/") && !exists(absolute(setup.dir, name)) { fail vm.missing_tool(name, pos) }
+                fail vm.err("TOOL_FAIL", "cannot start $name: ${e.message()}", pos)
+            }
+        }
+    }
+    if setup.lent {
+        let front = std.mem.replace(mut vm.loan.apart, false)
+        vm.desk.graph = -1
+        let code = vm.spawn_apart(mut pid, path, plain, mut actions, argv, if setup.vars.is_empty() { vm.envp.clone() } else { env })
+        vm.desk.graph = 0
+        if !plain { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+        if code == 0 {
+            if front { vm.hand_over(pid.value) }
+            vm.service_begun()
+            return pid.value
+        }
+        if !setup.dir.is_empty() && !is_dir(setup.dir) { fail vm.no_directory(setup.dir, pos) }
+        fail vm.err("TOOL_FAIL", "cannot start $name: ${std.os.Errno { code }.message()}", pos)
+    }
+    if vm.desk.on {
+        let code = vm.spawn_apart(mut pid, path, plain, mut actions, argv, if setup.vars.is_empty() { vm.envp.clone() } else { env })
+        if !plain { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+        if code == 0 {
+            vm.join_group(pid.value)
+            return pid.value
+        }
+        if !setup.dir.is_empty() && !is_dir(setup.dir) { fail vm.no_directory(setup.dir, pos) }
+        if name.contains("/") && !exists(absolute(setup.dir, name)) { fail vm.missing_tool(name, pos) }
+        fail vm.err("TOOL_FAIL", "cannot start $name: ${std.os.Errno { code }.message()}", pos)
+    }
+    // Programs get the usual effect of signals. This process keeps them held
+    // back meanwhile: one that has arrived would end it on the spot.
+    let r = if vm.stage_held {
+        let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+        let _ = std.sys.ProcSys.attrs_init(mut attrs)
+        let none = std.sys.SigSet { words: [0; 16] }
+        let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
+        let _ = std.sys.ProcSys.attrs_flags(mut attrs, 8)
+        let started = try std.sys.ProcSys.spawn_attrs(mut pid, path, if plain { .None } else { .Some(actions) }, .Some(attrs), argv, if setup.vars.is_empty() { vm.envp.clone() } else { env })
+        let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+        started
+    } else if plain {
+        if setup.vars.is_empty() { try std.sys.ProcSys.spawn_attrs(mut pid, path, .None, .None, argv, vm.envp) } else { try std.sys.ProcSys.spawn_attrs(mut pid, path, .None, .None, argv, env) }
+    } else {
+        if setup.vars.is_empty() { try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .None, argv, vm.envp) } else { try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .None, argv, env) }
+    }
+    if !plain { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    let code: i32 = match r {
+        .Ok(k) => k,
+        .Err(e) => e.code,
+    }
+    if code == 0 {
+        vm.service_begun()
+        return pid.value
+    }
+    if !setup.dir.is_empty() && !is_dir(setup.dir) { fail vm.no_directory(setup.dir, pos) }
+    if name.contains("/") && !exists(absolute(setup.dir, name)) { fail vm.missing_tool(name, pos) }
+    fail vm.err("TOOL_FAIL", "cannot start $name: ${std.os.Errno { code }.message()}", pos)
+}
+
+fn Vm.no_directory(mut vm: Vm, dir: str, pos: u32) -> Err needs { std.os.Libc } {
+    let text = "cannot start process: working directory \"${normalize(absolute(vm.dir, dir))}\" ${if exists(dir) { "is not a directory" } else { "does not exist" }}"
+    let e = vm.err("HOST_FAIL", text.clone(), pos)
+    vm.errs.all[e.id.to_u64()].cause = text
+    e
+}
+
+/// Returns buffered input to the descriptor before another process reads it.
+fn Vm.hand_off(mut vm: Vm, pos: u32) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let left = vm.stdin.len() - vm.stdin_at
+    if left == 0 || vm.stdin_fd != vm.in_fd { return }
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(vm.stdin.view_range(vm.stdin_at, vm.stdin.len()))
+    vm.stdin.clear()
+    vm.stdin_at = 0
+    if Posix.lseek(vm.in_fd, -left.to_i64(), 1) >= 0 { return }
+    // A pipe cannot rewind: a helper replays the rest and then forwards.
+    let pair = vm.pipe(pos)?
+    let pid = vm.fork(pos)?
+    if pid == 0 {
+        let _ = Posix.close(pair.read)
+        let good = write_fd(pair.write, rest.view_of())
+        while good {
+            rest.clear()
+            if read_fd(vm.in_fd, mut rest, 65536) == 0 { break }
+            good = write_fd(pair.write, rest.view_of())
+        }
+        quit(0)
+    }
+    let _ = Posix.close(pair.write)
+    vm.in_fd = pair.read
+}
+
+/// Starts Kash code in a forked copy of the interpreter.
+fn Vm.fork(mut vm: Vm, pos: u32) -> i32 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.flush()
+    match (try Posix.fork()) {
+        .Ok(0) => {
+            vm.forked = true
+            vm.desk.leave()
+            // Only statements of the recipe itself borrow the terminal.
+            vm.loan.fd = -1
+            vm.loan.tty = false
+            vm.copies = no_pair()
+            vm.in_stage = false
+            vm.stage_held = false
+            vm.watch.let_go()
+            vm.jobs = []
+            vm.defers = []
+            vm.consumers = []
+            // Observations made so far belong to the parent.
+            vm.trace.items = []
+            0
+        }
+        .Ok(pid) => {
+            if vm.desk.on { vm.join_group(pid) }
+            pid
+        }
+        .Err(e) => { fail vm.err("TOOL_FAIL", "cannot fork: ${e.message()}", pos) }
+    }
+}
+
+/// Tells the build process which definitions only this stage has read.
+fn Vm.report_definitions(mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.trace.on = false
+    for x in std.mem.take(mut vm.trace.items) {
+        let f = fields(std.bytes.of_str(x.1))
+        if x.0 != 'd' || f.len() < 2 { continue }
+        let .Some(name) = vm.h.name_ids_find(f[1]) else { continue }
+        let .Some(k) = vm.g.find((parse_int(f[0]) ?? 0).to_u32(), name) else { continue }
+        let id = (try vm.definition_id(k)).ok() ?? "?"
+        let _ = write_fd(vm.trace.link, "T\t100\t${escape(x.1)}\t\t$id\n")
+    }
+}
+
+/// Ends a forked stage, reporting an unhandled failure.
+fn Vm.finish_fork(mut vm: Vm, r: Result<Exit, Err>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !vm.held.is_empty() { vm.print_held() }
+    vm.flush()
+    if vm.trace.on && vm.trace.link >= 0 { vm.report_definitions() }
+    let e = match r {
+        .Ok(e) => e,
+        .Err(f) => {
+            vm.gauge_result(.Some(f), Val.Nil)
+            // A cancelled stage has nothing to say.
+            let i = f.id.to_u64()
+            if vm.in_stage && i < vm.errs.all.len() && vm.errs.all[i].signal == 13 { vm.io_error = true }
+            if !(vm.in_stage && (vm.watch.stop > 0 || vm.io_error)) { vm.tell(f) }
+            // A collecting graph still ends when one of its operators fails.
+            if vm.in_stage && vm.collecting && f.id < STOPPING && vm.errs.all[i].code != "RECIPE_FAIL" && !vm.watch_ended() { let _ = Posix.raise_signal(FATAL) }
+            vm.status_of(f)
+        }
+    }
+    if vm.stage_held {
+        // The held signals take their usual effect now.
+        vm.shield(false)
+        if vm.watch.stop > 0 { let _ = Posix.raise_signal(vm.watch.stop.to_i32()) }
+    }
+    if vm.in_stage && vm.collecting && (vm.fatal || e.signal > 0 && e.signal != 13) { let _ = Posix.raise_signal(if vm.fatal { FATAL } else { e.signal.to_i32() }) }
+    if vm.in_stage && vm.io_error {
+        let _ = on_signal(13, 0)
+        let _ = Posix.raise_signal(13)
+    }
+    quit(if vm.io_error && e.status == 0 { 141 } else { e.status.to_i32() })
+}
+
+/// The signal by which an operator tells a collecting graph that it failed.
+// macOS has no real-time signals; nothing else uses its SIGEMT.
+const FATAL: i32 = if std.os.target() is .MacOs { 7 } else { 50 }
+
+fn Vm.watch_ended(vm: Vm) -> bool { vm.watch.stop > 0 || vm.io_error }
+
+fn Vm.shield(vm: Vm, on: bool) needs { Posix } {
+    let set = vm.watch.signal_set()
+    if vm.in_stage { set[0] = set[0] | 4096 }
+    hold_signals(on, set)
+}
+
+/// Points this process's streams at `io`.
+fn Vm.adopt(mut vm: Vm, io: Io) {
+    vm.in_fd = io.input
+    vm.out_fd = io.output
+    vm.err_fd = io.error
+    vm.tty = false
+    vm.stdin.clear()
+    vm.stdin_at = 0
+    // Captured bytes belong to the parent.
+    vm.out.clear()
+    vm.who = ""
+}
+
+/// Asks a program and all it started to end, and gives them up to 20 ms. The
+/// program itself stays to be collected.
+fn end_gently(pid: i32, fd: i32) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let end = now_ns() + 20 * 1000000
+    let below: Vec<i32> = []
+    descendants(pid, mut below)
+    kill_tree(pid, 15)
+    if fd >= 0 { let _ = readable(fd, 20) } else { while now_ns() < end && end_of(pid).is_none() { pause(1000000) } }
+    // The system collects those that outlive their parent.
+    for p in below { while p != pid && now_ns() < end && send_signal(p, 0) == 0 { pause(200000) } }
+}
+
+fn Vm.wait_for(mut vm: Vm, pid: i32, timeout: f64) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let end = vm.limit_of(timeout)
+    if vm.stage_held && !vm.cleaning { return vm.wait_held(pid, end) }
+    if end == 0 { return reap(pid, true) ?? Exit { status: 0, signal: 0, raw: 0 } }
+    let fd = child_door(pid)
+    while true {
+        if reap(pid, false) is .Some(e) {
+            if fd >= 0 { let _ = Posix.close(fd) }
+            return e
+        }
+        let now = now_ns()
+        if now >= end {
+            end_gently(pid, fd)
+            if reap(pid, false).is_none() {
+                kill_tree(pid, 9)
+                let _ = reap(pid, true)
+            }
+            if fd >= 0 { let _ = Posix.close(fd) }
+            return Exit { status: TIMED_OUT, signal: 0, raw: 0 }
+        }
+        let left = std.num.min((end - now) / 1000000 + 1, 1000)
+        if fd >= 0 { let _ = readable(fd, left.to_i32()) } else { pause(1 * 1000000) }
+    }
+    Exit { status: 0, signal: 0, raw: 0 }
+}
+
+/// Waits for a program run by a function stage. Cancelling the stage, or
+/// closing its output, ends the program first.
+fn Vm.wait_held(mut vm: Vm, pid: i32, end: u64) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let fd = child_door(pid)
+    let late = false
+    while true {
+        if vm.desk.on { vm.tend([pid]) }
+        if reap(pid, false) is .Some(e) {
+            if fd >= 0 { let _ = Posix.close(fd) }
+            return if late { Exit { status: TIMED_OUT, signal: 0, raw: 0 } } else { e }
+        }
+        let now = now_ns()
+        late = end > 0 && now >= end
+        if vm.watch.stop != 0 || vm.dropped() || late {
+            end_gently(pid, fd)
+            if vm.desk.on { vm.grace([pid]) }
+            if reap(pid, false).is_none() {
+                kill_tree(pid, 9)
+                let _ = reap(pid, true)
+            }
+            if fd >= 0 { let _ = Posix.close(fd) }
+            return if late { Exit { status: TIMED_OUT, signal: 0, raw: 0 } } else { Exit { status: 141, signal: 13, raw: 0 } }
+        }
+        let _ = vm.watch.listen_out(fd, vm.graph_out, if end > 0 { std.num.min((end - now) / 1000000 + 1, 1000).to_i32() } else if fd < 0 { 5 } else { -1 })
+        if vm.watch.closed { vm.io_error = true }
+    }
+    Exit { status: 0, signal: 0, raw: 0 }
+}
+
+const TIMED_CAUSE: str = "process timed out (signal 15)"
+
+/// Places a timeout inside a graph or a capture at the whole of it.
+fn Vm.timed_at(mut vm: Vm, e: Err, pos: u32, past: u32) {
+    let i = e.id.to_u64()
+    if i >= vm.errs.all.len() || vm.errs.all[i].code != "RECIPE_TIMEOUT" { return }
+    vm.errs.all[i].pos = pos
+    vm.errs.all[i].past = past
+    vm.errs.all[i].cause = TIMED_CAUSE.clone()
+}
+
+/// The absolute time by which a process must end, or 0 for no limit.
+fn Vm.limit_of(vm: Vm, timeout: f64) -> u64 needs { Posix, std.sys.Clock } {
+    if timeout <= 0.0 { return if vm.deadline == 0 && vm.each > 0 { now_ns() + vm.each } else { vm.deadline } }
+    let end = now_ns() + (std.num.min(timeout, 1000000000.0) * 1000000000.0).to_u64()
+    if vm.deadline > 0 { std.num.min(end, vm.deadline) } else { end }
+}
+
+/// Waits for a supervised invocation in its own process group, passing on the
+/// signals that `signals` delivers.
+pub fn supervise(pid: i32, limit: i64, signals: i32) -> Exit needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let end = now_ns() + limit.to_u64() * 1000000
+    while true {
+        if reap(pid, false) is .Some(e) { return e }
+        if now_ns() >= end {
+            kill_tree(pid, 9)
+            let _ = reap(pid, true)
+            return Exit { status: TIMED_OUT, signal: 0, raw: 0 }
+        }
+        if signals < 0 {
+            pause(5 * 1000000)
+            continue
+        }
+        let sig: i32 = 0
+        if signals == ASKED {
+            pause(5 * 1000000)
+            sig = take_signal()
+        } else if readable(signals, 5) {
+            let b = std.bytes.Bytes.new()
+            if read_fd(signals, mut b, 128) >= 4 { sig = b.view_of()[0].to_i32() }
+        }
+        if sig == 0 { continue }
+        // An interrupt reaches the whole group, as it would from a terminal.
+        let _ = send_signal(if sig == 2 { -pid } else { pid }, sig)
+    }
+    Exit { status: 0, signal: 0, raw: 0 }
+}
+
+/// Reads a pipe into the in-memory output until it ends, the capture limit is
+/// passed, or the time limit is reached.
+fn Vm.drain(mut vm: Vm, fd: i32, pid: i32, timeout: f64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let end = vm.limit_of(timeout)
+    while vm.out.len() <= vm.capture_limit {
+        if vm.desk.on && !vm.cleaning {
+            vm.tend([pid])
+            if vm.watch.stop != 0 || end > 0 && now_ns() >= end { break }
+            if !vm.watch.listen([fd], if end > 0 { 100 } else { 1000 })[0] { continue }
+        } else if end > 0 {
+            let now = now_ns()
+            if now >= end { break }
+            if !readable(fd, std.num.min((end - now) / 1000000 + 1, 1000).to_i32()) { continue }
+        }
+        if read_fd(fd, mut vm.out, 65536) == 0 { break }
+    }
+    let _ = Posix.close(fd)
+}
+
+// ---------------------------------------------------------------------------
+// Simple commands
+
+fn Vm.prepared(vm: Vm) -> Prepared {
+    Prepared {
+        argv: [], io: Io { input: vm.in_fd, output: vm.out_fd, error: vm.err_fd }, opened: [],
+        setup: Setup { dir: "", vars: [], timeout: 0.0, used: false, accept: [] }, helpers: [],
+    }
+}
+
+fn Vm.simple(mut vm: Vm, id: u32, n: Node) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.busy += 1
+    vm.unstarted = false
+    let bare = vm.bare
+    vm.bare = false
+    let count = vm.code.count(n.a)
+    // Fast path: only plain words.
+    let p = vm.prepared()
+    if !vm.stage_dir.is_empty() { vm.stage_dir = "" }
+    let callee = Val.Nil
+    if n.b != NONE { callee = vm.eval(n.b)? }
+    let k: u64 = 0
+    let words: u64 = 0
+    let special = false
+    let mark = vm.stack.len()
+    while k < count {
+        let kind = vm.code.item(n.a, k)
+        if !is_word_item(kind) {
+            // Patterns among the words belong to the directory of the command.
+            if kind == ITEM_SET && vm.h.names[vm.code.item(n.a, k + 2).to_u64()] == "cwd" {
+                p.setup.dir = vm.word_for(vm.code.item(n.a, k + 1), "setup cwd:")?
+                vm.stage_dir = p.setup.dir.clone()
+            }
+            special = true
+            k += 3
+            continue
+        }
+        let node = vm.code.item(n.a, k + 1)
+        if words == 0 && kind == ITEM_SUB {
+            // A computed head may be a callable value.
+            let v = vm.eval(node)?
+            if v is .Func(_) || v is .Op(_) { callee = v } else if v is .List(_) { fail vm.word_err("executable requires one nonempty string or path without NUL", vm.code.nodes[node.to_u64()].pos) } else { p.argv.push(vm.text_of(v, n.pos)?) }
+        } else if words == 0 && kind == ITEM_TEXT {
+            if !(callee is .Nil || callee is .Func(_) || callee is .Op(_)) {
+                let e = vm.err("EXPR_INVALID", "command head must be callable", n.pos)
+                vm.errs.all[e.id.to_u64()].past = vm.head_end(n.pos)
+                fail e
+            }
+            if callee is .Nil {
+                p.argv.push(vm.word_for(node, "command head")?)
+                if n.b == NONE && n.flag == HEAD_AUTO && p.argv.len() == 1 {
+                    // Functions included after this source was resolved.
+                    if vm.h.name_ids_find(p.argv[0]) is .Some(name) {
+                        if vm.find_name(vm.module_at(n.pos), name) is .Some(slot) { callee = vm.global(slot, n.pos)? }
+                    }
+                }
+                // Neither a missing nor a denied command evaluates its arguments.
+                if callee is .Nil && !vm.dry && vm.effects_among(n, k + 3) && !(n.flag == HEAD_AUTO && is_special(p.argv[0])) && vm.desk.alias(p.argv[0]) == vm.desk.aliases.len() {
+                    if vm.executable(p.argv[0]).is_none() { fail vm.missing_tool(p.argv[0], n.pos) }
+                }
+                if callee is .Nil && !vm.caps.run.all && !(n.flag == HEAD_AUTO && is_special(p.argv[0])) { vm.need_run(p.argv[0], n.pos)? }
+            }
+        } else if (kind == ITEM_PROC || kind == ITEM_LIVE) && !(callee is .Nil) {
+            let e = vm.err("EXPR_INVALID", "callable command cannot use a live stream operand", if kind == ITEM_PROC { vm.code.nodes[node.to_u64()].pos - 2 } else { n.pos })
+            if kind == ITEM_PROC {
+                let s = vm.source_of(n.pos)
+                let base = vm.code.sources[s].base
+                let at = (vm.errs.all[e.id.to_u64()].pos - base).to_u64()
+                if closing(vm.code.sources[s].text.view_of(), at + 1) is .Some(end) { vm.errs.all[e.id.to_u64()].past = base + end.to_u32() }
+            }
+            fail e
+        } else if kind == ITEM_PROC || kind == ITEM_LIVE {
+            vm.push_item(n, k, mut p)?
+            if !(callee is .Nil) {
+                let name = p.argv.try_pop() ?? ""
+                vm.stack.push(vm.h.str(move name))
+            }
+        } else if callee is .Nil {
+            vm.push_operand(kind, node, mut p.argv)?
+            if words == 0 && kind == ITEM_SPREAD && p.argv.is_empty() { fail vm.word_err("command list spread requires a nonempty list", n.pos) }
+        } else {
+            let r = try vm.push_word(kind, node)
+            if r is .Err(e) && callee is .Op(op) { vm.frame(e, "operation", op.name(), n.pos) }
+            r?
+        }
+        words += 1
+        k += 3
+    }
+    if special {
+        if callee is .Nil && !vm.caps.run.all && !p.argv.is_empty() && !(n.flag == HEAD_AUTO && is_special(p.argv[0])) { vm.need_run(p.argv[0], n.pos)? }
+        vm.lone = vm.graph_out < 0
+        let opened = try vm.redirects(n, mut p, !bare)
+        vm.lone = false
+        if opened is .Err(e) {
+            vm.busy -= 1
+            return vm.start_failure(e)?
+        }
+    }
+    if !(callee is .Nil) {
+        if p.setup.tty == WANTED || p.setup.front == WANTED { fail vm.err("KASH_TERMINAL_UNSUPPORTED", "callable graph stages require process ports", n.pos) }
+        if !(callee is .Func(_) || callee is .Op(_)) { fail vm.err("EXPR_INVALID", "command head must be callable", n.pos) }
+        // Shift the arguments up to place the callee beneath them.
+        vm.stack.push(Val.Nil)
+        let j = vm.stack.len() - 1
+        while j > mark {
+            vm.stack[j] = vm.stack[j - 1]
+            j -= 1
+        }
+        vm.stack[mark] = callee
+        vm.busy -= 1
+        return vm.call_command(mark + 1, move p, n.pos)?
+    }
+    vm.busy -= 1
+    if p.argv.is_empty() { fail vm.err("EXPR_INVALID", "command head is empty", n.pos) }
+    if !vm.desk.aliases.is_empty() { vm.expand_alias(n, mut p) }
+    let own = if vm.gauge.fd >= 0 { vm.gauge.find(id * 2) } else { -1 }
+    if own >= 0 { vm.gauge_program(own, p.argv[0]) }
+    let r = try vm.launch(p, n)
+    vm.close_all(p.opened)
+    if !vm.held.is_empty() { vm.print_held() }
+    // The first producer that failed fails the command it feeds.
+    let feed = Exit { status: 0, signal: 0, raw: 0 }
+    let from = NONE
+    for h in p.helpers {
+        if r is .Err(_) { kill_tree(h.0, 15) }
+        let x = reap(h.0, true) ?? Exit { status: 0, signal: 0, raw: 0 }
+        vm.gauge_exit(h.1, x, false)
+        if x.status != 0 && feed.status == 0 {
+            feed = x
+            from = h.1
+        }
+    }
+    match r {
+        .Ok(e) => {
+            let done = vm.settle(e, p.setup, n.pos)
+            if own >= 0 && (vm.gauge.own < 0 || !p.helpers.is_empty()) { vm.gauge_exit(id, done, false) }
+            if done.status == 0 && feed.status != 0 {
+                if vm.in_stage && vm.fault.is_none() { vm.fault = .Some(vm.exit_error(feed, vm.code.nodes[from.to_u64()].pos)) }
+                vm.fault_from = vm.code.nodes[from.to_u64()].pos
+                return feed
+            }
+            done
+        }
+        .Err(e) => vm.start_failure(e)?,
+    }
+}
+
+/// A command that could not start fails like a process, so `?` recovers it.
+fn Vm.start_failure(mut vm: Vm, e: Err) -> Exit fails { Err } {
+    if e.id >= STOPPING { fail e }
+    match vm.errs.all[e.id.to_u64()].code {
+        "TOOL_MISSING" | "HOST_FAIL" | "TOOL_FAIL" => {}
+        _ => { fail e }
+    }
+    vm.fault = .Some(e)
+    vm.unstarted = true
+    Exit { status: 1, signal: 0, raw: 0 }
+}
+
+/// Applies `accept-exit:` and `timeout:` to a finished process.
+fn Vm.settle(mut vm: Vm, e: Exit, setup: Setup, pos: u32) -> Exit {
+    if e.status == TIMED_OUT {
+        let e = vm.err("RECIPE_TIMEOUT", "recipe timed out", pos)
+        vm.errs.all[e.id.to_u64()].cause = TIMED_CAUSE.clone()
+        vm.fault = .Some(e)
+        return Exit { status: 1, signal: 0, raw: 0 }
+    }
+    if e.status != 0 && e.signal == 0 && setup.accept.contains(e.status) { return Exit { status: 0, signal: 0, raw: e.status } }
+    e
+}
+
+fn Vm.launch(mut vm: Vm, p: Prepared, n: Node) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if vm.dry {
+        if n.flag != HEAD_AUTO || !is_special(p.argv[0]) { vm.need_run(p.argv[0], n.pos)? }
+        return Exit { status: 0, signal: 0, raw: 0 }
+    }
+    if vm.probing { fail vm.probe_command(p, n)? }
+    if n.flag == HEAD_AUTO {
+        if vm.special(p, n)? is .Some(e) { return e }
+        if vm.is_foreign(p.argv[0]) {
+            if vm.indirect(p) { fail vm.foreign_refusal(n.pos) }
+            return vm.foreign_call(p.argv, n.pos)?
+        }
+    }
+    vm.need_run(p.argv[0], n.pos)?
+    vm.note_env(p.setup.vars)
+    if vm.stage_held { vm.heed_stop()? }
+    if !vm.who.is_empty() {
+        let shown = vm.command_started(if p.setup.aside { graph_words(p.argv) } else { p.argv.clone() })
+        let r = try vm.execute(p, n)
+        vm.command_ended(shown)
+        if vm.stage_held && !vm.in_stage { vm.heed_stop()? }
+        return r?
+    }
+    if vm.stage_held && !vm.in_stage {
+        let r = try vm.execute(p, n)
+        vm.heed_stop()?
+        return r?
+    }
+    vm.execute(p, n)?
+}
+
+/// Tells the build that the first command of a service has started.
+fn Vm.service_begun(mut vm: Vm) needs { Posix, std.os.Libc } {
+    if !vm.serving { return }
+    vm.serving = false
+    vm.started = true
+    let _ = write_fd(vm.trace.link, "U\n")
+}
+
+fn Vm.execute(mut vm: Vm, p: Prepared, n: Node) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if !p.setup.used {
+        if vm.builtin(p.argv, p.io) is .Some(status) {
+            vm.service_begun()
+            return Exit { status, signal: 0, raw: 0 }
+        }
+    }
+    if vm.ran > 0 {
+        vm.ran -= 1
+        return Exit { status: 0, signal: 0, raw: 0 }
+    }
+    if vm.replay is .Some(done) {
+        vm.replay = .None
+        return done
+    }
+    let io = p.io
+    if io.input == vm.in_fd && vm.stdin.len() > vm.stdin_at {
+        vm.hand_off(n.pos)?
+        io.input = vm.in_fd
+    }
+    if vm.may_borrow(p.setup) {
+        let stages: Vec<Option<Prepared>> = [.Some(Prepared { argv: [], io, opened: [], setup: p.setup.clone(), helpers: [] })]
+        let front = vm.borrow(mut stages, Io { input: vm.in_fd, output: vm.out_fd, error: vm.err_fd }, n.pos, 0)?
+        if vm.loan.fd >= 0 {
+            let setup = p.setup.clone()
+            if stages[0] is .Some(q) {
+                io = q.io
+                setup = q.setup.clone()
+            }
+            vm.loan.apart = front == 0
+            let r = try vm.spawn(p.argv, io, setup, n.pos)
+            let done = if r is .Ok(pid) { vm.wait_for(pid, p.setup.timeout) } else { Exit { status: 1, signal: 0, raw: 0 } }
+            vm.loan.apart = false
+            vm.give_back()
+            let _ = r?
+            return done
+        }
+    }
+    if io.output != MEMORY && io.error != MEMORY {
+        let pid = vm.spawn(p.argv, io, p.setup, n.pos)?
+        return vm.wait_for(pid, p.setup.timeout)
+    }
+    let pair = vm.pipe(n.pos)?
+    if io.output == MEMORY { io.output = pair.write }
+    if io.error == MEMORY { io.error = pair.write }
+    let r = try vm.spawn(p.argv, io, p.setup, n.pos)
+    let _ = Posix.close(pair.write)
+    if !(r is .Ok(_)) { let _ = Posix.close(pair.read) }
+    let pid = r?
+    let limit = p.setup.timeout
+    let began = now_ns()
+    vm.drain(pair.read, pid, limit)
+    if limit > 0.0 { limit = std.num.max(limit - (now_ns() - began).to_f64() / 1000000000.0, 0.000001) }
+    vm.wait_for(pid, limit)
+}
+
+fn Vm.pipe(mut vm: Vm, pos: u32) -> std.sys.PipePair needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    match (try open_pipe()) {
+        .Ok(p) => p,
+        .Err(e) => { fail vm.err("TOOL_FAIL", "cannot create a pipe: ${e.message()}", pos) }
+    }
+}
+
+/// Calls a function as a command with its streams and settings applied.
+fn Vm.call_command(mut vm: Vm, mark: u64, move p: Prepared, pos: u32) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let old = Io { input: vm.in_fd, output: vm.out_fd, error: vm.err_fd }
+    let moved = p.io.output != old.output
+    let tty = vm.tty
+    if moved { vm.flush() }
+    vm.in_fd = p.io.input
+    vm.out_fd = p.io.output
+    vm.err_fd = p.io.error
+    if moved { vm.tty = false }
+    let unit = vm.unit_begin()
+    let hidden = vm.hidden.len()
+    let based = vm.base_dir.clone()
+    if p.setup.used {
+        if !p.setup.dir.is_empty() { vm.base_dir = "" }
+        vm.overlay_env(p.setup.vars)
+        if !p.setup.dir.is_empty() { vm.change_dir(p.setup.dir, pos)? }
+    }
+    let saved = vm.save()
+    let outer = vm.deadline
+    if p.setup.timeout > 0.0 { vm.deadline = vm.limit_of(p.setup.timeout) }
+    let r = try vm.apply(mark, pos)
+    if r is .Ok(v) && v is .Stream(_) {
+        // A generator run as a command produces its output, not its values.
+        r = try vm.materialize(v, DISCARD, pos)
+        if r is .Ok(_) { r = .Ok(Val.Unset) }
+    }
+    vm.deadline = outer
+    vm.hidden.truncate(hidden)
+    vm.base_dir = based
+    if p.setup.used { vm.unit_end(unit) } else {
+        // `set env/…` and `cd` inside a function reach the caller's unit.
+        vm.units -= 1
+    }
+    if moved { vm.flush() }
+    vm.in_fd = old.input
+    vm.out_fd = old.output
+    vm.err_fd = old.error
+    vm.tty = tty
+    vm.close_all(p.opened)
+    match r {
+        .Ok(v) => {
+            vm.last_value = v
+            vm.valued = true
+            Exit { status: 0, signal: 0, raw: 0 }
+        }
+        .Err(e) => {
+            if e.id >= STOPPING { fail e }
+            if vm.errs.all[e.id.to_u64()].status == 0 { vm.unstarted = true }
+            vm.restore(saved)
+            vm.stack.truncate(mark - 1)
+            vm.fault = .Some(e)
+            vm.status_of(e)
+        }
+    }
+}
+
+/// Unit-state builtins: `cd`, `wait`, `kill`, `source`.
+/// Whether the deadline of the whole invocation has passed.
+fn Vm.expired(vm: Vm) -> bool needs { Posix, std.sys.Clock } { vm.deadline > 0 && now_ns() >= vm.deadline }
+
+/// Whether a command is no direct foreground one.
+fn Vm.indirect(vm: Vm, p: Prepared) -> bool { p.setup.used || vm.out_fd == MEMORY || p.io.output != vm.out_fd || vm.in_stage || vm.forked || vm.cleaning || vm.desk.behind }
+
+fn is_special(name: str) -> bool { name == "cd" || name == "wait" || name == "kill" || name == "source" }
+
+fn Vm.special(mut vm: Vm, p: Prepared, n: Node) -> Option<Exit> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let done = Exit { status: 0, signal: 0, raw: 0 }
+    match p.argv[0] {
+        "cd" => {
+            let to = if p.argv.len() > 1 { p.argv[1].clone() } else { vm.env_get("HOME") ?? "" }
+            if to.is_empty() && p.argv.len() > 1 { fail vm.err("EXPR_INVALID", "cd requires a nonempty directory path", vm.word_pos(n.pos, 1)) }
+            let from = if vm.outer_cd && !vm.base_dir.is_empty() { vm.base_dir.clone() } else { vm.dir.clone() }
+            let wrong = if to.is_empty() { "HOME is unset" } else if to == "-" && vm.old_dir.is_empty() { "no previous directory" } else if to != "-" && !is_dir(absolute(from, to)) { "not a directory: ${normalize(absolute(from, to))}" } else { "" }
+            if !wrong.is_empty() {
+                let e = vm.err("RECIPE_FAIL", "cd: $wrong", n.pos)
+                vm.errs.all[e.id.to_u64()].status = 1
+                vm.fault = .Some(e)
+                return .Some(Exit { status: 1, signal: 0, raw: 0 })
+            }
+            if vm.outer_cd && !vm.base_dir.is_empty() {
+                // Under `with cwd:` this changes the directory after the block.
+                let old = vm.base_dir.clone()
+                vm.base_dir = normalize(absolute(old, if to == "-" { vm.old_dir.clone() } else { to.clone() }))
+                vm.old_dir = old
+                return .Some(done)
+            }
+            vm.change_dir(to, n.pos)?
+            vm.search_dir = ""
+            vm.base_dir = ""
+            // Default grants of a session move with it.
+            if vm.desk.on { vm.caps.start = vm.dir.clone() }
+            .Some(done)
+        }
+        "wait" => .Some(vm.wait_jobs(p.argv, n.pos)?),
+        "kill" if !vm.desk.outside => {
+            let sig: i32 = 15
+            let any = false
+            if n.flag == HEAD_AUTO {
+                for k in 1..p.argv.len() { if !p.argv[k].starts_with("-") && !p.argv[k].starts_with("job:") { fail vm.err("EXPR_INVALID", "kill requires an owned process handle; use x/kill for system PIDs", n.pos) } }
+            }
+            for k in 1..p.argv.len() {
+                let a = p.argv[k].clone()
+                if a.starts_with("-") { sig = signal_number(a) } else if a.starts_with("job:") {
+                    any = true
+                    let id = std.num.parse_u64(a[4..]) ?? 0
+                    if id < vm.jobs.len() && !vm.jobs[id].done {
+                        if !vm.desk.on && reap(vm.jobs[id].pid, false) is .Some(x) {
+                            // It had already ended by itself.
+                            vm.jobs[id].exit = x
+                            vm.jobs[id].done = true
+                            vm.read_result(id)
+                            continue
+                        }
+                        // Without a signal of its own, the work is cancelled.
+                        if !p.argv[1].starts_with("-") { vm.jobs[id].cancelled = true }
+                        kill_tree(vm.jobs[id].pid, sig)
+                    }
+                }
+            }
+            if any { .Some(done) } else { .None }
+        }
+        "source" => {
+            if p.argv.len() < 2 { fail vm.err("PARSE_ERR", "source expects a path", n.pos) }
+            if p.argv.len() > 4 && p.argv[2] != "--" || p.argv.len() > 2 && p.argv[1] == "bash" && p.argv[2] != "--" {
+                if vm.indirect(p) { fail vm.foreign_refusal(n.pos) }
+                return .Some(vm.foreign_source(p.argv, n.pos)?)
+            }
+            .Some(vm.source_file(p.argv, n.pos)?)
+        }
+        _ => .None,
+    }
+}
+
+fn signal_number(s: str) -> i32 {
+    match s {
+        "-HUP" | "-SIGHUP" | "-1" => 1,
+        "-INT" | "-SIGINT" | "-2" => 2,
+        "-QUIT" | "-SIGQUIT" | "-3" => 3,
+        "-KILL" | "-SIGKILL" | "-9" => 9,
+        "-USR1" | "-SIGUSR1" | "-10" => std.os.SIGUSR1,
+        "-USR2" | "-SIGUSR2" | "-12" => std.os.SIGUSR2,
+        "-STOP" | "-SIGSTOP" => std.os.SIGSTOP,
+        "-CONT" | "-SIGCONT" => std.os.SIGCONT,
+        _ => 15,
+    }
+}
+
+/// Waits for a job once and adopts the cause of its failure.
+pub fn Vm.finish_job(mut vm: Vm, k: u64) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !vm.jobs[k].done {
+        vm.flush()
+        if vm.desk.on { if !vm.follow_job(k) { return Exit { status: 130, signal: 2, raw: 0 } } } else {
+            vm.jobs[k].exit = vm.wait_for(vm.jobs[k].pid, 0.0)
+            vm.jobs[k].done = true
+        }
+        vm.read_result(k)
+        if vm.jobs[k].cancelled { vm.jobs[k].exit = Exit { status: 130, signal: 0, raw: 0 } }
+    }
+    if vm.jobs[k].exit.status == TIMED_OUT {
+        vm.jobs[k].exit = Exit { status: 1, signal: 0, raw: 0 }
+        if vm.jobs[k].link >= 0 {
+            let _ = Posix.close(vm.jobs[k].link)
+            vm.jobs[k].link = -1
+        }
+        let late = vm.err("RECIPE_TIMEOUT", "invocation timed out", 0)
+        vm.jobs[k].cause = .Some(late)
+    }
+    let e = vm.jobs[k].exit
+    let link = vm.jobs[k].link
+    if link >= 0 {
+        vm.jobs[k].link = -1
+        let cause = vm.read_report(link)
+        if e.status != 0 { vm.jobs[k].cause = cause }
+    }
+    if e.status != 0 { vm.fault = vm.jobs[k].cause }
+    e
+}
+
+/// Notes how a unit of work ended, for whoever waits for it.
+fn Vm.write_result(mut vm: Vm, fd: i32, e: Exit) needs { std.os.Libc, Posix } {
+    if e.raw == 0 && vm.last_value is .Unset { return }
+    let b = std.bytes.Bytes.new()
+    push_word(mut b, e.raw.to_u64())
+    push_word(mut b, e.signal.to_u64())
+    let seen: Vec<(u8, u32)> = []
+    vm.pack(mut b, mut seen, vm.last_value)
+    let _ = write_fd(fd, b.view_of())
+}
+
+fn Vm.read_result(mut vm: Vm, k: u64) needs { std.os.Libc, Posix } {
+    let fd = std.mem.replace(mut vm.jobs[k].result, -1)
+    if fd < 0 { return }
+    let b = std.bytes.Bytes.new()
+    let _ = Posix.lseek(fd, 0, 0)
+    while read_fd(fd, mut b, 65536) > 0 {}
+    let _ = Posix.close(fd)
+    if b.len() < 17 || vm.jobs[k].exit.status != 0 { return }
+    let u = Unpacker { data: b.view_of().to_vec(), at: 0, made: [] }
+    let raw = u.word().to_i64()
+    let signal = u.word().to_i64()
+    vm.busy += 1
+    let v = vm.unpack(mut u)
+    vm.busy -= 1
+    vm.jobs[k].exit = Exit { status: 0, signal, raw }
+    vm.jobs[k].value = v
+}
+
+/// Hands over what a finished job wrote, once.
+fn Vm.collect_job(mut vm: Vm, k: u64) needs { std.os.Libc, Posix } {
+    let fd = vm.jobs[k].made
+    if fd < 0 { return }
+    // An outcome record can be asked for again.
+    if !vm.gauging { vm.jobs[k].made = -1 }
+    if vm.out_fd == MEMORY {
+        let _ = Posix.lseek(fd, 0, 0)
+        while vm.out.len() <= vm.capture_limit && read_fd(fd, mut vm.out, 65536) > 0 {}
+    }
+    if !vm.gauging { let _ = Posix.close(fd) }
+}
+
+/// Where argument `j` of the command at `pos` is written.
+fn Vm.word_pos(vm: Vm, pos: u32, j: u64) -> u32 {
+    for n in vm.code.nodes {
+        if n.op != Op.Cmd || n.pos != pos { continue }
+        let left = j
+        let k: u64 = 0
+        while k < vm.code.count(n.a) {
+            if is_word_item(vm.code.item(n.a, k)) {
+                if left == 0 { return vm.code.nodes[vm.code.item(n.a, k + 1).to_u64()].pos }
+                left -= 1
+            }
+            k += 3
+        }
+    }
+    pos
+}
+
+/// What a finished job wrote, as text.
+pub fn Vm.job_text(mut vm: Vm, k: u64, pos: u32) -> Val needs { std.os.Libc, Posix } fails { Err } {
+    let all = std.bytes.Bytes.new()
+    let _ = Posix.lseek(vm.jobs[k].made, 0, 0)
+    while all.len() <= vm.capture_limit && read_fd(vm.jobs[k].made, mut all, 65536) > 0 {}
+    if all.len() > vm.capture_limit { fail vm.err("CAPTURE_LIMIT", "command substitution exceeded capture limit", pos) }
+    let .Ok(text) = (try all.to_str()) else { fail vm.err("CAPTURE_ENCODING", "command substitution output is not valid UTF-8", pos) }
+    vm.h.str(text)
+}
+
+fn Vm.cancelled_job(mut vm: Vm, pos: u32) -> Err {
+    let e = vm.err("RECIPE_FAIL", "async process was cancelled", pos)
+    vm.errs.all[e.id.to_u64()].status = 130
+    e
+}
+
+fn Vm.wait_jobs(mut vm: Vm, argv: Vec<str>, pos: u32) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.flush()
+    let worst = Exit { status: 0, signal: 0, raw: 0 }
+    for j in 1..argv.len() { if !argv[j].starts_with("job:") { fail vm.err("EXPR_INVALID", "wait requires an owned process handle", vm.word_pos(pos, j)) } }
+    for k in 0..vm.jobs.len() {
+        let chosen = argv.len() == 1
+        for j in 1..argv.len() {
+            if argv[j] == "job:$k" { chosen = true }
+        }
+        if !chosen { continue }
+        let e = vm.finish_job(k)
+        vm.collect_job(k)
+        if vm.gauging && vm.jobs[k].gauge.fd >= 0 {
+            // Its measurements can be asked for again.
+            vm.drop_gauge()
+            vm.gauge = vm.jobs[k].gauge.clone()
+            vm.gauge.fd = (try Posix.dup(vm.gauge.fd)).ok() ?? -1
+        }
+        if e.status == 0 && argv.len() == 2 {
+            worst = e
+            vm.last_value = vm.jobs[k].value
+            vm.valued = true
+        }
+        if vm.jobs[k].cancelled && !vm.gauging { fail vm.cancelled_job(pos) }
+        if e.status != 0 {
+            worst = e
+            if argv.len() > 1 {
+                vm.fault_from = vm.jobs[k].at
+                vm.waited = k + 1
+            }
+        }
+    }
+    worst
+}
+
+// ---------------------------------------------------------------------------
+// Records
+
+/// Runs one command per record, with the record on its stdin.
+fn Vm.each_stage(mut vm: Vm, n: Node) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let slot = vm.base + n.c.to_u64()
+    let input = vm.in_fd
+    let worst = Exit { status: 0, signal: 0, raw: 0 }
+    let p = vm.prepared()
+    let c = vm.code.nodes[n.a.to_u64()]
+    if c.op == Op.Cmd { vm.redirects(c, mut p, true)? }
+    // The limit of a worker stage includes waiting for its records.
+    if p.setup.timeout > 0.0 { vm.deadline = vm.limit_of(p.setup.timeout) }
+    vm.out_fd = p.io.output
+    vm.err_fd = p.io.error
+    while vm.next_record('\n')? is .Some(line) {
+        let v = vm.h.str(line.to_str() ?? std.text.from_utf8_lossy(line))
+        vm.stack[slot] = if n.flag & BOXED != 0 { vm.h.cell(v) } else { v }
+        if vm.terminated { line.push_byte('\n') }
+        let pair = vm.pipe(n.pos)?
+        // Records are bounded at 64 KiB, the capacity of an empty pipe.
+        let _ = write_fd(pair.write, line.view_of())
+        let _ = Posix.close(pair.write)
+        vm.in_fd = pair.read
+        vm.bare = true
+        let r = try vm.run(n.a)
+        vm.in_fd = input
+        let _ = Posix.close(pair.read)
+        let e = r?
+        if e.status != 0 {
+            if vm.fault is .Some(f) && vm.errs.all[f.id.to_u64()].code == "RECIPE_TIMEOUT" { fail f }
+            if !vm.collecting { return e }
+            worst = e
+        }
+        vm.idle()?
+    }
+    worst
+}
+
+/// Reads one delimited record from the current stdin.
+fn Vm.next_record(mut vm: Vm, mark: u8) -> Option<std.bytes.Bytes> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let scan = vm.stdin_at
+    while true {
+        let end = std.bytes.find_byte(vm.stdin.view_of(), scan, vm.stdin.len(), mark)
+        if end < vm.stdin.len() {
+            if end + 1 - vm.stdin_at > 65536 { fail vm.err("KASH_RECORD_LIMIT", "line frame exceeds the 64 KiB record limit", 0) }
+            let line = std.bytes.Bytes.new()
+            line.push_bytes(vm.stdin.view_range(vm.stdin_at, end))
+            vm.stdin_at = end + 1
+            vm.terminated = true
+            return .Some(line)
+        }
+        if vm.stdin_at > 0 {
+            vm.stdin.consume(vm.stdin_at)
+            vm.stdin_at = 0
+        }
+        scan = vm.stdin.len()
+        if scan > 65536 { fail vm.err("KASH_RECORD_LIMIT", "line frame exceeds the 64 KiB record limit", 0) }
+        vm.flush()
+        vm.stdin_fd = vm.in_fd
+        if vm.stage_held || vm.deadline > 0 { vm.heed(vm.in_fd)? }
+        // Shared input is read one byte at a time, so that nothing is lost to
+        // the process that continues reading it.
+        if vm.gauge.live { vm.gauge.wait(S_INPUT) }
+        let got = if vm.exact == vm.in_fd { vm.peek_input() } else { read_fd(vm.in_fd, mut vm.stdin, if vm.shared_in { 1 } else { 65536 }) }
+        if vm.gauge.own >= 0 {
+            vm.gauge.got(0, got)
+            vm.gauge.wait(S_RUNNING)
+        }
+        if got == 0 {
+            if vm.stdin.is_empty() { return .None }
+            let line = std.mem.take(mut vm.stdin)
+            vm.terminated = false
+            return .Some(line)
+        }
+    }
+    .None
+}
+
+/// Reads what waits in a pipe, but leaves it there until it is used.
+fn Vm.peek_input(mut vm: Vm) -> u64 needs { std.sys.ProcSys, std.os.Libc, Posix } {
+    // All of the last look was used.
+    vm.take_peeked(vm.peeked)
+    if vm.copies.0 < 0 && std.os.target() is .Linux {
+        if (try open_pipe()) is .Ok(p) { vm.copies = (p.read, p.write) }
+    }
+    while vm.copies.0 >= 0 {
+        let n = copy_pipe(vm.in_fd, vm.copies.1)
+        if n < 0 && !readable(vm.in_fd, 0) {
+            // Others may have made it non-blocking.
+            let _ = readable(vm.in_fd, 1000)
+            continue
+        }
+        if n < 0 { break }
+        if n == 0 { return 0 }
+        let got: u64 = 0
+        while got < n.to_u64() { got += read_fd(vm.copies.0, mut vm.stdin, n.to_u64() - got) }
+        vm.peeked = got
+        return got
+    }
+    read_fd(vm.in_fd, mut vm.stdin, 1)
+}
+
+/// Takes `count` bytes that were looked at out of the pipe.
+fn Vm.take_peeked(mut vm: Vm, count: u64) needs { std.os.Libc, Posix } {
+    let gone = std.bytes.Bytes.new()
+    while gone.len() < count { if read_fd(vm.exact, mut gone, count - gone.len()) == 0 { break } }
+    vm.peeked -= count
+}
+
+/// Leaves input that no record used to whoever reads next.
+fn Vm.leave_input(mut vm: Vm, fd: i32) needs { std.os.Libc, Posix } {
+    let left = vm.stdin.len() - vm.stdin_at
+    if vm.exact == fd {
+        vm.take_peeked(vm.peeked - std.num.min(left, vm.peeked))
+        vm.peeked = 0
+    } else if left > 0 && Posix.lseek(fd, -left.to_i64(), 1) < 0 { return }
+    vm.stdin.clear()
+    vm.stdin_at = 0
+}
+
+/// Whether a loop at `pos` may leave input for others: where nothing can look
+/// into a pipe, exact reading costs a call for each byte.
+fn Vm.may_end_early(vm: Vm, pos: u32) -> bool {
+    let s = vm.source_of(pos)
+    let rest = std.text.from_utf8_lossy(vm.code.sources[s].text.view_of()[(pos - vm.code.sources[s].base).to_u64()..])
+    rest.contains("break") || rest.contains("return")
+}
+
+fn Vm.for_from(mut vm: Vm, n: Node) -> Flow needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let source = vm.code.item(n.a, 1)
+    let input = vm.in_fd
+    let fd = input
+    if source == NONE && vm.eaten.0 >= 0 && input == vm.eaten.0 {
+        if vm.eaten.1 < 0 { fail vm.at_line(vm.err("KASH_DOUBLE_CONSUME", "cannot read framed record", n.pos), n.pos) }
+        fd = vm.eaten.1
+    }
+    let held = std.mem.take(mut vm.stdin)
+    let held_at = vm.stdin_at
+    vm.stdin_at = 0
+    let eaten = vm.eaten
+    let exact = vm.exact
+    if source != NONE {
+        let at = vm.code.nodes[source.to_u64()].pos
+        let v = vm.eval(source)?
+        let good = match v { .Str(_) | .Path(_) | .Sym(_) => true, _ => false }
+        let path = match v {
+            .Path(p) => vm.h.strs[p.to_u64()].clone(),
+            _ => if good { vm.text_of(v, at)? } else { "" },
+        }
+        if path.is_empty() || path.starts_with("mem://") { fail vm.err("EXPR_INVALID", "record source requires one nonempty local path or file resource", at) }
+        // A path is a value here, which `with cwd` does not move.
+        path = absolute(if vm.base_dir.is_empty() { vm.dir } else { vm.base_dir }, vm.host_file(path))
+        let allowed = try vm.need_read(path, "", at)
+        if allowed is .Err(e) {
+            vm.errs.all[e.id.to_u64()].message = "record source requires read access"
+            fail e
+        }
+        vm.note_read(path)?
+        if is_dir(path) || !exists(path) { fail vm.at_line(vm.err("FS_ERR", "cannot read framed record", n.pos), n.pos) }
+        fd = vm.open(path, O_RDONLY, at)?
+    } else {
+        vm.stdin = held
+        vm.stdin_at = held_at
+        held = std.bytes.Bytes.new()
+        // What follows the loop, here or in the caller, reads on from there.
+        if vm.stdin.is_empty() && !vm.shared_in && Posix.lseek(fd, 0, 1) < 0 && (!(std.os.target() is .Wasm) || fd == 0 && vm.may_end_early(n.pos)) { vm.exact = fd }
+    }
+    let null = vm.open("/dev/null", O_RDONLY, n.pos)?
+    vm.eaten = (null, if source != NONE { if input == eaten.0 { eaten.1 } else { input } } else { -1 })
+    let r = try vm.record_loop(n, fd, null)
+    vm.eaten = eaten
+    if source == NONE { vm.leave_input(fd) }
+    vm.exact = exact
+    vm.in_fd = input
+    let _ = Posix.close(null)
+    if source != NONE {
+        let _ = Posix.close(fd)
+        vm.stdin = held
+        vm.stdin_at = held_at
+    }
+    r?
+}
+
+/// Makes a failure point at the rest of the line from `pos`.
+fn Vm.at_line(mut vm: Vm, e: Err, pos: u32) -> Err {
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let text = vm.code.sources[s].text.view_of()
+    let end = std.bytes.find_byte(text, (pos - base).to_u64(), text.len, '\n')
+    while end > 0 && is_blank(text[end - 1]) { end -= 1 }
+    vm.errs.all[e.id.to_u64()].past = base + end.to_u32()
+    e
+}
+
+fn Vm.record_loop(mut vm: Vm, n: Node, fd: i32, null: i32) -> Flow needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let slot = vm.base + n.c.to_u64()
+    let seen: Option<(u64, i64, i64)> = if vm.code.item(n.a, 1) != NONE { .Some(fd_stamp(fd)) } else { .None }
+    let mark: u8 = if n.flag & 15 == 2 { 0 } else { '\n' }
+    while true {
+        vm.in_fd = fd
+        if seen is .Some(old) && vm.stdin_at < vm.stdin.len() {
+            // The body may have written to the rest of the file.
+            let now = fd_stamp(fd)
+            if now != old {
+                let _ = Posix.lseek(fd, -(vm.stdin.len() - vm.stdin_at).to_i64(), 1)
+                vm.stdin.clear()
+                vm.stdin_at = 0
+                seen = .Some(now)
+            }
+        }
+        let line = match (try vm.next_record(mark)) {
+            .Ok(.Some(line)) => line,
+            .Ok(.None) => { break }
+            .Err(e) => {
+                if e.id < STOPPING && vm.errs.all[e.id.to_u64()].code == "KASH_RECORD_LIMIT" {
+                    vm.errs.all[e.id.to_u64()].pos = n.pos
+                    vm.errs.all[e.id.to_u64()].message = "cannot read framed record"
+                    fail vm.at_line(e, n.pos)
+                }
+                fail e
+            }
+        }
+        if mark == '\n' && vm.terminated && line.len() > 0 && line.byte(line.len() - 1) == '\r' { line.truncate(line.len() - 1) }
+        let .Ok(text) = (try line.to_str()) else { fail vm.at_line(vm.err("KASH_FRAME_ENCODING", "record is not valid UTF-8", n.pos), n.pos) }
+        let v = vm.h.str(move text)
+        vm.stack[slot] = if n.flag & BOXED != 0 { vm.h.cell(v) } else { v }
+        vm.in_fd = null
+        match vm.exec(n.b)? {
+            .Break => { break }
+            .Return(x) => { return Flow.Return(x) }
+            _ => {}
+        }
+        vm.idle()?
+    }
+    Flow.Next
+}
+
+// ---------------------------------------------------------------------------
+// Captures, outcomes and async work
+
+/// Captures, background and deferred work do not read the invocation's input.
+pub fn Vm.close_input(mut vm: Vm) -> (i32, std.bytes.Bytes, u64) needs { std.os.Libc } {
+    if vm.void_fd < 0 { vm.void_fd = (try std.os.Libc.open("/dev/null", O_RDONLY | O_CLOEXEC, 0)).ok() ?? -1 }
+    let held = (vm.in_fd, std.mem.take(mut vm.stdin), vm.stdin_at)
+    vm.stdin_at = 0
+    if vm.void_fd >= 0 { vm.in_fd = vm.void_fd }
+    held
+}
+
+pub fn Vm.open_input(mut vm: Vm, move held: (i32, std.bytes.Bytes, u64)) {
+    vm.in_fd = held.0
+    vm.stdin = held.1
+    vm.stdin_at = held.2
+}
+
+/// Runs a command list as a process-like unit with stdout in memory.
+fn Vm.collect_output(mut vm: Vm, id: u32) -> (std.bytes.Bytes, Result<Exit, Err>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.flush()
+    let held = std.mem.take(mut vm.out)
+    let fd = vm.out_fd
+    let tty = vm.tty
+    vm.out_fd = MEMORY
+    vm.tty = false
+    let unit = vm.unit_begin()
+    let saved = vm.save()
+    let defers = vm.defers.len()
+    let preparing = std.mem.replace(mut vm.preparing, false)
+    vm.busy += 1
+    let input = vm.close_input()
+    let r = try vm.run(id)
+    vm.open_input(input)
+    vm.preparing = preparing
+    vm.restore(saved)
+    vm.defers.truncate(defers)
+    vm.unit_end(unit)
+    vm.out_fd = fd
+    vm.tty = tty
+    let made = std.mem.replace(mut vm.out, move held)
+    (made, r)
+}
+
+/// A command of the capture at `pos` that timed out ends the capture.
+fn Vm.timed_within(mut vm: Vm, e: Err, pos: u32) {
+    let i = e.id.to_u64()
+    if i >= vm.errs.all.len() { return }
+    let at = vm.errs.all[i].pos
+    let s = vm.source_of(pos)
+    let from = (pos - vm.code.sources[s].base).to_u64()
+    if at >= pos && at < vm.code.sources[s].base + vm.span_end(s, from).to_u32() { vm.timed_at(e, pos, 0) }
+}
+
+pub fn Vm.capture(mut vm: Vm, id: u32, pos: u32) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let c = vm.collect_output(id)
+    if c.0.len() > vm.capture_limit { fail vm.err("CAPTURE_LIMIT", "command substitution exceeded capture limit", pos) }
+    let e = match c.1 {
+        .Ok(e) => e,
+        .Err(f) => {
+            if f.id != EXITING {
+                if (vm.planning || vm.deciding) && f.id.to_u64() < vm.errs.all.len() && vm.errs.all[f.id.to_u64()].code == "PHASE_INVALID" {
+                    vm.errs.all[f.id.to_u64()].pos = pos
+                    vm.errs.all[f.id.to_u64()].past = 0
+                    if vm.errs.all[f.id.to_u64()].message.contains("action phase") { vm.errs.all[f.id.to_u64()].message = "process execution is invalid in this phase" }
+                }
+                vm.timed_within(f, pos)
+                let i = f.id.to_u64()
+                if i < vm.errs.all.len() && vm.errs.all[i].message == "command substitution requires run capability" && vm.errs.all[i].pos == vm.code.nodes[id.to_u64()].pos {
+                    vm.errs.all[i].pos = pos
+                    vm.errs.all[i].past = 0
+                }
+                fail f
+            }
+            Exit { status: vm.exit_code, signal: 0, raw: 0 }
+        }
+    }
+    if e.status != 0 {
+        if vm.fault is .Some(f) {
+            vm.fault = .None
+            vm.timed_within(f, pos)
+            fail f
+        }
+        fail vm.exit_error(e, vm.fault_at)
+    }
+    let .Ok(text) = (try c.0.to_str()) else { fail vm.err("CAPTURE_ENCODING", "command substitution output is not valid UTF-8", pos) }
+    text
+}
+
+fn Vm.outcome(mut vm: Vm, id: u32, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let fault_mark = vm.errs.all.len()
+    vm.fault = .None
+    vm.stages.clear()
+    vm.last_exit = Exit { status: 0, signal: 0, raw: 0 }
+    vm.last_value = Val.Unset
+    let outer = std.mem.replace(mut vm.gauge, Gauge.none())
+    let measured = vm.gauging
+    let n = vm.code.nodes[id.to_u64()]
+    let is_call = n.op == Op.Cmd && n.b != NONE
+    if is_call && vm.code.nodes[n.b.to_u64()].op == Op.Qual { is_call = false }
+    vm.gauging = !is_call
+    if vm.gauging && n.op == Op.Cmd { vm.measure_command(id) }
+    vm.exit_cause = .None
+    vm.waited = 0
+    let c = vm.collect_output(id)
+    vm.gauging = measured
+    let graph: (Vec<Val>, Val) = ([], Val.Nil)
+    if vm.gauge.fd >= 0 { graph = vm.gauge_records() }
+    let topology = !(graph.1 is .Nil)
+    vm.drop_gauge()
+    vm.gauge = outer
+    // Collections must not take the records while the rest is made.
+    vm.busy += 1
+    let left = false
+    let fault = vm.fault
+    vm.fault = .None
+    let effective = match c.1 {
+        .Ok(e) => e,
+        .Err(f) => {
+            if f.id == STOPPING { fail f }
+            if f.id == EXITING {
+                left = true
+                fault = vm.exit_cause
+                vm.exit_cause = .None
+                Exit { status: vm.exit_code, signal: 0, raw: 0 }
+            } else {
+                fault = .Some(f)
+                if vm.errs.all[f.id.to_u64()].code == "TOOL_MISSING" { vm.unstarted = true }
+                vm.status_of(f)
+            }
+        }
+    }
+    let raw = effective
+    if effective.raw != 0 {
+        raw = Exit { status: effective.raw, signal: effective.signal, raw: 0 }
+        effective.signal = 0
+    }
+    let cancelled = vm.waited > 0 && vm.jobs[vm.waited - 1].cancelled
+    let list = std.mem.take(mut vm.stages)
+    if fault is .Some(f) && f.id < STOPPING && (is_call || topology || n.op == Op.CmdAnd || n.op == Op.CmdOr) {
+        // Refusals are not outcomes.
+        if vm.errs.all[f.id.to_u64()].refused {
+            vm.busy -= 1
+            fail f
+        }
+        match vm.errs.all[f.id.to_u64()].code {
+            "PHASE_INVALID" | "CAP_DENIED" | "EXEC_CANCELLED" | "FINALIZE_TIMEOUT" => {
+                vm.busy -= 1
+                fail f
+            }
+            _ => {}
+        }
+    }
+    let timed = !is_call && !topology && fault is .Some(f) && vm.errs.all[f.id.to_u64()].code == "RECIPE_TIMEOUT"
+    if timed {
+        effective.signal = 15
+        raw.signal = 15
+    }
+    let unstarted = timed || fault is .Some(_) && vm.unstarted
+    if unstarted || cancelled { list.clear() } else if list.is_empty() { list.push(effective) }
+    let value = if cancelled || unstarted && (timed || n.op != Op.CmdAnd && n.op != Op.CmdOr) { Val.Nil } else if !left && fault.is_none() && !(vm.last_value is .Unset) { vm.last_value } else { vm.h.str(std.text.from_utf8_lossy(c.0)) }
+    let r = Rec.new()
+    let stages: Vec<Val> = graph.0
+    if !is_call && !topology {
+        for e in list {
+            let s = Rec.new()
+            s.put(vm.h.name("status"), Val.Int(if e.raw != 0 { e.raw } else { e.status }))
+            s.put(vm.h.name("signal"), Val.Int(e.signal))
+            s.put(vm.h.name("outcome"), Val.Int(0))
+            s.put(vm.h.name("effectiveStatus"), Val.Int(e.status))
+            stages.push(vm.h.rec(move s))
+        }
+    }
+    let failure = Val.Nil
+    if effective.status != 0 && !cancelled {
+        // An ordinary exit is the outcome of the whole command.
+        let plain = true
+        if fault is .Some(f) && f.id < STOPPING {
+            let code = vm.errs.all[f.id.to_u64()].code
+            plain = code == "RECIPE_FAIL" || topology && !left && vm.errs.all[f.id.to_u64()].status == 0 && !(code == "PARSE_ERR" || code == "PHASE_INVALID" || code == "CAP_DENIED" || code == "EXEC_CANCELLED" || code == "CAPTURE_LIMIT" || code == "FINALIZE_TIMEOUT")
+        }
+        if plain || timed {
+            let f = vm.err(if timed { "RECIPE_TIMEOUT" } else { "RECIPE_FAIL" }, if timed { "recipe timed out" } else { "process exited unsuccessfully" }, if vm.waited > 0 { vm.jobs[vm.waited - 1].pos } else { pos })
+            failure = vm.error_record(f)
+        } else { failure = vm.error_record(fault ?? vm.err("RECIPE_FAIL", "process exited unsuccessfully", pos)) }
+    }
+    vm.errs.all.truncate(fault_mark)
+    r.put(vm.h.name("status"), Val.Int(raw.status))
+    r.put(vm.h.name("signal"), Val.Int(raw.signal))
+    r.put(vm.h.name("stages"), vm.h.list(move stages))
+    r.put(vm.h.name("stdoutCaptured"), Val.Bool(!cancelled))
+    r.put(vm.h.name("stderrCaptured"), Val.Bool(false))
+    r.put(vm.h.name("effectiveStatus"), Val.Int(effective.status))
+    r.put(vm.h.name("effectiveSignal"), Val.Int(effective.signal))
+    r.put(vm.h.name("state"), Val.Sym(vm.h.name(if cancelled { "cancelled" } else if effective.status == 0 { "completed" } else { "failed" })))
+    r.put(vm.h.name("ok"), Val.Bool(raw.status == 0 && effective.status == 0))
+    r.put(vm.h.name("value"), value)
+    r.put(vm.h.name("error"), failure)
+    r.put(vm.h.name("graph"), graph.1)
+    vm.busy -= 1
+    vm.h.rec(move r)
+}
+
+fn Vm.error_record(mut vm: Vm, e: Err) -> Val {
+    let i = e.id.to_u64()
+    if i >= vm.errs.all.len() { return Val.Nil }
+    let r = Rec.new()
+    let x = vm.extent(i)
+    r.put(vm.h.name("code"), vm.h.str(vm.errs.all[i].code.clone()))
+    r.put(vm.h.name("message"), vm.h.str(vm.errs.all[i].message.clone()))
+    r.put(vm.h.name("source"), vm.h.str(vm.code.sources[x.0].name.clone()))
+    r.put(vm.h.name("start"), Val.Int(x.1.to_i64()))
+    r.put(vm.h.name("end"), Val.Int(x.2.to_i64()))
+    vm.h.rec(move r)
+}
+
+/// Starts a unit of work; a kept one hands its output to whoever waits for it.
+pub fn Vm.background(mut vm: Vm, id: u32, pos: u32, keep: bool) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if vm.inert || vm.deciding { fail vm.err("PHASE_INVALID", "process execution is invalid in this phase", pos) }
+    if vm.dry { return Val.Nil }
+    vm.hold_stage()
+    let reports = vm.open_reports()
+    let gauge = std.mem.replace(mut vm.gauge, Gauge.none())
+    let measured = vm.gauging
+    vm.gauging = keep
+    if keep && vm.code.nodes[id.to_u64()].op == Op.Pipe { vm.measure(vm.code.nodes[id.to_u64()]) }
+    let made = if keep { memory_file() } else { -1 }
+    let result = if keep { memory_file() } else { -1 }
+    let lent = std.mem.replace(mut vm.desk.graph, if vm.desk.terminal { -1 } else { 0 })
+    let behind = std.mem.replace(mut vm.desk.behind, true)
+    let attached = vm.desk.terminal && !keep && vm.in_fd == 0
+    let started = try vm.fork(pos)
+    if started is .Ok(0) {
+        vm.out.clear()
+        if made >= 0 { vm.out_fd = made } else if vm.out_fd == MEMORY { vm.out_fd = 2 }
+        vm.gauging = false
+        if !attached { let _ = vm.close_input() }
+        vm.last_value = Val.Unset
+        let r = try vm.stage_body(id)
+        if result >= 0 && r is .Ok(e) && e.status == 0 { vm.write_result(result, e) }
+        vm.finish_fork(r)
+    }
+    vm.desk.graph = lent
+    vm.desk.behind = behind
+    let own = std.mem.replace(mut vm.gauge, gauge)
+    vm.gauging = measured
+    vm.close_reports(reports)
+    let pid = started?
+    vm.jobs.push(Job { pid, done: false, exit: Exit { status: 0, signal: 0, raw: 0 }, pos, link: reports.0, cause: .None, made, gauge: own, at: vm.code.nodes[id.to_u64()].pos, owner: vm.desk.now, result })
+    Val.Job((vm.jobs.len() - 1).to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// In-process builtins
+
+/// Runs a small standard utility in process when `PATH` selects the system
+/// one and the arguments stay within its portable subset.
+fn Vm.builtin(mut vm: Vm, argv: Vec<str>, io: Io) -> Option<i64> needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let name = argv[0].clone()
+    match name {
+        "true" | "false" | "echo" | "printf" | "test" | "[" => {}
+        _ => { return .None }
+    }
+    let .Some(path) = vm.executable(name) else { return .None }
+    if !path.starts_with("/usr/bin/") && !path.starts_with("/bin/") { return .None }
+    match name {
+        "true" => .Some(0),
+        "false" => .Some(1),
+        "echo" => {
+            let from: u64 = 1
+            let newline = true
+            if argv.len() > 1 && argv[1] == "-n" {
+                newline = false
+                from = 2
+            }
+            if from < argv.len() && argv[from].starts_with("-") { return .None }
+            for k in from..argv.len() { if argv[k].contains("\\") { return .None } }
+            if io.output == vm.out_fd {
+                // Compose directly in the output buffer.
+                for k in from..argv.len() {
+                    if k > from { vm.out.push_byte(' ') }
+                    vm.out.push_str(argv[k])
+                }
+                if newline { vm.out.push_byte('\n') }
+                vm.emit("")
+                return .Some(0)
+            }
+            let buf = std.bytes.Bytes.new()
+            for k in from..argv.len() {
+                if k > from { buf.push_byte(' ') }
+                buf.push_str(argv[k])
+            }
+            if newline { buf.push_byte('\n') }
+            vm.write_to(io.output, buf.view_of())
+            .Some(0)
+        }
+        "printf" => {
+            let buf = std.bytes.Bytes.new()
+            if argv.len() < 2 || !format_printf(argv, mut buf) { return .None }
+            vm.write_to(io.output, buf.view_of())
+            .Some(0)
+        }
+        _ => {
+            let to = argv.len()
+            if name == "[" {
+                if argv[to - 1] != "]" { return .None }
+                to -= 1
+            }
+            if test_command(argv, 1, to) is .Some(b) { .Some(if b { 0 } else { 1 }) } else { .None }
+        }
+    }
+}
+
+fn push_escape(b: [u8], mut at: u64, mut out: std.bytes.Bytes) -> bool {
+    // `at` points past the backslash.
+    if at >= b.len {
+        out.push_byte('\\')
+        return true
+    }
+    let c = b[at]
+    at += 1
+    match c {
+        'n' => out.push_byte('\n'),
+        't' => out.push_byte('\t'),
+        'r' => out.push_byte('\r'),
+        'a' => out.push_byte(7),
+        'b' => out.push_byte(8),
+        'f' => out.push_byte(12),
+        'v' => out.push_byte(11),
+        '\\' => out.push_byte('\\'),
+        '"' => out.push_byte('"'),
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            let v: u64 = (c - '0').to_u64()
+            let n: u64 = 1
+            while n < 3 && at < b.len && b[at] >= '0' && b[at] <= '7' {
+                v = v * 8 + (b[at] - '0').to_u64()
+                at += 1
+                n += 1
+            }
+            out.push_byte((v % 256).to_u8())
+        }
+        _ => { return false }
+    }
+    true
+}
+
+fn pad(mut out: std.bytes.Bytes, s: [u8], width: u64, left: bool, zero: bool) {
+    let fill = if s.len < width { width - s.len } else { 0 }
+    if !left {
+        if zero {
+            let from: u64 = if s.len > 0 && (s[0] == '-' || s[0] == '+') { 1 } else { 0 }
+            out.push_bytes(s[..from])
+            for _ in 0..fill { out.push_byte('0') }
+            out.push_bytes(s[from..])
+            return
+        }
+        for _ in 0..fill { out.push_byte(' ') }
+    }
+    out.push_bytes(s)
+    if left { for _ in 0..fill { out.push_byte(' ') } }
+}
+
+/// Formats like printf(1); false when an argument needs the real utility.
+fn format_printf(argv: Vec<str>, mut out: std.bytes.Bytes) -> bool {
+    let f: [u8] = argv[1]
+    let arg: u64 = 2
+    while true {
+        let start = arg
+        let k: u64 = 0
+        while k < f.len {
+            let c = f[k]
+            if c == '\\' {
+                k += 1
+                if !push_escape(f, mut k, mut out) { return false }
+                continue
+            }
+            if c != '%' {
+                out.push_byte(c)
+                k += 1
+                continue
+            }
+            k += 1
+            if k < f.len && f[k] == '%' {
+                out.push_byte('%')
+                k += 1
+                continue
+            }
+            let left = false
+            let zero = false
+            while k < f.len && (f[k] == '-' || f[k] == '0') {
+                if f[k] == '-' { left = true } else { zero = true }
+                k += 1
+            }
+            let width: u64 = 0
+            while k < f.len && std.text.is_ascii_digit(f[k]) {
+                width = width * 10 + (f[k] - '0').to_u64()
+                k += 1
+            }
+            let precision: Option<u64> = .None
+            if k < f.len && f[k] == '.' {
+                k += 1
+                let v: u64 = 0
+                while k < f.len && std.text.is_ascii_digit(f[k]) {
+                    v = v * 10 + (f[k] - '0').to_u64()
+                    k += 1
+                }
+                precision = .Some(v)
+            }
+            if k >= f.len || width > 4096 { return false }
+            let text = if arg < argv.len() { argv[arg].clone() } else { "" }
+            let missing = arg >= argv.len()
+            arg += 1
+            let conv = f[k]
+            k += 1
+            match conv {
+                's' => {
+                    let b: [u8] = text
+                    // Byte precision could split a character: leave it alone.
+                    if !std.bytes.is_ascii(b) && (width > 0 || precision.is_some()) { return false }
+                    let n = std.num.min(b.len, precision ?? b.len)
+                    pad(mut out, b[..n], width, left, false)
+                }
+                'c' => {
+                    let b: [u8] = text
+                    pad(mut out, b[..std.num.min(b.len, 1)], width, left, false)
+                }
+                'b' => {
+                    let b: [u8] = text
+                    let j: u64 = 0
+                    while j < b.len {
+                        if b[j] == '\\' {
+                            j += 1
+                            if !push_escape(b, mut j, mut out) { return false }
+                        } else {
+                            out.push_byte(b[j])
+                            j += 1
+                        }
+                    }
+                }
+                'd' | 'i' | 'x' | 'X' | 'o' | 'u' => {
+                    if precision.is_some() { return false }
+                    let v: i64 = 0
+                    if !missing {
+                        let .Some(n) = parse_int(text) else { return false }
+                        v = n
+                    }
+                    let digits = std.bytes.Bytes.new()
+                    if conv == 'd' || conv == 'i' { digits.push_i64(v) } else {
+                        if v < 0 { return false }
+                        match conv {
+                            'x' => digits.push_hex(v.to_u64(), 1, std.enc.Case.Lower),
+                            'X' => digits.push_hex(v.to_u64(), 1, std.enc.Case.Upper),
+                            'u' => digits.push_i64(v),
+                            _ => { return false }
+                        }
+                    }
+                    pad(mut out, digits.view_of(), width, left, zero)
+                }
+                _ => { return false }
+            }
+        }
+        // The format repeats while arguments remain and are being consumed.
+        if arg >= argv.len() || arg == start { break }
+    }
+    true
+}
+
+fn test_unary(op: str, s: str) -> Option<bool> needs { std.os.Libc, Posix } {
+    .Some(match op {
+        "-n" => !s.is_empty(),
+        "-z" => s.is_empty(),
+        "-e" => exists(s),
+        "-f" => if meta(s) is .Some(m) { m.is_file() } else { false },
+        "-d" => is_dir(s),
+        "-s" => if meta(s) is .Some(m) { m.size > 0 } else { false },
+        _ => { return .None }
+    })
+}
+
+/// Evaluates `test` forms with an unambiguous meaning.
+fn test_command(argv: Vec<str>, from: u64, to: u64) -> Option<bool> needs { std.os.Libc, Posix } {
+    let n = to - from
+    if n == 0 { return .Some(false) }
+    if n == 1 { return .Some(!argv[from].is_empty()) }
+    if argv[from] == "!" && n > 1 {
+        if test_command(argv, from + 1, to) is .Some(b) { return .Some(!b) }
+        return .None
+    }
+    if n == 2 { return test_unary(argv[from], argv[from + 1]) }
+    if n != 3 { return .None }
+    let a = argv[from].clone()
+    let b = argv[from + 2].clone()
+    let op = argv[from + 1].clone()
+    match op {
+        "=" | "==" => { return .Some(a == b) }
+        "!=" => { return .Some(a != b) }
+        _ => {}
+    }
+    let .Some(x) = parse_int(a) else { return .None }
+    let .Some(y) = parse_int(b) else { return .None }
+    .Some(match op {
+        "-eq" => x == y,
+        "-ne" => x != y,
+        "-lt" => x < y,
+        "-le" => x <= y,
+        "-gt" => x > y,
+        "-ge" => x >= y,
+        _ => { return .None }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+
+/// The authored end of the token starting at `at`.
+/// The position just past what starts at `pos`.
+pub fn Vm.end_of(vm: Vm, pos: u32) -> u32 {
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    base + vm.span_end(s, (pos - base).to_u64()).to_u32()
+}
+
+fn Vm.span_end(vm: Vm, s: u64, at: u64) -> u64 {
+    // Commands record their end; other nodes underline one token.
+    let src = vm.code.sources[s].text.view_of()
+    let pos = vm.code.sources[s].base + at.to_u32()
+    for n in vm.code.nodes {
+        if n.pos == pos && n.op == Op.Cmd {
+            let end = (n.c - vm.code.sources[s].base).to_u64()
+            while end > at && is_white(src[end - 1]) { end -= 1 }
+            if end > at && src[end - 1] == ')' && std.bytes.find_byte(src, at, end, '(') == end { end -= 1 }
+            return end
+        }
+    }
+    let k = at
+    if at < src.len && (src[at] == '[' || src[at] == '{' || src[at] == '(' || src[at] == '"') && closing(src, at) is .Some(e) { return e }
+    if at + 1 < src.len && src[at] == '|' && src[at + 1] == '(' { if closing(src, at + 1) is .Some(e) { return e } }
+    if at + 2 < src.len && src[at] == '$' {
+        let open = if src[at + 1] == '(' { at + 1 } else if (src[at + 1] == '?' || src[at + 1] == '&') && src[at + 2] == '(' { at + 2 } else { 0 }
+        if open > 0 { if closing(src, open) is .Some(e) { return e } }
+    }
+    let name = at < src.len && (name_start(src[at]) || src[at] == '$')
+    while k < src.len && !is_white(src[k]) && !(name && (src[k] == '}' || src[k] == '"')) && src[k] != ')' && src[k] != ']' && src[k] != ',' && src[k] != ';' { k += 1 }
+    if k == at { at + 1 } else { k }
+}
+
+/// Offset past the bracket or quote that closes the one at `at`.
+fn closing(src: [u8], at: u64) -> Option<u64> {
+    let depth: u64 = 0
+    let quoted = false
+    let k = at
+    while k < src.len {
+        let c = src[k]
+        if quoted {
+            if c == '\\' { k += 1 } else if c == '"' {
+                quoted = false
+                if depth == 0 { return .Some(k + 1) }
+            }
+        } else {
+            match c {
+                '"' => { quoted = true }
+                '[' | '{' | '(' => { depth += 1 }
+                ']' | '}' | ')' => {
+                    if depth == 0 { return .None }
+                    depth -= 1
+                    if depth == 0 { return .Some(k + 1) }
+                }
+                _ => {}
+            }
+        }
+        k += 1
+    }
+    .None
+}
+
+fn line_start(src: [u8], at: u64) -> u64 {
+    let k = std.num.min(at, src.len)
+    while k > 0 && src[k - 1] != '\n' { k -= 1 }
+    k
+}
+
+/// The call at `pos`; the outermost of several that start there.
+fn Vm.call_at(vm: Vm, pos: u32) -> Option<Node> {
+    let found: Option<Node> = .None
+    for n in vm.code.nodes { if n.pos == pos && n.op == Op.Call && n.c != 0 && (if found is .Some(f) { n.c > f.c } else { true }) { found = .Some(n) } }
+    found
+}
+
+/// Source, start and end offsets that a failure points at.
+fn Vm.extent(vm: Vm, i: u64) -> (u64, u64, u64) {
+    let pos = vm.errs.all[i].pos
+    let past = vm.errs.all[i].past
+    if (vm.errs.all[i].arg > 0 || vm.errs.all[i].whole) && vm.call_at(pos) is .Some(n) {
+        let k = vm.errs.all[i].arg
+        if k > 0 && k <= vm.code.count(n.b) {
+            pos = vm.code.nodes[vm.code.item(n.b, k - 1).to_u64()].pos
+            if vm.call_at(pos) is .Some(x) { past = x.c }
+        } else if k == 0 { past = n.c }
+    }
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let at = std.num.min(if pos >= base { (pos - base).to_u64() } else { 0 }, vm.code.sources[s].text.len())
+    (s, at, if past == 0 { vm.span_end(s, at) } else { (past - base).to_u64() })
+}
+
+fn Vm.frame_extent(vm: Vm, f: Frame) -> (u64, u64, u64) {
+    let s = vm.source_of(f.pos)
+    let base = vm.code.sources[s].base
+    let at = (f.pos - base).to_u64()
+    if f.past > 0 { return (s, at, (f.past - base).to_u64()) }
+    if f.kind == "include" {
+        let src = vm.code.sources[s].text.view_of()
+        let end = std.bytes.find_byte(src, at, src.len, '\n')
+        while end > at && is_white(src[end - 1]) { end -= 1 }
+        return (s, at, end)
+    }
+    if f.kind == "generate" {
+        // Up to the end of what it registers.
+        let src = vm.code.sources[s].text.view_of()
+        let from = at + 8
+        while from < src.len && is_blank(src[from]) { from += 1 }
+        let inner = vm.frame_extent(Frame { kind: "call", label: "", pos: base + from.to_u32() })
+        return (s, at, inner.2)
+    }
+    if f.kind != "definition" && f.kind != "rule" && vm.call_at(f.pos) is .Some(n) { return (s, at, (n.c - base).to_u64()) }
+    if f.kind != "definition" && f.kind != "rule" { return (s, at, vm.span_end(s, at)) }
+    // A declaration spans its line and every deeper one below it.
+    let src = vm.code.sources[s].text.view_of()
+    let end = std.bytes.find_byte(src, at, src.len, '\n')
+    while end + 1 < src.len && (is_blank(src[end + 1]) || src[end + 1] == '\n') { end = std.bytes.find_byte(src, end + 1, src.len, '\n') }
+    while end > at && is_white(src[end - 1]) { end -= 1 }
+    (s, at, end)
+}
+
+/// Adds an enclosing call to a failure that passes through it.
+/// The includes that led to the source of a failure, outermost first.
+/// The includes that led to the source at `pos`, innermost first.
+fn Vm.inclusions(vm: Vm, pos: u32) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    let s = vm.source_of(pos)
+    while vm.code.sources[s].from != 0 && out.len() < 64 {
+        let at = vm.code.sources[s].from - 1
+        out.push(Frame { kind: "include", label: vm.code.sources[s].name.clone(), pos: at })
+        s = vm.source_of(at)
+    }
+    out
+}
+
+fn Vm.include_frames(mut vm: Vm, i: u64) {
+    if i >= vm.errs.all.len() || vm.errs.all[i].pos == 0 { return }
+    let chain: Vec<Frame> = []
+    let s = vm.source_of(vm.errs.all[i].pos)
+    // Inside a recipe, only sources other than its own need explaining.
+    let home = if vm.context.is_empty() { vm.code.sources.len() } else { vm.source_of(vm.ruling) }
+    if home < vm.code.sources.len() && vm.code.sources[s].from == 0 { return }
+    while vm.code.sources[s].from != 0 && s != home && chain.len() < 64 {
+        let pos = vm.code.sources[s].from - 1
+        chain.push(Frame { kind: "include", label: vm.code.sources[s].name.clone(), pos })
+        s = vm.source_of(pos)
+    }
+    vm.errs.all[i].included = !chain.is_empty()
+    if vm.selecting_sources {
+        for f in chain { vm.errs.all[i].frames.push(f.clone()) }
+        return
+    }
+    let k = chain.len()
+    while k > 0 {
+        k -= 1
+        vm.errs.all[i].frames.push(chain[k].clone())
+    }
+}
+
+/// Included files are named like the sources of diagnostics.
+fn Vm.frame_label(vm: Vm, f: Frame) -> str {
+    if f.kind != "include" || vm.shown_dir.is_empty() || f.label.starts_with("<") || f.label.starts_with("/") { f.label.clone() } else { normalize("${vm.shown_dir}/${f.label}") }
+}
+
+fn Vm.frame(mut vm: Vm, e: Err, kind: str, label: str, pos: u32) {
+    let i = e.id.to_u64()
+    if e.id >= STOPPING || i >= vm.errs.all.len() || vm.errs.all[i].sealed || label.is_empty() || label.starts_with("$$") || (kind == "call" && pos == 0) { return }
+    if kind == "operation" && vm.errs.all[i].frames.is_empty() && vm.errs.all[i].pos == pos { vm.errs.all[i].whole = true }
+    if vm.errs.all[i].frames.is_empty() && kind != "include" && !vm.selecting_sources && (vm.context.is_empty() || vm.source_of(vm.errs.all[i].pos) != vm.source_of(vm.ruling)) { vm.include_frames(i) }
+    // A definition's own thunk is not a call.
+    let last = vm.errs.all[i].frames.len()
+    if kind == "definition" && last > 0 && vm.errs.all[i].frames[last - 1].kind == "call" && vm.errs.all[i].frames[last - 1].label == label { vm.errs.all[i].frames.truncate(last - 1) }
+    for f in vm.errs.all[i].frames { if f.pos == pos && f.kind == kind && f.label == label { return } }
+    vm.errs.all[i].frames.push(Frame { kind: kind.clone(), label: label.clone(), pos })
+}
+
+/// As `place`, with the whole path of the source.
+fn Vm.full_place(vm: Vm, pos: u32) -> str {
+    let at = vm.place(pos)
+    let name = vm.code.sources[vm.source_of(pos)].name.clone()
+    if name.starts_with("/") || name.starts_with("<") { return at }
+    let shown = vm.shown_source(vm.source_of(pos))
+    "${normalize(absolute(vm.dir, name))}${at[shown.len()..]}"
+}
+
+/// `NAME:LINE:COLUMN` of a position.
+pub fn Vm.place(vm: Vm, pos: u32) -> str {
+    let s = vm.source_of(pos)
+    let src = vm.code.sources[s].text.view_of()
+    let line: u64 = 1
+    let column: u64 = 1
+    for k in 0..std.num.min((pos - vm.code.sources[s].base).to_u64(), src.len) {
+        column += if src[k] == '\t' { 8 } else if src[k] & 192 == 128 { 0 } else { 1 }
+        if src[k] == '\n' {
+            line += 1
+            column = 1
+        }
+    }
+    "${vm.shown_source(s)}:$line:$column"
+}
+
+/// The JSON lines of a failure and of those found with it.
+fn Vm.failure_lines(vm: Vm, e: Err) -> Vec<str> {
+    let out: Vec<str> = ["{\"schema\":1,\"type\":\"diagnostic\",\"diagnostic\":${vm.failure_json(e, "")}}"]
+    if e.id.to_u64() < vm.errs.all.len() { for x in vm.errs.all[e.id.to_u64()].more { out.push("{\"schema\":1,\"type\":\"diagnostic\",\"diagnostic\":${vm.failure_json(x, "")}}") } }
+    out
+}
+
+/// Prints a failure with its source line.
+pub fn Vm.report(mut vm: Vm, e: Err) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if e.id.to_u64() >= vm.errs.all.len() { return }
+    vm.flush()
+    vm.watch.screen.say(vm.diagnostic(e, "", ""))
+    for x in vm.errs.all[e.id.to_u64()].more.clone() { vm.watch.screen.say(vm.diagnostic(x, "", "")) }
+}
+
+/// Renders a failure. `label` precedes the message, `extra` follows it.
+pub fn Vm.diagnostic(mut vm: Vm, e: Err, given: str, extra: str) -> str needs { Posix } {
+    let i = e.id.to_u64()
+    let label = if vm.errs.all[i].target.is_empty() && !(vm.errs.all[i].sealed && vm.composed) { given } else { "" }
+    let out = std.bytes.Bytes.new()
+    let code = vm.errs.all[i].code.clone()
+    let message = vm.errs.all[i].message.clone()
+    if !vm.errs.all[i].target.is_empty() { message = "[${vm.errs.all[i].target}] $message" }
+    out.push_str("error[$code]: $label$message\n")
+    out.push_str(extra)
+    let seen: Vec<u32> = []
+    if vm.errs.all[i].pos > 0 && vm.code.sources.len() > 0 {
+        let x = vm.extent(i)
+        let src = vm.code.sources[x.0].text.view_of()
+        seen.push(vm.code.sources[x.0].base + line_start(src, x.1).to_u32())
+        let end = std.bytes.find_byte(src, x.1, src.len, '\n')
+        push_excerpt(mut out, vm.shown_source(x.0), src, x.1, std.num.min(x.2, std.num.max(end, x.1 + 1)), vm.plain)
+    }
+    let count = vm.errs.all[i].frames.len()
+    if count > 0 { out.push_str("\nTrace (innermost first)\n") }
+    for k in 0..count {
+        let f = vm.errs.all[i].frames[k].clone()
+        out.push_str(if vm.plain { "  " } else if k + 1 == count { "  ╰─ " } else { "  ├─ " })
+        out.push_str("#$k  ${f.kind}${if f.kind.is_empty() { "" } else { " " }}${vm.frame_label(f)}")
+        if f.pos == 0 {
+            out.push_byte('\n')
+            continue
+        }
+        out.push_str("${if vm.plain { " at " } else { " · " }}${if f.whole { vm.full_place(f.pos) } else { vm.place(f.pos) }}\n")
+        let s = vm.source_of(f.pos)
+        let src = vm.code.sources[s].text.view_of()
+        let from = line_start(src, std.num.min((f.pos - vm.code.sources[s].base).to_u64(), src.len))
+        let line = vm.code.sources[s].base + from.to_u32()
+        // A source line is shown once.
+        if seen.contains(line) { continue }
+        seen.push(line)
+        push_line(mut out, src, from, (f.pos - vm.code.sources[s].base).to_u64(), vm.frame_extent(f).2, vm.plain)
+    }
+    for s in vm.errs.all[i].notes { out.push_str("note: $s\n") }
+    for r in vm.errs.all[i].related {
+        let s = vm.source_of(r.1)
+        let base = vm.code.sources[s].base
+        out.push_str("note: ${r.0}\n")
+        push_excerpt(mut out, vm.shown_source(s), vm.code.sources[s].text.view_of(), (r.1 - base).to_u64(), (r.2 - base).to_u64(), vm.plain)
+    }
+    for s in vm.errs.all[i].tips { out.push_str("help: $s\n") }
+    if !vm.errs.all[i].cause.is_empty() { out.push_str("caused by: ${vm.errs.all[i].cause}\n") }
+    if vm.errs.all[i].status > 0 && vm.errs.all[i].cause != TIMED_CAUSE {
+        out.push_str("caused by: ${if vm.errs.all[i].exited { "exit" } else { "process exited" }} (status ${vm.errs.all[i].status})")
+        if vm.errs.all[i].signal != 0 { out.push_str(" (signal ${vm.errs.all[i].signal})") }
+        out.push_byte('\n')
+    }
+    let text = std.text.from_utf8_lossy(out.view_of())
+    if vm.color && !vm.plain { painted(text) } else { text }
+}

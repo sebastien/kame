@@ -1,0 +1,1000 @@
+// The history of an interactive session: one private file of dated entries,
+// recalled by directory or repository, without likely secrets.
+namespace kame
+
+const PAST_HEADER: str = "kash-history-v1\n"
+const PAST_SHOWN: u64 = 1000
+const DAY_NS: i64 = 86400000000000
+
+/// An entry; times are nanoseconds since 1970 and `pid` is 0 without a session.
+struct Memory { id: str, time: i64, text: str, cwd: str, root: str, repository: bool, pid: i64, started: i64 }
+
+struct Past {
+    path: str = ""
+    disabled: bool = true
+    paused: bool = false
+    warned: bool = false
+    global: bool = false
+    max_age: i64 = 0
+    max_bytes: u64 = 0
+    /// All entries, oldest first.
+    entries: Vec<Memory> = []
+    /// Places of the entries that recall shows.
+    view: Vec<u64> = []
+    cwd: str = ""
+    root: str = ""
+    repository: bool = false
+    pid: i64 = 0
+    started: i64 = 0
+    /// Digest and limits of the file that `entries` match.
+    seal: str = ""
+}
+
+fn fresh_past() -> Past { Past {} }
+
+fn Memory.same_scope(a: Memory, b: Memory) -> bool { a.root == b.root && a.repository == b.repository }
+fn Memory.same_session(a: Memory, b: Memory) -> bool { a.pid == b.pid && a.started == b.started }
+
+fn Vm.history_warning(mut vm: Vm, message: str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.desk.past.warned { return }
+    vm.desk.past.warned = true
+    vm.say("kash: history: $message\n")
+}
+
+fn Vm.open_history(mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let p = Past { disabled: false, pid: own_pid(), started: wall_ns() }
+    if env_value("KASH_HISTORY") is .Some(path) {
+        p.path = path
+        p.disabled = p.path.is_empty()
+    } else {
+        let state = env_value("XDG_STATE_HOME") ?? ""
+        let home = env_value("HOME") ?? ""
+        if state.is_empty() {
+            p.disabled = home.is_empty()
+            state = "$home/.local/state"
+        }
+        p.path = "$state/kash/history"
+    }
+    vm.desk.past = p
+    for s in settings_known() {
+        if value_of(vm.desk.given, s.variable) is .Some(v) && s.valid(v).is_none() {
+            vm.desk.past.disabled = true
+            vm.history_warning("invalid configuration; history disabled")
+        }
+    }
+    vm.apply_history_settings()
+}
+
+fn Vm.apply_history_settings(mut vm: Vm) needs { std.sys.Clock, Posix } {
+    for s in settings_known() {
+        let v = vm.setting(s).0
+        match s.name {
+            "history-scope" => { vm.desk.past.global = v == "global" }
+            "history-max-age-days" => { vm.desk.past.max_age = (parse_int(v) ?? 15) * DAY_NS }
+            _ => { vm.desk.past.max_bytes = (parse_int(v) ?? 1048576).to_u64() }
+        }
+    }
+    vm.desk.past.prune(wall_ns())
+    vm.desk.past.select()
+}
+
+fn Vm.toggle_scope(mut vm: Vm) needs { std.sys.Clock, Posix, std.os.Libc } {
+    vm.set_scope(!vm.desk.past.global)
+    vm.history_reload()
+}
+
+fn Vm.set_scope(mut vm: Vm, global: bool) {
+    vm.desk.past.global = global
+    vm.desk.local = [(x.0.clone(), x.1.clone()) for x in vm.desk.local if x.0 != "history-scope"]
+    vm.desk.local.push(("history-scope", if global { "global" } else { "local" }))
+}
+
+fn Vm.history_reload(mut vm: Vm) needs { std.sys.Clock, Posix, std.os.Libc } {
+    if vm.desk.past.disabled { return }
+    if !vm.desk.past.update(.None, NOTHING, "") { vm.desk.past.prune(wall_ns()) }
+    vm.desk.past.select()
+}
+
+/// Reads what other sessions wrote, for the present directory.
+fn Vm.history_refresh(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let cwd = resolve_links(vm.dir)
+    let root = cwd.clone()
+    let repository = false
+    while !cwd.is_empty() {
+        let git = link_meta("$root/.git")
+        if git is .Some(m) && (m.is_dir() || m.is_file()) { repository = true }
+        if link_meta("$root/.jj") is .Some(m) && m.is_dir() { repository = true }
+        if repository || root == "/" { break }
+        root = dirname(root)
+    }
+    vm.desk.past.root = if repository { root } else { cwd.clone() }
+    vm.desk.past.cwd = cwd
+    vm.desk.past.repository = repository
+    if vm.desk.past.disabled {
+        vm.desk.past.entries = []
+        vm.desk.past.view = []
+        return
+    }
+    if !vm.desk.past.update(.None, NOTHING, "") {
+        vm.history_warning("persistence unavailable; using filtered session memory")
+        vm.desk.past.prune(wall_ns())
+    }
+    vm.desk.past.select()
+}
+
+fn Past.local(p: Past, m: Memory) -> bool {
+    m.pid == p.pid && m.started == p.started || !p.root.is_empty() && m.root == p.root && m.repository == p.repository && m.time < p.started
+}
+
+fn Past.chosen(p: Past, global: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let n = p.entries.len()
+    for j in 0..n {
+        let k = n - 1 - j
+        if out.len() >= PAST_SHOWN { break }
+        if global || p.local(p.entries[k]) { out.push(k) }
+    }
+    [out[out.len() - 1 - j] for j in 0..out.len()]
+}
+
+fn Past.select(mut p: Past) { p.view = if p.disabled { [] } else { p.chosen(p.global) } }
+
+fn Past.current(p: Past, m: Memory, now: i64) -> bool { m.time <= now && now - m.time < p.max_age }
+
+fn eligible(text: str) -> bool {
+    if std.text.trim(text).is_empty() || text.byte(0) == ' ' || text.byte(0) == '\t' { return false }
+    let w = std.text.split_whitespace(text)
+    w[0] != "history" && w[0] != "option" && !holds_secret(text, 0)
+}
+
+fn Past.valid(p: Past, m: Memory, now: i64) -> bool {
+    if m.id.len() != 32 || m.time == 0 || !p.current(m, now) { return false }
+    let id: [u8] = m.id
+    for c in id { if hex_of(c) > 15 { return false } }
+    if m.pid != 0 || m.started != 0 { if m.pid <= 0 || m.started == 0 || m.time < m.started { return false } }
+    if !m.cwd.starts_with("/") || normalize(m.cwd) != m.cwd || !m.root.starts_with("/") || normalize(m.root) != m.root { return false }
+    if m.repository { if !(m.cwd == m.root || m.root == "/" || m.cwd.starts_with("${m.root}/")) { return false } } else if m.root != m.cwd { return false }
+    eligible(m.text)
+}
+
+/// Forgets what expired and what exceeds the size of its scope.
+fn Past.prune(mut p: Past, now: i64) {
+    let all = std.mem.take(mut p.entries)
+    all.sort_by({ a, b => if a.time != b.time { a.time.cmp(b.time) } else { a.id.cmp(b.id) } })
+    let sizes: Map<str, u64> = Map.new()
+    let seen: Map<str, bool> = Map.new()
+    let keep: Vec<bool> = [false for _ in 0..all.len()]
+    for j in 0..all.len() {
+        let k = all.len() - 1 - j
+        let m = all[k]
+        if !p.current(m, now) || seen.contains_str(m.id) { continue }
+        seen.insert(m.id.clone(), true)
+        let size = m.record().len()
+        if size > p.max_bytes { continue }
+        let scope = "${m.repository}${m.root}"
+        let used = sizes.lookup_str(scope) ?? 0
+        if used + size > p.max_bytes {
+            // Only the newest entries of a scope without a gap are kept.
+            sizes.insert(scope, p.max_bytes)
+            continue
+        }
+        sizes.insert(scope, used + size)
+        keep[k] = true
+    }
+    let k: u64 = 0
+    for m in all {
+        if keep[k] { p.entries.push(m.clone()) }
+        k += 1
+    }
+}
+
+const NOTHING: u8 = 0
+const BY_ID: u8 = 1
+const BY_LOCAL_ID: u8 = 2
+const BY_SCOPE: u8 = 3
+const EVERYTHING: u8 = 4
+const SUSPECT: u8 = 5
+
+fn Past.removes(p: Past, m: Memory, what: u8, id: str) -> bool {
+    match what {
+        BY_ID => m.id == id,
+        BY_LOCAL_ID => m.id == id && p.local(m),
+        BY_SCOPE => m.root == p.root && m.repository == p.repository,
+        EVERYTHING => true,
+        SUSPECT => !secret_candidate(m.text).is_empty(),
+        _ => false,
+    }
+}
+
+fn Past.remove(mut p: Past, what: u8, id: str) {
+    if what == NOTHING { return }
+    let all = std.mem.take(mut p.entries)
+    for m in all { if !p.removes(m, what, id) { p.entries.push(m.clone()) } }
+}
+
+/// An entry repeated in the same scope and session is recorded once.
+fn Past.repeated(p: Past, m: Memory) -> bool {
+    for j in 0..p.entries.len() {
+        let x = p.entries[p.entries.len() - 1 - j]
+        if x.same_scope(m) && x.same_session(m) { return x.text == m.text }
+    }
+    false
+}
+
+/// Reads the file under its lock, applies a change and writes it back.
+fn Past.update(mut p: Past, added: Option<Memory>, what: u8, id: str) -> bool needs { std.os.Libc, Posix, std.sys.Clock } {
+    let seal = std.mem.replace(mut p.seal, "")
+    if p.path.is_empty() { return false }
+    let folder = dirname(p.path)
+    make_private(folder)
+    let .Some(m) = link_meta(folder) else { return false }
+    if !m.is_dir() || m.mode & 63 != 0 || uid_of(folder) != Posix.geteuid() { return false }
+    let lock = private_lock(p.path)
+    if lock < 0 { return false }
+    let good = p.update_locked(added, what, id, seal)
+    let _ = Posix.close(lock)
+    good
+}
+
+fn Past.seal_of(p: Past, data: [u8]) -> str { "${std.enc.hex_32(std.crypto.sha256(data))} ${p.max_age} ${p.max_bytes}" }
+
+fn Past.update_locked(mut p: Past, added: Option<Memory>, what: u8, id: str, seal: str) -> bool needs { std.os.Libc, Posix, std.sys.Clock } {
+    let data = std.bytes.Bytes.new()
+    let fd = private_open(p.path, false)
+    if fd == -2 { return false }
+    if fd >= 0 {
+        while read_fd(fd, mut data, 262144) > 0 {}
+        let _ = Posix.close(fd)
+    }
+    let old = std.text.from_utf8_lossy(data.view_of())
+    let known = old.starts_with(PAST_HEADER)
+    if !known && old.starts_with("kash-history-") { return false }
+    let now = wall_ns()
+    let next = p.seal_of(data)
+    let n = p.entries.len()
+    let same = seal == next && (n == 0 || p.current(p.entries[0], now) && p.current(p.entries[n - 1], now))
+    if !same {
+        p.entries = []
+        if known {
+            for line in old[PAST_HEADER.len()..].clone().split("\n") { if line.len() > 0 && line.len() <= p.max_bytes && read_memory(line) is .Some(m) { if p.valid(m, now) { p.entries.push(m) } } }
+        }
+        p.prune(now)
+    } else if added.is_none() && what == NOTHING {
+        p.seal = next
+        return true
+    }
+    p.remove(what, id)
+    let append = same && what == NOTHING && known
+    if added is .Some(m) && p.valid(m, now) && !p.repeated(m) {
+        let line = m.record()
+        // A later entry of the only scope goes at the end of the file.
+        if !(append && old.len() + line.len() <= p.max_bytes && p.entries.all({ x => x.time < m.time && x.same_scope(m) })) { append = false }
+        p.entries.push(m.clone())
+        if append {
+            data.push_str(line)
+            if !private_write(p.path, data) { return false }
+            p.seal = p.seal_of(data)
+            return true
+        }
+        p.prune(now)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str(PAST_HEADER)
+    for m in p.entries { out.push_str(m.record()) }
+    let now = std.text.from_utf8_lossy(out.view_of())
+    if now != old || data.is_empty() { if !private_write(p.path, out) { return false } }
+    p.seal = p.seal_of(out)
+    true
+}
+
+fn Vm.history_record(mut vm: Vm, given: str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let text = std.text.trim_end(given)
+    let p = vm.desk.past
+    if p.disabled || p.paused || p.cwd.is_empty() || !eligible(text) { return }
+    let seed: Vec<u8> = []
+    let fd = (try std.os.Libc.open("/dev/urandom", O_RDONLY | O_CLOEXEC, 0)).ok() ?? -1
+    let b = std.bytes.Bytes.new()
+    if fd >= 0 {
+        let _ = read_fd(fd, mut b, 16)
+        let _ = Posix.close(fd)
+    }
+    if b.len() < 16 {
+        vm.history_warning("cannot generate entry identity; entry not recorded")
+        return
+    }
+    for k in 0..16 { seed.push(b.byte(k)) }
+    let m = Memory { id: std.enc.hex_str(seed), time: wall_ns(), text, cwd: p.cwd.clone(), root: p.root.clone(), repository: p.repository, pid: p.pid, started: p.started }
+    if m.record().len() > p.max_bytes { return }
+    let again = m.clone()
+    if !vm.desk.past.update(.Some(m), NOTHING, "") {
+        vm.history_warning("persistence unavailable; using filtered session memory")
+        if !vm.desk.past.repeated(again) { vm.desk.past.entries.push(again) }
+        vm.desk.past.prune(wall_ns())
+    }
+    vm.desk.past.select()
+}
+
+/// Entries that expired while the prompt was open are not shown.
+fn Vm.expire_history(mut vm: Vm) needs { std.sys.Clock, Posix } {
+    let p = vm.desk.past
+    if p.view.is_empty() { return }
+    let now = wall_ns()
+    if p.current(p.entries[p.view[0]], now) { return }
+    let n = p.view.len()
+    vm.desk.past.prune(now)
+    vm.desk.past.seal = ""
+    vm.desk.past.select()
+    let gone = n - std.num.min(n, vm.desk.past.view.len())
+    vm.desk.edit.recall = if vm.desk.edit.recall > gone { vm.desk.edit.recall - gone } else { 0 }
+}
+
+/// Places of entries in the order an incremental search finds them.
+fn Vm.search_order(vm: Vm, back: bool) -> Vec<u64> needs { std.sys.Clock, Posix } {
+    let p = vm.desk.past
+    if p.disabled { return [] }
+    let now = wall_ns()
+    let own = p.view.clone()
+    let rest: Vec<u64> = []
+    if !p.global {
+        let shown: Vec<bool> = [false for _ in 0..p.entries.len()]
+        for k in own { shown[k] = true }
+        for k in 0..p.entries.len() { if !shown[k] { rest.push(k) } }
+    }
+    let out: Vec<u64> = []
+    for part in [own, rest] { for j in 0..part.len() { out.push(if back { part[part.len() - 1 - j] } else { part[j] }) } }
+    [k for k in out if p.current(p.entries[k], now)]
+}
+
+// ---------------------------------------------------------------------------
+// Records
+
+fn push_record_text(mut out: str, s: str) {
+    out.push("\"")
+    let b: [u8] = s
+    let from: u64 = 0
+    for k in 0..b.len {
+        let c = b[k]
+        let what = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            8 => "\\b",
+            12 => "\\f",
+            '<' => "\\u003c",
+            '>' => "\\u003e",
+            '&' => "\\u0026",
+            _ => if c < 32 { "\\u00${std.enc.hex_str([c])}" } else { "" },
+        }
+        if what.is_empty() { continue }
+        out.push(s[from..k])
+        out.push(what)
+        from = k + 1
+    }
+    out.push(s[from..])
+    out.push("\"")
+}
+
+fn utc_text(ns: i64) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns })
+    let out = std.time.format_civil(t, "%Y-%m-%dT%H:%M:%S")
+    let part = "${1000000000 + (ns % 1000000000)}"[1..].clone()
+    while part.ends_with("0") { part = part[..part.len() - 1].clone() }
+    if part.is_empty() { "${out}Z" } else { "$out.${part}Z" }
+}
+
+fn Memory.record(m: Memory) -> str {
+    let out = "{\"id\":\"${m.id}\",\"time\":\"${utc_text(m.time)}\",\"text\":"
+    push_record_text(mut out, m.text)
+    out.push(",\"cwd\":")
+    push_record_text(mut out, m.cwd)
+    out.push(",\"scope\":{\"root\":")
+    push_record_text(mut out, m.root)
+    out.push(",\"kind\":\"${if m.repository { "repository" } else { "directory" }}\"}")
+    if m.pid != 0 || m.started != 0 { out.push(",\"session\":{\"pid\":${m.pid},\"started\":\"${utc_text(m.started)}\"}") }
+    out.push("}\n")
+    out
+}
+
+fn read_memory(line: str) -> Option<Memory> {
+    let at: u64 = 0
+    let all: Vec<(str, str)> = []
+    if !json_fields(std.bytes.of_str(line), mut at, "", mut all, 0) { return .None }
+    let kind = (value_of(all, "scope.kind") ?? "")
+    if kind != "repository" && kind != "directory" { return .None }
+    let time = read_time((value_of(all, "time") ?? ""))?
+    let begun = (value_of(all, "session.started") ?? "")
+    let started: i64 = if begun.is_empty() || begun.starts_with("0001-") { 0 } else { read_time(begun)? }
+    .Some(Memory { id: (value_of(all, "id") ?? ""), time, text: (value_of(all, "text") ?? ""), cwd: (value_of(all, "cwd") ?? ""), root: (value_of(all, "scope.root") ?? ""), repository: kind == "repository", pid: parse_int((value_of(all, "session.pid") ?? "")) ?? 0, started })
+}
+
+fn read_time(s: str) -> Option<i64> { if (try std.time.parse_rfc3339(s)) is .Ok(t) { .Some(t.ns) } else { .None } }
+
+fn past_blanks(b: [u8], at: u64) -> u64 {
+    let k = at
+    while k < b.len && is_white(b[k]) { k += 1 }
+    k
+}
+
+/// Reads an object of strings, numbers and objects into `prefix.key` pairs.
+fn json_fields(b: [u8], mut at: u64, prefix: str, mut out: Vec<(str, str)>, depth: u64) -> bool {
+    at = past_blanks(b, at)
+    if depth > 4 || at >= b.len || b[at] != '{' { return false }
+    at = past_blanks(b, at + 1)
+    if at < b.len && b[at] == '}' {
+        at += 1
+        return true
+    }
+    while at < b.len {
+        let .Some(key) = json_string(b, mut at) else { return false }
+        at = past_blanks(b, at)
+        if at >= b.len || b[at] != ':' { return false }
+        at = past_blanks(b, at + 1)
+        if at >= b.len { return false }
+        if b[at] == '{' { if !json_fields(b, mut at, "$prefix$key.", mut out, depth + 1) { return false } } else if b[at] == '"' {
+            let .Some(v) = json_string(b, mut at) else { return false }
+            out.push(("$prefix$key", v))
+        } else {
+            let from = at
+            while at < b.len && b[at] != ',' && b[at] != '}' && !is_white(b[at]) { at += 1 }
+            out.push(("$prefix$key", std.text.from_utf8_lossy(b[from..at])))
+        }
+        at = past_blanks(b, at)
+        if at < b.len && b[at] == '}' {
+            at += 1
+            return true
+        }
+        if at >= b.len || b[at] != ',' { return false }
+        at = past_blanks(b, at + 1)
+    }
+    false
+}
+
+fn json_string(b: [u8], mut at: u64) -> Option<str> {
+    if at >= b.len || b[at] != '"' { return .None }
+    let out = std.bytes.Bytes.new()
+    at += 1
+    while at < b.len && b[at] != '"' {
+        if b[at] != '\\' {
+            out.push_byte(b[at])
+            at += 1
+            continue
+        }
+        if at + 1 >= b.len { return .None }
+        let c = b[at + 1]
+        at += 2
+        match c {
+            'n' => out.push_byte(10),
+            'r' => out.push_byte(13),
+            't' => out.push_byte(9),
+            'b' => out.push_byte(8),
+            'f' => out.push_byte(12),
+            'u' => {
+                let v = json_unit(b, at)?
+                at += 4
+                if v >= 55296 && v < 56320 && at + 6 <= b.len && b[at] == '\\' && b[at + 1] == 'u' {
+                    let low = json_unit(b, at + 2)?
+                    at += 6
+                    v = 65536 + (v - 55296) * 1024 + (low & 1023)
+                }
+                let _ = out.push_scalar(v)
+            }
+            _ => out.push_byte(c),
+        }
+    }
+    if at >= b.len { return .None }
+    at += 1
+    (try out.into_str()).ok()
+}
+
+fn json_unit(b: [u8], at: u64) -> Option<u32> {
+    if at + 4 > b.len { return .None }
+    let v: u32 = 0
+    for k in at..at + 4 {
+        if hex_of(b[k]) > 15 { return .None }
+        v = v * 16 + hex_of(b[k]).to_u32()
+    }
+    .Some(v)
+}
+
+/// A time in the local zone, by `strftime`.
+fn local_time(seconds: i64, format: str) -> str needs { Posix } {
+    if std.os.target() is .Wasm { return utc_text(seconds * 1000000000) }
+    let parts: Vec<u64> = [0 for _ in 0..16]
+    let _ = Posix.localtime_r([seconds], mut parts)
+    let out: Vec<u8> = std.Vec.zeroed_u8(128)
+    let f: Vec<u8> = std.bytes.of_str(format)
+    f.push(0)
+    let n = Posix.strftime(mut out, 128, f, parts)
+    std.text.from_utf8_lossy(out[..n])
+}
+
+fn local_rfc3339(ns: i64) -> str needs { Posix } {
+    let s = local_time(ns / 1000000000, "%Y-%m-%dT%H:%M:%S%z")
+    if s.ends_with("+0000") { "${s[..s.len() - 5]}Z" } else if s.len() > 5 { "${s[..s.len() - 2]}:${s[s.len() - 2..]}" } else { s }
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+/// Quotes text for display, without control characters.
+fn shown_text(s: str) -> str {
+    let out = "\""
+    let b: [u8] = s
+    let from: u64 = 0
+    for k in 0..b.len {
+        let c = b[k]
+        let what = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            7 => "\\a",
+            8 => "\\b",
+            9 => "\\t",
+            10 => "\\n",
+            11 => "\\v",
+            12 => "\\f",
+            13 => "\\r",
+            _ => if c < 32 || c == 127 { "\\x${std.enc.hex_str([c])}" } else { "" },
+        }
+        if what.is_empty() { continue }
+        out.push(s[from..k])
+        out.push(what)
+        from = k + 1
+    }
+    out.push(s[from..])
+    out.push("\"")
+    out
+}
+
+fn Vm.history_rows(vm: Vm, view: Vec<u64>) -> str needs { std.sys.Clock, Posix } {
+    let now = wall_ns()
+    let out = ""
+    for k in view {
+        let m = vm.desk.past.entries[k]
+        if vm.desk.past.current(m, now) { out.push("${m.id}  ${shown_text(m.text)}\n") }
+    }
+    out
+}
+
+fn Past.recording(p: Past) -> str { if p.disabled { "disabled" } else if p.paused { "off" } else { "on" } }
+
+fn Vm.history_list(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let global = vm.desk.past.global
+    vm.emit(if global { "history: global\n" } else { "history: local ${shown_text(vm.desk.past.root)}\n" })
+    vm.emit("history: recording ${vm.desk.past.recording()}\n")
+    vm.emit(vm.history_rows(vm.desk.past.view.clone()))
+    vm.emit("\n  history ${if global { "-l  show local" } else { "-g  show global" }} history\n")
+    vm.emit("  history redact [--all]         find or delete possible secrets\n  history redact local|global ID  delete one entry\n  Ctrl-R      search history\n  Ctrl-X r    pick from history\n")
+}
+
+fn Vm.history_command(mut vm: Vm, text: str, w: Vec<str>) -> bool needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    for c in std.bytes.of_str(text) { if kame.syntax.one_of("\n;|&<>", c) { return false } }
+    vm.desk.status = vm.history_words(w)
+    true
+}
+
+fn Vm.history_words(mut vm: Vm, w: Vec<str>) -> i64 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let a = if w.len() > 1 { w[1].clone() } else { "" }
+    let b = if w.len() > 2 { w[2].clone() } else { "" }
+    let off = vm.desk.past.disabled
+    if w.len() == 1 {
+        vm.history_list()
+        return 0
+    }
+    if w.len() == 2 { match a {
+        "-l" | "--local" | "-g" | "--global" => {
+            vm.set_scope(a == "-g" || a == "--global")
+            vm.history_refresh()
+            vm.history_list()
+            return 0
+        }
+        "on" | "off" => {
+            if a == "on" && off { return vm.history_refused("disabled by configuration") }
+            vm.desk.past.paused = a == "off"
+            vm.emit("history: recording ${vm.desk.past.recording()}\n")
+            return 0
+        }
+        _ => {}
+    } }
+    if a == "redact" && (w.len() == 2 || w.len() == 3 && b == "--all") {
+        if off { return vm.history_refused("disabled by configuration") }
+        if !vm.desk.past.update(.None, NOTHING, "") { return vm.history_refused("could not scan or redact persistent history") }
+        let found: u64 = 0
+        for m in vm.desk.past.entries.clone() {
+            let why = secret_candidate(m.text)
+            if why.is_empty() { continue }
+            found += 1
+            if w.len() == 2 { vm.emit("${m.id}  ${local_rfc3339(m.time)}  $why\n") }
+        }
+        if w.len() == 3 && !vm.desk.past.update(.None, SUSPECT, "") { return vm.history_refused("could not scan or redact persistent history") }
+        vm.desk.past.select()
+        vm.emit("history: ${if w.len() == 3 { "redacted" } else { "found" }} $found candidate entries\n")
+        return 0
+    }
+    if w.len() == 3 && a == "clear" && (b == "local" || b == "global") {
+        if off { return 0 }
+        let what = if b == "global" { EVERYTHING } else { BY_SCOPE }
+        let good = vm.desk.past.update(.None, what, "")
+        if !good { vm.desk.past.remove(what, "") }
+        vm.desk.past.select()
+        return if good { 0 } else { vm.history_refused("could not clear persistent history") }
+    }
+    if w.len() == 4 && a == "redact" && (b == "local" || b == "global") {
+        let id = w[3].clone()
+        if id.len() != 32 || !std.enc.is_lower_hex(std.text.lower(id)) { return vm.history_refused("expected a 32-digit hexadecimal entry ID") }
+        if off { return vm.history_refused("disabled by configuration") }
+        let what = if b == "global" { BY_ID } else { BY_LOCAL_ID }
+        if !vm.desk.past.update(.None, NOTHING, "") {
+            vm.desk.past.remove(what, id)
+            vm.desk.past.select()
+            return vm.history_refused("could not redact persistent history")
+        }
+        let found = vm.desk.past.entries.any({ m => vm.desk.past.removes(m, what, id) })
+        let good = vm.desk.past.update(.None, what, id)
+        vm.desk.past.select()
+        if !good { return vm.history_refused("could not redact persistent history") }
+        return if found { 0 } else { vm.history_refused("entry not found in requested scope") }
+    }
+    vm.say("usage: history [-l|--local|-g|--global|on|off|clear local|global|redact [--all | local ID | global ID]]\n")
+    1
+}
+
+fn Vm.history_refused(mut vm: Vm, message: str) -> i64 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.say("kash: history: $message\n")
+    1
+}
+
+fn one_row(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    for k in 0..b.len() { if b[k] < 32 || b[k] == 127 { b[k] = 32 } }
+    std.text.from_utf8_lossy(b)
+}
+
+/// The rows that `history` adds to a pipeline, when `id` is that stage.
+fn Vm.history_stage(mut vm: Vm, id: u32) -> Option<str> needs { std.sys.Clock, Posix } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    if n.op != Op.Cmd || n.b != NONE || n.flag != HEAD_AUTO || vm.code.item(n.a, 0) != ITEM_TEXT { return .None }
+    if vm.word_text(vm.code.item(n.a, 1)) != "history" { return .None }
+    let view: Option<Vec<u64>> = .None
+    let k: u64 = 3
+    while k < vm.code.count(n.a) {
+        let node = vm.code.item(n.a, k + 1)
+        let w = if vm.code.item(n.a, k) == ITEM_TEXT && view.is_none() { vm.word_text(node) } else { "" }
+        if is_word_item(vm.code.item(n.a, k)) {
+            match w {
+                "-l" | "--local" => { view = .Some(vm.desk.past.chosen(false)) }
+                "-g" | "--global" => { view = .Some(vm.desk.past.chosen(true)) }
+                _ => { fail vm.err("EXPR_INVALID", "history stages only support listing (history [-l|--local|-g|--global])", vm.code.nodes[node.to_u64()].pos) }
+            }
+        }
+        k += 3
+    }
+    .Some(vm.history_rows(view ?? vm.desk.past.view.clone()))
+}
+
+/// The text of a word without computed parts, or "".
+fn Vm.word_text(vm: Vm, node: u32) -> str {
+    let n = vm.code.nodes[node.to_u64()]
+    if n.op != Op.Const { return "" }
+    if vm.code.consts[n.a.to_u64()] is .Str(s) { vm.h.strs[s.to_u64()].clone() } else { "" }
+}
+
+/// Lets fzf or sk choose an entry, which replaces the edited text.
+fn Vm.pick_history(mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let p = vm.desk.past
+    let input = std.bytes.Bytes.new()
+    for j in 0..p.view.len() {
+        let m = p.entries[p.view[p.view.len() - 1 - j]]
+        let cut = m.text.find("\n") ?? m.text.len()
+        let label = if cut < m.text.len() { "${m.text[..cut]}…" } else { m.text.clone() }
+        let detail = "  ${local_time(m.time / 1000000000, "%Y-%m-%d %H:%M")}${if p.global { "  ${m.cwd}" } else { "" }}"
+        input.push_str(one_row(label))
+        input.push_byte(31)
+        input.push_str(one_row(detail))
+        input.push_byte(31)
+        input.push_str(std.enc.base64_str(std.bytes.of_str(m.text), .Standard))
+        input.push_byte(0)
+    }
+    if input.is_empty() {
+        vm.desk.edit.note = "history: no entries in this view"
+        return
+    }
+    let header = one_row(if p.global { "global" } else { "local: ${p.root}" })
+    let args: Vec<str> = ["--read0", "--print0", "--delimiter=\u{1f}", "--with-nth=1,2", "--nth=1", "--no-sort", "--height=40%", "--layout=reverse", "--prompt=history> ", "--header=$header", "--query=${one_row(vm.desk.edit.text)}"]
+    let raw = vm.desk.edit.raw
+    vm.leave_raw()
+    let status: i64 = 127
+    let picked = ""
+    for name in ["fzf", "sk"] {
+        if vm.desk_tool(name).is_none() { continue }
+        let argv: Vec<str> = [name.clone()]
+        for a in args { argv.push(a.clone()) }
+        let got = vm.run_picker(argv, input)
+        status = got.0
+        picked = got.1
+        if status != 127 { break }
+    }
+    if raw { vm.enter_raw() }
+    match status {
+        0 => {
+            let record = picked.clone()
+            while record.ends_with("\u{0}") || record.ends_with("\n") { record = record[..record.len() - 1].clone() }
+            let at = std.text.rfind(record, "\u{1f}") ?? record.len()
+            if at < record.len() && (try std.enc.base64_decode_vec(std.bytes.of_str(record[at + 1..]), .Standard)) is .Ok(b) {
+                let text = std.text.from_utf8_lossy(b)
+                if vm.desk.past.view.any({ k => vm.desk.past.entries[k].text == text }) {
+                    vm.desk.edit.save(false)
+                    let end = text.len()
+                    vm.desk.edit.put(text, end)
+                }
+            }
+        }
+        1 | 130 => {}
+        127 => { vm.desk.edit.note = "history picker needs fzf or sk" }
+        _ => { vm.desk.edit.note = "history picker failed" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Secrets
+
+fn secret_byte(c: u8, dash: bool, low: bool) -> bool { c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' && !low || dash && (c == '-' || c == '_') }
+fn word_byte(c: u8) -> bool { c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' }
+
+/// Whether a run of at least `least` token bytes from `at` can end a word.
+fn token_run(b: [u8], at: u64, least: u64, dash: bool, low: bool) -> bool {
+    let k = at
+    while k < b.len && secret_byte(b[k], dash, low) {
+        k += 1
+        if k - at >= least && word_byte(b[k - 1]) != (k < b.len && word_byte(b[k])) { return true }
+    }
+    false
+}
+
+fn begins(b: [u8], at: u64, s: str) -> bool {
+    let w: [u8] = s
+    if at + w.len > b.len { return false }
+    for k in 0..w.len { if b[at + k] != w[k] { return false } }
+    true
+}
+
+/// Known formats of credentials.
+fn holds_token(b: [u8]) -> bool {
+    let low = std.text.lower(std.text.from_utf8_lossy(b))
+    for part in low.split("-----begin ") {
+        if part.len() == low.len() { continue }
+        let end = part.find("private key-----") ?? part.len()
+        if end < part.len() && (end == 0 || part.byte(end - 1) == ' ') {
+            let fine = true
+            for c in std.bytes.of_str(part[..end]) { if !(c == ' ' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9') { fine = false } }
+            if fine { return true }
+        }
+    }
+    for k in 0..b.len {
+        if k > 0 && word_byte(b[k - 1]) || !word_byte(b[k]) { continue }
+        match b[k] {
+            'g' => {
+                if k + 4 < b.len && b[k + 1] == 'h' && kame.syntax.one_of("pousr", b[k + 2]) && b[k + 3] == '_' && token_run(b, k + 4, 20, false, false) { return true }
+                if begins(b, k, "github_pat_") && token_run(b, k + 11, 20, true, false) || begins(b, k, "glpat-") && token_run(b, k + 6, 20, true, false) { return true }
+            }
+            'x' => {
+                if begins(b, k, "xox") && k + 5 < b.len && kame.syntax.one_of("baprs", b[k + 3]) && b[k + 4] == '-' && token_run(b, k + 5, 10, true, false) { return true }
+                if begins(b, k, "xapp-") && token_run(b, k + 5, 20, true, false) { return true }
+            }
+            's' => {
+                if (begins(b, k, "sk_live_") || begins(b, k, "sk_test_")) && token_run(b, k + 8, 16, false, false) { return true }
+                if begins(b, k, "sk-proj-") && token_run(b, k + 8, 20, true, false) { return true }
+                if begins(b, k, "sk-ant-api") {
+                    let j = k + 10
+                    while j < b.len && b[j] >= '0' && b[j] <= '9' { j += 1 }
+                    if j > k + 10 && j < b.len && b[j] == '-' && token_run(b, j + 1, 20, true, false) { return true }
+                }
+                if begins(b, k, "sk-") {
+                    let j = k + 3
+                    while j < b.len && secret_byte(b[j], false, false) { j += 1 }
+                    if j == k + 51 && !(j < b.len && b[j] == '_') { return true }
+                }
+            }
+            'A' => {
+                if begins(b, k, "AKIA") || begins(b, k, "ASIA") {
+                    let j = k + 4
+                    while j < b.len && secret_byte(b[j], false, true) { j += 1 }
+                    if j == k + 20 && !(j < b.len && word_byte(b[j])) { return true }
+                }
+            }
+            'e' => {
+                if begins(b, k, "eyJ") {
+                    let j = k + 3
+                    let parts: u64 = 0
+                    let from = j
+                    while j <= b.len {
+                        if j < b.len && secret_byte(b[j], true, false) {
+                            j += 1
+                            continue
+                        }
+                        if j - from < 5 { break }
+                        parts += 1
+                        if parts == 3 { return true }
+                        if j >= b.len || b[j] != '.' { break }
+                        j += 1
+                        from = j
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Passwords written in URLs.
+fn url_passwords(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in 0..b.len {
+        if !begins(b, k, "://") || k == 0 || !(secret_byte(b[k - 1], false, false) || kame.syntax.one_of("+.-", b[k - 1])) { continue }
+        let j = k + 3
+        while j < b.len && !is_white(b[j]) && !kame.syntax.one_of("/\"'<>:@", b[j]) { j += 1 }
+        if j == k + 3 || j >= b.len || b[j] != ':' { continue }
+        let from = j + 1
+        j = from
+        while j < b.len && !is_white(b[j]) && !kame.syntax.one_of("/\"'<>@", b[j]) { j += 1 }
+        if j > from && j < b.len && b[j] == '@' { out.push(std.text.from_utf8_lossy(b[from..j])) }
+    }
+    out
+}
+
+fn sensitive_name(given: str) -> bool {
+    let name = std.text.lower(given)
+    while name.starts_with("-") { name = name[1..].clone() }
+    if name.starts_with("env/") { name = name[4..].clone() }
+    if name.ends_with(":") { name = name[..name.len() - 1].clone() }
+    name = "_${name.replace("-", "_")}_"
+    for s in ["password", "passwd", "pwd", "secret", "token", "api_key", "access_key", "private_key", "client_secret", "credential"] { if name.contains("_${s}_") { return true } }
+    false
+}
+
+/// Whether a value is written out rather than a reference to a variable.
+fn literal_value(s: str) -> bool {
+    if s.is_empty() { return false }
+    if !s.starts_with("$$") { return true }
+    let inner = if s.starts_with("$${") && s.ends_with("}") { s[2..s.len() - 1].clone() } else { s[1..].clone() }
+    if inner.is_empty() || !(inner.byte(0) == '_' || std.text.is_ascii_alpha(inner.byte(0))) { return true }
+    for c in std.bytes.of_str(inner) { if !(word_byte(c) || c == '/' || c == '-') { return true } }
+    false
+}
+
+/// Signals for a review; public keys and URLs may look alike.
+fn secret_candidate(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    for k in 0..b.len() {
+        if begins(b, k, "AIza") && (k == 0 || !word_byte(b[k - 1])) {
+            let j = k + 4
+            while j < b.len() && secret_byte(b[j], true, false) { j += 1 }
+            if j == k + 39 { return "Google API key-shaped string" }
+        }
+        if (begins(b, k, "?")) {
+            let from = k
+            while from > 0 && !is_white(b[from - 1]) && !kame.syntax.one_of("\"'<>?#", b[from - 1]) { from -= 1 }
+            let head = std.text.lower(text[from..k])
+            if !head.contains("http://") && !head.contains("https://") { continue }
+            let to = k + 1
+            while to < b.len() && !is_white(b[to]) && !kame.syntax.one_of("\"'<>#", b[to]) { to += 1 }
+            for field in text[k + 1..to].clone().split("&") {
+                let at = field.find("=") ?? field.len()
+                if at >= field.len() { continue }
+                let name = std.text.lower(field[..at])
+                if (name == "auth" || name == "key" || name == "sig" || name == "signature" || sensitive_name(name)) && literal_value(field[at + 1..]) { return "credential-like URL query parameter" }
+            }
+        }
+    }
+    ""
+}
+
+/// A word as written: `fixed` when quoting makes a `$` in it literal.
+struct Said { text: str, fixed: bool, decoded: bool }
+
+fn said_words(text: str) -> Vec<Said> {
+    let out: Vec<Said> = []
+    let b = std.bytes.of_str(text)
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let on = false
+    let fixed = false
+    let decoded = false
+    let k: u64 = 0
+    while k <= b.len() {
+        let c: u8 = if k < b.len() { b[k] } else { 10 }
+        let end = k == b.len()
+        if end && quote != 0 { word.push_str("<incomplete>") }
+        if !end && c == '\\' && quote != 39 && k + 1 < b.len() {
+            k += 1
+            fixed = true
+            decoded = true
+            word.push_byte(b[k])
+            on = true
+        } else if !end && quote != 0 {
+            if c == quote {
+                quote = 0
+                if k + 1 < b.len() && !kame.syntax.one_of(" \t\r\n;|&()[]=", b[k + 1]) { fixed = true }
+            } else {
+                word.push_byte(c)
+                if quote == 39 && c == '$' { fixed = true }
+            }
+        } else if c == 39 || c == '"' {
+            if on { fixed = true }
+            decoded = true
+            quote = c
+            on = true
+        } else if end || is_white(c) || kame.syntax.one_of(";|&()[]=", c) {
+            if on { out.push(Said { text: std.text.from_utf8_lossy(word.view_of()), fixed, decoded }) }
+            word.clear()
+            on = false
+            fixed = false
+            decoded = false
+            if c == '=' { out.push(Said { text: "=", fixed: false, decoded: false }) }
+        } else {
+            on = true
+            word.push_byte(c)
+        }
+        k += 1
+    }
+    out
+}
+
+/// Whether text seems to hold a credential, also inside quoted commands.
+fn holds_secret(text: str, depth: u64) -> bool {
+    if depth > 8 { return true }
+    let raw = std.bytes.of_str(text)
+    if holds_token(raw) { return true }
+    for s in url_passwords(raw) { if literal_value(s) { return true } }
+    let words = said_words(text)
+    for k in 0..words.len() {
+        let w = words[k]
+        if w.fixed {
+            let at = w.text.find("=") ?? w.text.len()
+            if at + 1 < w.text.len() && sensitive_name(w.text[..at]) { return true }
+            if !url_passwords(std.bytes.of_str(w.text)).is_empty() { return true }
+        }
+        if w.text != text && (w.decoded || w.text.contains(" ") || w.text.contains("=") || w.text.contains("\t") || w.text.contains("\n")) && holds_secret(w.text, depth + 1) { return true }
+        if after_authorization(w.text) is .Some(rest) {
+            let value = rest.clone()
+            let fixed = w.fixed
+            if value.is_empty() && k + 1 < words.len() {
+                value = words[k + 1].text.clone()
+                fixed = words[k + 1].fixed
+                let low = std.text.lower(value)
+                if (low == "bearer" || low == "basic") && k + 2 < words.len() {
+                    value = "$value ${words[k + 2].text}"
+                    fixed = words[k + 2].fixed
+                }
+            }
+            let low = std.text.lower(value)
+            if low.starts_with("bearer ") { value = std.text.trim(value[7..]).clone() } else if low.starts_with("basic ") { value = std.text.trim(value[6..]).clone() }
+            if literal_value(value) || !value.is_empty() && fixed { return true }
+        }
+        if !sensitive_name(w.text) { continue }
+        let next = k + 1
+        if next < words.len() && words[next].text == "=" { next += 1 } else if !w.text.starts_with("-") && !w.text.ends_with(":") { continue }
+        if next < words.len() && (literal_value(words[next].text) || !words[next].text.is_empty() && words[next].fixed) { return true }
+    }
+    false
+}
+
+/// What follows `authorization:`, up to the end of its line.
+fn after_authorization(text: str) -> Option<str> {
+    let low = std.text.lower(text)
+    let from: u64 = 0
+    while from < low.len() {
+        let at = from + (low[from..].find("authorization") ?? return .None)
+        let k = at + 13
+        while k < low.len() && is_white(low.byte(k)) { k += 1 }
+        if k < low.len() && low.byte(k) == ':' {
+            let rest = std.text.trim(text[k + 1..]).clone()
+            let end = rest.find("\n") ?? rest.len()
+            return .Some(std.text.trim(rest[..end]).clone())
+        }
+        from = at + 13
+    }
+    .None
+}

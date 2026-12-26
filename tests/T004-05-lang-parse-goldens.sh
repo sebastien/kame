@@ -12,7 +12,7 @@ test-step "toolchain and binary"
 cli_require_tools
 cli_build
 
-cp -a "$CLI_ROOT/src/go/kame/cmd/kame/testdata/parse" parse
+cp -a "$CLI_ROOT/tests/data/lang/goldens/parse" parse
 
 test-step "CLI AST goldens are byte-stable apart from the source path"
 (

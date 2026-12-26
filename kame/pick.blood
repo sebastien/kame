@@ -1,0 +1,271 @@
+// `do pick`: chooses a target or a command with fzf or a program like it.
+namespace kame
+
+/// Fields of a row are separated by a character that no name may contain.
+const UNIT: str = "\x1f"
+
+const PICK_PREVIEW: str = "printf 'kind: %s\nname: %s\nstatus: %s\naction: %s\nhelp: %s\nusage: %s\n' {4} {2} {5} {6} {7} {8}"
+
+/// What Enter does with a command.
+fn pick_action(name: str) -> str {
+    match name {
+        "plan" | "inputs" | "outputs" | "span" | "cat" => "choose a target, then run",
+        "list" | "tools" | "help" => "run",
+        "pick" => "",
+        _ => "print usage",
+    }
+}
+
+/// One row, or nothing when a name would not survive the round trip.
+fn pick_row(kind: str, name: str, label: str, more: Vec<str>) -> str {
+    for c in std.bytes.of_str(name) { if c < 32 || c == 127 { return "" } }
+    if name.is_empty() || label.contains("\n") || label.contains("\r") { return "" }
+    let row = "$kind$UNIT$name$UNIT$label"
+    for s in more { row.push("$UNIT${if s.is_empty() { "-" } else { s.replace("\r\n", " / ").replace("\n", " / ").replace("\r", " / ") }}") }
+    "$row\n"
+}
+
+/// Rows of the declared targets, in the order of `do list`.
+fn target_rows(items: Vec<Listed>) -> str {
+    let out = ""
+    for x in items {
+        let status = match x.status {
+            "built" => "ok",
+            "outdated" => "out of date",
+            _ => x.status.clone(),
+        }
+        let kind = match x.group {
+            "services" => "service",
+            "tasks" => "task",
+            "artifacts" => "artifact",
+            _ => "target",
+        }
+        let label = if status.is_empty() { x.name.clone() } else { "${x.name}  ${paint("2", status)}" }
+        out.push(pick_row("target", x.name, label, [kind.clone(), status, "build", "", "kame -- ${x.name}"]))
+    }
+    out
+}
+
+fn command_rows() -> str {
+    let out = ""
+    for c in commands() {
+        let action = pick_action(c.name)
+        if action.is_empty() { continue }
+        out.push(pick_row("command", c.name, "do ${c.name}  ${paint("2", c.summary)}", ["command", "", action, c.summary.clone(), c.usage.clone()]))
+    }
+    out
+}
+
+/// Kind and name of the chosen row.
+fn picked_row(text: str) -> Option<(str, str)> {
+    let line = if (try text.find("\n")) is .Ok(e) { text[..e].clone() } else { text.clone() }
+    let .Ok(a) = (try line.find(UNIT)) else { return .None }
+    let rest = line[a + 1..].clone()
+    let .Ok(b) = (try rest.find(UNIT)) else { return .None }
+    if a == 0 || b == 0 { return .None }
+    .Some((line[..a].clone(), rest[..b].clone()))
+}
+
+/// Lets the picker choose one of `rows`; the error is the exit status, and it
+/// has been reported.
+fn choose_row(picker: str, rows: str, prompt: str, header: str, preview: str, json: bool) -> Result<(str, str), u8> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let vm = Vm.new()
+    let argv: Vec<str> = [
+        "", "--ansi", "--delimiter", UNIT, "--with-nth", "3", "--prompt", prompt.clone(), "--header", header.clone(), "--preview-window",
+        "right,50%,wrap,border-left", "--preview", preview.clone(),
+    ]
+    let found = false
+    for name in if picker.is_empty() { ["fzf", "sk"].to_vec() } else { [picker.clone()].to_vec() } {
+        if vm.executable(name) is .Some(p) && meta(p) is .Some(m) && m.is_file() && m.mode & 73 != 0 {
+            argv[0] = name.clone()
+            found = true
+            break
+        }
+    }
+    if !found {
+        let _ = usage_error(json, "PICK_UNAVAILABLE", "interactive picker not found: ${if picker.is_empty() { "install fzf or pass --picker NAME" } else { picker.clone() }}")
+        return .Err(2)
+    }
+    let fd = memory_file()
+    if fd < 0 || !write_fd(fd, rows) || Posix.lseek(fd, 0, 0) != 0 {
+        if fd >= 0 { let _ = Posix.close(fd) }
+        let _ = usage_error(json, "HOST_FAIL", "picker failed")
+        return .Err(1)
+    }
+    let p = vm.prepared()
+    p.io.input = fd
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let r = try vm.spawn_wait(argv, p, true, false, (65536, 0), mut out, mut err, 0)
+    let _ = Posix.close(fd)
+    let status: i64 = match r {
+        .Ok(e) => e.status,
+        .Err(_) => 126,
+    }
+    if status == 130 { return .Err(130) }
+    if status != 0 {
+        if status == 1 { let _ = usage_error(json, "PICK_UNAVAILABLE", "no match") } else { let _ = usage_error(json, "HOST_FAIL", "picker failed") }
+        return .Err(1)
+    }
+    if picked_row(std.text.from_utf8_lossy(out.view_of())) is .Some(row) { return .Ok(row) }
+    let _ = usage_error(json, "PICK_UNAVAILABLE", "unrecognized selection")
+    .Err(1)
+}
+
+/// The options of `args` that `command` understands. The working directory
+/// has already been entered.
+fn forwarded(args: Vec<str>, command: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let runs = command == "build" || command == "cat"
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k].clone()
+        k += 1
+        let name = if a.starts_with("--") && a.contains("=") { a[..a.find("=") ?? 0].clone() } else { a.clone() }
+        let value = takes_value(a) && k < args.len()
+        let keep = if a.starts_with("-") && a != "-" {
+            match name {
+                "-C" | "--directory" => false,
+                "--watch" | "--cancel" => command == "build",
+                "-n" | "--dry-run" => command == "build" || command == "pick",
+                "--timeout" => runs,
+                _ => {
+                    let execution = false
+                    for f in EXECUTION { if f == name { execution = true } }
+                    runs || command == "pick" || !execution
+                }
+            }
+        } else { command != "list" && command != "tools" }
+        if keep { out.push(a) }
+        if value {
+            if keep { out.push(args[k].clone()) }
+            k += 1
+        }
+    }
+    out
+}
+
+fn pick_main(argv: Vec<str>, from: u64, json: bool, mut w: Watch) -> (u8, bool) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let picker = ""
+    let args: Vec<str> = []
+    let k = from
+    while k < argv.len() {
+        let a = argv[k].clone()
+        k += 1
+        if a == "--" {
+            if k < argv.len() { return usage_error(json, "OPT_VALUE_INVALID", "pick does not accept targets") }
+            break
+        }
+        if a == "--picker" {
+            if k == argv.len() { return usage_error(json, "OPT_NO_VALUE", "missing value for --picker") }
+            picker = argv[k].clone()
+            k += 1
+            if picker.is_empty() { return usage_error(json, "OPT_VALUE_INVALID", "empty value for --picker") }
+            continue
+        }
+        if a.starts_with("--picker=") {
+            picker = a[9..].clone()
+            if picker.is_empty() { return usage_error(json, "OPT_VALUE_INVALID", "empty value for --picker") }
+            continue
+        }
+        args.push(a.clone())
+        if takes_value(a) && k < argv.len() {
+            args.push(argv[k].clone())
+            k += 1
+        }
+    }
+    // The catalogue is made by a run of its own, which enters the directory.
+    let first: Vec<str> = ["do", "pick"]
+    let j: u64 = 0
+    while j < args.len() {
+        if args[j] == "-C" || args[j] == "--directory" {
+            first.push(args[j].clone())
+            if j + 1 < args.len() { first.push(args[j + 1].clone()) }
+            j += 2
+            continue
+        }
+        if args[j].starts_with("--directory=") { first.push(args[j].clone()) }
+        j += if takes_value(args[j]) { 2 } else { 1 }
+    }
+    for s in forwarded(args, "pick") { first.push(s.clone()) }
+    w.picking = true
+    let made = kame_main(first, 0, mut w)
+    let targets = std.mem.replace(mut w.rows, "")
+    w = Watch.new()
+    if made.0 != 0 { return made }
+    let row = match choose_row(picker, "$targets${command_rows()}", "kame> ", "targets, then commands", PICK_PREVIEW, json) {
+        .Ok(r) => r,
+        .Err(code) => { return (code, false) }
+    }
+    let command = "build"
+    let target = row.1.clone()
+    if row.0 == "command" {
+        command = row.1.clone()
+        target = ""
+        match pick_action(command) {
+            "run" => {
+                if command == "help" {
+                    write_help("do", json, report_colors(argv))
+                    return (0, false)
+                }
+            }
+            "choose a target, then run" => {
+                if targets.is_empty() {
+                    let _ = usage_error(json, "PICK_UNAVAILABLE", "no targets to choose")
+                    return (1, false)
+                }
+                let preview = "printf 'kind: %s\nname: %s\nstatus: %s\naction: choose a target, then run\nhelp: %s\nusage: kame do $command -- %s\n' {4} {2} {5} {7} {2}"
+                target = match choose_row(picker, targets, "$command> ", "choose a target", preview, json) {
+                    .Ok(r) => r.1.clone(),
+                    .Err(code) => { return (code, false) }
+                }
+            }
+            "print usage" if known_command(command) => {
+                write_help(command, json, report_colors(argv))
+                return (0, false)
+            }
+            _ => {
+                let _ = usage_error(json, "PICK_UNAVAILABLE", "unrecognized selection")
+                return (1, false)
+            }
+        }
+    } else if row.0 != "target" {
+        let _ = usage_error(json, "PICK_UNAVAILABLE", "unrecognized selection")
+        return (1, false)
+    }
+    let next: Vec<str> = if command == "build" { [] } else { ["do", command.clone()] }
+    let sources = false
+    for s in forwarded(args, command) {
+        if s == "-f" || s == "--file" || s == "-c" || s == "--command" || s.starts_with("--file=") || s.starts_with("--command=") { sources = true }
+        next.push(s.clone())
+    }
+    if !target.is_empty() {
+        // After a source, `--` introduces the arguments of a program.
+        if !(sources && command == "build") { next.push("--") }
+        next.push(target)
+    }
+    while true {
+        let r = kame_main(next, 0, mut w)
+        if !r.1 { return r }
+    }
+    (0, false)
+}
+
+/// Runs a picker on `input` for the session; returns its status and choice.
+fn Vm.run_picker(mut vm: Vm, argv: Vec<str>, input: [u8]) -> (i64, str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let fd = memory_file()
+    if fd < 0 || !write_fd(fd, input) || Posix.lseek(fd, 0, 0) != 0 {
+        if fd >= 0 { let _ = Posix.close(fd) }
+        return (1, "")
+    }
+    let p = vm.prepared()
+    p.io.input = fd
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let r = try vm.spawn_wait(argv, p, true, false, (1048576, 0), mut out, mut err, 0)
+    let _ = Posix.close(fd)
+    match r {
+        .Ok(e) => (e.status, std.text.from_utf8_lossy(out.view_of())),
+        .Err(_) => (127, ""),
+    }
+}

@@ -14,7 +14,7 @@ Use a CLI built from matching sources; see the
 | [Rules](rules/README.md) | What must exist, and what does it depend on? | `.km` | Runnable |
 | [Kash](kash/README.md) | How should processes cooperate? | `.kash` | Ten standalone workflows |
 | [Composition](composition/publication/README.md) | How do the descriptions fit together? | All three | Values, rules, and subprocess orchestration runnable |
-| [Reactivity](reactive/README.md) | How does a requested computation stay current? | Persistent engine | Engine demo and CLI `--watch` runnable |
+| [Reactivity](reactive/README.md) | How does a requested computation stay current? | Persistent engine | Engine tests and CLI `--watch` runnable |
 
 Follow the rows in order for the guided path, or enter through whichever layer
 you need. Each standalone lesson has its own inputs. The common project is a
@@ -30,17 +30,17 @@ the lesson is in the behavior, not just the syntax.
 Build the CLI from the repository root:
 
 ```sh
-make build/kame.debug
-(cd examples/expressions && ../../build/kame.debug -f ./01-values.km publication)
-(cd examples/rules/publication && ../../../build/kame.debug)
+make dist/kame
+(cd examples/expressions && ../../dist/kame -f ./01-values.km publication)
+(cd examples/rules/publication && ../../../dist/kame)
 ```
 
 The lessons use `kame` for readability. Substitute the absolute path to
-`build/kame.debug`, or use an installed `kame` on PATH. Run lesson commands from
+`dist/kame`, or use an installed `kame` on PATH. Run lesson commands from
 the stated example directory so generated files remain local.
 
 For toolchain setup, see [Contributing](../docs/ref-contributing.md). To call
-Kame from JavaScript or Python rather than the terminal, use the runnable
+Kame from Python rather than the terminal, use the runnable
 examples in [Embedding APIs](../docs/ref-embedding.md).
 
 The examples regression test uses temporary copies rather than modifying lesson
@@ -69,7 +69,7 @@ installed, the blog tutorial's build, incremental updates, and cleanup.
 | Arguments, loops, stage environments, async ownership | `kash/05-batch.kash` through `kash/07-concurrency.kash` |
 | Framing, channels, fan-out, worker scheduling, live operands and publication | `kash/08-streaming.kash` through `kash/10-publication.kash` |
 | Native source composition and explicit subprocess boundaries | `composition/publication/` |
-| Demand, invalidation, subscriptions, generations and streams | `reactive/README.md`, `engine/` |
+| Demand, invalidation, subscriptions, generations and streams | `reactive/README.md`, [`engine_tests.blood`](../reactive/engine_tests.blood) |
 
 This is a teaching map, not an exhaustive syntax reference. Continue with the
 [language](../docs/skills/kame/ref/language.md),
@@ -82,5 +82,5 @@ This is a teaching map, not an exhaustive syntax reference. Continue with the
 - [`language/`](language/) contains the original small runnable `.km` projects.
 - [`tutorial-blog/`](tutorial-blog/) builds a minimalist personal blog from
   Markdown into HTML/CSS with pandoc; its README is the longer tutorial.
-- [`engine/`](engine/) contains executable Go examples of the reactive engine
-  API, shared by the demo and tests.
+- [`reactive/`](reactive/) shows persistent demand, with the engine's own
+  [tests](../reactive/engine_tests.blood) as its examples.

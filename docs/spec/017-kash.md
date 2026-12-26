@@ -1050,13 +1050,7 @@ actions nor `yield` publish rule outputs; publication follows `044`. Ordinary
 redirection is not atomic output publication. Staged output publication and
 `do clean` ownership stay separate.
 
-Forwarded hosts must explicitly begin and pump finalization before freeing a
-cancelled runtime. The shared `kame_wasm_finalization_tick` driver services both
-Kame `finally!` and Kash `defer`, including cleanup request deadlines. The
-`kame_wasm_finalize_begin` entry point is available for Kash-only hosts; ordinary
-step and completion calls service its requests under the original grants and a
-fresh cleanup cancellation and deadline context. Freeing alone cannot execute
-host actions.
+On Node, cleanup runs in the same way, with the same deadlines.
 
 ## Control statements
 

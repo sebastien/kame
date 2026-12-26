@@ -1,0 +1,176 @@
+// Source excerpts under diagnostics: one line, a marker, and at most 80 cells.
+namespace kame
+
+const COLUMNS: u64 = 80
+
+/// The character at `at` and its bytes; malformed ones are single bytes.
+fn rune_at(s: [u8], at: u64) -> (u32, u64) {
+    let b = s[at]
+    if b < 128 { return (b.to_u32(), 1) }
+    let size: u64 = if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 194 { 2 } else { 1 }
+    if size == 1 || at + size > s.len { return (65533, 1) }
+    let r = b.to_u32() & (if size == 2 { 31 } else if size == 3 { 15 } else { 7 })
+    for k in 1..size {
+        if s[at + k] & 192 != 128 { return (65533, 1) }
+        r = r * 64 + (s[at + k] & 63).to_u32()
+    }
+    (r, size)
+}
+
+/// Cells and bytes of the character at `at`.
+fn glyph(s: [u8], at: u64, column: u64) -> (u64, u64) {
+    if s[at] == '\t' { return (8 - column % 8, 1) }
+    let (r, size) = rune_at(s, at)
+    (glyph_cells(r), size)
+}
+
+fn between(r: u32, low: u32, high: u32) -> bool { r >= low && r <= high }
+
+fn glyph_cells(r: u32) -> u64 {
+    if r < 768 { return 1 }
+    if between(r, 768, 879) || between(r, 6832, 6911) || between(r, 7616, 7679) || between(r, 8400, 8447) || between(r, 65024, 65039) || between(r, 65056, 65071) { return 0 }
+    if between(r, 4352, 4447) || r == 9001 || r == 9002 || between(r, 11904, 42191) || between(r, 44032, 55203) || between(r, 63744, 64255) || between(r, 65040, 65049) || between(r, 65072, 65135) { return 2 }
+    if between(r, 65280, 65376) || between(r, 65504, 65510) || between(r, 131072, 262141) { 2 } else { 1 }
+}
+
+/// Cells from `from` to `to`, where `from` is at `column`.
+fn cells(s: [u8], from: u64, to: u64, column: u64) -> u64 {
+    let c = column
+    let k = from
+    while k < to {
+        let g = glyph(s, k, c)
+        c += g.0
+        k += g.1
+    }
+    c - column
+}
+
+/// End of the longest part of `from..limit` that fits in `width` cells.
+fn fitting(s: [u8], from: u64, limit: u64, width: u64) -> u64 {
+    let c: u64 = 0
+    let k = from
+    while k < limit {
+        let g = glyph(s, k, c)
+        if k != from && c + g.0 > width { break }
+        c += g.0
+        k += g.1
+    }
+    k
+}
+
+fn push_spaces(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte(' ') } }
+
+/// Line and display column of a byte offset, both from 1.
+fn position(s: [u8], at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let start: u64 = 0
+    for k in 0..at {
+        if s[k] == '\n' {
+            line += 1
+            start = k + 1
+        }
+    }
+    let column: u64 = 0
+    let k = start
+    while k < at {
+        if s[k] == '\r' && k + 1 < s.len && s[k + 1] == '\n' {
+            k += 1
+            continue
+        }
+        let g = glyph(s, k, column)
+        column += g.0
+        k += g.1
+    }
+    (line, column + 1)
+}
+
+/// Writes the location of `from..to` in `s`, its line, and a marker.
+fn push_excerpt(mut out: std.bytes.Bytes, name: str, s: [u8], from: u64, to: u64, plain: bool) {
+    let at = std.num.min(from, s.len)
+    let place = position(s, at)
+    out.push_str("${if plain { "  --> " } else { "  ╭─ " }}$name:${place.0}:${place.1}\n")
+    let first = at
+    while first > 0 && s[first - 1] != '\n' { first -= 1 }
+    let last = at
+    while last < s.len && s[last] != '\n' && s[last] != '\r' { last += 1 }
+    let number = "${place.0}"
+    let rail = if plain { " | " } else { " │ " }
+    let dots = if plain { "..." } else { "…" }
+    let gap: u64 = if plain { 3 } else { 1 }
+    let width = COLUMNS - number.len() - 4
+    // A long line shows the part around the marker.
+    let start = first
+    let end = fitting(s, first, last, width)
+    let focus = fitting(s, first, last, width - gap)
+    if (at >= focus || to > focus) && end < last {
+        let column = cells(s, first, at, 0)
+        let context = std.num.min(width / 3, width - 2 * gap - 2)
+        if column > context { start = fitting(s, first, at, column - context) }
+    }
+    let left = start > first
+    if left { width -= gap }
+    end = fitting(s, start, last, width)
+    let right = end < last
+    if right { end = fitting(s, start, last, width - gap) }
+    out.push_str(" $number$rail")
+    if left { out.push_str(dots) }
+    let column: u64 = 0
+    let k = start
+    while k < end {
+        let g = glyph(s, k, column)
+        if s[k] == '\t' { push_spaces(mut out, g.0) } else { out.push_bytes(s[k..k + g.1]) }
+        column += g.0
+        k += g.1
+    }
+    if right { out.push_str(dots) }
+    out.push_byte('\n')
+    push_spaces(mut out, number.len() + 1)
+    out.push_str(rail)
+    if left { push_spaces(mut out, gap) }
+    let before = cells(s, start, at, 0)
+    push_spaces(mut out, before)
+    let wide = std.num.max(cells(s, at, std.num.max(at, std.num.min(to, end)), before), 1)
+    if plain {
+        out.push_byte('^')
+        for _ in 1..wide { out.push_byte('~') }
+    } else if wide == 1 { out.push_str("╵") } else {
+        out.push_str("╰")
+        for _ in 0..wide - 2 { out.push_str("─") }
+        out.push_str("╯")
+    }
+    out.push_byte('\n')
+}
+
+/// One source line under a trace frame, without a marker.
+fn push_line(mut out: std.bytes.Bytes, s: [u8], first: u64, at: u64, to: u64, plain: bool) {
+    let last = first
+    while last < s.len && s[last] != '\n' && s[last] != '\r' { last += 1 }
+    let dots = if plain { "..." } else { "…" }
+    let gap: u64 = if plain { 3 } else { 1 }
+    let width: u64 = COLUMNS - 7
+    let start = first
+    let end = fitting(s, first, last, width)
+    let focus = fitting(s, first, last, width - gap)
+    if (at >= focus || to > focus) && end < last {
+        let column = cells(s, first, at, 0)
+        let context = std.num.min(width / 3, width - 2 * gap - 2)
+        if column > context { start = fitting(s, first, at, column - context) }
+    }
+    let left = start > first
+    if left { width -= gap }
+    end = fitting(s, start, last, width)
+    let right = end < last
+    if right { end = fitting(s, start, last, width - gap) }
+    out.push_str(if plain { "     | " } else { "     │ " })
+    if left { out.push_str(dots) }
+    let column: u64 = 0
+    let k = start
+    while k < end {
+        let g = glyph(s, k, column)
+        if s[k] == '\t' { push_spaces(mut out, g.0) } else { out.push_bytes(s[k..k + g.1]) }
+        column += g.0
+        k += g.1
+    }
+    if right { out.push_str(dots) }
+    out.push_byte('\n')
+}

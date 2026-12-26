@@ -17,8 +17,8 @@ unset CDPATH
 CLI_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." &>/dev/null && pwd)"
 
 # Variable: CLI_BIN
-# Debug build of the CLI under test (checks enabled, warnings reported).
-CLI_BIN="${CLI_BIN:-$CLI_ROOT/build/kame.debug}"
+# The CLI under test. Blood links release builds only, so there is no debug one.
+CLI_BIN="${CLI_BIN:-$CLI_ROOT/dist/kame}"
 
 # Variable: KAME
 # Convenience alias used by tests.
@@ -42,7 +42,7 @@ CLI_STATUS=""
 function cli_require_tools {
 	local missing=()
 	local tool
-	for tool in go jq timeout flock sha256sum ps touch mktemp diff realpath readlink; do
+	for tool in jq timeout flock sha256sum ps touch mktemp diff realpath readlink; do
 		if ! command -v "$tool" >/dev/null 2>&1; then
 			missing+=("$tool")
 		fi
@@ -56,55 +56,39 @@ function cli_require_tools {
 
 # Function: cli_sources_newer BINARY
 # Reports success (0) when a native build input is newer than BINARY.
+# build.sh fills in kame/version.blood while it runs, so that file does not count.
 function cli_sources_newer {
 	local binary="$1"
-	[ ! -x "$binary" ] || [ ! -f "$CLI_ROOT/src/go/third_party/readline/go.mod" ] || [ -n "$(
-		find "$CLI_ROOT"/{Makefile,Kamefile,VERSION,.gitdeps,src/go/kame,deps/readline} \
-			-type f -newer "$binary" ! -name version_generated.go \
-			\( -name '*.go' -o -name go.mod -o -name go.sum -o -name foreign_bash.sh \
-				-o -name Makefile -o -name Kamefile -o -name VERSION -o -name .gitdeps \) -print -quit 2>/dev/null
+	[ ! -x "$binary" ] || [ -n "$(
+		find "$CLI_ROOT"/{workspace.blood,build.sh,VERSION,kame,reactive} \
+			-type f -newer "$binary" ! -name version.blood \
+			\( -name '*.blood' -o -name build.sh -o -name VERSION \) -print -quit 2>/dev/null
 	)" ]
 }
 
 # Function: cli_build
-# Asks the build graph for the default CLI; custom paths use a direct build.
+# Builds the CLI under test from this checkout when a source is newer.
 function cli_build {
 	if [ "${KAME_TEST_PREBUILT:-}" = "$CLI_ROOT" ]; then
 		[ -x "$CLI_BIN" ] || { test-fail "CLI binary missing: $CLI_BIN"; exit 1; }
 		return 0
 	fi
-	if ! command -v go >/dev/null 2>&1; then
-		test-fail "the 'go' toolchain is not available"
-		exit 1
-	fi
-	if [ "$CLI_BIN" != "$CLI_ROOT/build/kame.debug" ] && ! cli_sources_newer "$CLI_BIN"; then
+	if ! cli_sources_newer "$CLI_BIN"; then
 		test_log_message "CLI binary is current: $(test-relpath "$CLI_BIN")"
 		return 0
 	fi
-	local lock="$CLI_ROOT/build/.kame.debug.lock"
-	mkdir -p "$CLI_ROOT/build"
+	if ! command -v blood >/dev/null 2>&1; then
+		test-fail "the 'blood' toolchain is not available"
+		exit 1
+	fi
 	test_log_message "building CLI: $(test-relpath "$CLI_BIN")"
 	# Keep compiler noise out of compact output; show it only on failure.
 	local build_log="/dev/stderr"
 	if [ "${TEST_VERBOSE:-0}" != 1 ] && [ -n "${TEST_PATH:-}" ]; then
 		build_log="$TEST_PATH/cli-build.log"
 	fi
-	# Serialize concurrent suite runs; the build takes ~25s.
-	if ! (
-		flock -x 9 || exit 1
-		if [ "$CLI_BIN" = "$CLI_ROOT/build/kame.debug" ]; then
-			make -C "$CLI_ROOT" build/kame.debug >&2 || exit 1
-		elif cli_sources_newer "$CLI_BIN"; then
-			# Kame owns version_generated.go; the debug build above refreshes it itself.
-			make -s -C "$CLI_ROOT" version-source >&2 || exit 1
-			cd "$CLI_ROOT/src/go/kame" || exit 1
-			if [[ "$CLI_BIN" == *.sanitize ]]; then
-				CGO_ENABLED=0 go build -gcflags=all=-d=checkptr=2 -ldflags '-X main.artifactMode=sanitize' -o "$CLI_BIN" ./cmd/kame >&2 || exit 1
-			else
-				CGO_ENABLED=0 go build -ldflags '-X main.artifactMode=debug' -o "$CLI_BIN" ./cmd/kame >&2 || exit 1
-			fi
-		fi
-	) 9>"$lock" 2>"$build_log"; then
+	# build.sh serializes concurrent builds.
+	if ! "$CLI_ROOT/build.sh" --output "$CLI_BIN" >"$build_log" 2>&1; then
 		if [ "$build_log" != "/dev/stderr" ] && [ -s "$build_log" ]; then
 			test_log "$(cat "$build_log")"
 		fi

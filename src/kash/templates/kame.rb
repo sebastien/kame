@@ -3,16 +3,7 @@ class Kame < Formula
   homepage "https://github.com/sebastien/kame"
   version "@{version}"
 
-  on_macos do
-    on_arm do
-      url "@{base}/kame-darwin-arm64"
-      sha256 "@{darwin_arm64}"
-    end
-    on_intel do
-      url "@{base}/kame-darwin-x86_64"
-      sha256 "@{darwin_x86_64}"
-    end
-  end
+  depends_on :linux
 
   on_linux do
     on_arm do

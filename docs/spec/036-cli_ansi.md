@@ -815,10 +815,12 @@ entries, and deferred discovery is not rendered as an empty set.
 - Serialize CLI-controlled terminal publication. Clear the dashboard before
   publishing raw child output to the same terminal and redraw only at a safe
   boundary. Suspended live rendering leaves ordinary append-only messages usable.
-- For an unterminated chunk, suspend redraw until a safe line boundary. For
-  terminal-controlling child output whose position cannot be tracked, disable
-  live rewriting for the affected invocation. Never insert a payload newline
-  just to restore layout or buffer indefinitely waiting for one.
+- While a recipe runs, the row of its worker is followed by the last line that it
+  printed, which its next line replaces. An unterminated chunk or a line redrawn
+  with a carriage return shows only there, and goes to the log when it ends.
+  Colours do not end the live rows. For child output that moves the cursor
+  otherwise, disable live rewriting for the affected invocation. Never insert a
+  payload newline just to restore layout or buffer indefinitely waiting for one.
 - Coalesce redraws to at most ten per second. Publish streams, warnings, and
   diagnostics immediately; redraw throttling must not delay them.
 - Use bounded pending display state; do not retain a second unbounded copy of the

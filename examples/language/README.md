@@ -4,8 +4,8 @@ These directories are independent build projects. Run the CLI from the example
 directory so relative inputs and outputs stay within that project:
 
 ```sh
-(cd examples/language/hello && ../../../build/kame.debug)
-(cd examples/language/patterns && ../../../build/kame.debug)
+(cd examples/language/hello && ../../../dist/kame)
+(cd examples/language/patterns && ../../../dist/kame)
 ```
 
 The hello example introduces definitions, includes, rules, and recipe

@@ -1,0 +1,417 @@
+// `do fmt` and `do parse`: canonical text and syntax trees of sources.
+namespace kame
+
+struct Language {
+    fmt: bool, lang: str, indent: str, width: u64, comment: str, in_place: bool, check: bool, json: bool, plain: bool, dir: str
+    /// Kind (`f` file, `c` command, `-` stdin) and value.
+    inputs: Vec<(u8, str)>
+    /// Reports are coloured.
+    color: bool
+}
+
+fn Language.flag_value(argv: Vec<str>, mut k: u64, names: [str]) -> Option<Result<str, str>> {
+    let a = argv[k].clone()
+    for n in names {
+        if a == n {
+            if k + 1 == argv.len() { return .Some(.Err(n.clone())) }
+            k += 1
+            return .Some(.Ok(argv[k].clone()))
+        }
+        if n.starts_with("--") && a.len() > n.len() && a.starts_with(n) && a.byte(n.len()) == '=' { return .Some(.Ok(a[n.len() + 1..].clone())) }
+    }
+    .None
+}
+
+/// Reads the options; an error is a code and message.
+fn Language.read(mut o: Language, argv: Vec<str>, start: u64) -> Option<(str, str)> {
+    let bad = "OPT_VALUE_INVALID"
+    let clash = "OPT_CONFLICT"
+    let k = start
+    let ended = false
+    let lang = o.fmt
+    let indent = false
+    let width = false
+    let comment = false
+    while k < argv.len() {
+        let a = argv[k].clone()
+        if !ended && a == "--" {
+            ended = true
+            k += 1
+            continue
+        }
+        if ended || a == "-" || !a.starts_with("-") {
+            if a.is_empty() { return .Some((bad, "source filename must not be empty")) }
+            o.inputs.push((if a == "-" { '-' } else { 'f' }, a))
+            k += 1
+            continue
+        }
+        let taken = true
+        for names in [["-f", "--file"], ["-c", "--command"], ["-C", "--directory"], ["-l", "--lang"], ["--indent", "--indent"], ["--indent-width", "--indent-width"], ["--comment", "--comment"], ["-o", "--output"], ["--color", "--color"], ["--diagnostic-format", "--diagnostic-format"]] {
+            let key = names[1].clone()
+            if !o.fmt && (key == "--indent" || key == "--indent-width" || key == "--comment") { continue }
+            let .Some(r) = Language.flag_value(argv, mut k, names) else { continue }
+            let v = match r { .Ok(v) => v, .Err(n) => { return .Some(("OPT_NO_VALUE", "missing value for ${if key == "--lang" { key } else { n }}")) } }
+            taken = false
+            match key {
+                "--file" => {
+                    if v.is_empty() { return .Some((bad, "source filename must not be empty")) }
+                    o.inputs.push((if v == "-" { '-' } else { 'f' }, v))
+                }
+                "--command" => { o.inputs.push(('c', v)) }
+                "--directory" => {
+                    if v.is_empty() { return .Some((bad, "empty value for --directory")) }
+                    o.dir = v
+                }
+                "--lang" => {
+                    o.lang = v
+                    lang = true
+                }
+                "--indent" => {
+                    o.indent = v
+                    indent = true
+                }
+                "--indent-width" => {
+                    let n = std.num.parse_i64(v) ?? 0
+                    if n < 1 || n > 16 || !std.text.is_ascii_digit(v.byte(0)) { return .Some((bad, "invalid indent width: $v")) }
+                    o.width = n.to_u64()
+                    width = true
+                }
+                "--comment" => {
+                    o.comment = v
+                    comment = true
+                }
+                "--output" => {
+                    if v != "json" && v != "ansi" && v != "text" { return .Some((bad, "output must be ansi, text, or json")) }
+                    o.json = v == "json"
+                }
+                "--color" => { if v != "auto" && v != "always" && v != "never" { return .Some((bad, "invalid color mode: $v")) } }
+                _ => {
+                    if v != "human" && v != "plain" { return .Some((bad, "invalid diagnostic format: $v")) }
+                    o.plain = v == "plain"
+                }
+            }
+            break
+        }
+        k += 1
+        if !taken { continue }
+        if a == "--json" { o.json = true } else if a == "--check" || (o.fmt && a == "-n") { o.check = true } else if o.fmt && (a == "-i" || a == "--in-place") { o.in_place = true } else {
+            return .Some(("OPT_UNKNOWN", "unknown option: $a"))
+        }
+    }
+    if o.in_place && o.check { return .Some((clash, "-i and -n cannot be used together")) }
+    if !lang { return .Some(("OPT_NO_VALUE", "missing required --lang")) }
+    if o.lang != "expr" && o.lang != "template" && o.lang != "km" && o.lang != "kash" { return .Some((bad, "invalid language: ${o.lang}")) }
+    if o.indent != "tabs" && o.indent != "spaces" { return .Some((bad, "invalid indent style: ${o.indent}")) }
+    if comment && kame.syntax.style_name(o.comment).is_empty() { return .Some((bad, "invalid comment style: ${o.comment}")) }
+    if (indent || width) && o.lang != "km" && o.lang != "kash" { return .Some((clash, "indent options require km or kash language")) }
+    if width && o.indent != "spaces" { return .Some((clash, "--indent-width requires --indent spaces")) }
+    if comment && o.lang != "template" { return .Some((clash, "--comment requires template language")) }
+    if o.inputs.is_empty() { o.inputs.push(('-', "-")) }
+    if o.inputs.len() > 1 {
+        if !o.fmt { return .Some((bad, "parse accepts one source")) }
+        for i in o.inputs { if i.0 != 'f' { return .Some((clash, "only file-backed formatting accepts multiple sources")) } }
+    }
+    if o.in_place && o.inputs[0].0 != 'f' { return .Some((clash, "--in-place requires file-backed input")) }
+    .None
+}
+
+fn trimmed(s: str) -> str { std.text.trim(s).clone() }
+
+// Comment lines before and after an expression stay where they are.
+fn expression_text(p: kame.syntax.Px, e: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let start = p.start_of(e)
+    let end = p.end_of(e)
+    let k: u64 = 0
+    while k < start {
+        let to = std.bytes.find_byte(p.s, k, start, '\n')
+        if to >= start { break }
+        let line = trimmed(p.slice(k, to))
+        if line != "\\" {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+        k = to + 1
+    }
+    out.push_str(p.format_at(e, 0, 0))
+    let n = p.s.len()
+    k = std.bytes.find_byte(p.s, end, n, '\n')
+    let tail = trimmed(p.slice(end, k))
+    if tail.starts_with("#") {
+        out.push_byte(' ')
+        out.push_str(tail)
+    }
+    out.push_byte('\n')
+    k += 1
+    while k < n {
+        let to = std.bytes.find_byte(p.s, k, n, '\n')
+        let line = trimmed(p.slice(k, to))
+        if line != "\\" {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+        k = to + 1
+    }
+    out.into_str_lossy()
+}
+
+fn first_error(diags: Vec<kame.syntax.Dg>) -> Option<kame.syntax.Dg> { if diags.is_empty() { .None } else { .Some(diags[0].clone()) } }
+
+/// Canonical text of one source, or its first diagnostic.
+fn Language.format(o: Language, name: str, text: Vec<u8>, file: bool) -> Result<str, kame.syntax.Dg> {
+    let p = kame.syntax.Px.new(text.clone())
+    p.rule_values = o.lang != "template"
+    match o.lang {
+        "expr" => {
+            let e = p.whole()
+            if first_error(p.diags) is .Some(d) { return .Err(d) }
+            .Ok(expression_text(p, e))
+        }
+        "template" => {
+            let style = if o.comment.is_empty() { "auto" } else { kame.syntax.style_name(o.comment) }
+            if style == "auto" { style = p.auto_style(name) }
+            if style.is_empty() { return .Err(ambiguous_style()) }
+            let r = p.document(0, p.n, style, "")
+            if first_error(r.1) is .Some(d) { return .Err(d) }
+            .Ok(p.format_document(style))
+        }
+        _ => {
+            let indent = "\t"
+            if o.indent == "spaces" {
+                indent = ""
+                for _ in 0..o.width { indent.push(" ") }
+            }
+            let s = if o.lang == "kash" { p.kash_script(true) } else { p.program(file) }
+            if o.lang != "kash" {
+                p.check_assignments(s)
+                p.inspect_recipes(mut s)
+            }
+            if first_error(p.diags) is .Some(d) { return .Err(d) }
+            .Ok(p.format_script(s, indent))
+        }
+    }
+}
+
+fn ambiguous_style() -> kame.syntax.Dg { kame.syntax.Dg { code: "TPL_STYLE", warning: false, message: "ambiguous template comment style", span: kame.syntax.Sp { start: 0, end: 0 } } }
+
+fn diagnostic_line(d: kame.syntax.Dg, name: str) -> str {
+    "{\"schema\":1,\"type\":\"diagnostic\",\"diagnostic\":{\"code\":\"${d.code}\",\"severity\":\"error\",\"message\":${json_text(d.message)},\"source\":${json_text(name)},\"span\":{\"start\":${d.span.start},\"end\":${d.span.end}}}}"
+}
+
+fn Language.report(o: Language, d: kame.syntax.Dg, name: str, text: Vec<u8>) needs { Posix, std.os.Libc } {
+    if o.json {
+        let _ = write_fd(1, "${diagnostic_line(d, name)}\n")
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("error[${d.code}]: ${d.message}\n")
+    push_excerpt(mut b, name, text, d.span.start, d.span.end, o.plain)
+    let _ = write_fd(2, b.view_of())
+}
+
+/// Source name and text of one input.
+fn Language.load(o: Language, i: (u8, str)) -> (str, Option<Vec<u8>>) needs { Posix, std.os.Libc } {
+    match i.0 {
+        'c' => ("<command:1>", .Some(std.bytes.of_str(i.1)))
+        '-' => ("<stdin>", .Some(read_input()))
+        _ => {
+            let name = if i.1.starts_with("/") || o.dir.is_empty() || o.dir == "." { i.1.clone() } else { "${o.dir}/${i.1}" }
+            let data: Option<std.bytes.Bytes> = if is_dir(name) { .None } else { slurp(name) }
+            (name, match data { .Some(b) => .Some(b.into_vec()), .None => .None })
+        }
+    }
+}
+
+fn language_main(argv: Vec<str>, start: u64, json: bool, fmt: bool) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let o = Language { fmt, lang: if fmt { "km" } else { "" }, indent: "tabs", width: 4, comment: "", in_place: false, check: false, json, plain: false, dir: "", inputs: [], color: report_colors(argv) }
+    let from = now_ns()
+    let bad = o.read(argv, start)
+    if json && fmt { let _ = write_fd(1, "{\"schema\":1,\"type\":\"invocation-started\",\"command\":\"fmt\"}\n") }
+    let done: u64 = 0
+    let failed: u64 = 0
+    let status: u8 = 0
+    if bad is .Some(e) { status = usage_error(json, e.0, e.1).0 } else if !o.dir.is_empty() && !is_dir(o.dir) {
+        let _ = usage_error(json, "FS_ERR", "cannot use working directory: ${o.dir}")
+        status = 1
+    } else if fmt { status = o.format_all(mut done, mut failed) } else { status = o.parse() }
+    if !fmt { return status }
+    let ms = (now_ns() - from) / 1000000
+    if json {
+        let word = if status == 0 { "success" } else if status == 1 && failed == 0 { "different" } else { "failure" }
+        let _ = write_fd(1, "{\"schema\":1,\"type\":\"summary\",\"command\":\"fmt\",\"status\":\"$word\",\"exitStatus\":$status,\"elapsedMS\":$ms,\"completed\":$done,\"failed\":$failed,\"cancelled\":0}\n")
+    } else if bad.is_none() && (o.check || o.in_place) {
+        let _ = write_fd(2, "$done complete · $failed failed  ${seconds(ms * 1000000)} - ${if failed == 0 { "✓" } else { "failed" }}\n")
+    }
+    status
+}
+
+fn Language.format_all(o: Language, mut done: u64, mut failed: u64) -> u8 needs { Posix, std.os.Libc } {
+    let different = false
+    for i in o.inputs {
+        let r = o.load(i)
+        let name = r.0
+        let .Some(text) = r.1 else {
+            failed += 1
+            let _ = usage_error(o.json, "FS_ERR", "cannot read source: $name")
+            return 1
+        }
+        let made = match o.format(name, text, i.0 == 'f') {
+            .Ok(s) => s,
+            .Err(d) => {
+                failed += 1
+                o.report(d, name, text)
+                return 1
+            }
+        }
+        let made_bytes: [u8] = made
+        let changed = !std.bytes.eq(made_bytes, text)
+        if o.check && changed && !o.json { let _ = write_fd(1, "$name\n") }
+        if o.in_place && changed && !write_atomic(name, made_bytes) {
+            failed += 1
+            let _ = usage_error(o.json, "FS_ERR", "cannot replace source: $name")
+            return 1
+        }
+        if changed && o.check { different = true }
+        if o.json {
+            let data = if o.check || o.in_place { "" } else { ",\"data\":${json_text(made)},\"encoding\":\"utf-8\"" }
+            let action = if o.check { "check" } else if o.in_place { "in-place" } else { "format" }
+            let _ = write_fd(1, "{\"schema\":1,\"type\":\"format-result\",\"source\":${json_text(name)},\"action\":\"$action\",\"changed\":$changed$data}\n")
+        } else if !o.check && !o.in_place { let _ = write_fd(1, made) } else {
+            let _ = write_fd(2, "done fmt $name · ${if !changed { "unchanged" } else if o.check { "would change" } else { "formatted" }}\n")
+        }
+        done += 1
+    }
+    if different { 1 } else { 0 }
+}
+
+/// The syntax tree of one source as an unfinished document, and its mistakes.
+fn Language.tree(o: Language, name: str, text: Vec<u8>, file: bool) -> (kame.syntax.Js, Vec<kame.syntax.Dg>) {
+    let j = kame.syntax.Js.new()
+    j.document(o.lang, name)
+    let p = kame.syntax.Px.new(text.clone())
+    p.rule_values = o.lang != "template"
+    let diags: Vec<kame.syntax.Dg> = []
+    match o.lang {
+        "expr" => {
+            let e = p.whole()
+            p.ast(mut j, e)
+            diags = p.diags.clone()
+        }
+        "template" => {
+            let style = p.auto_style(name)
+            if style.is_empty() {
+                diags.push(ambiguous_style())
+                j.str("")
+            } else {
+                let r = p.document(0, p.n, style, "")
+                p.ast_document(mut j, r.0)
+                diags = r.1
+            }
+        }
+        _ => {
+            let s = if o.lang == "kash" { p.kash_script(false) } else { p.program(file) }
+            p.check_assignments(s)
+            if o.lang == "km" { p.inspect_recipes(mut s) }
+            p.ast_script(mut j, s)
+            diags = p.diags.clone()
+        }
+    }
+    (j, diags)
+}
+
+fn Language.parse(o: Language) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let r = o.load(o.inputs[0])
+    let name = r.0
+    let .Some(text) = r.1 else {
+        let _ = usage_error(o.json, "FS_ERR", "cannot read source: $name")
+        return 1
+    }
+    let (j, diags) = o.tree(name, text, o.inputs[0].0 == 'f')
+    let good = j.finish(diags)
+    if good {
+        if o.check { return 0 }
+        if o.json { let _ = write_fd(1, j.out.view_of()) } else {
+            let vm = Vm.new()
+            vm.color = o.color
+            let at: u64 = 0
+            let whole = j.out.into_str_lossy()
+            let b = std.bytes.Bytes.new()
+            b.push_str("${vm.toned("1", "parse $name · ${o.lang}")}\n")
+            if (try vm.json_value(whole, mut at, 0)) is .Ok(v) { vm.report_value(mut b, v, "", 1, true) }
+            let _ = write_fd(1, b.view_of())
+        }
+        return 0
+    }
+    if o.json && diags.len() > 1 {
+        let all: Vec<str> = []
+        for d in diags { all.push(diagnostic_line(d, name)) }
+        let _ = write_fd(1, "[${std.text.join(all, ",")}]\n")
+        return 1
+    }
+    for d in diags { o.report(d, name, text) }
+    1
+}
+
+/// Indented outline of a JSON document.
+fn Vm.report_value(mut vm: Vm, mut out: std.bytes.Bytes, v: Val, label: str, depth: u64, root: bool) {
+    let d = depth
+    let compound = match v { .Rec(_) | .List(_) => true, _ => false }
+    if compound && !label.is_empty() {
+        for _ in 0..d { out.push_str("  ") }
+        out.push_str("${vm.toned("1", label)}\n")
+        d += 1
+    }
+    match v {
+        .Rec(id) => {
+            let r = id.to_u64()
+            for k in 0..vm.h.recs[r].keys.len() {
+                let key = vm.h.names[vm.h.recs[r].keys[k].to_u64()].clone()
+                if root && (key == "schema" || key == "type") { continue }
+                vm.report_value(mut out, vm.h.recs[r].vals[k], key, d, false)
+            }
+        }
+        .List(id) => {
+            let l = id.to_u64()
+            if vm.h.lists[l].is_empty() {
+                for _ in 0..d { out.push_str("  ") }
+                out.push_str("(none)\n")
+            }
+            for k in 0..vm.h.lists[l].len() { vm.report_value(mut out, vm.h.lists[l][k], "", d, false) }
+        }
+        _ => {
+            for _ in 0..d { out.push_str("  ") }
+            if !label.is_empty() { out.push_str("${vm.toned("1", label)}: ") }
+            let plain = match label { "source" | "path" | "target" | "name" | "kind" | "freshness" | "backend" | "key" | "" => true, _ => false }
+            let link = vm.color && v is .Str(_) && (label == "source" || label == "path" || label == "target" || label.is_empty())
+            if link { out.push_str("\u{1b}[36m") }
+            if v is .Str(id) {
+                let s = vm.h.strs[id.to_u64()].clone()
+                if s.is_empty() { plain = false }
+                for k in 0..s.len() { if s.byte(k) <= ' ' || s.byte(k) == 127 { plain = false } }
+                if label == "path" && s.is_empty() { out.push_str("unavailable") } else if plain { out.push_str(s) } else { let _ = try vm.display(mut out, v) }
+            } else { let _ = try vm.display(mut out, v) }
+            if link { out.push_str("\u{1b}[0m") }
+            out.push_byte('\n')
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Without a system: for programs that embed the language
+
+/// `parse` or `fmt` of a source held in memory. The text is the document or
+/// the canonical source; when it is false, one JSON diagnostic per line.
+pub fn language_of(op: str, lang: str, name: str, text: Vec<u8>, file: bool) -> (bool, str) {
+    let o = Language { fmt: op == "fmt", lang: lang.clone(), indent: "tabs", width: 4, comment: "", in_place: false, check: false, json: true, plain: false, dir: "", inputs: [], color: false }
+    if o.fmt {
+        return match o.format(name, text, file) {
+            .Ok(s) => (true, s),
+            .Err(d) => (false, "${diagnostic_line(d, name)}\n"),
+        }
+    }
+    let (j, diags) = o.tree(name, text, file)
+    if j.finish(diags) { return (true, j.out.into_str_lossy()) }
+    let all = ""
+    for d in diags { all.push("${diagnostic_line(d, name)}\n") }
+    (false, all)
+}

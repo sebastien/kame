@@ -1,0 +1,2523 @@
+// Evaluator: expressions, statements, calls, generators and cleanup. Values
+// held across evaluation live on `stack`; collections run only at statement
+// boundaries reached with no expression in progress (`busy == 0`).
+namespace kame
+
+/// How deep calls nest. JavaScript hosts have less stack.
+const DEPTH: u32 = if std.os.target() is .Wasm { 250 } else { 1000 }
+
+@derive(Copy)
+pub enum Flow { Next, Break, Continue, Return(Val) }
+
+/// Pseudo failures that unwind to a boundary. STOPPING is the least of them,
+/// so that `id < STOPPING` tells a diagnostic.
+pub const EXITING: u32 = 4294967294
+/// The rest of a source depends on work that a dry run does not do.
+pub const DEFERRED: u32 = 4294967293
+pub const STOPPING: u32 = 4294967291
+/// An evaluation needs a generated file first (`Trace.need`).
+pub const NEEDING: u32 = 4294967292
+
+pub struct Job { pub pid: i32, pub done: bool, pub exit: Exit, pub pos: u32, pub link: i32, pub cause: Option<Err>, pub made: i32, gauge: Gauge, at: u32 = 0, owner: u64 = 0, 
+    result: i32 = -1, value: Val = Val.Unset, cancelled: bool = false }
+
+@derive(Copy)
+struct Consumer { node: u32, slot: u32, boxed: bool, base: u64, func: u32, list: u64, limit: i64, template: bool }
+
+struct Deferred { node: u32, locals: Vec<Val>, func: u32 }
+
+pub struct Vm {
+    /// Interruption and watch state of the invocation.
+    pub watch: Watch
+    /// The interactive session.
+    desk: Desk = Desk {}
+    pub cancelled: u64
+    /// Deferred cleanup is running; what it writes is kept either way.
+    cleaning: bool = false
+    /// Directory behind `mem://`; it exists once something is stored.
+    memory: str
+    /// `do run`: operands are session entries.
+    pub entries: bool
+    /// Sources were named on the command line, so targets run in a session.
+    pub composed: bool
+    /// Set while a build runs only for its artifact: no progress, no events.
+    pub hushed: bool
+    /// The program is only inspected: generators record what they read.
+    pub look: bool
+    /// Definitions each generated rule came from.
+    pub made: Map<u32, Vec<str>>
+    /// `-C` prefix of relative source names in messages.
+    pub shown_dir: str
+    pub code: Code
+    pub h: Heap
+    pub errs: Errs
+    pub g: Globals
+    /// Evaluating content that must not have effects.
+    pub inert: bool
+    /// Standard input is shared with a process that reads on afterwards.
+    pub shared_in: bool
+    /// Where the bytes in `stdin` came from.
+    pub stdin_fd: i32
+    /// Suppresses processes, writes and output.
+    pub dry: bool
+    /// Declared inputs that a recipe may read outside its granted roots.
+    pub lent: Vec<str>
+    /// Artifact bytes to publish once the recipe succeeds.
+    pub staged: Vec<(str, std.bytes.Bytes)>
+    pub stack: Vec<Val>
+    pub base: u64
+    /// Heap id of the running closure.
+    pub func: u32
+    pub busy: u32
+    depth: u32
+    pub args: Vec<Val>
+    /// Buffered stdout. `out_fd == -1` collects into memory.
+    pub out: std.bytes.Bytes
+    pub out_fd: i32
+    pub err_fd: i32
+    pub in_fd: i32
+    pub tty: bool
+    loan: Loan = no_loan()
+    /// Definitions that running functions got from `source`, with their depth.
+    local_defs: Vec<(u32, u32, u32)> = []
+    /// Failed imports: module, namespace and failure.
+    pub lost_imports: Vec<(u32, u32, Err)> = []
+    /// Loading a module, of which only the definitions matter.
+    pub importing: bool = false
+    /// Shells kept by `source SHELL FILE as NAME`.
+    pub shells: Vec<ForeignShell> = []
+    shell_count: u64 = 0
+    /// Files being sourced.
+    sourcing: Vec<str> = []
+    /// `with cwd:` is in force, so `cd` changes what surrounds it.
+    outer_cd: bool = false
+    flushed_at: u64
+    pub env: Map<str, str>
+    envp: Vec<str>
+    env_dirty: bool
+    /// Variables that the command line set.
+    env_given: Vec<str> = []
+    env_log: Vec<(str, Option<str>)>
+    units: u32
+    pub dir: str
+    pub old_dir: str
+    paths: Map<str, str>
+    /// The `PATH` kame itself started with; programs are found there.
+    search: Option<str> = .None
+    /// Where relative entries of `search` start.
+    search_dir: str = ""
+    pub jobs: Vec<Job>
+    defers: Vec<Deferred>
+    consumers: Vec<Consumer>
+    pub exit_code: i64
+    stop_flow: Flow
+    /// The failure behind the last unsuccessful command, for reporting.
+    fault: Option<Err>
+    fault_at: u32
+    pub last_exit: Exit
+    pub last_value: Val
+    /// The command that just ended set `last_value`.
+    valued: bool = false
+    pub stages: Vec<Exit>
+    stdin: std.bytes.Bytes
+    stdin_at: u64
+    /// True in a forked subshell.
+    pub forked: bool
+    pub io_error: bool
+    /// Diagnostics use ASCII rails and markers.
+    pub plain: bool
+    pub caps: Grants
+    /// Largest command substitution, in bytes.
+    pub capture_limit: u64
+    /// Keeps the value of expression statements in `shown`.
+    pub keep: bool
+    pub shown: Val
+    /// The next simple command inherits already opened streams.
+    bare: bool
+    /// Build-time read tracing.
+    pub trace: Trace
+    pub targets: Targets
+    pub rules: Vec<RuleDef>
+    pub declared: Vec<u32>
+    /// The rule that declares each output.
+    pub claimed: Map<str, u32>
+    pub overrides: Map<str, Val>
+    pub modules: Map<str, u32>
+    partials: (u32, u32)
+    /// The last command failed before or outside a process.
+    unstarted: bool
+    /// `accept-exit:` of the stage started last.
+    stage_accept: Vec<i64>
+    /// Where a forked stage describes its failure, or -1.
+    report_fd: i32
+    /// Pipes of the graph being started, its terminal output, and the outputs
+    /// that `>&` and `>@` name.
+    graph_fds: Vec<i32>
+    graph_out: i32
+    rejoin: i32
+    bypass: i32
+    channels: Vec<(u32, i32, i32)>
+    /// `:failure collect`: members outlive a failing sibling.
+    collecting: bool
+    /// Nonzero while planning, when no effect can change the file system;
+    /// `globs` then remembers discoveries.
+    frozen: u64
+    globs: Map<str, Vec<str>>
+    /// A redirection of a command outside any graph.
+    lone: bool
+    /// Machine-readable output: events go to `event_fd`.
+    json: bool
+    event_fd: i32
+    completed: u64
+    failed: u64
+    /// A dry-run went on without the bytes of a generated file.
+    guessed: bool = false
+    /// Rule outputs are being computed: reading files is not allowed yet.
+    declaring: bool = false
+    /// Patterns searched while declaring: as written, as searched, the call
+    /// and the argument they came from.
+    searched: Vec<(str, str, u32, u64)> = []
+    /// Sources are being declared, and a condition is choosing among them.
+    planning: bool = false
+    /// A pipeline stage with cleanup to run, which defers its own end.
+    stage_held: bool = false
+    void_fd: i32 = -1
+    linger: bool = false
+    may_unset: Vec<str> = []
+    /// Variables an overlay covers, with their value below it.
+    hidden: Vec<(str, Option<str>, u64)> = []
+    /// Where expressions start from inside `with cwd:`; empty when it is `dir`.
+    base_dir: str = ""
+    /// The `cwd:` of the command whose words are evaluated.
+    stage_dir: str = ""
+    /// A cleanup ran out of time, perhaps because nobody reads its output.
+    stuck: bool = false
+    /// Definitions given on the command line.
+    settings: Vec<str> = []
+    /// Templates being rendered.
+    rendering: u64 = 0
+    /// The pipe that a record loop reads, a pipe for copies of what waits in
+    /// it, and how much of `stdin` is still in it.
+    exact: i32 = -1
+    copies: (i32, i32) = no_pair()
+    peeked: u64 = 0
+    /// What the body of a record loop has for stdin, and what it stands for;
+    /// that is -1 while the input itself is being looped over.
+    eaten: (i32, i32) = no_pair()
+    /// Inputs or settings of a rule are being decided, which has no effects.
+    deciding: bool = false
+    /// Whether the command only describes the build and may not act at all.
+    scouting: bool = false
+    /// Top-level statements are reported one by one, as `marked` counts them.
+    marking: bool = false
+    marked: u64 = 0
+    marks_fd: i32 = -1
+    /// The build shows on a terminal what this recipe runs.
+    showing: bool = false
+    /// Where the relay answers that an event was written.
+    acks_fd: i32 = -1
+    /// Pipelines started now are laid out and measured.
+    gauging: bool = false
+    gauge: Gauge
+    /// The command that progress events are about.
+    shown_id: u64 = 0
+    in_stage: bool = false
+    /// `out!` and `err!` in the operands of a command print after it.
+    preparing: bool = false
+    held: Vec<(bool, std.bytes.Bytes, u32)> = []
+    /// Programs that the recipe has already used.
+    known: Set<str> = Set.new()
+    /// Writes of a recipe, reported when it has succeeded.
+    effects: Vec<str> = []
+    /// Cleanup that failed while an `exit` was leaving.
+    exit_cause: Option<Err> = .None
+    /// An operator of a collecting graph failed in this process.
+    fatal: bool = false
+    /// The producer that failed the last command, or 0.
+    fault_from: u32 = 0
+    /// The process that the last `wait` was about, from one, or 0.
+    waited: u64 = 0
+    beats: u32 = 0
+    /// Sources were named, so they get no default grants while being chosen.
+    session: bool = false
+    selecting_sources: bool = false
+    /// Programs are shown as written, not where they were found.
+    verbatim: bool = false
+    recipe_status: i64 = 0
+    /// Targets completed and failed by the builds of a session.
+    tallied: bool = false
+    tally: (u64, u64, u64)
+    /// The body of a service is running.
+    serving: bool = false
+    /// A recipe is evaluated only up to its program: the words of that, and
+    /// where it is, go to `probed`.
+    probing: bool = false
+    probed: Vec<str> = []
+    /// Its streams. A descriptor of `-100 - k` stands for file `k` of
+    /// `probed_files`, which is not open yet.
+    probed_io: Io = Io { input: 0, output: 1, error: 2 }
+    probed_files: Vec<(str, i32)> = []
+    /// The time in nanoseconds that each recipe of a build may take, and each
+    /// program outside recipes; 0 for no limit. Sessions have one `deadline`.
+    pub each: u64 = 0
+    /// How the program of this recipe ended, when it has run already.
+    replay: Option<Exit> = .None
+    /// How many programs of this recipe have run already and ended well.
+    ran: u64 = 0
+    /// Statements that a probe leaves out, because they have run.
+    passed: u64 = 0
+    started: bool = false
+    /// Where the last `exit` was.
+    exit_at: u32 = 0
+    /// Where the rule being run is declared.
+    ruling: u32 = 0
+    /// Rule inputs are being computed.
+    selecting: bool = false
+    /// Digests of large sources vetted by this run, one per line.
+    vetted: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Names and values that the file being included sees.
+    lexical_names: Vec<u32> = []
+    lexical_vals: Vec<Val> = []
+    /// What the rule being run provides to the functions it calls.
+    context: Vec<(str, Val)> = []
+    /// One past the position of the include being read.
+    including: u32 = 0
+    /// One past the stack slot of the scope lent to the operation being called.
+    outer: u64 = 0
+    /// Loops being run.
+    iterating: u32 = 0
+    /// Scope of the iteration being declared, or 0.
+    unit: u32 = 0
+    announced: Map<str, u32> = Map.new()
+    /// Paths below `~/` as they were written, by what they stand for.
+    tildes: Map<str, str> = Map.new()
+    /// Captures of the target being evaluated, for outputs computed late.
+    scope: Vec<(str, str)> = []
+    /// Progress: `who` names the target whose commands are announced.
+    color: bool
+    text: bool
+    who: str
+    commands: u32
+    /// Words of a starting pipeline, collected while announcing.
+    words: Vec<str>
+    /// `--tool NAME=PATH` replacements.
+    tools: Map<str, str>
+    /// When finalization must end, or 0.
+    deadline: u64
+    /// Whether the last record ended with its delimiter.
+    terminated: bool
+    /// Nonzero while a stream predicate runs: effects are rejected.
+    pure: u64
+    pub spaces: Map<u64, u32>
+    pub exports: Vec<(u32, u32, u32)>
+    pub loading: Vec<str>
+}
+
+/// Observations made while evaluating a build body.
+pub struct Trace {
+    pub on: bool
+    /// Message pipe to the build process, or -1 when evaluating inside it.
+    pub link: i32
+    pub reply: i32
+    /// The generated file an evaluation stopped for.
+    pub need: str
+    need_level: u32 = 0
+    /// Outputs of the running rule; reading them back is not a dependency.
+    pub own: Vec<str>
+    /// Length of `env_log` when the evaluation began.
+    pub env_mark: u64 = 0
+    pub seen: Map<str, bool>
+    pub items: Vec<(u8, str)>
+    /// Generated files already requested in this run.
+    pub built: Map<str, bool>
+    globals: Map<u64, bool>
+    /// Inspection: only a missing generated file stops an evaluation.
+    pub look: bool
+    /// Definition nesting of each item.
+    pub levels: Vec<u32>
+    pub level: u32
+}
+
+/// Starts observing a new evaluation.
+pub fn Trace.reset(mut t: Trace, move own: Vec<str>) {
+    t.on = true
+    t.own = own
+    t.seen = Map.new()
+    t.items = []
+    t.globals = Map.new()
+    t.levels = []
+    t.level = 0
+}
+
+/// Rule kind of the built-in `clean` target.
+pub const CLEANING: u32 = 4
+
+pub struct RuleDef {
+    pub flags: u32
+    pub outputs: Vec<str>
+    pub inputs: Val
+    pub body: Val
+    pub meta: Val
+    pub kind: u32
+    pub args: Vec<u32>
+    pub defaults: Vec<Val>
+    pub captures: Vec<u32>
+    pub pos: u32
+    pub body_text: str
+    /// Calls, `generate` and iterations that made the rule, innermost first.
+    pub origin: Vec<Frame> = []
+}
+
+pub struct Saved { stack: u64, base: u64, func: u32, busy: u32, depth: u32, consumers: u64, loading: u64 }
+
+pub fn Vm.new() -> Vm needs { std.sys.Env, Posix } {
+    let env: Map<str, str> = Map.new()
+    for entry in environment() {
+        let b = entry.view_of()
+        let k = std.bytes.find_byte(b, 0, b.len, '=')
+        if k == 0 || k >= b.len { continue }
+        env.insert(std.text.from_utf8_lossy(b[..k]), std.text.from_utf8_lossy(b[k + 1..]))
+    }
+    let dir = cwd()
+    let env_path = env.lookup_str("PATH")
+    Vm {
+        gauge: Gauge.none(), watch: Watch.new(), cancelled: 0, memory: memory_root(), entries: false, composed: false, hushed: false, look: false, made: Map.new(), shown_dir: "", code: Code.new(), h: Heap.new(), errs: Errs { all: [] }, g: Globals.new(), stack: [], base: 0, func: 0, busy: 0, depth: 0,
+        args: [], out: std.bytes.Bytes.new(), out_fd: 1, err_fd: 2, in_fd: 0, tty: Posix.isatty(1) == 1, flushed_at: 0, env, envp: [],
+        env_dirty: true, env_log: [], units: 0, dir: dir.clone(), old_dir: "", paths: Map.new(), search: env_path, jobs: [], defers: [], consumers: [], exit_code: 0,
+        stop_flow: Flow.Next, fault: .None, fault_at: 0, last_exit: Exit { status: 0, signal: 0, raw: 0 }, last_value: Val.Nil, stages: [],
+        stdin: std.bytes.Bytes.new(), stdin_at: 0, forked: false, io_error: false, plain: false, caps: Grants.open(), capture_limit: 1048576, keep: false, shown: Val.Nil, bare: false,
+        trace: Trace { on: false, link: -1, reply: -1, need: "", own: [], seen: Map.new(), items: [], built: Map.new(), globals: Map.new(), look: false, levels: [], level: 0 }, targets: Targets.new(), rules: [], declared: [], claimed: Map.new(), overrides: Map.new(), modules: Map.new(),
+        inert: false, tally: (0, 0, 0), shared_in: false, stdin_fd: -1, dry: false, lent: [], staged: [], partials: (NONE, NONE), unstarted: false, stage_accept: [], report_fd: -1, graph_fds: [], graph_out: -1, rejoin: -1, bypass: -1, channels: [],
+        collecting: false, frozen: 0, globs: Map.new(), lone: false, json: false, event_fd: 1, color: false, text: false, who: "", commands: 0, words: [], completed: 0, failed: 0, tools: Map.new(), deadline: 0, terminated: true, pure: 0, spaces: Map.new(), exports: [], loading: [],
+    }
+}
+
+pub fn Vm.err(mut vm: Vm, code: str, move message: str, pos: u32) -> Err { vm.errs.make(code, move message, pos) }
+
+pub fn Vm.save(vm: Vm) -> Saved {
+    Saved {
+        stack: vm.stack.len(), base: vm.base, func: vm.func, busy: vm.busy, depth: vm.depth, consumers: vm.consumers.len(), loading: vm.loading.len(),
+    }
+}
+
+pub fn Vm.restore(mut vm: Vm, s: Saved) {
+    vm.stack.truncate(s.stack)
+    vm.base = s.base
+    vm.func = s.func
+    vm.busy = s.busy
+    vm.depth = s.depth
+    while vm.local_defs.len() > 0 && vm.local_defs[vm.local_defs.len() - 1].0 > vm.depth { let _ = vm.local_defs.try_pop() }
+    vm.consumers.truncate(s.consumers)
+    vm.loading.truncate(s.loading)
+}
+
+// ---------------------------------------------------------------------------
+// Collection
+
+pub fn Vm.collect(mut vm: Vm) {
+    vm.h.begin()
+    for k in 0..vm.stack.len() { vm.h.mark(vm.stack[k]) }
+    for d in vm.desk.defers { for v in d.locals { vm.h.mark(v) } }
+    for k in 0..vm.g.vals.len() { vm.h.mark(vm.g.vals[k]) }
+    for k in 0..vm.code.consts.len() { vm.h.mark(vm.code.consts[k]) }
+    for k in 0..vm.args.len() { vm.h.mark(vm.args[k]) }
+    vm.overrides.for_each { k, v => vm.h.mark(v) }
+    for k in 0..vm.rules.len() {
+        vm.h.mark(vm.rules[k].inputs)
+        vm.h.mark(vm.rules[k].body)
+        vm.h.mark(vm.rules[k].meta)
+        for j in 0..vm.rules[k].defaults.len() { vm.h.mark(vm.rules[k].defaults[j]) }
+    }
+    for c in vm.consumers { if c.func != NONE { vm.h.mark(Val.Func(c.func)) } }
+    for d in vm.defers {
+        if d.func != NONE { vm.h.mark(Val.Func(d.func)) }
+        for v in d.locals { vm.h.mark(v) }
+    }
+    if vm.func != NONE { vm.h.mark(Val.Func(vm.func)) }
+    vm.h.mark(vm.last_value)
+    for j in vm.jobs { vm.h.mark(j.value) }
+    for c in vm.context { vm.h.mark(c.1) }
+    vm.h.mark(vm.shown)
+    if vm.stop_flow is .Return(v) { vm.h.mark(v) }
+    vm.h.sweep()
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+
+pub fn Vm.eval(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    match n.op {
+        .Const => vm.code.consts[n.a.to_u64()],
+        .Local => {
+            let v = vm.stack[vm.base + n.a.to_u64()]
+            if v is .Unset { fail vm.uninitialized(id) }
+            v
+        }
+        .Boxed => {
+            let .Cell(c) = vm.stack[vm.base + n.a.to_u64()] else { fail vm.uninitialized(id) }
+            let v = vm.h.cells[c.to_u64()]
+            if v is .Unset { fail vm.uninitialized(id) }
+            v
+        }
+        .Captured => {
+            let .Cell(c) = vm.h.funcs[vm.func.to_u64()].caps[n.a.to_u64()] else { fail vm.uninitialized(id) }
+            let v = vm.h.cells[c.to_u64()]
+            if v is .Unset { fail vm.uninitialized(id) }
+            v
+        }
+        .Global => vm.global(n.a, n.pos)?,
+        .Name => vm.dynamic(id)?,
+        .Qual => vm.qualified(n)?,
+        .Group => vm.eval(n.a)?,
+        .Call => vm.eval_call(n)?,
+        .Bin => {
+            let a = try vm.eval(n.a)
+            if a is .Err(e) { fail vm.infix(e, n) }
+            let a = a?
+            let b = try vm.eval_with(a, n.b)
+            if b is .Err(e) { fail vm.infix(e, n) }
+            let r = try vm.binary(n.flag, a, b?, n.pos)
+            if r is .Err(e) { fail vm.infix(e, n) }
+            r?
+        }
+        .If => if vm.eval(n.a)?.truthy() { vm.eval(n.b)? } else { vm.eval(n.c)? },
+        .And => {
+            let a = vm.eval(n.a)?
+            if a.truthy() { vm.eval(n.b)? } else { a }
+        }
+        .Or => {
+            let a = vm.eval(n.a)?
+            if a.truthy() { a } else { vm.eval(n.b)? }
+        }
+        .Unitary => {
+            let .Int(m) = vm.eval(n.b)? else { return vm.eval(n.c)? }
+            if vm.g.gathered(m.to_u32(), n.a) is .Some(k) { vm.global(k, n.pos)? } else { vm.eval(n.c)? }
+        }
+        .Force => {
+            let .List(id) = vm.eval(n.a)? else { return Val.Nil }
+            let k = id.to_u64()
+            if vm.h.lists[k][0] is .Unset {
+                if vm.h.lists[k].len() > 2 { fail vm.err("DEP_CYCLE", "cyclic branch definition", n.pos) }
+                // A third element marks a definition being evaluated.
+                vm.h.lists[k].push(Val.Nil)
+                vm.stack.push(vm.h.lists[k][1])
+                let preparing = std.mem.replace(mut vm.preparing, false)
+                let r = try vm.apply(vm.stack.len(), n.pos)
+                vm.preparing = preparing
+                vm.h.lists[k].truncate(2)
+                let v = r?
+                if vm.holds_callable(v, vm.code.sources[vm.source_of(n.pos)].module) { fail vm.stored_callable(vm.branch_pos(vm.h.lists[k][1], n.pos)) }
+                vm.h.lists[k][0] = v
+            }
+            vm.h.lists[k][0]
+        }
+        .WithName => {
+            let r = vm.eval(n.a)?
+            let found: Option<Val> = if r is .Rec(id) { vm.h.recs[id.to_u64()].find(n.c) } else { .None }
+            if found is .Some(v) { v } else { vm.eval(n.b)? }
+        }
+        .Fallback => {
+            let a = vm.eval_optional(n.a)?
+            if a is .Nil { vm.eval(n.b)? } else { a }
+        }
+        .Field => {
+            let base = vm.eval(n.a)?
+            vm.field(base, n, false)?
+        }
+        .Interp => vm.interp(n)?,
+        .ListE => {
+            let mark = vm.stack.len()
+            vm.push_items(n.a)?
+            let xs: Vec<Val> = Vec.with_capacity(vm.stack.len() - mark)
+            for k in mark..vm.stack.len() { xs.push(vm.stack[k]) }
+            vm.stack.truncate(mark)
+            vm.h.list(move xs)
+        }
+        .RecE => {
+            let r = Rec.new()
+            let mark = vm.stack.len()
+            let k: u64 = 0
+            while k < vm.code.count(n.a) {
+                let key = vm.code.item(n.a, k)
+                let v = vm.eval(vm.code.item(n.a, k + 1))?
+                vm.stack.push(v)
+                if key == NONE {
+                    match v {
+                        .Rec(id) => {
+                            for j in 0..vm.h.recs[id.to_u64()].keys.len() {
+                                r.put(vm.h.recs[id.to_u64()].keys[j], vm.h.recs[id.to_u64()].vals[j])
+                            }
+                        }
+                        .Nil => {}
+                        _ => { fail vm.err("EXPR_INVALID", "record spread requires a record", n.pos + 1) }
+                    }
+                } else { r.put(key, v) }
+                k += 2
+            }
+            vm.stack.truncate(mark)
+            vm.h.rec(move r)
+        }
+        .Lambda => vm.closure(n.a),
+        .PipeE => vm.pipe_values(n)?,
+        .Refuse => { fail vm.refused(n) }
+        .Capture => {
+            let text = vm.capture(n.a, n.pos)?
+            vm.h.str(move text)
+        }
+        .Outcome => vm.outcome(n.a, n.pos)?,
+        .Async => vm.background(n.a, n.pos, true)?,
+        .MatchE => {
+            let subject = vm.eval(n.a)?
+            let arm = vm.match_arm(n, subject)?
+            if arm == NONE { Val.Nil } else { vm.eval(arm)? }
+        }
+        .PathE => {
+            if n.flag & 3 != 0 { return vm.name_or_path(id, false)? }
+            let s = vm.path_text(n.a, false)?
+            Val.Path(vm.h.text(move s))
+        }
+        .PatE => {
+            if n.flag & 3 != 0 { return vm.name_or_path(id, true)? }
+            let s = vm.path_text(n.a, true)?
+            Val.Pat(vm.h.text(move s))
+        }
+        .Tilde => {
+            let home = vm.env_get("HOME") ?? ""
+            if !home.starts_with("/") { fail vm.err("ENV_VAR_MISSING", "`~` needs an absolute HOME", n.pos) }
+            vm.h.str(move home)
+        }
+        .RuleE => vm.make_rule(id)?,
+        .Seq => {
+            let buf = std.bytes.Bytes.new()
+            vm.render(id, mut buf)?
+            let s = buf.to_str() ?? std.text.from_utf8_lossy(buf)
+            vm.h.str(move s)
+        }
+        .Cmd | .Pipe | .CmdAnd | .CmdOr | .Accept => {
+            vm.command_statement(id)?
+            Val.Nil
+        }
+        _ => { fail vm.err("EXPR_INVALID", "expected an expression", n.pos) }
+    }
+}
+
+/// Evaluates `id` while keeping `held` rooted.
+@inline
+fn Vm.eval_with(mut vm: Vm, held: Val, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.stack.push(held)
+    let v = vm.eval(id)?
+    vm.stack.truncate(vm.stack.len() - 1)
+    v
+}
+
+/// A `let` read before it ran. A dry run skips every `let`, so there it only
+/// means that the rest is unknown.
+fn Vm.too_early(mut vm: Vm, pos: u32) -> Err {
+    if vm.dry { return Err { id: DEFERRED } }
+    vm.err("BINDING_UNINITIALIZED", "eager binding read before its initializer was reached", vm.bare_pos(pos))
+}
+
+/// Position of a name past its `$` or `$...`.
+fn Vm.bare_pos(vm: Vm, pos: u32) -> u32 {
+    let source = vm.source_of(pos)
+    let at = (pos - vm.code.sources[source].base).to_u64()
+    let text = vm.code.sources[source].text.view_of()
+    if at >= text.len || text[at] != '$' { return pos }
+    if std.bytes.starts_with(text[at..], "$$...") { pos + 4 } else { pos + 1 }
+}
+
+fn Vm.uninitialized(mut vm: Vm, id: u32) -> Err {
+    let n = vm.code.nodes[id.to_u64()]
+    let pos = n.pos
+    let named = false
+    if vm.func != NONE && n.op == Op.Local {
+        let p = vm.h.funcs[vm.func.to_u64()].proto.to_u64()
+        let k = n.a.to_u64()
+        named = k < vm.code.protos[p].params.len() && vm.h.names[vm.code.protos[p].params[k].to_u64()] == "changed-inputs"
+    }
+    if named { return vm.err("SEL_NO_CONTEXT", "changed-inputs requires a file rule", vm.bare_pos(pos)) }
+    vm.too_early(pos)
+}
+
+fn Vm.push_items(mut vm: Vm, list: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let count = vm.code.count(list)
+    for k in 0..count {
+        let id = vm.code.item(list, k)
+        let n = vm.code.nodes[id.to_u64()]
+        if n.op != Op.Spread {
+            let v = vm.eval(id)?
+            vm.stack.push(v)
+            continue
+        }
+        let v = vm.eval(n.a)?
+        match v {
+            .List(xs) => { for j in 0..vm.h.lists[xs.to_u64()].len() { vm.stack.push(vm.h.lists[xs.to_u64()][j]) } }
+            .Nil => {}
+            _ => { fail vm.err("EXPR_INVALID", "list spread requires a list", vm.code.nodes[n.a.to_u64()].pos) }
+        }
+    }
+}
+
+fn Vm.closure(mut vm: Vm, proto: u32) -> Val {
+    let count = vm.code.protos[proto.to_u64()].caps.len()
+    let caps: Vec<Val> = []
+    for k in 0..count {
+        let c = vm.code.protos[proto.to_u64()].caps[k]
+        caps.push(if c % 2 == 0 { vm.stack[vm.base + (c / 2).to_u64()] } else { vm.h.funcs[vm.func.to_u64()].caps[(c / 2).to_u64()] })
+    }
+    vm.h.func(proto, move caps)
+}
+
+pub fn Vm.global(mut vm: Vm, k: u32, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let i = k.to_u64()
+    if vm.trace.on { vm.note_global(i) }
+    let v = vm.g.vals[i]
+    if !(v is .Unset) { return v }
+    if vm.g.lazy[i] == NONE && vm.g.more[i].is_empty() {
+        if vm.g.eager[i] { fail vm.too_early(pos) }
+        let name = vm.h.names[vm.g.names[i].to_u64()].clone()
+        if name == "changed-inputs" { fail vm.err("SEL_NO_CONTEXT", "changed-inputs requires a file rule", vm.bare_pos(pos)) }
+        fail vm.unknown("REF_MISSING", name, pos)
+    }
+    if vm.g.active[i] {
+        let e = vm.err("DEP_CYCLE", "dependency cycle", 0)
+        vm.frame(e, "", "definition", 0)
+        vm.errs.all[e.id.to_u64()].sealed = true
+        fail e
+    }
+    let name = vm.h.names[vm.g.names[i].to_u64()].clone()
+    if vm.overrides.lookup_str(name) is .Some(o) {
+        vm.g.vals[i] = o
+        return o
+    }
+    if vm.env.lookup_str("KAME_$name") is .Some(s) {
+        let v = vm.h.str(move s)
+        vm.g.vals[i] = v
+        return v
+    }
+    vm.g.active[i] = true
+    let saved = vm.save()
+    vm.trace.level += 1
+    // The programs of a definition do not spend the time of the recipe.
+    let limit = vm.deadline
+    let began = now_ns()
+    if vm.each > 0 { vm.deadline = began + vm.each }
+    let made = try vm.definition(i)
+    if vm.each > 0 { vm.deadline = if limit > 0 { limit + (now_ns() - began) } else { 0 } }
+    if made is .Ok(v) && vm.holds_callable(v, vm.g.owners[i]) { made = .Err(vm.kept_callable(i)) }
+    vm.trace.level -= 1
+    vm.g.active[i] = false
+    if made is .Err(e) {
+        vm.restore(saved)
+        vm.frame(e, "definition", name, vm.defined_at(i))
+        if !vm.planning && !vm.scouting && e.id.to_u64() < vm.errs.all.len() { vm.errs.all[e.id.to_u64()].sealed = true }
+    }
+    let out = made?
+    vm.g.vals[i] = out
+    out
+}
+
+/// Functions of a program may not be kept by a definition. Those imported
+/// from another module may.
+fn Vm.holds_callable(vm: Vm, v: Val, owner: u32) -> bool {
+    match v {
+        .Func(id) => {
+            let f = vm.h.funcs[id.to_u64()]
+            owner == NONE || !f.caps.is_empty() || vm.code.sources[vm.code.protos[f.proto.to_u64()].source.to_u64()].module == owner
+        }
+        .List(id) => {
+            for x in vm.h.lists[id.to_u64()] { if x is .Func(_) || x is .List(_) || x is .Rec(_) { if vm.holds_callable(x, owner) { return true } } }
+            false
+        }
+        .Rec(id) => vm.h.recs[id.to_u64()].vals.any({ x => vm.holds_callable(x, owner) }),
+        _ => false,
+    }
+}
+
+fn Vm.kept_callable(mut vm: Vm, i: u64) -> Err { vm.stored_callable(vm.defined_at(i)) }
+
+/// Refuses the value that the definition at `pos` gives.
+fn Vm.stored_callable(mut vm: Vm, at: u32) -> Err {
+    let pos = at
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let text = vm.code.sources[s].text.view_of()
+    let k = std.bytes.find_byte(text, (pos - base).to_u64(), text.len, '=') + 1
+    while k < text.len && is_white(text[k]) { k += 1 }
+    if k < text.len { pos = base + k.to_u32() }
+    let e = vm.err("EXPR_INVALID", "callable is invocation-scoped and cannot be stored as a definition; apply it immediately (for example, with map)", pos)
+    if k < text.len && closing(text, k) is .Some(end) { vm.errs.all[e.id.to_u64()].past = base + end.to_u32() }
+    e
+}
+
+/// The expression inside `${`, or `pos` itself.
+fn Vm.inner_pos(vm: Vm, pos: u32) -> u32 {
+    let s = vm.source_of(pos)
+    let text = vm.code.sources[s].text.view_of()
+    let k = (pos - vm.code.sources[s].base).to_u64()
+    if k + 1 < text.len && text[k] == '$' && text[k + 1] == '{' { pos + 2 } else { pos }
+}
+
+/// Where `word` is written after `pos`.
+fn Vm.word_after(vm: Vm, pos: u32, word: str) -> u32 {
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let text = vm.code.sources[s].text.view_of()
+    let k = std.bytes.find(text, (pos - base).to_u64(), text.len, word)
+    if k < text.len { base + k.to_u32() } else { pos }
+}
+
+/// Where the function `proto` was defined.
+fn Vm.def_pos(vm: Vm, proto: u32, pos: u32) -> u32 {
+    for n in vm.code.nodes { if n.op == Op.Def && n.b != NONE && (n.b == proto || n.b.to_u64() < vm.code.nodes.len() && vm.code.nodes[n.b.to_u64()].op == Op.Lambda && vm.code.nodes[n.b.to_u64()].a == proto) { return n.pos } }
+    pos
+}
+
+/// Where the definition that `f` evaluates was written.
+fn Vm.branch_pos(vm: Vm, f: Val, pos: u32) -> u32 {
+    let .Func(id) = f else { return pos }
+    let proto = vm.h.funcs[id.to_u64()].proto
+    for n in vm.code.nodes { if n.op == Op.Lazy && vm.code.nodes[n.b.to_u64()].a == proto { return n.pos } }
+    pos
+}
+
+/// Where a global was defined.
+fn Vm.defined_at(vm: Vm, i: u64) -> u32 {
+    let at = if vm.g.lazy[i] != NONE { vm.g.lazy[i] } else { vm.g.more[i][0] }
+    for n in vm.code.nodes { if n.op == Op.Lazy && n.b == at { return n.pos } }
+    vm.code.nodes[at.to_u64()].pos
+}
+
+fn Vm.note_global(mut vm: Vm, i: u64) needs { Posix, std.os.Libc } {
+    if vm.trace.globals.contains(i) { return }
+    vm.trace.globals.insert(i, true)
+    let name = vm.h.names[vm.g.names[i].to_u64()].clone()
+    let module = vm.g.owners[i]
+    vm.note('d', "$module\t$name")
+}
+
+fn Vm.definition(mut vm: Vm, i: u64) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let lazy = vm.g.lazy[i]
+    let base = if lazy != NONE { vm.thunk(lazy)? } else {
+        // An iteration adds to what surrounds it.
+        let outer: Option<u32> = if vm.g.owners[i] >= UNITS { vm.g.visible(vm.g.parents.lookup(vm.g.owners[i]) ?? 0, vm.g.names[i]) } else { .None }
+        if outer is .Some(k) { vm.global(k, vm.value_pos(vm.g.more[i][0]))? } else { vm.h.list([]) }
+    }
+    if vm.g.more[i].is_empty() { return base }
+    let all: Vec<Val> = []
+    vm.stack.push(base)
+    let mark = vm.stack.len()
+    let parts: Vec<Val> = [base]
+    for k in 0..vm.g.more[i].len() {
+        let v = vm.thunk(vm.g.more[i][k])?
+        vm.stack.push(v)
+        parts.push(v)
+    }
+    for j in 0..parts.len() {
+        let v = parts[j]
+        let .List(xs) = v else { fail vm.err("EXPR_INVALID", "+= base and contributions must be lists; got ${vm.h.kind(v)}", vm.value_pos(if j == 0 { lazy } else { vm.g.more[i][j - 1] })) }
+        for x in vm.h.lists[xs.to_u64()] { all.push(x) }
+    }
+    vm.stack.truncate(mark - 1)
+    vm.h.list(move all)
+}
+
+/// Position of the expression a thunk evaluates.
+fn Vm.value_pos(vm: Vm, node: u32) -> u32 {
+    let n = vm.code.nodes[node.to_u64()]
+    if n.op != Op.Lambda { return n.pos }
+    vm.code.nodes[vm.code.protos[n.a.to_u64()].body.to_u64()].pos
+}
+
+/// Evaluates a zero-parameter `Lambda` node in the module frame.
+fn Vm.thunk(mut vm: Vm, node: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[node.to_u64()]
+    let f = vm.closure(n.a)
+    vm.stack.push(f)
+    vm.busy += 1
+    // A definition prints when it is first needed, not after the command.
+    let preparing = std.mem.replace(mut vm.preparing, false)
+    let r = try vm.apply(vm.stack.len(), n.pos)
+    vm.preparing = preparing
+    let v = r?
+    vm.busy -= 1
+    v
+}
+
+/// Names unknown when their source was resolved: later definitions, script
+/// arguments, then environment variables.
+fn Vm.dynamic(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    if n.flag == 4 { return vm.frame_args() }
+    if n.b >= UNITS || !vm.g.sourced.is_empty() || !vm.local_defs.is_empty() {
+        if vm.find_name(n.b, n.a) is .Some(k) { return vm.global(k, n.pos)? }
+    }
+    if vm.g.find(n.b, n.a) is .Some(k) {
+        vm.code.nodes[id.to_u64()].op = Op.Global
+        vm.code.nodes[id.to_u64()].a = k
+        return vm.global(k, n.pos)?
+    }
+    let name = vm.h.names[n.a.to_u64()].clone()
+    if is_env_name(name) {
+        // A `$` before the name is not part of it.
+        let s = vm.source_of(n.pos)
+        let from = (n.pos - vm.code.sources[s].base).to_u64()
+        let text = vm.code.sources[s].text.view_of()
+        let at = if from + 1 < text.len && text[from] == '$' && text[from + 1] != '{' { n.pos + 1 } else { n.pos }
+        vm.need_env(name, true, at)?
+        if vm.env_get(name) is .Some(s) { return vm.h.str(move s) }
+        fail vm.err("ENV_VAR_MISSING", "environment variable is unset: $name", at)
+    }
+    match name {
+        "inputs" | "outputs" | "changed-inputs" | "captures" => {
+            for c in vm.context { if c.0 == name { return c.1 } }
+            fail vm.no_context(name, n.pos)
+        }
+        _ => {}
+    }
+    for s in vm.scope { if s.0 == name { return vm.h.str(s.1.clone()) } }
+    if name == "kash" { return Val.Sym(vm.h.name(name)) }
+    fail vm.unknown(if n.flag == 0 { "REF_MISSING" } else { "EXPR_INVALID" }, name, vm.bare_pos(n.pos))
+}
+
+/// Points at the unknown name, without the fields after it.
+fn Vm.unknown(mut vm: Vm, code: str, name: str, pos: u32) -> Err {
+    let e = vm.err(code, "unknown reference: $name", pos)
+    let s = vm.source_of(pos)
+    let at = (pos - vm.code.sources[s].base).to_u64()
+    let text = vm.code.sources[s].text.view_of()
+    if at + name.len() < text.len && std.bytes.starts_with(text[at..], name) && text[at + name.len()] == '.' { vm.errs.all[e.id.to_u64()].past = pos + name.len().to_u32() }
+    e
+}
+
+fn Vm.no_context(mut vm: Vm, name: str, pos: u32) -> Err {
+    if vm.selecting && name == "changed-inputs" {
+        let e = vm.err("PHASE_INVALID", "changed-inputs is available only while rendering a file recipe", vm.bare_pos(pos))
+        vm.errs.all[e.id.to_u64()].past = vm.bare_pos(pos) + 14
+        vm.errs.all[e.id.to_u64()].fatal = true
+        vm.errs.all[e.id.to_u64()].sealed = true
+        return e
+    }
+    let at = vm.bare_pos(pos)
+    let e = vm.err("SEL_NO_CONTEXT", match name {
+        "changed-inputs" => "changed-inputs requires a file rule",
+        "captures" => "captures requires a rule context",
+        _ => "$name requires an active rule or invocation context",
+    }, vm.bare_pos(pos))
+    vm.errs.all[e.id.to_u64()].past = at + name.len().to_u32()
+    if name == "inputs" || name == "outputs" { vm.errs.all[e.id.to_u64()].tips.push("Use $name where it is bound, or pass the list explicitly.") }
+    e
+}
+
+fn is_env_name(s: str) -> bool {
+    let b: [u8] = s
+    for c in b { if !(std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == '_') { return false } }
+    b.len > 0 && !std.text.is_ascii_digit(b[0])
+}
+
+/// Whether function `f` holds the prerequisites or settings of a rule.
+fn Vm.of_rule(vm: Vm, f: u32, proto: u64) -> bool {
+    if vm.h.names[vm.code.protos[proto].name.to_u64()] == "group" { return true }
+    for r in vm.rules {
+        if r.inputs is .Func(k) { if k == f { return true } }
+        if r.meta is .Func(k) { if k == f { return true } }
+    }
+    false
+}
+
+fn Vm.frame_args(mut vm: Vm) -> Val {
+    let xs: Vec<Val> = []
+    if vm.func == NONE || vm.depth == 0 {
+        for v in vm.args { xs.push(v) }
+        return vm.h.list(move xs)
+    }
+    let p = vm.h.funcs[vm.func.to_u64()].proto.to_u64()
+    // A recipe is not an invocation with arguments.
+    if vm.code.protos[p].params.len() > 2 && vm.h.names[vm.code.protos[p].params[2].to_u64()] == "changed-inputs" {
+        for v in vm.args { xs.push(v) }
+        return vm.h.list(move xs)
+    }
+    if vm.h.names[vm.code.protos[p].name.to_u64()] == "main" || vm.code.protos[p].value || vm.of_rule(vm.func, p) {
+        for v in vm.args { xs.push(v) }
+        return vm.h.list(move xs)
+    }
+    let count = vm.code.protos[p].params.len()
+    for k in 0..count {
+        let v = vm.stack[vm.base + k]
+        if v is .Cell(c) { v = vm.h.cells[c.to_u64()] }
+        if k + 1 == count && vm.code.protos[p].rest {
+            if v is .List(id) { for x in vm.h.lists[id.to_u64()] { xs.push(x) } }
+        } else { xs.push(v) }
+    }
+    vm.h.list(move xs)
+}
+
+pub fn Vm.env_get(mut vm: Vm, name: str) -> Option<str> needs { Posix, std.os.Libc } {
+    if vm.trace.on && !vm.set_here(name) { vm.note('e', name) }
+    vm.env_peek(name)
+}
+
+/// As `env_get`, but not an observation.
+fn Vm.env_peek(vm: Vm, name: str) -> Option<str> {
+    for h in vm.hidden { if h.0 == name { return h.1.clone() } }
+    vm.env.lookup_str(name)
+}
+
+pub fn Vm.env_set(mut vm: Vm, name: str, move value: Option<str>) {
+    if vm.units > 0 || vm.trace.on { vm.env_log.push((name.clone(), vm.env.lookup_str(name))) }
+    vm.env_dirty = true
+    if name == "PATH" { vm.paths = Map.new() }
+    match move value {
+        .Some(s) => { vm.env.insert(name.clone(), s) }
+        .None => { let _ = vm.env.remove(name) }
+    }
+}
+
+fn Vm.qualified(mut vm: Vm, n: Node) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let space = vm.h.names[n.a.to_u64()].clone()
+    let name = vm.h.names[n.b.to_u64()].clone()
+    if space == "env" {
+        if vm.dry && !vm.caps.env.all && !vm.caps.env.roots.contains(name) {
+            vm.guessed = true
+            return Val.Nil
+        }
+        vm.need_env(name, false, n.pos)?
+        if vm.env_get(name) is .Some(s) { return vm.h.str(move s) }
+        return Val.Nil
+    }
+    if space == "x" {
+        if vm.pure > 0 { fail vm.err("KASH_PREDICATE_EFFECT", "stream predicates cannot resolve executables", n.pos) }
+        let .Some(p) = vm.executable(name) else { fail vm.err("TOOL_MISSING", "cannot resolve executable: $name", n.pos) }
+        return vm.h.str(p)
+    }
+    if space == "module" && name == "dir" {
+        let source = vm.source_of(n.pos)
+        if vm.code.sources[source].name.starts_with("<") { fail vm.err("SEL_NO_CONTEXT", "module path requires file-backed source context", n.pos) }
+        let d = normalize(absolute(if vm.base_dir.is_empty() { vm.dir } else { vm.base_dir }, dirname(vm.code.sources[source].name)))
+        return Val.Path(vm.h.text(move d))
+    }
+    if vm.spaces.lookup(n.c.to_u64() * 4294967296 + n.a.to_u64()) is .Some(m) {
+        if vm.exports.find_index({ e => e.0 == m && e.1 == n.b }) is .Some(_) {
+            if vm.g.find(m, n.b) is .Some(k) { return vm.global(k, n.pos)? }
+        }
+        fail vm.err("REF_MISSING", "`$space` does not export `$name`", n.pos)
+    }
+    if space == "module" && name == "file" {
+        let source = vm.source_of(n.pos)
+        if vm.code.sources[source].name.starts_with("<") { fail vm.err("SEL_NO_CONTEXT", "module path requires file-backed source context", n.pos) }
+        let d = normalize(absolute(if vm.base_dir.is_empty() { vm.dir } else { vm.base_dir }, vm.code.sources[source].name))
+        return Val.Path(vm.h.text(move d))
+    }
+    // An import that failed matters once it is used.
+    for x in vm.lost_imports { if x.0 == n.c && x.1 == n.a { fail x.2 } }
+    fail vm.err("REF_MISSING", "unknown namespace: $space", n.pos)
+}
+
+/// Evaluates the left side of `??`: absent fields and indexes give nil.
+fn Vm.eval_optional(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    if n.op == Op.Group { return vm.eval_optional(n.a)? }
+    if n.op == Op.Name && n.flag == 0 && vm.find_name(n.b, n.a).is_none() {
+        let name = vm.h.names[n.a.to_u64()].clone()
+        if !is_env_name(name) { return Val.Nil }
+        vm.need_env(name, true, n.pos)?
+        if vm.env_get(name).is_none() { return Val.Nil }
+    }
+    if n.op != Op.Field {
+        // A missing definition or program selects the fallback.
+        let mark = vm.save()
+        match (try vm.eval(id)) {
+            .Ok(v) => { return v }
+            .Err(e) => {
+                if e.id >= STOPPING { fail e }
+                let code = vm.errs.all[e.id.to_u64()].code
+                if code != "TOOL_MISSING" && !(code == "REF_MISSING" && (n.op == Op.Global || n.op == Op.Force)) { fail e }
+                vm.restore(mark)
+                return Val.Nil
+            }
+        }
+    }
+    let base = vm.eval_optional(n.a)?
+    if base is .Nil { return Val.Nil }
+    vm.field(base, n, true)?
+}
+
+fn Vm.field(mut vm: Vm, base: Val, n: Node, soft: bool) -> Val fails { Err } {
+    if n.flag == 0 {
+        if base is .Op(_) || base is .List(_) { fail vm.err("REF_MISSING", "record field not found", n.pos) }
+        let .Rec(id) = base else { fail vm.err("EXPR_INVALID", "field access expects a record; got ${vm.h.kind(base)}", n.pos) }
+        if vm.h.recs[id.to_u64()].find(n.b) is .Some(v) { return v }
+        if soft { return Val.Nil }
+        // Process results name the streams they did not capture.
+        let field = vm.h.names[n.b.to_u64()].clone()
+        if (field == "stdout" || field == "stderr") && vm.h.field(base, "stdoutCaptured").is_some() { return Val.Nil }
+        fail vm.err("REF_MISSING", "record field not found", n.pos)
+    }
+    let .Int(k) = vm.code.consts[vm.code.nodes[n.b.to_u64()].a.to_u64()] else { return Val.Nil }
+    match base {
+        .List(id) => {
+            let count = vm.h.lists[id.to_u64()].len().to_i64()
+            let at = if k < 0 { k + count } else { k }
+            if at >= 0 && at < count { return vm.h.lists[id.to_u64()][at.to_u64()] }
+            fail vm.err("SEL_INDEX_INVALID", "index out of range", n.pos)
+        }
+        .Rec(id) => {
+            let key = vm.h.name("$k")
+            if vm.h.recs[id.to_u64()].find(key) is .Some(v) { return v }
+            if soft { return Val.Nil }
+            fail vm.err("REF_MISSING", "record field not found", n.pos)
+        }
+        .Str(id) => {
+            // Text indexes by character.
+            let at: i64 = 0
+            let size: i64 = 0
+            for _ in vm.h.strs[id.to_u64()].chars() { size += 1 }
+            let want = if k < 0 { k + size } else { k }
+            for c in vm.h.strs[id.to_u64()].chars() {
+                if at == want { 
+                    let one = ""
+                    std.text.push_char(mut one, c)
+                    return vm.h.str(move one)
+                }
+                at += 1
+            }
+            if soft { return Val.Nil }
+            fail vm.err("SEL_INDEX_INVALID", "index out of range", n.pos)
+        }
+        _ => { fail vm.err("EXPR_INVALID", "index access expects a list; got ${vm.h.kind(base)}", n.pos) }
+    }
+}
+
+fn Vm.interp(mut vm: Vm, n: Node) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let buf = std.bytes.Bytes.new()
+    vm.interp_into(n, mut buf)?
+    let s = (try buf.to_str()).ok() ?? std.text.from_utf8_lossy(buf)
+    vm.h.str(move s)
+}
+
+/// Flag 0: expression string; 1: command word; 2: glob word.
+fn Vm.interp_into(mut vm: Vm, n: Node, mut buf: std.bytes.Bytes) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    for k in 0..vm.code.count(n.a) {
+        let id = vm.code.item(n.a, k)
+        let part = vm.code.nodes[id.to_u64()]
+        let v = vm.eval(id)?
+        if part.op == Op.Const {
+            if vm.h.push_scalar(mut buf, v) {}
+            continue
+        }
+        if n.flag == 2 {
+            let text = std.bytes.Bytes.new()
+            if !vm.h.push_scalar(mut text, v) { fail vm.err("EXPR_INVALID", "argument word requires a scalar fragment; got ${vm.h.kind(v)}", part.pos) }
+            push_escaped(mut buf, text.to_str() ?? "")
+            continue
+        }
+        let loose = n.flag == 0 || (part.op == Op.Group && part.flag == 1)
+        if loose {
+            if !vm.h.push_interp(mut buf, v) { fail vm.err("EXPR_INVALID", "cannot convert ${vm.h.kind(v)} to text", part.pos) }
+        } else if !vm.h.push_scalar(mut buf, v) {
+            fail vm.err("EXPR_INVALID", "argument word requires a scalar fragment; got ${vm.h.kind(v)}; list splicing is only valid in standalone unquoted argv substitutions", part.pos)
+        }
+    }
+}
+
+/// Whether a pattern written so far ends inside a `[class]`.
+fn in_open_class(s: [u8]) -> bool {
+    let open = false
+    let k: u64 = 0
+    while k < s.len {
+        if s[k] == '\\' { k += 1 } else if s[k] == '[' { open = true } else if s[k] == ']' { open = false }
+        k += 1
+    }
+    open
+}
+
+/// An interpolated target: a path when it spells a root, else a name.
+fn Vm.name_or_path(mut vm: Vm, id: u32, pattern: bool) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    let s = vm.joined_path(n.a, pattern)?
+    if s.starts_with("/") || s.starts_with("./") || s.starts_with("../") || s.starts_with("~/") {
+        let full = if pattern { vm.home_pattern(s) } else { vm.homed(s) }
+        if s.starts_with("~/") && vm.tildes.len() < 4096 { vm.tildes.insert(full.clone(), s) }
+        let s = full
+        return if pattern { Val.Pat(vm.h.text(move s)) } else { Val.Path(vm.h.text(move s)) }
+    }
+    if s.contains("/") {
+        let what = if n.flag & 3 == 1 { "invalid rule target; use ./ for a file path" } else { "invalid rule input; use ./ for a file path, rather than a logical name" }
+        let e = vm.err("PARSE_ERR", what, n.pos)
+        let at = vm.source_of(n.pos)
+        let text = vm.code.sources[at].text.view_of()
+        let base = vm.code.sources[at].base
+        let end = (n.pos - base).to_u64()
+        while end < text.len && !is_white(text[end]) { end += 1 }
+        vm.errs.all[e.id.to_u64()].past = base + end.to_u32()
+        fail e
+    }
+    if pattern { Val.Pat(vm.h.text(move s)) } else { Val.Str(vm.h.text(move s)) }
+}
+
+/// `s` with a leading `~/` replaced by the home directory.
+fn Vm.homed(vm: Vm, s: str) -> str {
+    if !s.starts_with("~/") { return s.clone() }
+    let home = (vm.env.lookup_str("HOME") ?? "").clone()
+    for h in vm.hidden { if h.0 == "HOME" { home = (h.1 ?? "").clone() } }
+    if home.starts_with("/") { "$home${s[1..]}" } else { s.clone() }
+}
+
+/// As `homed`, but `~` alone is a path as well.
+fn Vm.at_home(vm: Vm, s: str) -> str {
+    if s != "~" { return vm.homed(s) }
+    let full = vm.homed("~/")
+    if full.starts_with("~") { s.clone() } else { full[..full.len() - 1].clone() }
+}
+
+fn Vm.path_text(mut vm: Vm, list: u32, pattern: bool) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let s = vm.joined_path(list, pattern)?
+    if vm.code.count(list) > 0 && vm.code.nodes[vm.code.item(list, 0).to_u64()].op != Op.Const {
+        // A leading interpolation must spell an explicit root.
+        if !(s.starts_with("/") || s.starts_with("./") || s.starts_with("../") || s.starts_with("~/")) {
+            fail vm.err("EXPR_INVALID", "interpolated path requires an explicit /, ./, ../ or ~/ root and no NUL", vm.code.nodes[vm.code.item(list, 0).to_u64()].pos)
+        }
+    }
+    if !s.starts_with("~/") { return s }
+    let full = if pattern { vm.home_pattern(s) } else { vm.homed(s) }
+    // Only targets are looked up here, and scripts may make any number of paths.
+    if vm.tildes.len() < 4096 { vm.tildes.insert(full.clone(), s) }
+    full
+}
+
+/// A pattern below `~/`. The home directory is no pattern, whatever its name.
+fn Vm.home_pattern(vm: Vm, s: str) -> str {
+    let full = if s.starts_with("~/") { vm.homed("~/") } else { "~/" }
+    if full == "~/" { return s.clone() }
+    let rest = s[2..].clone()
+    while rest.starts_with("../") {
+        full = dirname(if full.ends_with("/") && full != "/" { full[..full.len() - 1].clone() } else { full.clone() })
+        rest = rest[3..].clone()
+    }
+    "${escape_glob(if full.ends_with("/") { full } else { "$full/" })}$rest"
+}
+
+fn Vm.joined_path(mut vm: Vm, list: u32, pattern: bool) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let buf = std.bytes.Bytes.new()
+    for k in 0..vm.code.count(list) {
+        let id = vm.code.item(list, k)
+        let part = vm.code.nodes[id.to_u64()]
+        let v = vm.eval(id)?
+        if part.op != Op.Const && part.op != Op.PatE {
+            let good = v is .Str(_) || v is .Path(_) || v is .Pat(_) || v is .Sym(_)
+            let text = std.bytes.Bytes.new()
+            if good { let _ = vm.h.push_scalar(mut text, v) }
+            if !good || std.bytes.find_byte(text.view_of(), 0, text.len(), 0) < text.len() { fail vm.err("EXPR_INVALID", "path interpolation requires text without NUL", part.pos) }
+            // Interpolated text is literal inside a pattern.
+            if pattern && !(v is .Pat(_)) && in_open_class(buf.view_of()) {
+                // Every character of a class member stands for itself.
+                for c in text.view_of() {
+                    if c < 128 { buf.push_byte('\\') }
+                    buf.push_byte(c)
+                }
+            } else if pattern && !(v is .Pat(_)) { push_escaped(mut buf, text.to_str() ?? "") } else { buf.push_bytes(text.view_of()) }
+            continue
+        }
+        let _ = vm.h.push_scalar(mut buf, v)
+    }
+    buf.to_str() ?? ""
+}
+
+/// Selects a match arm and binds its captures; NONE when nothing matches.
+fn Vm.match_arm(mut vm: Vm, n: Node, subject: Val) -> u32 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let k: u64 = 0
+    vm.stack.push(subject)
+    let found = NONE
+    while k < vm.code.count(n.b) {
+        let pattern = vm.code.item(n.b, k)
+        let names = vm.code.item(n.b, k + 1)
+        let body = vm.code.item(n.b, k + 2)
+        if pattern == NONE {
+            found = body
+            break
+        }
+        let p = vm.eval(pattern)?
+        let hit = false
+        match p {
+            .Pat(id) => {
+                let text = std.bytes.Bytes.new()
+                let textual = subject is .Str(_) || subject is .Path(_) || subject is .Int(_)
+                if textual && vm.h.push_scalar(mut text, subject) {
+                    let s = text.to_str() ?? ""
+                    let pat = vm.h.strs[id.to_u64()].clone()
+                    if n.flag == 2 && pat.starts_with("/") { s = normalize(absolute(vm.dir, s)) }
+                    if vm.match_or_fail(pat, s, vm.code.nodes[pattern.to_u64()].pos)? is .Some(m) {
+                        hit = true
+                        for j in 0..vm.code.count(names) {
+                            let item = vm.code.item(names, j)
+                            let slot = item & (BOXED_SLOT - 1)
+                            let v = vm.group_value(pat, s, m, j)
+                            vm.stack[vm.base + slot.to_u64()] = if item & BOXED_SLOT != 0 { vm.h.cell(v) } else { v }
+                        }
+                    }
+                }
+            }
+            _ => { hit = vm.h.equal(p, subject) ?? false }
+        }
+        if hit {
+            found = body
+            break
+        }
+        k += 3
+    }
+    vm.stack.truncate(vm.stack.len() - 1)
+    found
+}
+
+/// The capture for the `j`th distinct named group.
+fn Vm.group_value(mut vm: Vm, pat: str, text: str, m: Match, j: u64) -> Val {
+    let seen: Vec<str> = []
+    let pb: [u8] = pat
+    let tb: [u8] = text
+    for k in 0..m.names.len() {
+        let name = std.bytes.to_str(pb[m.names[k].from..m.names[k].to]) ?? ""
+        if name.is_empty() || seen.contains(name) { continue }
+        seen.push(name)
+        if seen.len() == j + 1 { return vm.h.str(std.bytes.to_str(tb[m.spans[k].from..m.spans[k].to]) ?? "") }
+    }
+    Val.Nil
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+
+fn Vm.expects(mut vm: Vm, op: str, arg: u64, what: str, v: Val, pos: u32) -> Err {
+    let e = vm.err("EXPR_INVALID", "`$op` argument $arg expects $what; got ${vm.h.kind(v)}", pos)
+    vm.errs.all[e.id.to_u64()].arg = arg
+    if v is .Path(_) && !is_resource(vm.h, v) && (what == "string" || what == "JSON-compatible value") { vm.errs.all[e.id.to_u64()].tips.push("Convert the path to text with (str path).") }
+    e
+}
+
+const BIN_SIGNS: [str; 11] = ["add", "sub", "mul", "div", "mod", "==", "!=", "<", ">", "<=", ">="]
+
+/// Notes the operator a failure passed through, or points at its operand.
+fn Vm.infix(mut vm: Vm, e: Err, n: Node) -> Err {
+    let i = e.id.to_u64()
+    if i >= vm.errs.all.len() { return e }
+    if vm.errs.all[i].pos == n.pos && vm.errs.all[i].frames.is_empty() && !vm.errs.all[i].whole {
+        let k = vm.errs.all[i].arg
+        let at = if k == 0 { n } else { vm.code.nodes[(if k == 1 { n.a } else { n.b }).to_u64()] }
+        vm.errs.all[i].pos = at.pos
+        vm.errs.all[i].past = if at.op == Op.Bin || at.op == Op.Call { at.c } else { 0 }
+        vm.errs.all[i].arg = 0
+    }
+    let had = vm.errs.all[i].frames.len()
+    let whole = vm.errs.all[i].whole
+    vm.frame(e, "operation", BIN_SIGNS[n.flag.to_u64()], n.pos)
+    vm.errs.all[i].whole = whole
+    let now = vm.errs.all[i].frames.len()
+    if now > had { vm.errs.all[i].frames[now - 1].past = n.c }
+    e
+}
+
+const BIN_NAMES: [str; 11] = ["add", "sub", "mul", "div", "mod", "eq?", "ne?", "lt?", "gt?", "lte?", "gte?"]
+
+pub fn Vm.binary(mut vm: Vm, op: u8, a: Val, b: Val, pos: u32) -> Val fails { Err } {
+    let name = BIN_NAMES[op.to_u64()]
+    if a is .Int(x) {
+        if b is .Int(y) {
+            match op {
+                0 => { if (try x.checked_add(y)) is .Ok(r) { return Val.Int(r) } }
+                1 => { if (try x.checked_sub(y)) is .Ok(r) { return Val.Int(r) } }
+                2 => { if (try x.checked_mul(y)) is .Ok(r) { return Val.Int(r) } }
+                3 => {
+                    if y == 0 { fail vm.err("EXPR_INVALID", "`$name` cannot divide by zero", pos) }
+                    if x % y == 0 && !(y == -1) { return Val.Int(x / y) }
+                    return Val.Float(x.to_f64() / y.to_f64())
+                }
+                4 => {
+                    if y == 0 { fail vm.err("EXPR_INVALID", "`$name` cannot divide by zero", pos) }
+                    return if y == -1 { Val.Int(0) } else { Val.Int(x % y) }
+                }
+                5 => { return Val.Bool(x == y) }
+                6 => { return Val.Bool(x != y) }
+                7 => { return Val.Bool(x < y) }
+                8 => { return Val.Bool(x > y) }
+                9 => { return Val.Bool(x <= y) }
+                _ => { return Val.Bool(x >= y) }
+            }
+            fail vm.err("EXPR_INVALID", "`$name` integer result is outside the signed 64-bit range", pos)
+        }
+    }
+    if op == EQ || op == NE {
+        if !vm.h.comparable(a) || !vm.h.comparable(b) { fail vm.incomparable(name, a, b, pos) }
+        let same = vm.h.equal(a, b) ?? false
+        if !same { vm.need_alike(name, a, b, pos)? }
+        return Val.Bool(same == (op == EQ))
+    }
+    let x = number(a)
+    let y = number(b)
+    if op >= EQ && (x.is_none() || y.is_none()) && (x.is_some() || y.is_some()) { fail vm.unordered(name, a, b, pos) }
+    if op < EQ || x.is_some() {
+        let .Some(p) = x else { fail vm.expects(name, 1, "number", a, pos) }
+        let .Some(q) = y else { fail vm.expects(name, 2, "number", b, pos) }
+        if op >= LT && (a is .Int(_) || b is .Int(_)) {
+            // A double cannot hold every integer, so mixed operands compare exactly.
+            let .Some(c) = vm.compare(a, b) else { return Val.Bool(false) }
+            return Val.Bool(match op {
+                7 => c < 0,
+                8 => c > 0,
+                9 => c <= 0,
+                _ => c >= 0,
+            })
+        }
+        return match op {
+            0 => Val.Float(p + q),
+            1 => Val.Float(p - q),
+            2 => Val.Float(p * q),
+            3 => {
+                if q == 0.0 { fail vm.err("EXPR_INVALID", "`$name` cannot divide by zero", pos) }
+                Val.Float(p / q)
+            }
+            4 => { fail vm.expects(name, 1, "int", a, pos) }
+            7 => Val.Bool(p < q),
+            8 => Val.Bool(p > q),
+            9 => Val.Bool(p <= q),
+            _ => Val.Bool(p >= q),
+        }
+    }
+    let textual = a is .Str(_) && b is .Str(_)
+    let .Some(c) = vm.compare(a, b) else { fail vm.unordered(name, a, b, pos) }
+    if !textual { fail vm.unordered(name, a, b, pos) }
+    Val.Bool(match op {
+        7 => c < 0,
+        8 => c > 0,
+        9 => c <= 0,
+        _ => c >= 0,
+    })
+}
+
+fn Vm.unordered(mut vm: Vm, name: str, a: Val, b: Val, pos: u32) -> Err {
+    vm.err("EXPR_INVALID", "`$name` cannot order ${vm.h.kind(a)} and ${vm.h.kind(b)}; expects two non-NaN numbers or two strings", pos)
+}
+
+pub fn number(v: Val) -> Option<f64> {
+    match v {
+        .Int(x) => .Some(x.to_f64()),
+        .Float(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+/// Orders two scalars of one kind.
+/// Orders an integer against a double without rounding the integer.
+fn mixed_order(x: i64, y: f64) -> Option<i64> {
+    if y.is_nan() { return .None }
+    if y >= 9223372036854775808.0 { return .Some(-1) }
+    if y < -9223372036854775808.0 { return .Some(1) }
+    let whole = y.floor()
+    let w = whole.to_i64()
+    .Some(if x < w { -1 } else if x > w { 1 } else if y > whole { -1 } else { 0 })
+}
+
+pub fn Vm.compare(vm: Vm, a: Val, b: Val) -> Option<i64> {
+    if a is .Int(x) && b is .Int(y) { return .Some(if x < y { -1 } else if x > y { 1 } else { 0 }) }
+    if a is .Int(x) && b is .Float(y) { return mixed_order(x, y) }
+    if a is .Float(x) && b is .Int(y) { return .Some(-(mixed_order(y, x)?)) }
+    if number(a) is .Some(x) {
+        if x.is_nan() || (number(b) ?? 0.0).is_nan() { return .None }
+        if number(b) is .Some(y) { return .Some(if x < y { -1 } else if x > y { 1 } else { 0 }) }
+        return .None
+    }
+    let same = match a {
+        .Str(_) => b is .Str(_),
+        .Path(_) => b is .Path(_),
+        .Sym(_) => b is .Sym(_),
+        _ => false,
+    }
+    if !same { return .None }
+    let c = match a {
+        .Str(x) | .Path(x) => match b {
+            .Str(y) | .Path(y) => std.text.cmp(vm.h.strs[x.to_u64()], vm.h.strs[y.to_u64()]),
+            _ => Ordering.Equal,
+        },
+        .Sym(x) => match b {
+            .Sym(y) => std.text.cmp(vm.h.names[x.to_u64()], vm.h.names[y.to_u64()]),
+            _ => Ordering.Equal,
+        },
+        _ => Ordering.Equal,
+    }
+    .Some(match c {
+        .Less => -1,
+        .Equal => 0,
+        .Greater => 1,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+
+fn Vm.eval_call(mut vm: Vm, n: Node) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let head = try vm.eval(n.a)
+    if head is .Err(e) {
+        // An unknown name in head position is a missing operation.
+        let i = e.id.to_u64()
+        if i < vm.errs.all.len() && vm.errs.all[i].code == "REF_MISSING" && vm.errs.all[i].pos == n.pos && !vm.errs.all[i].sealed {
+            vm.errs.all[i].code = "OP_UNKNOWN"
+            vm.errs.all[i].message = vm.errs.all[i].message.replace("unknown reference:", "unknown operation:")
+        }
+        fail e
+    }
+    let f = head?
+    if !(f is .Op(_) || f is .Func(_)) { fail vm.err("EXPR_INVALID", "application head is ${vm.h.kind(f)}, not callable", n.pos) }
+    let list = n.b
+    let lent = n.flag & LENT != 0
+    if lent {
+        let scope = vm.eval(vm.code.item(n.b, 0))?
+        vm.stack.push(scope)
+        list = vm.code.item(n.b, 1)
+    }
+    vm.stack.push(f)
+    let mark = vm.stack.len()
+    vm.busy += 1
+    let r = try vm.push_items(list)
+    if r is .Err(e) {
+        // Operands are evaluated within their operation.
+        if f is .Op(op) {
+            if e.id < STOPPING { if vm.ungranted(op, n.pos) is .Some(x) { e = x } }
+            vm.frame(e, "operation", op.name(), n.pos)
+        }
+        fail e
+    }
+    vm.busy -= 1
+    if !lent {
+        let v = try vm.apply(mark, n.pos)
+        if v is .Err(e) && f is .Op(op) && e.id.to_u64() < vm.errs.all.len() && vm.errs.all[e.id.to_u64()].arg > 0 && vm.errs.all[e.id.to_u64()].pos == n.pos {
+            if vm.ungranted(op, n.pos) is .Some(x) {
+                vm.frame(x, "operation", op.name(), n.pos)
+                fail x
+            }
+        }
+        return v?
+    }
+    vm.outer = mark - 1
+    let v = vm.apply(mark, n.pos)?
+    vm.stack.truncate(mark - 2)
+    v
+}
+
+fn Vm.refused(mut vm: Vm, n: Node) -> Err {
+    let text = if vm.code.consts[n.a.to_u64()] is .Str(s) { vm.h.strs[s.to_u64()].clone() } else { "" }
+    let e = vm.err("EXPR_INVALID", text.clone(), n.pos)
+    if !text.starts_with("special form") { vm.errs.all[e.id.to_u64()].past = n.c }
+    e
+}
+
+/// Whether a condition chooses between includes.
+fn Vm.includes(vm: Vm, n: Node) -> bool {
+    for id in [n.b, n.c] {
+        if id == NONE { continue }
+        let x = vm.code.nodes[id.to_u64()]
+        if x.op == Op.Include { return true }
+        if x.op == Op.Block { for k in 0..vm.code.count(x.a) { if vm.code.nodes[vm.code.item(x.a, k).to_u64()].op == Op.Include { return true } } }
+    }
+    false
+}
+
+/// Whether a definition starts at `pos`; its evaluation is not a call.
+fn Vm.defines_at(vm: Vm, pos: u32) -> bool {
+    for k in 0..vm.g.lazy.len() { if vm.g.lazy[k] != NONE && vm.code.nodes[vm.g.lazy[k].to_u64()].pos == pos { return true } }
+    false
+}
+
+/// Records what made the rules added since `from`.
+fn Vm.made_by(mut vm: Vm, from: u64, kind: str, label: str, pos: u32) {
+    if label.is_empty() || label.starts_with("$$") { return }
+    for k in from..vm.rules.len() { vm.rules[k].origin.push(Frame { kind: kind.clone(), label: label.clone(), pos }) }
+}
+
+/// The names lent by the current call, as a record below its frame.
+pub fn Vm.lent_scope(mut vm: Vm) -> (Vec<u32>, Vec<Val>) {
+    let at = std.mem.replace(mut vm.outer, 0)
+    if at == 0 { return ([], []) }
+    vm.scope_of(vm.stack[at - 1])
+}
+
+/// The names and values of a scope record, `@with` fields included.
+fn Vm.scope_of(mut vm: Vm, r: Val) -> (Vec<u32>, Vec<Val>) {
+    let .Rec(id) = r else { return ([], []) }
+    let names = vm.h.recs[id.to_u64()].keys.clone()
+    let vals = vm.h.recs[id.to_u64()].vals.clone()
+    let fields = vm.h.name("$$fields")
+    if names.find_index({ x => x == fields }) is .Some(k) {
+        if vals[k] is .Rec(r) {
+            for j in 0..vm.h.recs[r.to_u64()].keys.len() {
+                let key = vm.h.recs[r.to_u64()].keys[j]
+                let v = vm.h.recs[r.to_u64()].vals[j]
+                if names.find_index({ x => x == key }) is .Some(i) { vals[i] = v } else {
+                    names.push(key)
+                    vals.push(v)
+                }
+            }
+        }
+    }
+    (names, vals)
+}
+
+/// Calls `stack[mark - 1]` with the arguments above it; pops both.
+pub fn Vm.apply(mut vm: Vm, mark: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    match vm.stack[mark - 1] {
+        .Op(op) => {
+            let argc = vm.stack.len() - mark
+            if (op == Lib.IsMatch && argc == 1) || (op == Lib.Subst && argc == 2) { return vm.partial(op, mark, pos)? }
+            vm.busy += 1
+            let r = try vm.lib(op, mark, pos)
+            if r is .Err(e) {
+                if !op.is_form() { vm.frame(e, "operation", op.name(), pos) } else if e.id < STOPPING && vm.errs.all[e.id.to_u64()].pos == pos { vm.errs.all[e.id.to_u64()].whole = true }
+                fail e
+            }
+            let v = r?
+            vm.busy -= 1
+            vm.stack.truncate(mark - 1)
+            v
+        }
+        .Func(id) => vm.invoke(id, mark, pos)?,
+        _ => {
+            let f = vm.stack[mark - 1]
+            fail vm.err("EXPR_INVALID", "application head is ${vm.h.kind(f)}, not callable", pos)
+        }
+    }
+}
+
+/// `match? PATTERN` and `subst MATCH EXPANSION` without a subject are
+/// callables that hold their operands.
+fn Vm.partial(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val fails { Err } {
+    let held = vm.stack.len() - mark
+    if !(vm.stack[mark] is .Pat(_)) {
+        if op == Lib.IsMatch { fail vm.expects("match?", 1, "match pattern", vm.stack[mark], pos) }
+        fail vm.err("EXPR_INVALID", SUBST_SHAPE.clone(), pos)
+    }
+    let proto = if op == Lib.IsMatch { vm.partials.0 } else { vm.partials.1 }
+    if proto == NONE {
+        let first = vm.code.nodes.len().to_u32()
+        vm.code.consts.push(Val.Op(op))
+        vm.code.nodes.push(Node { op: Op.Const, flag: 0, a: (vm.code.consts.len() - 1).to_u32(), b: 0, c: 0, pos })
+        for k in 0..held { vm.code.nodes.push(Node { op: Op.Captured, flag: 0, a: k.to_u32(), b: 0, c: 0, pos }) }
+        vm.code.nodes.push(Node { op: Op.Local, flag: 0, a: 0, b: 0, c: 0, pos })
+        let list = vm.code.extra.len().to_u32()
+        vm.code.extra.push(held.to_u32() + 1)
+        for k in 0..held + 1 { vm.code.extra.push(first + 1 + k.to_u32()) }
+        vm.code.nodes.push(Node { op: Op.Call, flag: 0, a: first, b: list, c: 0, pos })
+        let body = (vm.code.nodes.len() - 1).to_u32()
+        vm.code.protos.push(Proto { name: vm.h.name(op.name()), params: [vm.h.name("subject")], rest: false, block: false, generator: false, body, slots: 1, boxed: [], caps: [], source: 0 })
+        proto = (vm.code.protos.len() - 1).to_u32()
+        if op == Lib.IsMatch { vm.partials.0 = proto } else { vm.partials.1 = proto }
+    }
+    let caps: Vec<Val> = []
+    for k in 0..held { caps.push(vm.h.cell(vm.stack[mark + k])) }
+    vm.stack.truncate(mark - 1)
+    vm.h.func(proto, move caps)
+}
+
+fn Vm.arity(mut vm: Vm, p: u64, got: u64, at: u32) -> Err {
+    let want = vm.code.protos[p].params.len()
+    let name = vm.h.names[vm.code.protos[p].name.to_u64()].clone()
+    let noun = if want == 1 { "argument" } else { "arguments" }
+    let e = if vm.code.protos[p].rest { vm.err("EXPR_INVALID", "`$name` expects at least ${want - 1} arguments; got $got", at) } else { vm.err("EXPR_INVALID", "`$name` expects $want $noun; got $got", at) }
+    if name != "function" { return e }
+    // An anonymous function is blamed at its own parameter list.
+    let pos = vm.code.nodes[vm.code.protos[p].body.to_u64()].pos
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let text = vm.code.sources[s].text.view_of()
+    let k = std.num.min((pos - base).to_u64(), text.len)
+    while k > 1 && !(text[k - 1] == '>' && text[k - 2] == '=') && text[k - 1] != '\n' { k -= 1 }
+    if k < 2 || text[k - 1] == '\n' { return e }
+    k -= 2
+    while k > 0 && is_blank(text[k - 1]) { k -= 1 }
+    let from = k
+    while from > 0 && (name_char(text[from - 1]) || is_blank(text[from - 1]) || text[from - 1] == '.') { from -= 1 }
+    while from < k && is_blank(text[from]) { from += 1 }
+    if from >= k { return e }
+    vm.errs.all[e.id.to_u64()].pos = base + from.to_u32()
+    vm.errs.all[e.id.to_u64()].past = base + k.to_u32()
+    e
+}
+
+fn Vm.invoke(mut vm: Vm, id: u32, mark: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let p = vm.h.funcs[id.to_u64()].proto.to_u64()
+    let argc = vm.stack.len() - mark
+    let want = vm.code.protos[p].params.len()
+    if vm.code.protos[p].rest {
+        // Omitted arguments are nil.
+        while argc + 1 < want {
+            vm.stack.push(Val.Nil)
+            argc += 1
+        }
+        let xs: Vec<Val> = []
+        for k in mark + want - 1..vm.stack.len() { xs.push(vm.stack[k]) }
+        vm.stack.truncate(mark + want - 1)
+        let list = vm.h.list(move xs)
+        vm.stack.push(list)
+    } else {
+        if argc > want { fail vm.arity(p, argc, pos) }
+        for _ in argc..want { vm.stack.push(Val.Nil) }
+    }
+    if vm.code.protos[p].generator {
+        let xs: Vec<Val> = []
+        for k in mark - 1..vm.stack.len() { xs.push(vm.stack[k]) }
+        vm.stack.truncate(mark - 1)
+        let .List(s) = vm.h.list(move xs) else { return Val.Nil }
+        return Val.Stream(s)
+    }
+    let flow = vm.enter(id, mark, pos)?
+    vm.stack.truncate(mark - 1)
+    let made = if flow is .Return(v) { v } else { Val.Nil }
+    if vm.planning && vm.code.protos[p].block && vm.code.protos[p].name != NONE && vm.holds_callable(made, NONE) {
+        let at = vm.def_pos(p.to_u32(), pos)
+        let e = vm.err("EXPR_INVALID", "function called during planning cannot return a temporary callable", at)
+        vm.whole_line(e, at)
+        vm.frame(e, "call", vm.h.names[vm.code.protos[p].name.to_u64()].clone(), pos)
+        fail e
+    }
+    made
+}
+
+/// Runs a closure body over the frame at `mark`; finalizes its invocation.
+fn Vm.enter(mut vm: Vm, id: u32, mark: u64, pos: u32) -> Flow needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let p = vm.h.funcs[id.to_u64()].proto.to_u64()
+    let slots = vm.code.protos[p].slots.to_u64()
+    while vm.stack.len() < mark + slots { vm.stack.push(Val.Nil) }
+    for k in 0..vm.code.protos[p].boxed.len() {
+        let at = mark + vm.code.protos[p].boxed[k].to_u64()
+        vm.stack[at] = vm.h.cell(vm.stack[at])
+    }
+    if vm.depth > DEPTH { fail vm.err("EVAL_DEPTH", "evaluation depth limit exceeded", pos) }
+    let base = vm.base
+    let func = vm.func
+    let rules = vm.rules.len()
+    vm.base = mark
+    vm.func = id
+    vm.depth += 1
+    let body = vm.code.protos[p].body
+    let flow = Flow.Next
+    let preparing = vm.preparing
+    if vm.code.protos[p].block { vm.preparing = false }
+    let r = if vm.code.protos[p].block { try vm.finalized(body) } else { try vm.expression_body(body) }
+    vm.preparing = preparing
+    if r is .Err(e) {
+        let id = vm.code.protos[p].name
+        vm.frame(e, "call", if id == NONE { "function" } else { vm.h.names[id.to_u64()].clone() }, pos)
+        fail e
+    }
+    flow = r?
+    if vm.rules.len() > rules {
+        let id = vm.code.protos[p].name
+        if id != NONE && pos != 0 && pos != vm.code.nodes[body.to_u64()].pos && !vm.defines_at(pos) { vm.made_by(rules, "call", vm.h.names[id.to_u64()].clone(), pos) }
+    }
+    vm.depth -= 1
+    while vm.local_defs.len() > 0 && vm.local_defs[vm.local_defs.len() - 1].0 > vm.depth { let _ = vm.local_defs.try_pop() }
+    vm.base = base
+    vm.func = func
+    flow
+}
+
+fn Vm.expression_body(mut vm: Vm, body: u32) -> Flow needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } { Flow.Return(vm.eval(body)?) }
+
+/// Waits for the background work begun since `from`, or ends it after a failure.
+pub fn Vm.join_jobs(mut vm: Vm, from: u64, failed: Option<Err>) -> Option<Err> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let trouble: Option<Err> = .None
+    let fine = failed.is_none() || failed is .Some(g) && g.id == EXITING && vm.exit_code == 0
+    let k = from
+    while k < vm.jobs.len() {
+        if (vm.jobs[k].link >= 0 || !vm.jobs[k].done) && (!vm.desk.on || vm.jobs[k].owner == vm.desk.now) {
+            // `exit` with a failure ends the work it owns.
+            if !fine && !vm.jobs[k].done { kill_tree(vm.jobs[k].pid, 15) }
+            let e = vm.finish_job(k)
+            let cause = vm.fault
+            vm.fault = .None
+            if e.status != 0 && trouble.is_none() && fine {
+                trouble = .Some(cause ?? vm.exit_error(e, vm.jobs[k].pos))
+                if (cause.is_none() || vm.errs.all[(cause ?? Err { id: 0 }).id.to_u64()].code == "RECIPE_TIMEOUT" && vm.errs.all[(cause ?? Err { id: 0 }).id.to_u64()].pos != 0) && trouble is .Some(t) {
+                    // The span of a background command includes its `&`.
+                    let s = vm.source_of(vm.jobs[k].pos)
+                    let base = vm.code.sources[s].base
+                    let at = (vm.end_of(vm.jobs[k].pos) - base).to_u64()
+                    let src = vm.code.sources[s].text.view_of()
+                    while at < src.len && src[at] == ' ' { at += 1 }
+                    if at < src.len && src[at] == '&' { vm.errs.all[t.id.to_u64()].past = base + at.to_u32() + 1 }
+                }
+            }
+        }
+        k += 1
+    }
+    if trouble is .Some(t) && t.id < STOPPING && vm.errs.all[t.id.to_u64()].code == "RECIPE_TIMEOUT" && vm.errs.all[t.id.to_u64()].pos != 0 && vm.errs.all[t.id.to_u64()].cause.is_empty() { vm.errs.all[t.id.to_u64()].cause = "process timed out (signal 15)" }
+    trouble
+}
+
+/// Runs a body, then its owned jobs and deferred cleanup, on every exit.
+pub fn Vm.finalized(mut vm: Vm, body: u32) -> Flow needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let defers = vm.defers.len()
+    let jobs = vm.jobs.len()
+    let saved = vm.save()
+    let r = try vm.exec(body)
+    // What a preloaded source leaves behind belongs to the session.
+    if vm.desk.on && vm.func == NONE && vm.base == 0 { return r? }
+    if vm.defers.len() == defers && vm.jobs.len() == jobs { return r? }
+    if !(r is .Ok(_)) { vm.restore(saved) }
+    let held = if r is .Ok(f) { if f is .Return(v) { v } else { Val.Nil } } else { Val.Nil }
+    vm.stack.push(held)
+    let exiting = vm.exit_code
+    let trouble: Option<Err> = .None
+    // Work begun by one source of a session ends with the session.
+    if !(vm.linger && r is .Ok(_) && vm.func == NONE) { trouble = vm.join_jobs(jobs, r.err()) }
+    let first: Option<Err> = .None
+    let joined = trouble.is_some()
+    let limited = vm.deadline
+    // Cleanup has its own time, even after the deadline that ended the work.
+    if vm.defers.len() > defers && (limited == 0 || now_ns() >= limited) { vm.deadline = now_ns() + 5000000000 }
+    while vm.defers.len() > defers {
+        let .Some(d) = vm.defers.try_pop() else { break }
+        let inner = vm.save()
+        vm.base = vm.stack.len()
+        vm.func = d.func
+        for v in d.locals { vm.stack.push(v) }
+        let outer = std.mem.replace(mut vm.cleaning, true)
+        let input = vm.close_input()
+        let done = try vm.exec(d.node)
+        vm.open_input(input)
+        vm.cleaning = outer
+        vm.restore(inner)
+        if done is .Err(e) && e.id < STOPPING {
+            if trouble is .Some(t) {
+                if first is .Some(_) && joined {} else if first is .Some(_) {
+                    vm.note_cleanup(t, "additional deferred action failed", e)
+                    // A refusal stays one, also behind another failure.
+                    if vm.errs.all[e.id.to_u64()].code == "CAP_DENIED" { vm.errs.all[t.id.to_u64()].refused = true }
+                } else { vm.note_cleanup(t, "deferred cleanup failed", e) }
+            } else { trouble = .Some(e) }
+            if first.is_none() { first = .Some(e) }
+        }
+    }
+    vm.deadline = limited
+    vm.exit_code = exiting
+    vm.stack.truncate(vm.stack.len() - 1)
+    // Failed cleanup turns a successful exit into a failure.
+    if r is .Err(f) && f.id == EXITING {
+        if trouble is .Some(e) {
+            if exiting == 0 { fail e }
+            // The requested status stands; a capture still shows the cause.
+            if e.id < STOPPING && vm.exit_cause.is_none() { vm.exit_cause = .Some(e) }
+        }
+    }
+    if r is .Err(f) && f.id < STOPPING {
+        if trouble is .Some(e) {
+            // A program lists both failures; a call keeps the first one.
+            if vm.func == NONE && vm.base == 0 { vm.errs.all[f.id.to_u64()].more.push(e) } else {
+                vm.note_cleanup(f, "deferred cleanup failed", e)
+                for s in vm.errs.all[e.id.to_u64()].notes.clone() { vm.errs.all[f.id.to_u64()].notes.push(s.clone()) }
+            }
+        }
+    }
+    let flow = r?
+    if trouble is .Some(e) { fail e }
+    flow
+}
+
+fn Vm.note_cleanup(mut vm: Vm, onto: Err, what: str, e: Err) {
+    let text = "$what: ${vm.errs.all[e.id.to_u64()].code}: ${vm.errs.all[e.id.to_u64()].message}"
+    vm.errs.all[onto.id.to_u64()].notes.push(text)
+}
+
+/// Calls `f` with `args`, dropping arguments a closure does not declare.
+pub fn Vm.callback(mut vm: Vm, f: Val, a: Val, b: Val, extra: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.stack.push(f)
+    let mark = vm.stack.len()
+    vm.stack.push(a)
+    if f is .Func(id) {
+        let p = vm.h.funcs[id.to_u64()].proto.to_u64()
+        if extra > 0 && (vm.code.protos[p].rest || vm.code.protos[p].params.len() > 1) { vm.stack.push(b) }
+        // Expression bodies need no finalization and no argument reshaping.
+        if !vm.code.protos[p].rest && !vm.code.protos[p].block && vm.code.protos[p].params.len() == vm.stack.len() - mark {
+            let flow = vm.enter(id, mark, pos)?
+            vm.stack.truncate(mark - 1)
+            return if flow is .Return(v) { v } else { Val.Nil }
+        }
+    }
+    vm.apply(mark, pos)?
+}
+
+// ---------------------------------------------------------------------------
+// Generators
+
+/// Feeds each element of a list, stream or record to the consumer.
+fn Vm.produce(mut vm: Vm, stream: u32, c: Consumer, pos: u32) -> Flow needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let i = stream.to_u64()
+    let .Func(id) = vm.h.lists[i][0] else { fail vm.err("EXPR_INVALID", "stream already has a consumer", pos) }
+    let depth = vm.consumers.len()
+    vm.consumers.push(c)
+    let saved = vm.save()
+    for k in 0..vm.h.lists[i].len() { vm.stack.push(vm.h.lists[i][k]) }
+    vm.h.lists[i][0] = Val.Unset
+    let r = try vm.enter(id, saved.stack + 1, pos)
+    match r {
+        .Ok(_) => {
+            vm.consumers.truncate(depth)
+            vm.stack.truncate(saved.stack)
+            Flow.Next
+        }
+        .Err(e) => {
+            if e.id != STOPPING || vm.stop_flow is .Next { fail e }
+            vm.restore(saved)
+            vm.consumers.truncate(depth)
+            let f = vm.stop_flow
+            vm.stop_flow = Flow.Next
+            if f is .Return(_) { f } else { Flow.Next }
+        }
+    }
+}
+
+fn Vm.yield(mut vm: Vm, v: Val, pos: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let .Some(c) = vm.consumers.try_pop() else { fail vm.err("EXPR_INVALID", "yield has no consumer", pos) }
+    if c.node == NONE && c.limit == DISCARD {
+        vm.consumers.push(c)
+        return
+    }
+    if c.node == NONE {
+        let .List(id) = vm.stack[c.list] else { return }
+        vm.h.lists[id.to_u64()].push(v)
+        vm.h.debt += 16
+        vm.consumers.push(c)
+        if c.limit >= 0 && vm.h.lists[id.to_u64()].len().to_i64() >= c.limit {
+            vm.stop_flow = Flow.Break
+            fail Err { id: STOPPING }
+        }
+        return
+    }
+    let base = vm.base
+    let func = vm.func
+    vm.base = c.base
+    vm.func = c.func
+    vm.stack[c.base + c.slot.to_u64()] = if c.boxed { vm.h.cell(v) } else { v }
+    let flow = vm.exec(c.node)?
+    vm.base = base
+    vm.func = func
+    vm.consumers.push(c)
+    match flow {
+        .Next | .Continue => {}
+        _ => {
+            vm.stop_flow = flow
+            fail Err { id: STOPPING }
+        }
+    }
+}
+
+/// Consumer limit of a generator run as a command: its values are dropped.
+pub const DISCARD: i64 = -2
+
+/// Materializes a stream (at most `limit` elements when non-negative).
+pub fn Vm.materialize(mut vm: Vm, v: Val, limit: i64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let .Stream(id) = v else { return v }
+    let out = vm.h.list([])
+    if limit == 0 {
+        // Taking nothing still claims the stream.
+        if !(vm.h.lists[id.to_u64()][0] is .Func(_)) { fail vm.err("EXPR_INVALID", "stream already has a consumer", pos) }
+        vm.h.lists[id.to_u64()][0] = Val.Unset
+        return out
+    }
+    vm.stack.push(v)
+    vm.stack.push(out)
+    let c = Consumer { node: NONE, slot: 0, boxed: false, base: 0, func: NONE, list: vm.stack.len() - 1, limit, template: false }
+    let _ = vm.produce(id, c, pos)?
+    vm.stack.truncate(vm.stack.len() - 2)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+
+@inline
+fn Vm.idle(mut vm: Vm) needs { std.sys.Env, std.sys.ProcSys, std.sys.Clock, std.os.Libc, Posix } fails { Err } {
+    if vm.stage_held { vm.heed(-1)? }
+    if vm.h.debt > vm.h.threshold && vm.busy == 0 { vm.collect() }
+}
+
+/// Evaluates an expression statement operand. A direct call keeps the current
+/// idleness, so long-running functions called this way can still collect.
+/// What it prints counts once it succeeds.
+fn Vm.operand(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if vm.preparing { return vm.bare_operand(id)? }
+    let shown = vm.held.len()
+    vm.preparing = true
+    let r = try vm.bare_operand(id)
+    vm.preparing = false
+    if vm.held.len() > shown { vm.accept_held(shown, r is .Err(x) && x.id < STOPPING) }
+    r?
+}
+
+/// Prints or drops what was held back since `from`.
+fn Vm.accept_held(mut vm: Vm, from: u64, drop: bool) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !drop {
+        for k in from..vm.held.len() {
+            let x = vm.held[k].clone()
+            vm.printing(x.0, x.1.view_of(), x.2)
+            if x.0 {
+                vm.flush()
+                let _ = vm.send(vm.err_fd, x.1.view_of())
+            } else { vm.emit(x.1.view_of()) }
+            vm.printed()
+        }
+    }
+    vm.held.truncate(from)
+}
+
+fn Vm.bare_operand(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    if n.op == Op.Group { return vm.bare_operand(n.a)? }
+    if n.op == Op.Call { return vm.eval_call(n)? }
+    vm.busy += 1
+    let v = vm.eval(id)?
+    vm.busy -= 1
+    v
+}
+
+fn Vm.assign(mut vm: Vm, n: Node, v: Val) {
+    if n.flag & 1 != 0 { vm.g.vals[n.c.to_u64()] = v } else {
+        let at = vm.base + n.c.to_u64()
+        if n.flag & HOISTED != 0 && vm.stack[at] is .Cell(c) {
+            vm.h.cells[c.to_u64()] = v
+            return
+        }
+        vm.stack[at] = if n.flag & BOXED != 0 { vm.h.cell(v) } else { v }
+    }
+}
+
+/// Whether a top-level node does something, rather than declare a name.
+fn Vm.is_statement(vm: Vm, id: u32) -> bool {
+    match vm.code.nodes[id.to_u64()].op {
+        .Nop | .Def | .Lazy | .Default | .Append | .RuleE | .Declare | .Generate | .Include | .Import | .FromImport | .Export | .Unit | .Unitary | .Enter | .Drop => false,
+        _ => true,
+    }
+}
+
+pub fn Vm.exec(mut vm: Vm, id: u32) -> Flow needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    match n.op {
+        .Block => {
+            let count = vm.code.count(n.a)
+            let marking = vm.marking
+            vm.marking = false
+            for k in 0..count {
+                let step = vm.code.item(n.a, k)
+                if vm.passed > 0 {
+                    vm.passed -= 1
+                    continue
+                }
+                let done = try vm.exec(step)
+                if marking && vm.dry && done is .Err(e) && e.id == DEFERRED {
+                    // What follows may still be known.
+                    if vm.code.nodes[step.to_u64()].op == Op.Eval { vm.mark_statement() } else { vm.marked += 1 }
+                    continue
+                }
+                let flow = done?
+                if !vm.held.is_empty() { vm.print_held() }
+                vm.idle()?
+                if marking && vm.is_statement(step) {
+                    if vm.keep && !vm.dry && vm.code.nodes[step.to_u64()].op == Op.Eval && vm.code.nodes[step.to_u64()].flag == 1 { vm.mark_event("target-value", "${statement_fields(vm.marked)},\"value\":${vm.typed(vm.shown)}") }
+                    vm.mark_statement()
+                }
+                if !(flow is .Next) { return flow }
+            }
+        }
+        .Cmd | .Pipe | .CmdAnd | .CmdOr | .Accept | .Conn => vm.command_statement(id)?,
+        .Let => {
+            if vm.dry { fail Err { id: DEFERRED } }
+            let r = try vm.operand(n.b)
+            // A session forgets what it could not bind again.
+            if r is .Err(_) && vm.desk.on && n.flag & 1 != 0 { vm.g.vals[n.c.to_u64()] = Val.Unset }
+            vm.assign(n, r?)
+        }
+        .Set => {
+            let v = vm.operand(n.b)?
+            match n.flag & 15 {
+                0 => {
+                    let at = vm.base + n.c.to_u64()
+                    if n.flag & BOXED != 0 {
+                        if vm.stack[at] is .Cell(c) { vm.h.cells[c.to_u64()] = v }
+                    } else { vm.stack[at] = v }
+                }
+                1 => { vm.g.vals[n.c.to_u64()] = v }
+                2 => { if vm.h.funcs[vm.func.to_u64()].caps[n.c.to_u64()] is .Cell(c) { vm.h.cells[c.to_u64()] = v } }
+                _ => {
+                    let name = vm.h.names[n.a.to_u64()].clone()
+                    fail vm.err("REF_MISSING", "set has no enclosing `let $name`", n.pos)
+                }
+            }
+        }
+        .Eval => {
+            let e = vm.code.nodes[n.a.to_u64()]
+            if e.op == Op.Capture && n.flag & 1 == 0 {
+                // A bare capture streams its output like a command.
+                let text = vm.capture(e.a, e.pos)?
+                vm.emit(text)
+            } else {
+                let v = vm.operand(n.a)?
+                if vm.keep { vm.shown = v }
+                if n.flag == 2 && !vm.desk.on && vm.holds_callable(v, NONE) {
+                    // The whole statement is at fault.
+                    fail vm.err("EXPR_INVALID", "callable is invocation-scoped; apply it immediately instead of publishing it", n.pos)
+                }
+            }
+        }
+        .If => {
+            vm.busy += 1
+            // In a session, what selects sources sees files only by explicit grant.
+            let selects = vm.planning && !vm.selecting_sources && vm.iterating == 0 && vm.includes(n)
+            let near = selects && vm.session && vm.caps.read.here
+            if near { vm.caps.read = Grant.none() }
+            if selects { vm.selecting_sources = true }
+            // An imported module only needs its definitions.
+            if vm.importing && !vm.code.includes(id) { return Flow.Next }
+            let c = try vm.eval(n.a)
+            if near { vm.caps.read = Grant.local() }
+            if c is .Err(e) && selects {
+                vm.frame(e, "condition", "source selection", n.pos + 3)
+                vm.include_frames(e.id.to_u64())
+            }
+            if selects { vm.selecting_sources = false }
+            let c = c?.truthy()
+            vm.busy -= 1
+            if c { return vm.exec(n.b)? }
+            if n.c != NONE { return vm.exec(n.c)? }
+        }
+        .For | .ForFrom | .While | .Exit | .SetEnv | .Defer | .With if vm.dry => {}
+        .Unit => {
+            let outer = vm.unit
+            vm.unit = vm.g.open_unit(if outer > 0 { outer } else { vm.module_at(n.pos) })
+            let at = vm.base + n.c.to_u64()
+            let v = Val.Int(vm.unit.to_i64())
+            vm.stack[at] = if n.flag & BOXED != 0 { vm.h.cell(v) } else { v }
+            let flow = try vm.exec(n.a)
+            vm.unit = outer
+            return flow?
+        }
+        .For => {
+            vm.iterating += 1
+            let flow = try vm.for_in(n)
+            vm.iterating -= 1
+            return flow?
+        }
+        .ForFrom => { return vm.for_from(n)? }
+        .While => {
+            while true {
+                if vm.deadline > 0 && now_ns() > vm.deadline { fail vm.err("RECIPE_TIMEOUT", "recipe timed out", n.pos) }
+                vm.busy += 1
+                let c = vm.eval(n.a)?.truthy()
+                vm.busy -= 1
+                if !c { break }
+                match vm.exec(n.b)? {
+                    .Break => { break }
+                    .Return(v) => { return Flow.Return(v) }
+                    _ => {}
+                }
+                // A WebAssembly host runs other processes during its calls.
+                if std.os.target() is .Wasm { let _ = now_ns() }
+                vm.idle()?
+            }
+        }
+        .Break => { return Flow.Break }
+        .Continue => { return Flow.Continue }
+        .Return => {
+            if n.a == NONE { return Flow.Return(Val.Nil) }
+            return Flow.Return(vm.operand(n.a)?)
+        }
+        .Yield => {
+            let v = vm.operand(n.a)?
+            vm.stack.push(v)
+            vm.yield(v, n.pos)?
+            vm.stack.truncate(vm.stack.len() - 1)
+        }
+        .Exit => {
+            if vm.cleaning {
+                let e = vm.err("PHASE_INVALID", "exit requires an active execution boundary outside finalization", n.pos)
+                if n.a != NONE { vm.errs.all[e.id.to_u64()].past = vm.end_of(vm.code.nodes[n.a.to_u64()].pos) }
+                fail e
+            }
+            let code: i64 = 0
+            if n.a != NONE {
+                let v = vm.operand(n.a)?
+                let .Int(k) = v else { fail vm.err("EXPR_INVALID", "exit status must be an integer from 0 through 255", vm.code.nodes[n.a.to_u64()].pos) }
+                if k < 0 || k > 255 { fail vm.err("EXPR_INVALID", "exit status must be an integer from 0 through 255", vm.code.nodes[n.a.to_u64()].pos) }
+                code = k
+            }
+            vm.exit_code = code
+            vm.exit_at = n.pos
+            fail Err { id: EXITING }
+        }
+        .Def => {
+            if n.flag & 1 != 0 {
+                if !vm.g.more[n.c.to_u64()].is_empty() { fail vm.err("DEF_INVALID", "duplicate definition: ${vm.h.names[n.a.to_u64()]}", n.pos) }
+                vm.g.vals[n.c.to_u64()] = vm.eval(n.b)?
+            } else {
+                // The cell exists before the closure so that it can recur.
+                let at = vm.base + n.c.to_u64()
+                if n.flag & BOXED != 0 && n.flag & HOISTED == 0 { vm.stack[at] = vm.h.cell(Val.Unset) }
+                let f = vm.eval(n.b)?
+                if vm.stack[at] is .Cell(c) && n.flag & BOXED != 0 { vm.h.cells[c.to_u64()] = f } else { vm.stack[at] = f }
+            }
+        }
+        .Lazy => vm.define(n)?,
+        .Enter => {
+            for k in 0..vm.code.count(n.a) {
+                let e = vm.code.item(n.a, k)
+                let boxed = e & BOXED_SLOT != 0
+                let at = vm.base + (if boxed { e - BOXED_SLOT } else { e }).to_u64()
+                vm.stack[at] = if boxed { vm.h.cell(Val.Unset) } else { Val.Unset }
+            }
+        }
+        .SetEnv => {
+            if vm.planning || vm.deciding || vm.inert {
+                let e = vm.err("PHASE_INVALID", "environment assignment requires an action phase", n.pos)
+                vm.whole_line(e, n.pos)
+                fail e
+            }
+            let name = vm.scalar_of(n.a)?
+            if name.is_empty() || name.contains("=") { fail vm.err("EXPR_INVALID", "environment assignment requires a valid name string", vm.inner_pos(vm.code.nodes[n.a.to_u64()].pos)) }
+            let v = vm.operand(n.b)?
+            if v is .Nil {
+                if vm.may_unset.contains(name) { vm.env_set(name, .None) } else {
+                    let e = vm.err("CAP_DENIED", "environment removal is not authorized for $name", n.pos)
+                    vm.errs.all[e.id.to_u64()].past = vm.end_of(vm.code.nodes[n.b.to_u64()].pos)
+                    fail e
+                }
+            } else {
+                if !(v is .Str(_) || v is .Path(_) || v is .Int(_) || v is .Float(_)) {
+                    let e = vm.err("EXPR_INVALID", "environment assignment requires a string, number, path, or nil", vm.code.nodes[n.b.to_u64()].pos)
+                    fail e
+                }
+                let text = vm.text_of(v, vm.code.nodes[n.b.to_u64()].pos)?
+                // Whoever adds a variable may remove it again.
+                if vm.env_peek(name).is_none() && !vm.may_unset.contains(name) { vm.may_unset.push(name.clone()) }
+                if name == "PATH" {
+                    // Programs are looked up along the new path until the unit ends.
+                    if vm.units > 0 { vm.env_log.push(("\0", vm.search.clone())) }
+                    vm.search = .Some(text.clone())
+                }
+                let k = vm.hidden.len()
+                for j in 0..vm.hidden.len() { if vm.hidden[j].0 == name && k == vm.hidden.len() { k = j } }
+                if k < vm.hidden.len() {
+                    // The overlay stays in force; the variable below it changes.
+                    vm.hidden[k].1 = .Some(text.clone())
+                    let at = vm.hidden[k].2
+                    if at < vm.env_log.len() && vm.env_log[at].0 == name { vm.env_log[at].1 = .Some(text) }
+                } else { vm.env_set(name, .Some(text)) }
+            }
+        }
+        .Defer => {
+            // Cleanup sees the locals as they are now.
+            let locals: Vec<Val> = []
+            let slots = if vm.func == NONE { vm.stack.len() - vm.base } else { vm.code.protos[vm.h.funcs[vm.func.to_u64()].proto.to_u64()].slots.to_u64() }
+            for k in vm.base..std.num.min(vm.base + slots, vm.stack.len()) {
+                let v = vm.stack[k]
+                locals.push(if v is .Cell(c) { vm.h.cell(vm.h.cells[c.to_u64()]) } else { v })
+            }
+            vm.hold_stage()
+            vm.defers.push(Deferred { node: vm.settled(n.a)?, locals, func: vm.func })
+        }
+        .Background => { let _ = vm.background(n.a, n.pos, false)? }
+        .MatchE => {
+            let subject = vm.operand(n.a)?
+            vm.busy += 1
+            let arm = vm.match_arm(n, subject)?
+            vm.busy -= 1
+            if arm != NONE { return vm.exec(arm)? }
+        }
+        .With => { return vm.with_block(n)? }
+        .Include => vm.include(n)?,
+        .Import => vm.import(n)?,
+        .FromImport => vm.import_names(n)?,
+        .Export => {
+            let module = vm.module_at(n.pos)
+            let at = n.pos + 6
+            for k in 0..vm.code.count(n.a) {
+                at = vm.word_after(at, vm.h.names[vm.code.item(n.a, k).to_u64()])
+                vm.exports.push((module, vm.code.item(n.a, k), at))
+            }
+        }
+        .Declare => {
+            let v = vm.operand(n.a)?
+            vm.register(v, n.pos)?
+        }
+        .Generate => {
+            if vm.look { vm.trace.reset([]) }
+            let v = vm.operand(n.a)?
+            vm.trace.on = false
+            let from = vm.declared.len()
+            vm.originate(v, n.pos)
+            let r = try vm.register(v, n.pos)
+            if r is .Err(e) && vm.errs.all[e.id.to_u64()].code == "TGT_AMBIG" { vm.frame(e, "generate", "registration", n.pos) }
+            r?
+            if vm.look { vm.note_generated(from) }
+        }
+        .Stream => {}
+        .Nop => {}
+        .Broken => { fail Err { id: n.a } }
+        .Refuse => { fail vm.refused(n) }
+        _ => { let _ = vm.operand(id)? }
+    }
+    Flow.Next
+}
+
+/// Registers `NAME = EXPR`, `NAME ?= EXPR` or `NAME += EXPR`.
+fn Vm.define(mut vm: Vm, n: Node) fails { Err } {
+    let i = n.c.to_u64()
+    if n.flag & 8 == 0 {
+        // A nested definition is a `[value, thunk]` pair in its slot.
+        let at = vm.base + n.c.to_u64()
+        let pair = vm.h.list([Val.Unset])
+        if n.flag & HOISTED != 0 && vm.stack[at] is .Cell(c) { vm.h.cells[c.to_u64()] = pair } else if n.flag & BOXED != 0 { vm.stack[at] = vm.h.cell(pair) } else { vm.stack[at] = pair }
+        let f = vm.closure(vm.code.nodes[n.b.to_u64()].a)
+        if pair is .List(id) { vm.h.lists[id.to_u64()].push(f) }
+        return
+    }
+    let taken = vm.g.lazy[i] != NONE || !vm.g.more[i].is_empty()
+    match n.flag & 6 {
+        0 => {
+            if taken {
+                let name = vm.h.names[n.a.to_u64()].clone()
+                let e = vm.err("DEF_INVALID", if vm.g.owners[i] >= UNITS { "duplicate included definition: $name" } else { "duplicate definition: $name" }, n.pos)
+                let k = e.id.to_u64()
+                let at = vm.defined_at(i)
+                vm.errs.all[k].past = n.pos + name.len().to_u32()
+                if vm.g.owners[i] >= UNITS { fail e }
+                // How each of the two files came to be included.
+                for p in [n.pos, at] { for f in vm.inclusions(p) { vm.errs.all[k].frames.push(f.clone()) } }
+                vm.errs.all[k].included = !vm.errs.all[k].frames.is_empty()
+                vm.errs.all[k].related.push(("original declaration", at, at + name.len().to_u32()))
+                vm.errs.all[k].tips.push("use ?= for an intended module default; otherwise remove the duplicate declaration or unintended repeated include")
+                fail e
+            }
+            vm.g.lazy[i] = n.b
+        }
+        2 => {
+            if !taken && !(vm.g.vals[i] is .Unset) { fail vm.err("DEF_INVALID", "duplicate definition: ${vm.h.names[n.a.to_u64()]}", n.pos) }
+            vm.g.more[i].push(n.b)
+            // A condition may have read the value before this contribution.
+            vm.g.vals[i] = Val.Unset
+        }
+        _ => {
+            let owner = vm.g.owners[i]
+            let outside = owner >= UNITS && vm.g.visible(vm.g.parents.lookup(owner) ?? 0, vm.g.names[i]).is_some()
+            if !taken && !outside { vm.g.lazy[i] = n.b }
+        }
+    }
+}
+
+fn Vm.for_in(mut vm: Vm, n: Node) -> Flow needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let slot = vm.base + n.c.to_u64()
+    let items = vm.operand(vm.code.item(n.a, 1))?
+    if items is .Pat(_) {
+        let mark = vm.stack.len()
+        vm.stack.push(items)
+        items = vm.lib(Lib.Wildcard, mark, vm.code.nodes[vm.code.item(n.a, 1).to_u64()].pos)?
+        vm.stack.truncate(mark)
+    }
+    // The slot below the loop variable keeps the collection alive.
+    vm.stack[slot - 1] = items
+    let boxed = n.flag & BOXED != 0
+    let list: u64 = match items {
+        .List(id) => id.to_u64(),
+        .Stream(id) => {
+            let c = Consumer { node: n.b, slot: n.c, boxed, base: vm.base, func: vm.func, list: 0, limit: -1, template: false }
+            return vm.produce(id, c, n.pos)?
+        }
+        // A dry run does not know every value.
+        .Nil if vm.dry => { return Flow.Next }
+        _ => { fail vm.err("EXPR_INVALID", "for iterable must be a list, stream, or path pattern", vm.code.nodes[vm.code.item(n.a, 1).to_u64()].pos) }
+    }
+    let k: u64 = 0
+    while k < vm.h.lists[list].len() {
+        let v = vm.h.lists[list][k]
+        vm.stack[slot] = if boxed { vm.h.cell(v) } else { v }
+        let from = vm.declared.len()
+        let flow = try vm.exec(n.b)
+        if vm.context.is_empty() && (flow is .Err(_) || vm.declared.len() > from) { vm.iterated(n, from, k, if flow is .Err(e) { .Some(e) } else { .None }) }
+        match flow? {
+            .Break => { break }
+            .Return(v) => { return Flow.Return(v) }
+            _ => {}
+        }
+        vm.idle()?
+        k += 1
+    }
+    Flow.Next
+}
+
+/// Notes the iteration that declared rules or failed while declaring.
+fn Vm.iterated(mut vm: Vm, n: Node, from: u64, k: u64, failed: Option<Err>) {
+    if vm.func != NONE && vm.depth > 1 || !vm.code.sources[vm.source_of(n.pos)].kame { return }
+    let label = "${vm.h.names[vm.code.item(n.a, 0).to_u64()]} #${k + 1}"
+    let at = vm.code.sources[vm.source_of(n.pos)].base
+    let text = vm.code.sources[vm.source_of(n.pos)].text.view_of()
+    // The frame points at the loop variable.
+    let j = (n.pos - at).to_u64() + 3
+    while j < text.len && is_blank(text[j]) { j += 1 }
+    for d in from..vm.declared.len() {
+        let r = vm.declared[d].to_u64()
+        vm.rules[r].origin.push(Frame { kind: "iteration", label: label.clone(), pos: at + j.to_u32() })
+    }
+    let .Some(e) = failed else { return }
+    vm.frame(e, "iteration", label, at + j.to_u32())
+    if e.id >= STOPPING || !vm.code.gathers(n.b) { return }
+    match vm.errs.all[e.id.to_u64()].code {
+        "CAP_DENIED" | "REF_MISSING" | "ENV_VAR_MISSING" | "OP_UNKNOWN" => vm.errs.all[e.id.to_u64()].tips.push("Each iteration includes files into its own scope. If the files share definitions, include them together with `include ...LIST`."),
+        _ => {}
+    }
+}
+
+/// Marks the rules of `v` as registered by the `generate` at `pos`.
+fn Vm.originate(mut vm: Vm, v: Val, pos: u32) {
+    match v {
+        .Rule(id) => vm.rules[id.to_u64()].origin.push(Frame { kind: "generate", label: "registration", pos }),
+        .List(id) => {
+            for k in 0..vm.h.lists[id.to_u64()].len() {
+                let x = vm.h.lists[id.to_u64()][k]
+                vm.originate(x, pos)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn Vm.with_block(mut vm: Vm, n: Node) -> Flow needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    // Both settings are known, in the order written, before either applies.
+    let vars: Vec<(str, Option<str>)> = []
+    let env_first = n.a != NONE && n.b != NONE && vm.code.nodes[n.b.to_u64()].pos < vm.code.nodes[n.a.to_u64()].pos
+    if env_first { vm.with_vars(n, mut vars)? }
+    let d = ""
+    if n.a != NONE {
+        d = vm.scalar_of(n.a)?
+        if d.is_empty() { fail vm.err("EXPR_INVALID", "with cwd must not be empty", n.pos) }
+        if !is_dir(d) {
+            // The directory matters to the first command under it.
+            let body = vm.code.nodes[n.c.to_u64()]
+            fail vm.no_directory(d, if body.op == Op.Block && vm.code.count(body.a) > 0 { vm.code.nodes[vm.code.item(body.a, 0).to_u64()].pos } else { n.pos })
+        }
+    }
+    if n.b != NONE && !env_first { vm.with_vars(n, mut vars)? }
+    let mark = vm.unit_begin()
+    let seen = vm.hidden.len()
+    let base = vm.base_dir.clone()
+    let outer = vm.outer_cd
+    vm.overlay_env(vars)
+    if n.a != NONE {
+        if vm.search_dir.is_empty() { vm.search_dir = vm.dir.clone() }
+        if vm.base_dir.is_empty() { vm.base_dir = vm.dir.clone() }
+        vm.outer_cd = true
+        let old = vm.old_dir.clone()
+        let moved = try vm.change_dir(d, n.pos)
+        vm.old_dir = old
+        if moved is .Err(e) {
+            vm.hidden.truncate(seen)
+            vm.base_dir = base
+            vm.outer_cd = outer
+            vm.unit_end(mark)
+            fail e
+        }
+    }
+    let r = try vm.finalized(n.c)
+    vm.hidden.truncate(seen)
+    let to = if n.a != NONE && !outer && !vm.base_dir.is_empty() && vm.base_dir != mark.1 { vm.base_dir.clone() } else { "" }
+    vm.base_dir = base
+    vm.outer_cd = outer
+    vm.unit_end(mark)
+    if !to.is_empty() && r is .Ok(_) { vm.change_dir(to, n.pos)? }
+    r?
+}
+
+fn Vm.with_vars(mut vm: Vm, n: Node, mut vars: Vec<(str, Option<str>)>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let r = vm.operand(n.b)?
+    if (try vm.env_pairs(r, "with", mut vars, n.pos)) is .Err(e) {
+        // Point at the setting.
+        let s = vm.source_of(n.pos)
+        let base = vm.code.sources[s].base
+        let text = vm.code.sources[s].text
+        let from = (n.pos - base).to_u64()
+        let end = std.bytes.find_byte(text.view_of(), from, text.len(), '\n')
+        let line = std.text.from_utf8_lossy(text.view_range(from, end))
+        if (try line.find(" env:")) is .Ok(k) {
+            let stop = line.rfind(" cwd:") ?? 0
+            if stop < k { stop = line.len() }
+            let i = e.id.to_u64()
+            vm.errs.all[i].pos = n.pos + k.to_u32() + 1
+            vm.errs.all[i].past = n.pos + line[..stop].trim_end().len().to_u32()
+        }
+        fail e
+    }
+}
+
+/// Gives programs `vars`, which expressions do not see.
+pub fn Vm.overlay_env(mut vm: Vm, vars: Vec<(str, Option<str>)>) {
+    for v in vars {
+        if !vm.hidden.any({ h => h.0 == v.0 }) { vm.hidden.push((v.0.clone(), vm.env.lookup_str(v.0), vm.env_log.len())) }
+        vm.env_set(v.0, v.1.clone())
+    }
+}
+
+/// Environment and directory changes after `unit_begin` end at `unit_end`.
+pub fn Vm.unit_begin(mut vm: Vm) -> (u64, str, str) {
+    vm.units += 1
+    (vm.env_log.len(), vm.dir.clone(), vm.old_dir.clone())
+}
+
+pub fn Vm.unit_end(mut vm: Vm, mark: (u64, str, str)) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.units -= 1
+    while vm.env_log.len() > mark.0 {
+        let .Some(e) = vm.env_log.try_pop() else { break }
+        if e.0 == "\0" {
+            vm.search = e.1.clone()
+            vm.paths = Map.new()
+            continue
+        }
+        vm.env_dirty = true
+        if e.0 == "PATH" { vm.paths = Map.new() }
+        if e.1 is .Some(old) { vm.env.insert(e.0.clone(), old.clone()) } else { let _ = vm.env.remove(e.0) }
+    }
+    if vm.old_dir != mark.2 { vm.old_dir = mark.2.clone() }
+    if vm.dir != mark.1 {
+        vm.dir = mark.1.clone()
+        let _ = chdir(vm.dir)
+    }
+}
+
+pub fn Vm.change_dir(mut vm: Vm, to: str, pos: u32) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let target = if to == "-" { vm.old_dir.clone() } else { to.clone() }
+    if !chdir(target) { fail vm.err("FS_ERR", "cannot change directory: $target", pos) }
+    vm.old_dir = vm.dir.clone()
+    vm.dir = cwd()
+    vm.paths = Map.new()
+}
+
+pub fn chdir(path: str) -> bool needs { Posix } {
+    let c = std.bytes.of_str(path)
+    c.push(0)
+    (try Posix.chdir_bytes(c)).ok().is_some()
+}
+
+/// Text of a scalar used as a word, path or environment value.
+pub fn Vm.text_of(mut vm: Vm, v: Val, pos: u32) -> str fails { Err } {
+    let buf = std.bytes.Bytes.new()
+    if !vm.h.push_scalar(mut buf, v) || std.bytes.find_byte(buf.view_of(), 0, buf.len(), 0) < buf.len() {
+        fail vm.err("EXPR_INVALID", "command argument requires a scalar without NUL bytes", pos)
+    }
+    (try buf.to_str()).ok() ?? ""
+}
+
+pub fn Vm.scalar_of(mut vm: Vm, id: u32) -> str needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let v = vm.operand(id)?
+    vm.text_of(v, vm.code.nodes[id.to_u64()].pos)?
+}
+
+pub fn Vm.source_of(vm: Vm, pos: u32) -> u64 {
+    let k = vm.code.sources.len()
+    while k > 1 && vm.code.sources[k - 1].base > pos { k -= 1 }
+    if k == 0 { 0 } else { k - 1 }
+}
+
+fn no_pair() -> (i32, i32) { (-1, -1) }

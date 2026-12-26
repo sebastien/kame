@@ -1,0 +1,445 @@
+// JSON Lines: machine-readable lifecycle events, values and diagnostics.
+//
+// Everything a program writes goes through a relay process, which wraps the
+// bytes as `stdout` and `stderr` events of the target that produced them.
+namespace kame
+
+/// One line on the real stdout; short lines from several processes never mix.
+fn Vm.event(vm: Vm, kind: str, rest: str) needs { std.sys.Clock, Posix, std.os.Libc } {
+    if vm.hushed { return }
+    if vm.marks_fd >= 0 { return vm.mark("{\"schema\":1,\"type\":\"$kind\"$rest}\n") }
+    let _ = vm.send(vm.event_fd, std.bytes.of_str("{\"schema\":1,\"type\":\"$kind\"$rest}\n"))
+}
+
+fn json_text(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    push_json_text(mut b, s)
+    b.to_str() ?? ""
+}
+
+/// The fields that identify a target in every event about it.
+fn target_fields(name: str, node: u64, kind: str, full: str) -> str {
+    ",\"target\":${json_text(name)},\"node\":$node,\"generation\":0,\"attempt\":1,\"resource\":{\"kind\":\"$kind\",\"name\":${json_text(full)}}"
+}
+
+const STATEMENT: str = "<statement>"
+
+fn statement_fields(k: u64) -> str { target_fields(STATEMENT, k + 1, "definition", "<statement:$k>") }
+
+/// A value with explicit types, so that nothing is lost to JSON's own.
+fn Heap.push_typed(h: Heap, mut out: std.bytes.Bytes, v: Val) {
+    out.push_str("{\"kind\":\"${h.kind(v)}\"")
+    match v {
+        .Nil => {}
+        .Bool(_) | .Int(_) => {
+            out.push_str(",\"data\":")
+            let _ = h.push_json(mut out, v)
+        }
+        .Float(x) => {
+            out.push_str(",\"data\":")
+            if x.is_finite() { let _ = h.push_json(mut out, v) } else {
+                let s = std.bytes.Bytes.new()
+                let _ = h.push_scalar(mut s, v)
+                push_json_text(mut out, s.to_str() ?? "")
+            }
+        }
+        .List(id) => {
+            out.push_str(",\"items\":[")
+            let first = true
+            for x in h.lists[id.to_u64()] {
+                if !first { out.push_byte(',') }
+                first = false
+                h.push_typed(mut out, x)
+            }
+            out.push_byte(']')
+        }
+        .Rec(id) => {
+            out.push_str(",\"fields\":[")
+            for k in 0..h.recs[id.to_u64()].keys.len() {
+                if k > 0 { out.push_byte(',') }
+                out.push_str("{\"name\":")
+                push_json_text(mut out, h.names[h.recs[id.to_u64()].keys[k].to_u64()])
+                out.push_str(",\"value\":")
+                h.push_typed(mut out, h.recs[id.to_u64()].vals[k])
+                out.push_byte('}')
+            }
+            out.push_byte(']')
+        }
+        .Bytes(id) => push_data(mut out, h.blobs[id.to_u64()]),
+        .Sym(id) => {
+            out.push_str(",\"data\":")
+            push_json_text(mut out, h.names[id.to_u64()])
+        }
+        _ => {
+            let s = std.bytes.Bytes.new()
+            if h.push_scalar(mut s, v) {
+                out.push_str(",\"data\":")
+                push_json_text(mut out, s.to_str() ?? "")
+            }
+        }
+    }
+    out.push_byte('}')
+}
+
+fn push_data(mut out: std.bytes.Bytes, bytes: [u8]) {
+    out.push_str(",\"data\":")
+    if (try std.bytes.to_str(bytes)) is .Ok(s) {
+        push_json_text(mut out, s)
+        out.push_str(",\"encoding\":\"utf-8\"")
+        return
+    }
+    out.push_byte('"')
+    out.push_str(std.enc.base64_str(bytes, std.enc.Base64.Standard))
+    out.push_str("\",\"encoding\":\"base64\"")
+}
+
+fn Vm.typed(vm: Vm, v: Val) -> str {
+    let b = std.bytes.Bytes.new()
+    vm.h.push_typed(mut b, v)
+    b.to_str() ?? "null"
+}
+
+/// A failure as a JSON object; `rest` holds further members.
+fn Vm.failure_json(vm: Vm, e: Err, rest: str) -> str {
+    let i = e.id.to_u64()
+    if i >= vm.errs.all.len() { return "{\"code\":\"RECIPE_FAIL\",\"severity\":\"error\",\"message\":\"recipe exited unsuccessfully\"$rest}" }
+    let out = "{\"code\":\"${vm.errs.all[i].code}\",\"severity\":\"error\",\"message\":${json_text(vm.errs.all[i].message)}"
+    if vm.errs.all[i].pos > 0 && vm.code.sources.len() > 0 {
+        let x = vm.extent(i)
+        out.push(",\"source\":${json_text(vm.shown_source(x.0))},\"span\":{\"start\":${x.1},\"end\":${x.2}}")
+    }
+    if !vm.errs.all[i].notes.is_empty() { out.push(",\"notes\":${json_list(vm.errs.all[i].notes)}") }
+    if !vm.errs.all[i].related.is_empty() {
+        out.push(",\"related\":[")
+        for k in 0..vm.errs.all[i].related.len() {
+            let r = vm.errs.all[i].related[k].clone()
+            let s = vm.source_of(r.1)
+            let base = vm.code.sources[s].base
+            out.push("${if k > 0 { "," } else { "" }}{\"message\":${json_text(r.0)},\"source\":${json_text(vm.shown_source(s))},\"span\":{\"start\":${r.1 - base},\"end\":${r.2 - base}}}")
+        }
+        out.push("]")
+    }
+    if !vm.errs.all[i].frames.is_empty() {
+        out.push(",\"frames\":[")
+        for k in 0..vm.errs.all[i].frames.len() {
+            let f = vm.errs.all[i].frames[k].clone()
+            if k > 0 { out.push(",") }
+            out.push("{${if f.kind.is_empty() { "" } else { "\"kind\":\"${f.kind}\"," }}\"label\":${json_text(vm.frame_label(f))}")
+            if f.pos > 0 {
+                let x = vm.frame_extent(f)
+                out.push(",\"source\":${json_text(vm.shown_source(x.0))},\"span\":{\"start\":${x.1},\"end\":${x.2}}")
+            }
+            out.push("}")
+        }
+        out.push("]")
+    }
+    if rest.is_empty() && !vm.errs.all[i].target.is_empty() { out.push(",\"target\":${json_text(vm.errs.all[i].target)}${if vm.errs.all[i].code == "TGT_AMBIG" { "" } else { ",\"targetStack\":[${json_text(vm.errs.all[i].target)}]" }}") }
+    out.push(rest)
+    if !vm.errs.all[i].tips.is_empty() { out.push(",\"tips\":${json_list(vm.errs.all[i].tips)}") }
+    if vm.errs.all[i].code == "FS_PUBLISHED" { out.push(",\"cause\":{\"kind\":\"publication\",\"message\":\"\",\"published\":true,\"stagedRemoved\":false}") }
+    if vm.errs.all[i].status > 0 {
+        let x = vm.errs.all[i].clone()
+        out.push(if x.exited { ",\"cause\":{\"kind\":\"exit\",\"message\":\"\"" } else { ",\"cause\":{\"kind\":\"process\",\"message\":\"process exited\"" })
+        if !x.program.is_empty() { out.push(",\"program\":${json_text(x.program)}") }
+        out.push(",\"status\":${x.status}")
+        if x.signal != 0 { out.push(",\"signal\":${x.signal}") }
+        if x.kept >= 0 {
+            out.push(",\"outputWasStreamed\":true")
+            if x.kept > 0 || x.cut & 1 != 0 { out.push(",\"stdoutTruncated\":${x.cut & 1 != 0},\"stdoutLimit\":${x.kept}") }
+            if x.kept > 0 || x.cut & 2 != 0 { out.push(",\"stderrTruncated\":${x.cut & 2 != 0},\"stderrLimit\":${x.kept}") }
+        }
+        out.push("}")
+    }
+    out.push("}")
+    out
+}
+
+fn summary_event(command: str, status: u64, ms: u64, complete: u64, failed: u64) -> str {
+    let word = if status >= 128 { "cancelled" } else if status != 0 { "failure" } else { "success" }
+    ",\"command\":\"$command\",\"status\":\"$word\",\"exitStatus\":$status,\"elapsedMS\":$ms${if command == "tools" || command == "cat" || command == "render" { "" } else { ",\"completed\":$complete,\"failed\":$failed,\"cancelled\":0" }}"
+}
+
+// ---------------------------------------------------------------------------
+// The output relay
+
+struct Relay { marks: i32, acks: i32, old_marks: i32, old_acks: i32, pid: i32, out: i32, err: i32, old_out: i32, old_err: i32 }
+
+/// Sends this process's output through a relay that labels it with `target`.
+///
+/// With `log`, what was printed is also reported there, up to `most` bytes
+/// for each stream.
+fn Vm.start_relay(mut vm: Vm, target: str, log: i32, most: u64) -> Relay needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let out = vm.pipe(0)?
+    let err = vm.pipe(0)?
+    let marks = vm.pipe(0)?
+    let acks = vm.pipe(0)?
+    vm.flush()
+    // Each write stays an event of its own, however the reader is scheduled.
+    if vm.json { for fd in [out.write, err.write] { keep_writes_apart(fd) } }
+    let pid = vm.fork(0)?
+    if pid == 0 {
+        let _ = Posix.close(out.write)
+        let _ = Posix.close(err.write)
+        let _ = Posix.close(marks.write)
+        let _ = Posix.close(acks.read)
+        vm.marks_fd = -1
+        let cut = vm.relay(target, out.read, err.read, marks.read, acks.write, log, most)
+        quit(cut)
+    }
+    let _ = Posix.close(out.read)
+    let _ = Posix.close(err.read)
+    let _ = Posix.close(marks.read)
+    let _ = Posix.close(acks.write)
+    let r = Relay { marks: marks.write, acks: acks.read, old_marks: vm.marks_fd, old_acks: vm.acks_fd, pid, out: out.write, err: err.write, old_out: vm.out_fd, old_err: vm.err_fd }
+    vm.out_fd = out.write
+    vm.err_fd = err.write
+    vm.marks_fd = marks.write
+    vm.acks_fd = acks.read
+    r
+}
+
+/// Closes the relayed streams and waits until every event is written. Returns
+/// which streams printed more than the limit: 1 for output, 2 for errors.
+fn Vm.stop_relay(mut vm: Vm, r: Relay) -> i64 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.flush()
+    let _ = Posix.close(r.out)
+    let _ = Posix.close(r.err)
+    let _ = Posix.close(r.marks)
+    let _ = Posix.close(r.acks)
+    vm.out_fd = r.old_out
+    vm.err_fd = r.old_err
+    vm.marks_fd = r.old_marks
+    vm.acks_fd = r.old_acks
+    if vm.stuck {
+        for _ in 0..50 {
+            if reap(r.pid, false) is .Some(x) { return x.status & 3 }
+            pause(5 * 1000000)
+        }
+        // The reader of the events is gone or asleep: nothing more reaches it.
+        kill_tree(r.pid, 9)
+        silence(vm.event_fd)
+    }
+    let end = reap(r.pid, true)
+    if end is .Some(x) { x.status & 3 } else { 0 }
+}
+
+fn Vm.relay(vm: Vm, target: str, out: i32, err: i32, from: i32, acks: i32, log: i32, most: u64) -> i32 needs { std.sys.Clock, std.os.Libc, Posix } {
+    let fds: [i32; 2] = [out, err]
+    let bufs: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let kept: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
+    let cut: [bool; 2] = [false, false]
+    let sizes: [u64; 2] = [0, 0]
+    let marks = from
+    let marked = std.bytes.Bytes.new()
+    // Members that belong to the output of the moment.
+    let about = ""
+    while fds[0] >= 0 || fds[1] >= 0 {
+        let batch = std.os.poll_batch(-1, 1)
+        for k in 0..2 { batch.items[k] = std.os.PollFd { fd: fds[k], events: 1, revents: 0 } }
+        batch.items[2] = std.os.PollFd { fd: marks, events: 1, revents: 0 }
+        // An event that is already here only waits for output that is, too.
+        let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(3), if marked.is_empty() { -1 } else { 0 })
+        // An event follows the output that was written before it.
+        if batch.items[0].revents == 0 && batch.items[1].revents == 0 && batch.items[2].revents != 0 {
+            if read_fd(marks, mut marked, 65536) == 0 {
+                let _ = Posix.close(marks)
+                marks = -1
+            } else if readable(fds[0], 0) || readable(fds[1], 0) { continue }
+        }
+        if !marked.is_empty() && batch.items[0].revents == 0 && batch.items[1].revents == 0 {
+            // Several commands may report at once; each waits for its own answer.
+            if marked.len() < 3 || !marked.view_of().ends_with(std.bytes.of_str("\n.\n")) { continue }
+            // What was cut off within a character ends here.
+            for k in 0..2 {
+                if !vm.json || bufs[k].is_empty() { continue }
+                let line = std.bytes.Bytes.new()
+                line.push_str(target)
+                if about.starts_with(",\"request\"") { line.push_str(about) }
+                push_data(mut line, bufs[k].view_of())
+                vm.event(if k == 0 { "stdout" } else { "stderr" }, line.to_str() ?? "")
+                bufs[k].clear()
+            }
+            let ready = std.bytes.Bytes.new()
+            let answers = std.bytes.Bytes.new()
+            let text = marked.view_of()
+            let from: u64 = 0
+            while from < text.len {
+                let end = std.bytes.find_byte(text, from, text.len, '\n')
+                match text[from] {
+                    '.' => answers.push_byte('.'),
+                    '=' => { about = std.text.from_utf8_lossy(text[from + 1..end]) }
+                    _ => {
+                        ready.push_bytes(text[from..end])
+                        ready.push_byte('\n')
+                    }
+                }
+                from = end + 1
+            }
+            let _ = vm.send(vm.event_fd, ready.view_of())
+            marked.clear()
+            let _ = write_fd(acks, answers.view_of())
+        }
+        for k in 0..2 {
+            if fds[k] < 0 || batch.items[k].revents == 0 { continue }
+            let had = bufs[k].len()
+            let got = read_fd(fds[k], mut bufs[k], 65536)
+            let ended = got == 0
+            // Long writes arrive in whole pages.
+            while vm.json && got == 4096 && bufs[k].len() - had < 65536 && readable(fds[k], 0) { got = read_fd(fds[k], mut bufs[k], 65536) }
+            sizes[k] += bufs[k].len() - had
+            if ended {
+                let _ = Posix.close(fds[k])
+                fds[k] = -1
+            }
+            if log >= 0 {
+                let n = std.num.min(bufs[k].len(), most - kept[k].len())
+                kept[k].push_bytes(bufs[k].view_range(0, n))
+                if n < bufs[k].len() { cut[k] = true }
+            }
+            if !vm.json {
+                let _ = write_fd(if k == 0 { vm.out_fd } else { vm.err_fd }, bufs[k].view_of())
+                bufs[k].clear()
+                continue
+            }
+            let whole = if ended || log >= 0 { bufs[k].len() } else { whole_text(bufs[k].view_of()) }
+            if whole == 0 { continue }
+            let line = std.bytes.Bytes.new()
+            line.push_str(target)
+            if about.starts_with(",\"request\"") { line.push_str(about) }
+            push_data(mut line, bufs[k].view_range(0, whole))
+            if about.starts_with(",\"span\"") { line.push_str(about) }
+            vm.event(if k == 0 { "stdout" } else { "stderr" }, line.to_str() ?? "")
+            bufs[k].consume(whole)
+        }
+    }
+    let over: i32 = (if sizes[0] > most { 1 } else { 0 }) + (if sizes[1] > most { 2 } else { 0 })
+    if log < 0 { return over }
+    for k in 0..2 {
+        if kept[k].is_empty() { continue }
+        let kind = if k == 0 { "x" } else { "y" }
+        let mode = if cut[k] { "t" } else { "u" }
+        let text = kept[k].to_str() ?? ""
+        if text.is_empty() {
+            mode = "b"
+            text = std.enc.base64_str(kept[k].view_of(), std.enc.Base64.Standard)
+        }
+        let _ = write_fd(log, "L\t$kind\t$mode\t${escape(text)}\n")
+    }
+    over
+}
+
+/// The length of `b` without a UTF-8 sequence cut off at its end.
+fn whole_text(b: [u8]) -> u64 {
+    let k = b.len
+    let back: u64 = 0
+    while k > 0 && back < 3 && b[k - 1] >= 128 && b[k - 1] < 192 {
+        k -= 1
+        back += 1
+    }
+    if k == 0 || b[k - 1] < 192 { return b.len }
+    let need: u64 = if b[k - 1] >= 240 { 3 } else if b[k - 1] >= 224 { 2 } else { 1 }
+    if back < need { k - 1 } else { b.len }
+}
+
+/// Passes an event through the relay, between what is printed before and after.
+fn Vm.mark_event(mut vm: Vm, kind: str, rest: str) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.flush()
+    vm.event(kind, rest)
+}
+
+/// Hands whole lines to the relay and waits until they are written. A line
+/// that starts with `=` holds members for the output that follows.
+fn Vm.mark(vm: Vm, lines: str) needs { std.os.Libc, std.sys.Clock, Posix } {
+    if !write_fd(vm.marks_fd, "$lines.\n") { return }
+    while vm.deadline > 0 {
+        let now = now_ns()
+        if now >= vm.deadline { return }
+        if readable(vm.acks_fd, std.num.min((vm.deadline - now) / 1000000 + 1, 1000).to_i32()) { break }
+    }
+    let answer = std.bytes.Bytes.new()
+    let _ = read_fd(vm.acks_fd, mut answer, 1)
+}
+
+/// Whether what a recipe does is reported as it happens.
+fn Vm.reports(vm: Vm) -> bool { vm.json && !vm.hushed && vm.marks_fd >= 0 && !vm.who.is_empty() }
+
+/// Reports a file or program that the recipe turned out to need.
+fn Vm.tell_need(vm: Vm, path: str, times: u64) needs { std.os.Libc, std.sys.Clock, Posix } {
+    if !vm.reports() || path.is_empty() { return }
+    for _ in 0..times { vm.event("dependency", "${vm.who},\"dependency\":{\"node\":0,\"resource\":{\"kind\":\"file\",\"name\":${json_text(path)}}}") }
+}
+
+/// The members that describe an effect of the call at `pos`.
+fn Vm.effect_fields(mut vm: Vm, kind: str, data: [u8], pos: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(vm.who)
+    push_data(mut b, data)
+    b.push_str(",\"effect\":\"$kind\"")
+    if pos != 0 { b.push_str(vm.span_member(pos)) }
+    b.to_str() ?? ""
+}
+
+fn Vm.span_member(mut vm: Vm, pos: u32) -> str {
+    let n = vm.errs.all.len()
+    let _ = vm.err("", "", pos)
+    if n >= vm.errs.all.len() { return "" }
+    vm.errs.all[n].whole = true
+    let x = vm.extent(n)
+    vm.errs.all.truncate(n)
+    ",\"span\":{\"start\":${x.1},\"end\":${x.2}}"
+}
+
+/// Reports one top-level statement, after everything it printed.
+fn Vm.mark_statement(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.mark_event("target-completed", statement_fields(vm.marked))
+    vm.marked += 1
+    vm.completed += 1
+}
+
+/// Runs one source as a labelled statement and reports how it ended.
+fn Vm.statement(mut vm: Vm, q: Request, k: u64) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let relay = vm.start_relay(",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0", -1, 0)?
+    vm.marking = q.sources[k].lang != Lang.Expr
+    let r = try vm.fragment(q, k)
+    vm.marking = false
+    vm.stop_relay(relay)
+    let who = statement_fields(vm.marked)
+    if r is .Err(e) {
+        vm.marked += 1
+        if e.id == EXITING {
+            who = who.replace(",\"resource\"", ",\"termination\":{\"status\":${vm.exit_code}},\"resource\"")
+            if vm.exit_code == 0 {
+                vm.completed += 1
+                vm.event("target-completed", who)
+            } else {
+                vm.failed += 1
+                vm.event("target-failed", who)
+            }
+        } else {
+            vm.failed += 1
+            vm.event("target-failed", "$who,\"diagnostic\":${vm.failure_json(e, "")}")
+        }
+        fail e
+    }
+    if r is .Ok(true) && q.sources[k].lang == Lang.Expr { vm.event("target-value", "$who,\"value\":${vm.typed(vm.shown)}") }
+    if q.sources[k].lang == Lang.Expr {
+        vm.marked += 1
+        vm.completed += 1
+        vm.event("target-completed", who)
+    }
+    false
+}
+
+/// Announces what `out!` or `err!` is about to print.
+fn Vm.printing(mut vm: Vm, error: bool, data: [u8], pos: u32) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !vm.reports() || vm.out_fd == MEMORY { return }
+    vm.flush()
+    let who = vm.effect_fields(if error { "err" } else { "out" }, data, pos)
+    vm.mark("{\"schema\":1,\"type\":\"effect\"$who}\n=${vm.span_member(pos)}\n")
+}
+
+fn Vm.printed(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if !vm.reports() || vm.out_fd == MEMORY { return }
+    vm.flush()
+    vm.mark("=\n")
+}

@@ -1,5 +1,9 @@
 # Kash performance audit — 2026-11-25
 
+> This audit is about the Go implementation, which Kame no longer uses; its paths
+> refer to commit `80552207`. See [The implementation](implementation.md#measurements)
+> for current measurements.
+
 **The combined implementation reduces CPU in record loops, memory in large collections, and time waiting for the next interactive prompt.** The table below compares release builds on identical inputs. The later sections preserve the original audit of Kame 0.7.2 at `366d6c5662a6` and its separate prototype experiments.
 
 ## Compact value follow-up — 2026-12-16
@@ -137,7 +141,7 @@ The largest native slowdowns are **per item or per command**, not per byte of st
 
 ### 1. Reuse record storage; read short records at their current offset
 
-[`ReadRecord` and `km_record_next`](../src/go/kame/host/posix/record.go) allocate a 65,537-byte buffer for each regular-file record, including EOF. They discard everything after the first delimiter and re-read it on the next iteration. `ReadRecord` alone was 59.7% of sampled allocated bytes on 10k records.
+`ReadRecord` and `km_record_next` (`src/go/kame/host/posix/record.go`) allocate a 65,537-byte buffer for each regular-file record, including EOF. They discard everything after the first delimiter and re-read it on the next iteration. `ReadRecord` alone was 59.7% of sampled allocated bytes on 10k records.
 
 * **Smallest change:** keep the full-size buffer on the cursor until close. A matched 10k run went from **1,845 to 1,401 ms CPU**, and from **1,200 to 497 MiB** total Go allocation. Clear the vacated reader slot on close so the backing array cannot pin the buffer.
 * **Reduce bytes copied too:** try a 256-byte positional read first; only if it fills without a delimiter, retry the same offset using the cursor's full-size buffer. On an 80,000-byte file of 8-byte records, `strace` counted **10,001 `pread64` calls** in both versions, returning **386,959,120 vs 2,556,032 bytes**. These are bytes returned by the kernel, not physical disk traffic. In this paired run CPU was **1,662 → 1,305 ms**, wall **1,487 → 1,231 ms**, total Go allocation **1,200 → 497 MiB**, peak RSS **16.28 → 16.48 MiB**. At 1k records CPU was **133 → 112 ms**; at 128 × 32 KiB it was **41 → 37 ms**. Buffer reuse accounts for virtually all the allocation win; the short probe's distinct benefit is less re-reading.
@@ -147,7 +151,7 @@ The largest native slowdowns are **per item or per command**, not per byte of st
 
 ### 2. Avoid redundant history processing on Enter
 
-[`replHistory.update`](../src/go/kame/cmd/kame/repl_history.go) reads, decodes, prunes and encodes the store under lock. An eligible submission records the entry, then the next prompt refreshes the same store. Pruning also marshals individual entries to enforce byte quotas.
+`replHistory.update` (`src/go/kame/cmd/kame/repl_history.go`) reads, decodes, prunes and encodes the store under lock. An eligible submission records the entry, then the next prompt refreshes the same store. Pruning also marshals individual entries to enforce byte quotas.
 
 A prototype compared a digest of the **freshly locked, read** file against the last successfully committed snapshot. When bytes, options and validity times still matched, it reused the screened entries; a refresh with no change skipped JSON processing. Two real PTY sessions per version, in opposite order, produced these ranges of per-session medians:
 
@@ -169,15 +173,15 @@ With the session still alive just before `session.Free()`, a forced-GC snapshot 
 | Reuse one two-operand slice on the evaluation context | 1,392 → 1,244 | **412 → 290** | 141.87 → 143.44 | — |
 | Set `GOGC=50` instead of the default | 1,392 → 1,530 | — | **141.87 → 111.32** | — |
 
-**For footprint:** move rare metadata off [`core.Value`](../src/go/kame/core/value.go) before considering a general value-representation rewrite. Every list element, even a string or integer, currently carries the module handle, owner and signature. Moving just those fields saved 32 bytes/element on amd64. The prototype passed core/eval tests and 68 native/Node module checks. Review the exported Go struct fields, including any external embedders, module identity/signatures and owner lifetime; reuse one metadata object per module rather than allocating one per reference. Re-run module-heavy and collection-heavy workloads.
+**For footprint:** move rare metadata off `core.Value` (`src/go/kame/core/value.go`) before considering a general value-representation rewrite. Every list element, even a string or integer, currently carries the module handle, owner and signature. Moving just those fields saved 32 bytes/element on amd64. The prototype passed core/eval tests and 68 native/Node module checks. Review the exported Go struct fields, including any external embedders, module identity/signatures and owner lifetime; reuse one metadata object per module rather than allocating one per reference. Re-run module-heavy and collection-heavy workloads.
 
-**For CPU/churn:** in [`argumentValuesMode`](../src/go/kame/lang/eval/operation_memo.go) and [`operation`](../src/go/kame/lang/eval/application.go), lend scratch to one call at a time and return it only after synchronous completion and cleanup. The prototype eliminated ~200k allocations (3.71M → 3.51M). Eval and operation tests passed. Before shipping, test copied contexts, nested and reentrant calls, aliases, escaping callables, spread, suspension/resumption and cancellation; never recycle an operand still held by a memo. Profile callback binding creation again afterwards. `GOGC=50` is a measured per-job tradeoff, not a recommended global default.
+**For CPU/churn:** in `argumentValuesMode` (`src/go/kame/lang/eval/operation_memo.go`) and `operation` (`src/go/kame/lang/eval/application.go`), lend scratch to one call at a time and return it only after synchronous completion and cleanup. The prototype eliminated ~200k allocations (3.71M → 3.51M). Eval and operation tests passed. Before shipping, test copied contexts, nested and reentrant calls, aliases, escaping callables, spread, suspension/resumption and cancellation; never recycle an operand still held by a memo. Profile callback binding creation again afterwards. `GOGC=50` is a measured per-job tradeoff, not a recommended global default.
 
 ### 4. Remove copies from the ordinary command path
 
-Native Kash already runs supported system `echo` arguments in-process: a trace of 100 iterations saw **zero `echo` execs**, plus one `seq`. In a 10k-iteration allocation profile, [`captureRequest`](../src/go/kame/lang/eval/process.go) accounted for 56.4% cumulatively; [`shellValue`](../src/go/kame/program/host_events.go) and [`processResult`](../src/go/kame/lang/eval/process_expression.go) built separate completion records (10.1% and 8.6% flat). Cumulative and flat percentages must not be added.
+Native Kash already runs supported system `echo` arguments in-process: a trace of 100 iterations saw **zero `echo` execs**, plus one `seq`. In a 10k-iteration allocation profile, `captureRequest` (`src/go/kame/lang/eval/process.go`) accounted for 56.4% cumulatively; `shellValue` (`src/go/kame/program/host_events.go`) and `processResult` (`src/go/kame/lang/eval/process_expression.go`) built separate completion records (10.1% and 8.6% flat). Cumulative and flat percentages must not be added.
 
-**First change:** mark the finished payload shareable immediately before `c.Submit`, so [`Queue.Submit`](../src/go/kame/host/queue.go) acquires an owner instead of deep-cloning a record the caller is about to free. Seven paired runs of the unchanged 1k builtin loop: **111 → 102 ms CPU**, **45.0 → 40.0 MiB allocated** and **222k → 203k allocations**. A 1k straight-line script went **139 → 130 ms CPU**; the pipeline control was essentially flat (**254 → 255 ms**). The eval, program and host Go tests passed. **Gate:** verify ownership across queue transfer, rejected submission, cancellation and forwarding to the portable host. Preserve PATH overrides, tool tracking, grants, redirections, output ordering and failure/signal/per-stage results before tackling completion records.
+**First change:** mark the finished payload shareable immediately before `c.Submit`, so `Queue.Submit` (`src/go/kame/host/queue.go`) acquires an owner instead of deep-cloning a record the caller is about to free. Seven paired runs of the unchanged 1k builtin loop: **111 → 102 ms CPU**, **45.0 → 40.0 MiB allocated** and **222k → 203k allocations**. A 1k straight-line script went **139 → 130 ms CPU**; the pipeline control was essentially flat (**254 → 255 ms**). The eval, program and host Go tests passed. **Gate:** verify ownership across queue transfer, rejected submission, cancellation and forwarding to the portable host. Preserve PATH overrides, tool tracking, grants, redirections, output ordering and failure/signal/per-stage results before tackling completion records.
 
 Large *source files* also have a different footprint from a loop running one statement many times. With 100 / 1,000 / 4,000 separately authored `echo x` statements, peak RSS was **14.6 / 18.6 / 37.5 MiB**; after GC with the session alive it was **0.50 / 3.11 / 11.87 MiB of heap**. The 4k live profile attributed ~91% cumulatively to the command-graph parser. If generated scripts are a priority, measure AST size and retained source spans before changing the executor.
 
@@ -196,7 +200,7 @@ Fresh Node 24.18.0 processes, three checked samples, using a newly built WASI mo
 | 1k `if` + `echo` | 11,264 | 8,607 | 180 |
 | 100k map/filter | 13,747 | 9,114 | 583 |
 
-On the same 100-iteration trace, the Node host **executed `echo` 100 times**. If shell loops matter on this backend, benchmark a Node fast path for the same narrowly supported utility arguments as [native](../src/go/kame/host/posix/builtins.go), retaining execution of custom PATH programs. This is a hypothesis, not a measured speedup. The value-layout prototype **did** lower map/filter's Node peak from **582 to 545 MiB** in a separate paired run. These RSS figures include V8, the host and WASM; they do not measure live Go objects or WASM linear memory alone.
+On the same 100-iteration trace, the Node host **executed `echo` 100 times**. If shell loops matter on this backend, benchmark a Node fast path for the same narrowly supported utility arguments as native (`src/go/kame/host/posix/builtins.go`), retaining execution of custom PATH programs. This is a hypothesis, not a measured speedup. The value-layout prototype **did** lower map/filter's Node peak from **582 to 545 MiB** in a separate paired run. These RSS figures include V8, the host and WASM; they do not measure live Go objects or WASM linear memory alone.
 
 ## How to reproduce
 

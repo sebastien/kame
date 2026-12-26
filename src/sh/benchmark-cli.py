@@ -68,7 +68,7 @@ def publication(command, env, root, count):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--samples', type=int, default=5)
-    parser.add_argument('--native', type=Path, default=Path(os.environ.get('CLI_BIN', 'build/kame.debug')))
+    parser.add_argument('--native', type=Path, default=Path(os.environ.get('CLI_BIN', 'dist/kame')))
     parser.add_argument('--wrapper', type=Path, default=Path('dist/kame.js'))
     args = parser.parse_args()
     if args.samples < 1:

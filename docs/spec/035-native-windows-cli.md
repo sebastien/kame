@@ -11,8 +11,8 @@ runtime conformance.
 
 ## Current implementation limits
 
-The current Windows release bundle ships the launcher and its Node/WASM
-runtime (015). The native CLI requirements below remain acceptance targets.
+There is no native Windows build. The release bundle ships `kame.cmd` and the
+Node/WASM runtime (015). The native CLI requirements below remain acceptance targets.
 Launch-time descendant containment and directory durability require validation
 on Windows.
 
@@ -26,7 +26,7 @@ on Windows.
    specs 005, 009, 015, and 027: target selection, `do` commands, diagnostics,
    human and JSON events, streams, exit codes, environment overrides, working
    directory, retry, timeout, cache, and watch behavior.
-3. The Windows host implements every method of `host.ProgramHost`, including
+3. The Windows host implements
    filesystem metadata and reads, atomic file publication, cache locks, wall
    and monotonic clocks, structured single-process and pipeline execution,
    bounded output retention, cancellation, and disposal.

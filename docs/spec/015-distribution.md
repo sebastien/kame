@@ -6,11 +6,12 @@ revision: 3
 
 ## Purpose
 
-Kame ships standalone Go native binaries and a Node/WebAssembly backend. The
+Kame ships native binaries for Linux and a Node/WebAssembly backend for other
+systems. The
 source-tree `bin/kame` launcher selects, verifies and caches a pinned release.
 `Kamefile` describes the build. The repository `Makefile` is only a portable
-make bootstrap that provisions Kame and forwards goals to it. Building the Go
-release artifacts does not require a C compiler.
+make bootstrap that provisions Kame and forwards goals to it. Building needs the Blood
+compiler, and `wasm-ld` and `wasm-opt` for WebAssembly.
 
 ## Release Artifacts
 
@@ -22,29 +23,29 @@ assets are published under
 | --- | --- |
 | `kame-linux-x86_64` | Linux amd64 native CLI |
 | `kame-linux-arm64` | Linux ARM64 native CLI |
-| `kame-darwin-x86_64` | macOS Intel native CLI |
-| `kame-darwin-arm64` | macOS Apple Silicon native CLI |
-| `kame-windows-x64.zip` | Windows Go launcher, JS/WASM pair, ESM package metadata and `VERSION` |
-| `kame.js`, `kame.wasm` | Node CLI and Go WASI preview-1 reactor |
+| `kame-windows-x64.zip` | `kame.cmd`, JS/WASM pair, ESM package metadata and `VERSION` |
+| `kame.js`, `kame.wasm` | Node CLI and its module |
 | `VERSION` | Pinned release version |
 | `PROVENANCE.json` | Version, source revision, creation time and asset digests |
 | `SHA256SUMS` | Sorted SHA-256 manifest including provenance |
 | `SHA256SUMS.sig` | Ed25519 signature over the exact checksum manifest |
 
-Native binaries use `CGO_ENABLED=0`. Download the matching platform binary,
+macOS has no native binary yet: `kame/platform.blood` has its paths, but they were
+never run there. Download the matching platform binary,
 rename it to `kame`, make it executable and run `./kame --help`.
 There is no APE or `kame.com` artifact. Other systems can use Node/WASM where
 Node and the required host capabilities are available.
 
-The Windows archive must be extracted together. Its `kame.exe` launcher invokes
+The Windows archive must be extracted together. Its `kame.cmd` starts
 Node with the adjacent `kame.js`; Node 18+ is required. `package.json` identifies
 that wrapper as an ES module, and `VERSION` supplies its release version. The
 standalone JS/WASM downloads must also stay adjacent; rename the wrapper to
 `kame.mjs`, or use a directory with ESM package
 metadata. npm ships the same JS/WASM runtime pair.
 
-`make release-assets` cross-builds all four native binaries and the Windows
-archive through incremental Kamefile rules, and builds the WASM pair. `make dist-native` stages the current host
+`make release-assets` builds both native binaries, the WASM pair and the Windows
+archive through incremental Kamefile rules. The binary of the other architecture
+needs a C compiler for it to link, named by `KAME_CROSS_CC`. `make dist-native` stages the current host
 binary under `dist/native/OS-ARCH/kame`. Those development directories are not
 release attachments. `make dist-release` stages exactly the required flat assets
 and signs them; missing files, symlinks or unexpected release assets are errors.
@@ -64,8 +65,8 @@ A checksum without a verified signature does not authorize execution.
 The manifest contains `<64 lowercase hex digits>  <asset>` lines sorted by name.
 Provenance is covered by that manifest. Runtime identity comes from build
 metadata or verified adjacent provenance, never merely a requested environment
-version selector. The native CLI reports runtime `Go`; the JS wrapper reports
-runtime `WASM`.
+version selector. Both the native CLI and the JS wrapper report runtime
+`Blood`.
 
 ## Version and cache
 
@@ -91,7 +92,7 @@ private distribution.
 ## Backend selection and dispatch
 
 `KAME_BACKEND` accepts `native`, `wasm` or `auto` (default). Native selection
-supports Linux and Darwin on x86-64 and ARM64, using `uname` to select the signed
+supports Linux on x86-64 and ARM64, using `uname` to select the signed
 asset. A forced native selection on another platform fails clearly.
 
 Auto selection honors a usable cached choice, otherwise probes the matching
@@ -112,16 +113,14 @@ script is embedded in `#| ` comment lines, extracted with `sed` and run via
 `sh -c`, which keeps make's stdin for Kame and makes `make -n` echo one line.
 
 It selects the first of: `KAME=PATH`; a source build at
-`.kame/bootstrap/source/kame` when `./src/go/kame/go.mod` and Go are present;
+`.kame/bootstrap/source/kame` when `./workspace.blood` and `blood` are present;
 an installed `.kame/bootstrap/VERSION/kame`; a `kame` on `PATH` whose
 `--version` reports `KAME_VERSION`; otherwise it installs the native release.
 `KAME_VERSION` defaults to `./VERSION`. The source build is rebuilt whenever a
-Go source, module file or `VERSION` is newer, so a checkout never builds itself
-with a different Kame. For missing local dependencies the source bootstrap
-clones the `.gitdeps` pins into temporary siblings and publishes each checkout
-only after the pinned revision is selected. Existing checkouts are left alone.
+Blood source, `build.sh` or `VERSION` is newer, so a checkout never builds itself
+with a different Kame.
 
-Installation supports Linux and Darwin on x86-64 and ARM64. It downloads the
+Installation supports Linux on x86-64 and ARM64. It downloads the
 platform asset and `SHA256SUMS` from `KAME_RELEASE_URL` (default: the
 `vKAME_VERSION` GitHub release of `KAME_REPOSITORY`) and installs only on a
 digest match. Without a trusted key this establishes integrity, not authorship;
@@ -135,7 +134,7 @@ select a goal naming an existing file. Make's `-n` and `-jN` become `-n` and
 `--jobs=N`, and the recipe runs under `-n` so Kame performs the dry run.
 Command-line assignments, read from `MAKEFLAGS`, are forwarded except the
 bootstrap settings (`KAME`, `KAME_VERSION`, `KAME_REPOSITORY`,
-`KAME_RELEASE_URL`, `KAME_BOOTSTRAP`, `GO`, `KAME_MAKEFILE`). A goal containing
+`KAME_RELEASE_URL`, `KAME_BOOTSTRAP`, `KAME_MAKEFILE`). A goal containing
 `/` is prefixed with `./` so it names a file. GNU Make normalizes away a
 leading `./`, so a top-level file goal without another `/` reaches Kame as a
 bare target name; invoke Kame directly for those. Kame's exit status is make's.
@@ -212,9 +211,6 @@ regenerates nor reattaches notes.
 
 ## Verification
 
-Go package tests, native process ownership tests, repeated in-process CLI tests,
-native/WASM conformance, import-table inspection and signed fixture tests cover
-the shipped implementations. Release-script tests mock GitHub, npm and secrets;
-they must never contact a real publishing service. Native CI runs on Linux and
-macOS; cross-compilation also verifies both supported CPU architectures and the
-Windows launcher.
+Package tests, native/Node conformance and signed fixture tests cover the shipped
+implementations. Release-script tests mock GitHub, npm and secrets; they must
+never contact a real publishing service.

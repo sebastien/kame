@@ -1,0 +1,592 @@
+// Rule, task and service declarations of the full-fidelity tree.
+namespace kame.syntax
+
+@derive(Copy, Eq)
+pub enum RK { File, Task, Cached, Service }
+@derive(Copy, Eq)
+pub enum OK { Name, Path, Template, Expression, String, Wildcard }
+
+/// An output or prerequisite; `text` is its authored spelling.
+pub struct Goer {
+    pub kind: OK
+    pub text: str
+    pub span: Sp
+    pub path: bool = false
+    pub order_only: bool = false
+    pub sequence_end: bool = false
+    pub template: Option<Tpl> = Option.None
+    pub goal: Option<Goal> = Option.None
+}
+pub struct TaskArg { pub name: str, pub default: str, pub optional: bool, pub span: Sp }
+pub struct RLine { pub text: str, pub span: Sp, pub template: Option<Tpl> = Option.None }
+
+pub struct Rule {
+    pub kind: RK
+    pub always: bool = false
+    pub span: Sp
+    pub header: Sp
+    pub comment: str = ""
+    pub metadata: u32 = NO
+    pub value: u32 = NO
+    pub args: Vec<TaskArg> = []
+    pub outputs: Vec<Goer> = []
+    pub inputs: Vec<Goer> = []
+    pub body: Vec<RLine> = []
+    /// Root of the recipe as a document, when it has directives.
+    pub doc: u32 = NO
+}
+
+/// First `want` outside double quotes and delimiters in `s[from..to]`.
+pub fn top_level(s: Vec<u8>, from: u64, to: u64, want: u8) -> Option<u64> {
+    let depth: i64 = 0
+    let quoted = false
+    let k = from
+    while k < to {
+        let b = s[k]
+        if quoted {
+            if b == '\\' { k += 1 } else if b == '"' { quoted = false }
+        } else if b == '"' { quoted = true } else if b == '(' || b == '[' || b == '{' { depth += 1 } else if b == ')' || b == ']' || b == '}' { depth -= 1 } else if b == want && depth == 0 {
+            return .Some(k)
+        }
+        k += 1
+    }
+    .None
+}
+
+/// End of the line at `at`, past continuations outside strings.
+pub fn Px.logical_end(p: Px, at: u64) -> u64 {
+    let quoted = false
+    let k = at
+    while k < p.n {
+        let b = p.s[k]
+        if b == '\n' { return k }
+        if b == '\\' {
+            if !quoted && p.cont(k) != k {
+                k = p.cont(k)
+                continue
+            }
+            if p.at(k + 1) == '\\' || p.at(k + 1) == '"' {
+                k += 2
+                continue
+            }
+        } else if b == '"' { quoted = !quoted }
+        k += 1
+    }
+    k
+}
+
+/// End of the source line at `at`.
+pub fn Px.line_end(p: Px, at: u64) -> u64 {
+    let k = at
+    while k < p.n && p.s[k] != '\n' { k += 1 }
+    k
+}
+
+pub fn Px.trim_white(p: Px, start: u64, end: u64) -> Sp {
+    let a = start
+    let b = end
+    while a < b && white(p.s[a]) { a += 1 }
+    while a < b && white(p.s[b - 1]) { b -= 1 }
+    Sp { start: a, end: b }
+}
+
+fn Px.take(mut p: Px, move got: Got) -> u32 {
+    let e = got.node
+    for d in move got.diags { p.diags.push(d) }
+    e
+}
+
+/// Length of the declaration keyword at `at`, or 0.
+pub fn Px.declaration_word(p: Px, at: u64) -> u64 {
+    for w in ["rule", "task", "service"] { if p.has(at, w) && (at + w.len() == p.n || white(p.s[at + w.len()])) { return w.len() } }
+    0
+}
+
+/// Reads a declaration used as a value; returns its index and moves past it.
+pub fn Px.rule_value(mut p: Px, start: u64, delimited: bool) -> u32 {
+    let end = if delimited { p.value_limit(start) } else { p.n }
+    let indent = p.structural.clone()
+    let old = p.enter(start, end, indent, false)
+    let r = p.declaration(start)
+    let next = r.span.end
+    p.rules.push(r)
+    let got = p.leave(move old, NO)
+    for d in move got.diags { p.diags.push(d) }
+    p.pos = next
+    (p.rules.len() - 1).to_u32()
+}
+
+// Where a delimiter of the enclosing value ends the declaration's line.
+fn Px.value_limit(p: Px, start: u64) -> u64 {
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let end = p.logical_end(start)
+    let k = start
+    while k < end {
+        let b = p.s[k]
+        if b == '\\' && quote != '\'' {
+            k += 2
+            continue
+        }
+        if quote != 0 { if b == quote { quote = 0 } } else if b == '"' || b == '\'' { quote = b } else if b == '(' || b == '[' || b == '{' { depth += 1 } else if b == ')' || b == ']' || b == '}' {
+            if depth == 0 { return k }
+            depth -= 1
+        } else if b == ',' && depth == 0 { return k }
+        k += 1
+    }
+    p.n
+}
+
+// Header words, split at blanks outside quotes and delimiters.
+fn Px.header_words(p: Px, from: u64, end: u64) -> Vec<Sp> {
+    let out: Vec<Sp> = []
+    let k = from
+    while k < end {
+        if white(p.s[k]) {
+            k += 1
+            continue
+        }
+        let next = continuation(p.s, k, end)
+        if next != k {
+            k = next
+            continue
+        }
+        let start = k
+        let depth: i64 = 0
+        let quoted = false
+        while k < end {
+            let b = p.s[k]
+            if !quoted && depth == 0 && continuation(p.s, k, end) != k { break }
+            if b == '\\' && k + 1 < end {
+                k += 2
+                continue
+            }
+            if quoted { if b == '"' { quoted = false } } else if b == '"' { quoted = true } else if b == '(' || b == '[' || b == '{' { depth += 1 } else if b == ')' || b == ']' || b == '}' { depth -= 1 } else if depth == 0 && white(b) { break }
+            k += 1
+        }
+        out.push(Sp { start, end: k })
+    }
+    out
+}
+
+/// Parses the declaration at `start`, up to the readable end.
+pub fn Px.declaration(mut p: Px, start: u64) -> Rule {
+    let line_end = p.logical_end(start)
+    let head = p.trim_white(start, line_end)
+    let end = head.end
+    let width = p.declaration_word(head.start)
+    let kind = if p.has(head.start, "task") { RK.Task } else if p.has(head.start, "service") { RK.Service } else { RK.File }
+    let r = Rule { kind, span: Sp { start, end: line_end }, header: head }
+    if width == 0 {
+        p.error(head.start, end, "expected rule, task or service")
+        return r
+    }
+    let from = p.trim_white(head.start + width, end).start
+    let words = p.header_words(from, end)
+    let skip: u64 = 0
+    if !words.is_empty() {
+        let w = p.slice(words[0].start, words[0].end)
+        if (kind == RK.File && w == "always") || (kind == RK.Task && w == "cached") {
+            if w == "always" { r.always = true } else { r.kind = RK.Cached }
+            from = words[0].end
+            skip = 1
+        }
+    }
+    let targets: Option<u64> = .None
+    let inputs: u64 = 0
+    let tail = end
+    for k in skip..words.len() {
+        let w = words[k]
+        let c = p.s[w.start]
+        if c == ';' || c == '=' || c == '#' {
+            tail = w.start
+            break
+        }
+        if c != ':' || w.end != w.start + 1 { continue }
+        if targets.is_some() {
+            p.error(w.start, w.end, "expected one prerequisite separator")
+            return r
+        }
+        targets = .Some(w.start)
+        inputs = w.end
+    }
+    p.rule_targets(mut r, from, targets ?? tail)
+    if targets.is_some() { p.rule_inputs(mut r, inputs, tail) }
+    p.classify_rule(r)
+    p.check_arguments(r)
+    let pos = tail
+    if pos < end && p.s[pos] == ';' {
+        let at = p.trim_white(pos + 1, end).start
+        if at == end || p.s[at] != '{' {
+            p.error(at, end, "rule metadata must be a record")
+            return r
+        }
+        let got = p.operand_prefix(at)
+        let past = got.end
+        r.metadata = p.take(move got)
+        if r.metadata == NO || p.kind(r.metadata) != K.Record {
+            p.error(at, past, "rule metadata must be a record")
+            return r
+        }
+        pos = past
+        line_end = p.logical_end(pos)
+    }
+    while pos < line_end && white(p.s[pos]) { pos += 1 }
+    if pos < line_end && p.s[pos] == '=' {
+        pos += 1
+        while pos < line_end && white(p.s[pos]) { pos += 1 }
+        if pos == line_end && pos + 1 < p.n && blank(p.s[pos + 1]) {
+            pos += 1
+            while pos < p.n && blank(p.s[pos]) { pos += 1 }
+        }
+        if pos == line_end {
+            p.error(pos, pos, "expected rule body expression")
+            return r
+        }
+        let got = p.value_prefix(pos, false)
+        pos = got.end
+        r.value = p.take(move got)
+        line_end = p.logical_end(pos)
+    }
+    let rest = p.trim_white(pos, line_end)
+    if rest.start < rest.end {
+        if p.s[rest.start] == '#' { r.comment = p.slice(rest.start, rest.end) } else { p.error(rest.start, rest.end, "unexpected declaration header text") }
+    }
+    r.header.end = rest.end
+    r.span.end = line_end
+    if r.value == NO {
+        let line = p.line_start(head.start)
+        let indent = if p.trim(line, head.start).start == head.start { p.slice(line, head.start) } else { "" }
+        p.recipe(mut r, line_end, indent)
+    }
+    r
+}
+
+fn has_expansion(s: str) -> bool { s.contains("$${") }
+fn quoted_text(s: str) -> bool { s.len() >= 2 && s.byte(0) == '"' && s.byte(s.len() - 1) == '"' }
+fn explicit_path(s: str) -> bool { s.starts_with("/") || s.starts_with("~/") || s.starts_with("./") || s.starts_with("../") }
+
+// The single value of a template, whatever it renders to.
+fn Tpl.computed(t: Tpl) -> bool { t.parts.len() == 1 && (t.parts[0].form == 1 || t.parts[0].form == 2) }
+fn Tpl.literal(t: Tpl) -> Option<str> {
+    if t.parts.is_empty() { return .Some("") }
+    if t.parts.len() == 1 && t.parts[0].form == 0 { .Some(t.parts[0].text.clone()) } else { .None }
+}
+
+fn Px.quoted_operand(mut p: Px, span: Sp) -> Tpl {
+    let got = p.quoted_template(span.start)
+    let end = got.end
+    let e = p.take(move got)
+    let out = Tpl { span, parts: [] }
+    if e == NO || end != span.end {
+        p.error(span.start, span.end, "expected one quoted rule operand")
+        return out
+    }
+    for x in p.x[e.to_u64()].parts {
+        let form: u8 = if x.node == NO { 0 } else if x.form == "$${" { 2 } else { 1 }
+        out.parts.push(TPart { form, text: x.text.clone(), node: x.node, span: x.span })
+    }
+    out
+}
+
+fn Px.take_goal(mut p: Px, move r: (Goal, Vec<Dg>), offset: u64) -> Goal {
+    for d in move r.1 {
+        d.span = Sp { start: d.span.start + offset, end: d.span.end + offset }
+        p.diags.push(d)
+    }
+    r.0
+}
+
+fn Px.rule_targets(mut p: Px, mut r: Rule, start: u64, end: u64) {
+    let items = p.header_words(start, end)
+    if items.is_empty() { return p.error(start, end, "expected rule output") }
+    // Brace blocks after a task name declare its arguments.
+    let blocks = items.len() >= 2 && r.kind != RK.File
+    for k in 1..items.len() {
+        let s = items[k]
+        if s.end - s.start < 3 || p.s[s.start] != '{' || p.s[s.end - 1] != '}' { blocks = false }
+    }
+    let words: Vec<Sp> = []
+    for k in 0..items.len() { if blocks && k > 0 { p.task_argument(mut r, items[k]) } else { words.push(items[k]) } }
+    if r.kind != RK.File {
+        let computed = false
+        for w in words { if has_expansion(p.slice(w.start, w.end)) { computed = true } }
+        if words.len() != 1 && !computed { p.error(start, end, "prefixed rule needs one target") }
+    }
+    for span in words {
+        let text = p.slice(span.start, span.end)
+        if r.kind == RK.File && text.byte(0) == '(' {
+            if text.len() < 2 || text.byte(text.len() - 1) != ')' {
+                p.error(span.start, span.end, "expected a parenthesized rule output expression")
+                continue
+            }
+            let e = p.take(p.range(span.start + 1, span.end - 1, "", false))
+            let template = Tpl { span, parts: [TPart { form: 1, node: e, span }] }
+            r.outputs.push(Goer { kind: OK.Expression, text, span, template: .Some(template) })
+            continue
+        }
+        let value = text.clone()
+        let expansion: Option<Tpl> = .None
+        let literal = false
+        if quoted_text(text) {
+            value = text[1..text.len() - 1].clone()
+            let t = p.quoted_operand(span)
+            if t.literal() is .Some(s) {
+                value = s
+                literal = true
+            }
+            expansion = .Some(t)
+        }
+        if (expansion.is_some() && !literal) || (expansion.is_none() && has_expansion(value)) {
+            if expansion.is_none() {
+                let t = p.template(span.start, span.end, '$')
+                for d in move t.1 { p.diags.push(d) }
+                expansion = .Some(t.0)
+            }
+            let computed = !quoted_text(text) && expansion is .Some(t) && t.computed()
+            r.outputs.push(Goer { kind: if computed { OK.Expression } else { OK.String }, text, span, template: move expansion })
+            continue
+        }
+        let path = explicit_path(value)
+        let templated = value.contains("{")
+        if expansion.is_some() && !path && r.kind == RK.File { p.error(span.start, span.end, "quoted literal output requires an explicit file path; use ./ for a file path") }
+        if !path && !templated && !valid_name(value) { p.error(span.start, span.end, "invalid rule target; use ./ for a file path") }
+        let out = Goer { kind: if path { OK.Path } else if templated { OK.Template } else { OK.Name }, text: text.clone(), span, path }
+        if templated {
+            out.goal = .Some(if expansion.is_some() { p.take_goal(quoted_goal(text, value), span.start + 1) } else { p.take_goal(goal(value, true), span.start) })
+        }
+        out.template = move expansion
+        r.outputs.push(out)
+    }
+}
+
+fn Px.task_argument(mut p: Px, mut r: Rule, span: Sp) {
+    let content = p.slice(span.start + 1, span.end - 1)
+    let cut: u64 = 0
+    while cut < content.len() && content.byte(cut) != '=' { cut += 1 }
+    let optional = cut < content.len()
+    let name = content[..cut].clone()
+    let default = if optional { content[cut + 1..].clone() } else { "" }
+    let clean = true
+    for k in 0..default.len() { if default.byte(k) == 0 || one_of("{} \t\r\n", default.byte(k)) { clean = false } }
+    if !binding_name(name) || !clean { return p.error(span.start, span.end, "invalid target argument name or default") }
+    for a in r.args { if a.name == name { return p.error(span.start, span.end, "duplicate target argument") } }
+    r.args.push(TaskArg { name, default, optional, span })
+}
+
+fn Px.check_arguments(mut p: Px, r: Rule) {
+    if r.args.is_empty() { return }
+    if r.outputs.len() != 1 || r.outputs[0].goal.is_some() || r.outputs[0].path {
+        p.error(r.header.start, r.header.end, "target arguments cannot be used with file or template targets")
+    }
+}
+
+fn ends_with_comma(s: str) -> bool {
+    if s.len() < 2 || s.byte(s.len() - 1) != ',' { return false }
+    let k = s.len() - 1
+    while k > 0 && s.byte(k - 1) == '\\' { k -= 1 }
+    (s.len() - 1 - k) % 2 == 0
+}
+
+fn path_glob(s: str) -> bool {
+    let k: u64 = 0
+    while k < s.len() {
+        if s.byte(k) == '\\' { k += 1 } else if one_of("*?[", s.byte(k)) { return true }
+        k += 1
+    }
+    false
+}
+
+fn Px.rule_inputs(mut p: Px, mut r: Rule, start: u64, end: u64) {
+    let items = p.header_words(start, end)
+    let ordered = false
+    for k in 0..items.len() {
+        let span = items[k]
+        let text = p.slice(span.start, span.end)
+        if text == "," {
+            let n = r.inputs.len()
+            if n == 0 || r.inputs[n - 1].sequence_end { p.error(span.start, span.end, "expected prerequisite before comma") } else { r.inputs[n - 1].sequence_end = true }
+            continue
+        }
+        let comma = ends_with_comma(text)
+        if comma {
+            text = text[..text.len() - 1].clone()
+            span.end -= 1
+            if ends_with_comma(text) || text == "," {
+                p.error(span.start, span.end, "invalid repeated prerequisite comma")
+                continue
+            }
+        }
+        if text == "|" {
+            if ordered || k + 1 == items.len() { p.error(span.start, span.end, "expected one order-only prerequisite section") }
+            ordered = true
+            continue
+        }
+        let input = Goer { kind: OK.Name, text: text.clone(), span, order_only: ordered, sequence_end: comma }
+        if quoted_text(text) {
+            input.kind = OK.String
+            input.template = .Some(p.quoted_operand(span))
+        } else if has_expansion(text) {
+            let r = p.template(span.start, span.end, '$')
+            let t = r.0
+            let diags = r.1
+            input.kind = if t.computed() { OK.Expression } else { OK.String }
+            // Paths with substitutions use the expression path grammar.
+            let first = t.parts[0].clone()
+            if input.kind == OK.String && (explicit_path(text) || (first.node != NO && first.span.end < span.end && p.s[first.span.end] == '/')) {
+                let got = p.range(span.start, span.end, "", true)
+                diags = std.mem.take(mut got.diags)
+                t = Tpl { span, parts: [TPart { form: 1, node: got.node, span }] }
+                input.kind = OK.Expression
+            }
+            for d in move diags { p.diags.push(d) }
+            input.template = .Some(t)
+        } else if text.contains("{") {
+            input.kind = OK.Template
+            input.goal = .Some(p.take_goal(goal(text, true), span.start))
+        } else if explicit_path(text) {
+            input.kind = OK.Path
+            if path_glob(text) {
+                input.kind = OK.Wildcard
+                let pattern = p.make(K.Path, span)
+                p.x[pattern.to_u64()].text = text.clone()
+                p.x[pattern.to_u64()].glob = true
+                let call = p.make_call("wildcard", span, [pattern])
+                input.template = .Some(Tpl { span, parts: [TPart { form: 1, node: call, span }] })
+            }
+        } else if !valid_name(text) {
+            p.error(span.start, span.end, "invalid rule input; use ./ for a file path, rather than a logical name")
+        }
+        r.inputs.push(input)
+    }
+    let n = r.inputs.len()
+    if n > 0 && r.inputs[n - 1].sequence_end {
+        let s = r.inputs[n - 1].span
+        p.error(s.start, s.end, "expected prerequisite after comma")
+    }
+}
+
+fn Px.classify_rule(mut p: Px, r: Rule) {
+    if r.outputs.is_empty() { return }
+    for o in r.outputs { if o.kind == OK.Expression || o.kind == OK.String { return } }
+    let paths = r.outputs[0].path
+    for o in r.outputs { if o.path != paths { p.error(o.span.start, o.span.end, "cannot mix path and name outputs") } }
+    if r.always && !paths { p.error(r.header.start, r.header.end, "always rules require file outputs") }
+    if r.kind == RK.Cached || r.kind == RK.Service {
+        let s = r.outputs[0].span
+        if paths { p.error(s.start, s.end, "prefixed rule target must be a name") }
+        return
+    }
+    if (r.kind == RK.File) != paths { p.error(r.header.start, r.header.end, "rule outputs must be paths and task or service targets must be names") }
+}
+
+fn Px.recipe(mut p: Px, mut r: Rule, from: u64, base: str) {
+    let pos = from
+    if p.at(pos) == '\r' { pos += 1 }
+    if p.at(pos) == '\n' { pos += 1 }
+    let indent = ""
+    let gap: Vec<RLine> = []
+    while pos < p.n {
+        let end = p.line_end(pos)
+        let content = if end > pos && p.s[end - 1] == '\r' { end - 1 } else { end }
+        let at = p.trim(pos, content).start
+        if at == content {
+            if !r.body.is_empty() {
+                let own = p.within(pos, content, indent)
+                let start = if own { pos + indent.len() } else { pos }
+                gap.push(RLine { text: if own { p.slice(start, content) } else { "" }, span: Sp { start, end: content } })
+            }
+            pos = end + 1
+            continue
+        }
+        let prefix = p.slice(pos, at)
+        if prefix.len() <= base.len() || !prefix.starts_with(base) { break }
+        if indent.is_empty() { indent = prefix } else if !prefix.starts_with(indent) {
+            p.error(pos, at, "inconsistent recipe indentation")
+            break
+        }
+        let start = pos + indent.len()
+        let ready = std.mem.take(mut gap)
+        for g in move ready { r.body.push(g) }
+        r.body.push(RLine { text: p.slice(start, content), span: Sp { start, end: content } })
+        r.span.end = content
+        pos = end + 1
+    }
+    if r.body.is_empty() { return }
+    let first = r.body[0].span.start - indent.len()
+    let last = r.body[r.body.len() - 1].span.end
+    // Recipe errors wait for the interpreter to be known, so none are kept here.
+    if p.needs_document(first, last) {
+        r.doc = p.document(first, last, "plain", indent).0
+        return
+    }
+    for k in 0..r.body.len() {
+        let s = r.body[k].span
+        if p.trim(s.start, s.end).start < s.end { r.body[k].template = .Some(p.template(s.start, s.end, '@').0) }
+    }
+}
+
+/// Canonical declaration; `body` keeps the recipe lines.
+pub fn Px.format_rule(p: Px, at: u32, indent: str, body: bool) -> str {
+    let r = p.rules[at.to_u64()]
+    let b = std.bytes.Bytes.new()
+    b.push_str(match r.kind { .File => "rule ", .Task => "task ", .Cached => "task cached ", .Service => "service " })
+    if r.always { b.push_str("always ") }
+    for k in 0..r.outputs.len() {
+        if k > 0 { b.push_byte(' ') }
+        b.push_str(r.outputs[k].text)
+    }
+    for a in r.args {
+        b.push_str(" {")
+        b.push_str(a.name)
+        if a.optional {
+            b.push_byte('=')
+            b.push_str(a.default)
+        }
+        b.push_byte('}')
+    }
+    if !r.inputs.is_empty() { b.push_str(" :") }
+    for k in 0..r.inputs.len() {
+        if r.inputs[k].order_only && (k == 0 || !r.inputs[k - 1].order_only) { b.push_str(" |") }
+        b.push_byte(' ')
+        b.push_str(r.inputs[k].text)
+        if r.inputs[k].sequence_end { b.push_byte(',') }
+    }
+    if r.metadata != NO {
+        b.push_str(" ; ")
+        b.push_str(p.format_at(r.metadata, last_column(b), 0))
+    }
+    if r.value != NO {
+        b.push_str(" =")
+        let value = p.compact(r.value)
+        if !value.contains("\n") && text_columns(value, last_column(b) + 1) <= WIDTH { b.push_byte(' ') } else {
+            new_line(mut b, indent, 1)
+            value = p.format_at(r.value, text_columns(indent, 0), text_columns(indent, 0))
+        }
+        b.push_str(value)
+    }
+    if !r.comment.is_empty() {
+        b.push_byte(' ')
+        b.push_str(r.comment)
+    }
+    if body {
+        for line in r.body {
+            b.push_byte('\n')
+            if !line.text.is_empty() {
+                b.push_str(indent)
+                b.push_str(line.text)
+            }
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// The literal text of a string field, or "".
+pub fn Px.literal_field(p: Px, record: u32, key: str) -> str {
+    for f in p.x[record.to_u64()].fields {
+        if f.key != key || f.value == NO || p.kind(f.value) != K.String { continue }
+        let parts = p.x[f.value.to_u64()].parts.clone()
+        if parts.len() == 1 && parts[0].node == NO { return parts[0].text.clone() }
+    }
+    ""
+}

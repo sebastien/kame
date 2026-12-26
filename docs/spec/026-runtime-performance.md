@@ -71,8 +71,8 @@ project cache state, so `kame do cache clean` does not manage it.
 
 Ordinary Node/WASM CLI builds on Linux and macOS can use the same store.
 They read and hash the opened file if no matching record is available,
-including for files within the race window. Inspection, dry runs, watch,
-and JavaScript embedding do not write to this store through the Node host.
+including for files within the race window. Inspection, dry runs and watch
+do not write to this store.
 
 ## Measurements
 

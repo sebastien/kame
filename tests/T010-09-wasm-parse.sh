@@ -16,7 +16,7 @@ if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make dist-wasm >/dev/null; fi
 cli_build
 wasm_wrapper="${KAME_TEST_WASM_WRAPPER:-$CLI_ROOT/dist/kame.js}"
 
-fixtures="$CLI_ROOT/src/go/kame/cmd/kame/testdata/parse"
+fixtures="$CLI_ROOT/tests/data/lang/goldens/parse"
 work="$TMPDIR/wasm-parse"
 mkdir -p "$work"
 

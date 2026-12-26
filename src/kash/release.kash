@@ -5,7 +5,7 @@
 # tests. Writes use redirections, which take effect immediately; `write!` would
 # be deferred to the end of a recipe, after later steps read the files back.
 
-def RELEASE_ASSETS = ["VERSION", "kame-linux-x86_64", "kame-linux-arm64", "kame-darwin-x86_64", "kame-darwin-arm64", "kame-windows-x64.zip", "kame.js", "kame.wasm"]
+def RELEASE_ASSETS = ["VERSION", "kame-linux-x86_64", "kame-linux-arm64", "kame-windows-x64.zip", "kame.js", "kame.wasm"]
 
 def RELEASE_METADATA = ["PROVENANCE.json", "SHA256SUMS", "SHA256SUMS.sig"]
 
@@ -49,8 +49,6 @@ def package-manifests directory output version
 	let payload = {
 		version: version,
 		base: "https://github.com/sebastien/kame/releases/download/v${version}",
-		darwin_arm64: file-sha256 (joinpath directory "kame-darwin-arm64"),
-		darwin_x86_64: file-sha256 (joinpath directory "kame-darwin-x86_64"),
 		linux_arm64: file-sha256 (joinpath directory "kame-linux-arm64"),
 		linux_x86_64: file-sha256 (joinpath directory "kame-linux-x86_64"),
 		windows_x64: file-sha256 (joinpath directory "kame-windows-x64.zip"),
@@ -346,11 +344,11 @@ def last items = (reduce (previous item => item) "" items)
 def release-usage name version slug tag = join "\n" [
 	"## Downloads and usage",
 	"",
-	"- **kame-linux-{x86_64,arm64}** and **kame-darwin-{x86_64,arm64}** — standalone Go CLI.",
+	"- **kame-linux-{x86_64,arm64}** — standalone CLI.",
 	"  Download the binary for your OS and architecture, rename it to `kame`,",
 	"  then `chmod +x kame` and `./kame --help`.",
 	"- **kame-windows-x64.zip** — Windows launcher and WASM runtime. Extract all",
-	"  files into one directory and run `kame.exe --help` with Node.js 18+ installed.",
+	"  files into one directory and run `kame.cmd --help` with Node.js 18+ installed.",
 	"- **kame.js + kame.wasm** — JavaScript CLI and its WebAssembly runtime.",
 	"  Download **both into the same directory**. For Node.js 18+, rename",
 	"  `kame.js` to `kame.mjs`, then run `node ./kame.mjs --help`.",
@@ -370,9 +368,9 @@ def release-usage name version slug tag = join "\n" [
 	"with your Kame arguments. For a permanent install:",
 	"`npm install --global ${name}@${version}`, then `kame --help`.",
 	"",
-	"Native Go binaries are available for Linux and macOS on x86_64 and arm64.",
+	"Native binaries are available for Linux on x86_64 and arm64.",
 	"The Windows archive includes a launcher and the JavaScript/WASM runtime and",
-	"requires Node.js. Other hosts can use the Node/WASM pair.",
+	"requires Node.js. Other hosts, macOS among them, can use the Node/WASM pair.",
 	"Homebrew and Scoop definitions live in [etc/](https://github.com/${slug}/tree/${tag}/etc),",
 	"not in release attachments.",
 	"",

@@ -4,12 +4,17 @@ revision: 2
 
 # Plugin operations
 
+## Status
+
+Not implemented. The Go version offered plugins to programs that embedded it;
+the CLI never loaded any. This specification is kept as the contract to meet.
+
 ## Purpose and boundary
 
 Explicitly loaded operations run through a trusted native plugin
 process or a JavaScript host callback. Plugins extend the operation registry;
 they do not add syntax, definitions, rules, or host capabilities. Kame values
-cross the plugin boundary as bounded canonical JSON. Go pointers, allocator
+cross the plugin boundary as bounded canonical JSON. Pointers, allocator
 handles, evaluator contexts, and callbacks never cross it.
 
 Plugins are loaded by the embedding application or CLI configuration. There is

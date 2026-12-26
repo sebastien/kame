@@ -19,11 +19,11 @@
 #
 # Executable selection, first match wins:
 #   1. KAME=PATH                       explicit executable
-#   2. ./src/go/kame/go.mod and `go`   Kame's own checkout: build from source
+#   2. ./workspace.blood and `blood`   Kame's own checkout: build from source
 #                                      into .kame/bootstrap/source/kame
 #   3. .kame/bootstrap/VERSION/kame    previously installed release
 #   4. `kame` on PATH                  only when `kame --version` matches
-#   5. GitHub release                  native binary for Linux/macOS on
+#   5. GitHub release                  native binary for Linux on
 #                                      x86_64/arm64, checked against SHA256SUMS
 #
 # Settings, from the command line or the environment:
@@ -31,7 +31,6 @@
 #   KAME_REPOSITORY   GitHub repository (default: sebastien/kame)
 #   KAME_RELEASE_URL  release asset base (default: its vVERSION download URL)
 #   KAME_BOOTSTRAP    installation directory (default: .kame/bootstrap)
-#   GO                Go executable for source builds (default: go)
 #   KAME_RELEASE_PUBLIC_KEY
 #                     trusted Ed25519 PEM key; when set, SHA256SUMS.sig must
 #                     verify. Without it, SHA256SUMS proves integrity only.
@@ -48,7 +47,7 @@ KAME_MAKEFILE = Makefile
 # Kame then performs the dry run.
 KAME_RUN = KAME_TARGET='$@' KAME_GOALS='$(MAKECMDGOALS) $(.TARGETS)' \
 	KAME='$(KAME)' KAME_VERSION='$(KAME_VERSION)' KAME_REPOSITORY='$(KAME_REPOSITORY)' \
-	KAME_RELEASE_URL='$(KAME_RELEASE_URL)' KAME_BOOTSTRAP='$(KAME_BOOTSTRAP)' GO='$(GO)' \
+	KAME_RELEASE_URL='$(KAME_RELEASE_URL)' KAME_BOOTSTRAP='$(KAME_BOOTSTRAP)' \
 	KAME_RELEASE_PUBLIC_KEY='$(KAME_RELEASE_PUBLIC_KEY)' \
 	sh -c "$$(sed -n -e 's/^.| //p' -e 's/^.|$$//p' '$(KAME_MAKEFILE)')"
 
@@ -93,7 +92,7 @@ Makefile: ;
 #| 	-*) ;;
 #| 	*=*)
 #| 		case "${word%%=*}" in
-#| 		KAME | KAME_VERSION | KAME_REPOSITORY | KAME_RELEASE_URL | KAME_BOOTSTRAP | GO | KAME_MAKEFILE) ;;
+#| 		KAME | KAME_VERSION | KAME_REPOSITORY | KAME_RELEASE_URL | KAME_BOOTSTRAP | KAME_MAKEFILE) ;;
 #| 		'' | *[!A-Za-z0-9_.]*) ;;
 #| 		*) set -- "$@" "$word" ;;
 #| 		esac
@@ -123,44 +122,18 @@ Makefile: ;
 #|
 #| version=${KAME_VERSION:-$(cat VERSION 2>/dev/null || :)}
 #| home=${KAME_BOOTSTRAP:-.kame/bootstrap}
-#| go=${GO:-go}
 #| kame=${KAME:-}
 #|
 #| if [ -n "$kame" ]; then
 #| 	:
-#| elif [ -f src/go/kame/go.mod ] && command -v "$go" >/dev/null 2>&1; then
-#| 	# Kame's own checkout always builds itself from its sources. The Go
-#| 	# module reads its dependencies through local replacements, which
-#| 	# `go mod download` never fetches; clone the .gitdeps pins instead.
-#| 	while read -r path url branch commit; do
-#| 		case "$path" in '' | \#*) continue ;; esac
-#| 		if [ ! -d "$path" ]; then
-#| 			mkdir -p "$(dirname "$path")"
-#| 			(
-#| 				staged=$(mktemp -d "$path.XXXXXX")
-#| 				trap 'rm -rf "$staged"' EXIT
-#| 				git clone --no-checkout "https://github.com/${url#git@github.com:}" "$staged"
-#| 				git -C "$staged" checkout --quiet --detach "$commit"
-#| 				mv "$staged" "$path"
-#| 			)
-#| 		fi
-#| 	done <.gitdeps
+#| elif [ -f workspace.blood ] && [ -x build.sh ] && command -v blood >/dev/null 2>&1; then
+#| 	# Kame's own checkout always builds itself from its sources. build.sh
+#| 	# fills in kame/version.blood while it runs.
 #| 	kame=$home/source/kame
-#| 	if [ ! -x "$kame" ] || [ -n "$(find Makefile VERSION .gitdeps src/go/kame deps/readline -newer "$kame" \
-#| 		\( -name '*.go' -o -name go.mod -o -name go.sum -o -name foreign_bash.sh \
-#| 			-o -name Makefile -o -name VERSION -o -name .gitdeps \) \
-#| 		! -name version_generated.go 2>/dev/null | head -n 1)" ]; then
-#| 		root=$(pwd)
-#| 		mkdir -p "$home/source"
-#| 		# Mirrors the Kamefile's version_generated.go rule, which needs Kame.
-#| 		generated=src/go/kame/cmd/kame/version_generated.go
-#| 		build_id=$(git rev-parse --short=12 HEAD 2>/dev/null) || build_id=unknown
-#| 		staged=$(mktemp "$generated.XXXXXX")
-#| 		printf '// Code generated from repository/build metadata; DO NOT EDIT.\npackage main\n\nconst version = "%s"\nconst buildID = "%s"\nconst buildTime = "development"\n' \
-#| 			"$(tr -d ' \t\r\n' <VERSION)" "$build_id" >"$staged"
-#| 		if cmp -s "$staged" "$generated"; then rm -f "$staged"; else mv "$staged" "$generated"; fi
-#| 		(cd src/go/kame && CGO_ENABLED=0 GOCACHE="${GOCACHE:-$root/build/go-cache}" \
-#| 			"$go" build -o "$root/$kame" ./cmd/kame)
+#| 	if [ ! -x "$kame" ] || [ -n "$(find workspace.blood build.sh VERSION kame reactive -newer "$kame" \
+#| 		\( -name '*.blood' -o -name build.sh -o -name VERSION \) \
+#| 		! -name version.blood 2>/dev/null | head -n 1)" ]; then
+#| 		./build.sh --output "$kame" >&2
 #| 	fi
 #| else
 #| 	[ -n "$version" ] || { echo 'kame: set KAME_VERSION or provide ./VERSION' >&2; exit 1; }
@@ -173,7 +146,6 @@ Makefile: ;
 #| 	else
 #| 		case "$(uname -s)" in
 #| 		Linux) os=linux ;;
-#| 		Darwin) os=darwin ;;
 #| 		*) echo "kame: no native release for $(uname -s); install the npm package or set KAME=PATH" >&2; exit 1 ;;
 #| 		esac
 #| 		case "$(uname -m)" in

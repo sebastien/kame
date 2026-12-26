@@ -1,0 +1,1819 @@
+// Parser for blocks, statements, commands, process graphs, declarations and
+// document templates.
+namespace kame
+
+/// `Conn.flag`: configured graph stages.
+pub const G_GROUP: u8 = 0
+pub const G_MERGE: u8 = 1
+pub const G_BROADCAST: u8 = 2
+pub const G_BALANCE: u8 = 3
+pub const G_FILTER: u8 = 4
+/// Flag bits of a filter: 32 rejoins at the next stage, 64 past the filters.
+pub const EXITS: u8 = 96
+pub const G_FRAME: u8 = 5
+pub const G_EACH: u8 = 6
+pub const G_TEE: u8 = 7
+pub const G_CHANNEL: u8 = 8
+/// Copies its input to the destination of a command without words.
+pub const G_COPY: u8 = 9
+/// A graph with its own named channels.
+pub const G_CHANNELS: u8 = 10
+/// An expression stage: its effects write the output.
+pub const G_CALL: u8 = 11
+
+/// Connection policies.
+const P_ROTATE: u32 = 1
+const P_COLLECT: u32 = 2
+const P_MERGED: u32 = 4
+/// Overflow of a broadcast, in bits 3 and 4; its record limit is in bits 5 to
+/// 15 and its byte budget from bit 16.
+const P_DROP_NEW: u32 = 1
+const P_DROP_OLD: u32 = 2
+const P_LATEST: u32 = 3
+
+/// `Cmd.flag`: explicit head namespaces.
+pub const HEAD_AUTO: u8 = 0
+pub const HEAD_EXEC: u8 = 1
+
+fn has_bytes(d: [u8], needle: [u8]) -> bool {
+    let k: u64 = 0
+    while k + needle.len <= d.len {
+        if d[k] == needle[0] && std.bytes.starts_with(d[k..], needle) { return true }
+        k += 1
+    }
+    false
+}
+
+fn Parser.line_start(p: Parser, at: u64) -> u64 {
+    let s = at
+    while s > 0 && p.src[s - 1] != '\n' { s -= 1 }
+    s
+}
+
+/// Moves to the first token of the next nonblank line; returns its indent.
+fn Parser.next_line(mut p: Parser) -> Option<u64> {
+    while !p.eof() {
+        let start = p.i
+        while is_blank(p.at(0)) { p.i += 1 }
+        if p.newline_at(0) {
+            p.i += if p.at(0) == '\r' { 2 } else { 1 }
+            continue
+        }
+        if p.at(0) == '#' {
+            p.comment()
+            if !p.eof() { p.i += 1 }
+            continue
+        }
+        if p.eof() { return .None }
+        return .Some(p.i - start)
+    }
+    .None
+}
+
+fn Parser.end_line(mut p: Parser, mut errs: Errs) fails { Err } {
+    p.ws()
+    if p.at(0) == '#' { p.comment() }
+    if p.eof() { return }
+    if !p.newline_at(0) { fail p.fail(mut errs, p.i, "unexpected text after the statement") }
+    p.i += if p.at(0) == '\r' { 2 } else { 1 }
+}
+
+/// Whether the `SHELL` definition holds the name `kash`, bare or in a call.
+fn Parser.names_kash(p: Parser) -> bool {
+    let n = p.src.len()
+    let k: u64 = 0
+    while k < n {
+        let e = std.bytes.find_byte(p.src, k, n, '\n')
+        let line = p.slice(k, e)
+        if line.starts_with("SHELL =") {
+            let value = line[7..].trim()
+            if value.starts_with("kash") { return true }
+            return value.starts_with("(") && !value.contains("\"") && value.contains(" kash)")
+        }
+        k = e + 1
+    }
+    false
+}
+
+/// Parses a whole source as a top-level block.
+pub fn Parser.program(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    if p.looking("#!") { p.comment() }
+    // A program-wide `SHELL` turns rule bodies into shell templates.
+    if p.kame && (p.looking("SHELL =") || has_bytes(p.src, "\nSHELL =")) { p.shell = !p.names_kash() }
+    let out: Vec<u32> = []
+    while true {
+        let from = p.i
+        let .Some(width) = p.next_line() else { break }
+        if width != 0 && !(from == 0 && !p.kame) { fail p.fail(mut errs, p.i, "unexpected indentation") }
+        p.statements(mut h, mut errs, 0, mut out)?
+    }
+    p.add(Op.Block, if p.kame { 3 } else { 1 }, p.list(out), 0, 0, 0)
+}
+
+/// An indented block following a header line; the cursor is at the header end.
+fn Parser.block(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    let at = p.i
+    let outer = p.indent
+    // A channel declared in a block ends with it.
+    let streams = p.streams.len()
+    p.end_line(mut errs)?
+    let out: Vec<u32> = []
+    let width: u64 = 0
+    while true {
+        let from = p.i
+        let .Some(w) = p.next_line() else { break }
+        if out.is_empty() && width == 0 {
+            if w <= outer { fail p.fail(mut errs, p.i, "empty Kash control body") }
+            width = w
+        }
+        if w < width {
+            p.i = from
+            break
+        }
+        if w > width { fail p.fail(mut errs, p.i, "unexpected indentation") }
+        p.statements(mut h, mut errs, width, mut out)?
+    }
+    p.streams.truncate(streams)
+    p.indent = outer
+    if width == 0 { fail p.fail(mut errs, at, "empty Kash control body") }
+    p.add(Op.Block, 0, p.list(out), 0, 0, at)
+}
+
+fn Parser.loop_block(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    p.loops += 1
+    let b = p.block(mut h, mut errs)?
+    p.loops -= 1
+    b
+}
+
+/// One line of `;`-separated statements, through its line break.
+fn Parser.statements(mut p: Parser, mut h: Heap, mut errs: Errs, width: u64, mut out: Vec<u32>) fails { Err } {
+    p.indent = width
+    while true {
+        p.ws()
+        if p.at(0) == ';' {
+            p.i += 1
+            continue
+        }
+        if p.eof() || p.newline_at(0) || p.at(0) == '#' { break }
+        let line = p.line_start(p.i)
+        out.push(p.statement(mut h, mut errs)?)
+        p.indent = width
+        // Block statements consume their own lines.
+        if p.i == p.line_start(p.i) && p.i != line { return }
+        p.ws()
+        if p.at(0) != ';' { break }
+    }
+    p.end_line(mut errs)?
+}
+
+fn Parser.key(mut p: Parser, w: str) -> bool {
+    if !p.looking(w) || !is_white(p.at(w.len())) { return false }
+    p.i += w.len()
+    p.ws()
+    true
+}
+
+fn Parser.at_end(p: Parser) -> bool { p.eof() || p.newline_at(0) || p.at(0) == ';' || p.at(0) == '#' }
+
+fn Parser.statement(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    let at = p.i
+    if p.key("let") {
+        let name = p.need_name(mut errs)?
+        p.ws()
+        p.expect(mut errs, '=', "`=`")?
+        p.all_ws()
+        let e = p.expr(mut h, mut errs)?
+        return p.add(Op.Let, 0, h.name(name), e, 0, at)
+    }
+    if p.key("set") {
+        if p.looking("env/") {
+            p.i += 4
+            let name = if p.at(0) == '$' { p.substitution(mut h, mut errs)? } else {
+                let s = p.scan_name()
+                if s.is_empty() { fail p.fail(mut errs, p.i, "expected an environment name") }
+                p.konst(h.str(move s), at)
+            }
+            p.ws()
+            p.expect(mut errs, '=', "`=`")?
+            p.all_ws()
+            let e = p.expr(mut h, mut errs)?
+            return p.add(Op.SetEnv, 0, name, e, 0, at)
+        }
+        let name = p.need_name(mut errs)?
+        p.ws()
+        p.expect(mut errs, '=', "`=`")?
+        p.all_ws()
+        let e = p.expr(mut h, mut errs)?
+        return p.add(Op.Set, 0, h.name(name), e, 0, at)
+    }
+    if p.key("def") { return p.def(mut h, mut errs, at)? }
+    if p.key("if") { return p.if_block(mut h, mut errs, at)? }
+    if p.key("while") {
+        let cond = p.expr(mut h, mut errs)?
+        let body = p.loop_block(mut h, mut errs)?
+        return p.add(Op.While, 0, cond, body, 0, at)
+    }
+    if p.key("for") {
+        let name = h.name(p.need_name(mut errs)?)
+        p.ws()
+        if p.key("from") {
+            let source = NONE
+            if !p.key(":stdin") {
+                // The framing at the end of the line is not an operand.
+                let end = p.end
+                p.end = p.framing_at()
+                let r = try p.expr(mut h, mut errs)
+                p.end = end
+                source = r?
+            }
+            p.ws()
+            let frame: u8 = 0
+            if p.eat(":lines") {} else if p.eat(":nul") { frame = 1 } else { fail p.fail(mut errs, p.i, "expected `:lines` or `:nul`") }
+            let body = p.loop_block(mut h, mut errs)?
+            return p.add(Op.ForFrom, frame * 2, p.list([name, source]), body, 0, at)
+        }
+        if !p.key("in") { fail p.fail(mut errs, p.i, "expected `in`") }
+        let items = p.expr(mut h, mut errs)?
+        let body = p.loop_block(mut h, mut errs)?
+        let named: Vec<u32> = []
+        if p.code.nodes[items.to_u64()].op == Op.PatE || p.code.nodes[items.to_u64()].op == Op.Const { p.names_of(mut h, items, mut named) }
+        if !named.is_empty() {
+            // Each path is matched again for the parts that the pattern names.
+            let subject = p.add(Op.Name, 0, name, 0, 0, at)
+            body = p.add(Op.MatchE, 2, subject, p.list([items, p.list(named), body]), 0, at)
+        }
+        return p.add(Op.For, 0, p.list([name, items]), body, 0, at)
+    }
+    if p.key("match") { return p.match_block(mut h, mut errs, at)? }
+    if p.word_is("return") || p.word_is("exit") {
+        let op = if p.at(0) == 'r' { Op.Return } else { Op.Exit }
+        p.i += if op == Op.Return { 6 } else { 4 }
+        p.ws()
+        if p.at_end() { return p.add(op, 0, NONE, 0, 0, at) }
+        let from = p.i
+        // `exit $code` reads naturally even though names need no sigil.
+        if p.at(0) == '$' && name_start(p.at(1)) { p.i += 1 }
+        let e = if op == Op.Exit { p.postfix(mut h, mut errs)? } else { p.expr(mut h, mut errs)? }
+        p.ws()
+        if op == Op.Exit && !p.at_end() { fail p.fail(mut errs, p.i, if p.looking("??") { "exit requires one status expression" } else { "exit has unexpected trailing operands or process syntax" }) }
+        return p.add(op, 0, e, 0, 0, if op == Op.Exit { at } else { from })
+    }
+    if p.key("yield") {
+        let e = p.expr(mut h, mut errs)?
+        return p.add(Op.Yield, 0, e, 0, 0, at)
+    }
+    if p.word_is("break") {
+        if p.loops == 0 { fail p.fail(mut errs, at, "loop transfer requires a lexically enclosing loop in the same function or script") }
+        p.i += 5
+        p.ws()
+        if !p.at_end() { fail p.fail(mut errs, at, "loop transfers take no operands, acceptance, process operators or redirections") }
+        return p.add(Op.Break, 0, 0, 0, 0, at)
+    }
+    if p.word_is("continue") {
+        if p.loops == 0 { fail p.fail(mut errs, at, "loop transfer requires a lexically enclosing loop in the same function or script") }
+        p.i += 8
+        p.ws()
+        if !p.at_end() { fail p.fail(mut errs, at, "loop transfers take no operands, acceptance, process operators or redirections") }
+        return p.add(Op.Continue, 0, 0, 0, 0, at)
+    }
+    if p.key("defer") {
+        if p.at(0) == '(' && !p.group_ahead() {
+            let from = p.i
+            let depth = p.code.nodes.len()
+            let _ = p.atom(mut h, mut errs)?
+            p.ws()
+            if !p.at_end() && p.at(0) != '?' && p.at(0) != '|' { fail p.fail(mut errs, p.i, "defer requires one command or expression") }
+            let _ = depth
+            p.i = from
+        }
+        if p.word_is("exit") { fail p.fail(mut errs, p.i, "cannot defer exit") }
+        if p.word_is("break") || p.word_is("continue") { fail p.fail(mut errs, p.i, "cannot defer a loop transfer") }
+        if p.word_is("return") { fail p.fail(mut errs, p.i, "cleanup cannot return") }
+        let loops = std.mem.replace(mut p.loops, 0)
+        let s = p.statement(mut h, mut errs)?
+        p.loops = loops
+        let op = p.code.nodes[s.to_u64()].op
+        if op == Op.Eval { p.code.nodes[s.to_u64()].flag = 0 }
+        if op == Op.Background || op == Op.CmdAnd || op == Op.CmdOr { fail p.fail(mut errs, at, "deferred commands cannot use & or command fallback; defer a Kash callable for compound cleanup") }
+        p.ws()
+        if !p.at_end() { fail p.fail(mut errs, at, "defer requires one command or expression") }
+        return p.add(Op.Defer, 0, s, 0, 0, at)
+    }
+    if p.key("with") {
+        let cwd = NONE
+        let env = NONE
+        while true {
+            if p.looking("cwd:") && cwd != NONE || p.looking("env:") && env != NONE { fail p.fail(mut errs, p.i, "duplicate with setup key") }
+            if (p.looking("cwd:") || p.looking("env:")) && p.newline_at(4) { fail p.fail(mut errs, p.i, "with setup requires a value") }
+            if p.key("cwd:") {
+                let items: Vec<u32> = []
+                p.single_word(mut h, mut errs, mut items)?
+                cwd = items[1]
+            } else if p.key("env:") { env = p.setting_record(mut h, mut errs)? } else { break }
+            p.ws()
+        }
+        if !p.at_end() { fail p.fail(mut errs, p.i, "with accepts only cwd: and env: setup pairs on its header line") }
+        let body = p.block(mut h, mut errs)?
+        return p.add(Op.With, 0, cwd, env, body, at)
+    }
+    if p.key("stream") {
+        let name = p.need_name(mut errs)?
+        p.streams.push(h.name(name))
+        return p.add(Op.Stream, 0, h.name(name), 0, 0, at)
+    }
+    if p.declaration(mut h, mut errs)? is .Some(d) { return d }
+    if p.at(0) == '(' && !p.group_ahead() {
+        let e = p.expr(mut h, mut errs)?
+        let n = p.code.nodes[e.to_u64()]
+        if n.op == Op.Call && p.code.nodes[n.a.to_u64()].pos == at.to_u32() + p.base && p.code.count(n.b) > 0 {
+            fail errs.make("PARSE_ERR", "expression statement requires a statement separator", p.code.nodes[p.code.item(n.b, 0).to_u64()].pos)
+        }
+        return p.add(Op.Eval, if p.indent == 0 && !p.kame { 2 } else { 0 }, e, 0, 0, at)
+    }
+    if p.kame && p.indent == 0 {
+        // A value statement: one name, literal or parenthesized expression.
+        let e = p.postfix(mut h, mut errs)?
+        p.ws()
+        if !p.at_end() { fail p.fail(mut errs, p.i, "expected statement separator") }
+        return p.add(Op.Eval, 0, e, 0, 0, at)
+    }
+    p.command_list(mut h, mut errs)?
+}
+
+fn Parser.setting_record(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    if p.at(0) == '$' { return p.substitution(mut h, mut errs)? }
+    p.atom(mut h, mut errs)?
+}
+
+fn Parser.if_block(mut p: Parser, mut h: Heap, mut errs: Errs, at: u64) -> u32 fails { Err } {
+    let width = p.indent
+    let cond = p.expr(mut h, mut errs)?
+    let yes = p.block(mut h, mut errs)?
+    let no = NONE
+    let from = p.i
+    let w = p.next_line()
+    if w is .Some(k) && k == width && (p.word_is("elif") || p.word_is("else")) {
+        let next = p.i
+        if p.key("elif") {
+            p.indent = width
+            no = p.if_block(mut h, mut errs, next)?
+        } else {
+            p.i += 4
+            p.ws()
+            if p.key("if") { no = p.if_block(mut h, mut errs, next)? } else { no = p.block(mut h, mut errs)? }
+        }
+    } else { p.i = from }
+    p.add(Op.If, 1, cond, yes, no, at)
+}
+
+/// Where the last `:lines` or `:nul` of this line starts, or the end.
+fn Parser.framing_at(p: Parser) -> u64 {
+    let found = p.end
+    let k = p.i
+    while k < p.end && p.src[k] != '\n' {
+        if p.src[k] == ':' && is_white(p.src[k - 1]) {
+            for w in [":lines", ":nul"] {
+                let to = k + w.len()
+                if to <= p.end && p.slice(k, to) == w && (to == p.end || is_white(p.src[to])) { found = k }
+            }
+        }
+        k += 1
+    }
+    found
+}
+
+fn Parser.match_block(mut p: Parser, mut h: Heap, mut errs: Errs, at: u64) -> u32 fails { Err } {
+    let outer = p.indent
+    let subject = p.expr(mut h, mut errs)?
+    p.end_line(mut errs)?
+    let arms: Vec<u32> = []
+    let width: u64 = 0
+    while true {
+        let from = p.i
+        let .Some(w) = p.next_line() else { break }
+        if w <= outer || (width != 0 && w < width) {
+            p.i = from
+            break
+        }
+        if width == 0 { width = w }
+        p.indent = width
+        if arms.len() > 0 && arms[arms.len() - 3] == NONE { fail p.fail(mut errs, p.i, "else must be the last match arm") }
+        let pattern = p.arm_pattern(mut h, mut errs)?
+        p.ws()
+        if !p.looking("=>") { fail p.fail(mut errs, p.i, "expected `=>`") }
+        p.i += 2
+        let names: Vec<u32> = []
+        p.names_of(mut h, pattern, mut names)
+        p.ws()
+        let body = NONE
+        if p.at_end() { body = p.block(mut h, mut errs)? } else {
+            // What follows on the line is a value, not a command.
+            let s = p.expr(mut h, mut errs)?
+            p.end_line(mut errs)?
+            body = s
+        }
+        arms.push(pattern)
+        arms.push(p.list(names))
+        arms.push(body)
+    }
+    p.indent = outer
+    if arms.is_empty() { fail p.fail(mut errs, at, "match needs at least one arm") }
+    p.add(Op.MatchE, 1, subject, p.list(arms), 0, at)
+}
+
+fn Parser.def(mut p: Parser, mut h: Heap, mut errs: Errs, at: u64) -> u32 fails { Err } {
+    if p.word_is("include") || p.word_is("include?") { fail p.fail(mut errs, p.i, "expected a binding name") }
+    let name = h.name(p.need_name(mut errs)?)
+    p.ws()
+    if p.at(0) == '=' && p.at(1) != '=' {
+        p.i += 1
+        return p.lazy(mut h, mut errs, name, 0, at)?
+    }
+    let params: Vec<u32> = []
+    let rest = false
+    if p.looking("()") {
+        p.i += 2
+        p.ws()
+    } else {
+        while !p.at_end() && p.at(0) != '=' {
+            if rest { fail p.fail(mut errs, p.i, "a rest parameter must be last") }
+            let from = p.i
+            let id = h.name(p.need_name(mut errs)?)
+            if params.contains(id) { fail p.fail(mut errs, from, "duplicate parameter") }
+            params.push(id)
+            if p.looking("...") {
+                p.i += 3
+                rest = true
+            }
+            p.ws()
+        }
+        if params.is_empty() { fail p.fail(mut errs, p.i, "expected parameters or () in a function header") }
+    }
+    let block = true
+    let body = NONE
+    if p.at(0) == '=' {
+        p.i += 1
+        p.all_ws()
+        body = p.expr(mut h, mut errs)?
+        block = false
+    } else {
+        let loops = std.mem.replace(mut p.loops, 0)
+        body = p.block(mut h, mut errs)?
+        p.loops = loops
+    }
+    let f = p.proto(name, move params, rest, block, body, at)
+    p.add(Op.Def, 0, name, f, 0, at)
+}
+
+/// `NAME = EXPR` or `NAME =` followed by a value block.
+fn Parser.lazy(mut p: Parser, mut h: Heap, mut errs: Errs, name: u32, flag: u8, at: u64) -> u32 fails { Err } {
+    p.ws()
+    let block = false
+    let body = NONE
+    if p.at_end() {
+        // An indented expression continuation or a value block.
+        let from = p.i
+        p.all_ws()
+        let stmt = p.word_is("let") || p.word_is("return") || p.word_is("for") || p.word_is("while") || p.word_is("set")
+        let start = p.line_start(p.i)
+        if p.eof() || p.i - start <= p.indent { fail p.fail(mut errs, from, "expected an expression") }
+        if p.word_is("if") {
+            // A block `if` has no `then` on its line.
+            let end = std.bytes.find_byte(p.src, p.i, p.src.len(), '\n')
+            stmt = !has_bytes(p.src[p.i..end], " then")
+        }
+        if stmt {
+            p.i = from
+            body = p.block(mut h, mut errs)?
+            block = true
+        } else {
+            let was = p.indent
+            p.indent = p.i - start
+            body = p.expr(mut h, mut errs)?
+            p.indent = was
+        }
+    } else { body = p.expr(mut h, mut errs)? }
+    let f = p.proto(name, [], false, block, body, at)
+    p.add(Op.Lazy, flag, name, f, 0, at)
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+/// `$( ... )`: the cursor is at the opening parenthesis.
+fn Parser.nested_commands(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    let at = p.i
+    p.i += 1
+    let free = p.free
+    let holes = p.holes
+    p.free = true
+    p.nested += 1
+    let branch = p.branch
+    p.branch = false
+    let piped = std.mem.replace(mut p.piped, false)
+    p.ws()
+    if p.at(0) == ')' { fail p.fail(mut errs, at, "expected Kash executable") }
+    let list = p.command_list(mut h, mut errs)?
+    p.branch = branch
+    p.piped = piped
+    p.ws()
+    if p.at(0) != ')' { fail p.fail(mut errs, p.i, "expected `)`") }
+    p.i += 1
+    p.nested -= 1
+    p.free = free
+    p.holes = holes
+    list
+}
+
+fn Parser.command_list(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    let at = p.i
+    let left = p.accepted(mut h, mut errs)?
+    while true {
+        p.ws()
+        let op = if p.looking("&&") { Op.CmdAnd } else if p.looking("||") { Op.CmdOr } else { break }
+        p.i += 2
+        p.all_ws()
+        let right = p.accepted(mut h, mut errs)?
+        left = p.add(op, 0, left, right, 0, at)
+    }
+    if p.at(0) == '&' && (is_white(p.at(1)) || p.at(1) == ';') {
+        if p.nested > 0 { fail p.fail(mut errs, p.i, "async execution is invalid inside a capture") }
+        let form = p.code.nodes[left.to_u64()]
+        if form.op == Op.CmdAnd || form.op == Op.CmdOr { fail p.fail(mut errs, (p.code.nodes[form.b.to_u64()].pos - p.base).to_u64(), "asynchronous command lists are not supported") }
+        p.i += 1
+        left = p.add(Op.Background, 0, left, 0, 0, at)
+    }
+    left
+}
+
+/// Whether a node writes bytes to the channel `name`, or records.
+fn Parser.writes_to(p: Parser, node: u64, name: u32, records: bool) -> bool {
+    let n = p.code.nodes[node]
+    if n.op != Op.Cmd { return false }
+    let writes = false
+    let words = false
+    let k: u64 = 0
+    while k < p.code.count(n.a) {
+        let kind = p.code.item(n.a, k)
+        if kind == ITEM_CHANNEL && p.code.item(n.a, k + 2) == name { writes = true }
+        if is_word_item(kind) { words = true }
+        k += 3
+    }
+    writes && words != records
+}
+
+fn Parser.accepted(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    let at = p.i
+    let outer = std.mem.take(mut p.channels)
+    let failure = std.mem.replace(mut p.failure, 0)
+    let wants = std.mem.take(mut p.wants)
+    let first = p.code.nodes.len()
+    let left = p.pipeline(mut h, mut errs)?
+    for w in std.mem.replace(mut p.wants, move wants) {
+        for k in first..p.code.nodes.len() { if p.writes_to(k, w.0, w.2 >= 2) { fail if w.2 == 0 { errs.make("KASH_FRAME_REQUIRED", "item-aware operators require explicit line framing", w.1.to_u32() + p.base) } else { errs.make("KASH_FRAME_MISMATCH", if w.2 == 3 { "frame :lines requires bytes" } else { "merge/rejoin inputs have incompatible framing" }, w.1.to_u32() + p.base) } } }
+    }
+    let names = std.mem.replace(mut p.channels, move outer)
+    p.failure = failure
+    let unbound = std.mem.replace(mut p.unbound, NONE)
+    if unbound != NONE { return p.add(Op.Broken, 0, unbound, 0, 0, at) }
+    if !names.is_empty() { left = p.add(Op.Conn, G_CHANNELS, left, p.list(names), 0, at) }
+    // A lone multiplexer still runs as a graph of its own.
+    if p.code.nodes[left.to_u64()].op == Op.Conn { left = p.add(Op.Pipe, 0, p.list([left]), 0, 0, at) }
+    p.ws()
+    if p.at(0) != '?' { return left }
+    p.i += 1
+    p.ws()
+    if p.at_end() || p.at(0) == ')' || p.at(0) == ',' || p.at(0) == '&' || p.at(0) == '|' {
+        return p.add(Op.Accept, 0, left, NONE, 0, at)
+    }
+    let right = p.accepted(mut h, mut errs)?
+    p.add(Op.Accept, 0, left, right, 0, at)
+}
+
+/// Whether `(` opens a process group: a top-level comma before its close.
+fn Parser.group_ahead(p: Parser) -> bool {
+    let k = p.i + 1
+    let depth: u64 = 0
+    let n = p.src.len()
+    // A leading connection or channel also marks a group member.
+    while k < n {
+        let c = p.src[k]
+        match c {
+            '\\' => { k += 1 }
+            '\'' | '"' => {
+                k += 1
+                while k < n && p.src[k] != c {
+                    if p.src[k] == '\\' && c == '"' { k += 1 }
+                    k += 1
+                }
+            }
+            '#' => { if is_white(p.src[k - 1]) { while k < n && p.src[k] != '\n' { k += 1 } } }
+            '(' | '[' | '{' => { depth += 1 }
+            ')' | ']' | '}' => {
+                if depth == 0 { return false }
+                depth -= 1
+            }
+            ',' => { if depth == 0 { return true } }
+            _ => {}
+        }
+        k += 1
+    }
+    false
+}
+
+fn Parser.group(mut p: Parser, mut h: Heap, mut errs: Errs, kind: u8) -> u32 fails { Err } {
+    let at = p.i
+    p.i += 1
+    let free = p.free
+    p.free = true
+    p.nested += 1
+    let branch = p.branch
+    p.branch = false
+    let piped = std.mem.replace(mut p.piped, kind != G_GROUP)
+    let members: Vec<u32> = []
+    while true {
+        p.ws()
+        if p.at(0) == ')' { break }
+        members.push(p.pipeline(mut h, mut errs)?)
+        p.ws()
+        if p.at(0) == ',' { p.i += 1 } else if p.at(0) != ')' { fail p.fail(mut errs, p.i, "expected comma between process group members") }
+    }
+    p.i += 1
+    p.branch = branch
+    p.piped = piped
+    p.nested -= 1
+    p.free = free
+    if members.len() < 2 { fail p.fail(mut errs, at, "a process group needs at least two members") }
+    p.add(Op.Conn, kind, p.list(members), 0, 0, at)
+}
+
+/// Parses `:key value` policies. The bounded buffers are kernel pipes here, so
+/// sizes are validated but do not change behaviour.
+fn Parser.options(mut p: Parser, mut errs: Errs, kind: str) -> u32 fails { Err } {
+    let bits: u32 = 0
+    let seen: Vec<str> = []
+    while true {
+        p.ws()
+        if p.at(0) != ':' { return bits }
+        let at = p.i
+        p.i += 1
+        let key = p.scan_name()
+        if seen.contains(key) { fail p.fail(mut errs, at, "duplicate connection option `:$key`") }
+        seen.push(key.clone())
+        p.ws()
+        let from = p.i
+        while name_char(p.at(0)) { p.i += 1 }
+        let value = p.slice(from, p.i)
+        match key {
+            "buffer" => {
+                let n = parse_int(value) ?? 0
+                if n < 1 || n > 65536 { fail p.fail(mut errs, from, ":buffer requires one literal byte budget in 1..65536") }
+                if n < 65536 { bits = bits | n.to_u32() << 16 }
+            }
+            "items" => {
+                let n = parse_int(value) ?? 0
+                if n < 1 || n > 1024 { fail p.fail(mut errs, from, ":items requires one literal pending-record limit in 1..1024") }
+                bits = bits | n.to_u32() << 5
+            }
+            "overflow" => {
+                match value {
+                    "block" => {}
+                    "drop-new" if kind == "broadcast" => { bits = bits | P_DROP_NEW << 3 }
+                    "drop-old" if kind == "broadcast" => { bits = bits | P_DROP_OLD << 3 }
+                    "latest" if kind == "broadcast" => { bits = bits | P_LATEST << 3 }
+                    _ => { fail p.fail(mut errs, from, "lossy overflow is supported only for framed broadcast: drop-new, drop-old, latest") }
+                }
+            }
+            "strategy" => { if kind != "balance" || value != "round-robin" { fail p.fail(mut errs, from, "only balance :strategy round-robin is supported") } }
+            "order" => {
+                if kind != "merge" || (value != "ready" && value != "round-robin") { fail p.fail(mut errs, at, "merge :order requires ready or round-robin") }
+                if value == "round-robin" { bits = bits | P_ROTATE }
+            }
+            "failure" => {
+                if value != "fail-fast" && value != "collect" { fail p.fail(mut errs, from, ":failure requires fail-fast or collect") }
+                let want: u32 = if value == "collect" { 2 } else { 1 }
+                if p.failure != 0 && p.failure != want { fail errs.make("KASH_FAILURE_POLICY", "conflicting graph-wide failure policies", at.to_u32() + p.base) }
+                p.failure = want
+                if want == 2 { bits = bits | P_COLLECT }
+            }
+            _ => { fail p.fail(mut errs, at, "unknown connection option `:$key`") }
+        }
+    }
+    bits
+}
+
+/// Whether a stage's output is framed into records.
+fn Parser.framed(p: Parser, id: u32) -> bool {
+    let n = p.code.nodes[id.to_u64()]
+    if n.op == Op.Pipe {
+        let stages: Vec<u32> = []
+        for k in 0..p.code.count(n.a) { stages.push(p.code.item(n.a, k)) }
+        return p.framed_end(stages)
+    }
+    if n.op != Op.Conn { return false }
+    match n.flag {
+        0 | 1 | 2 | 3 => {
+            for k in 0..p.code.count(n.a) { if !p.framed(p.code.item(n.a, k)) { return false } }
+            true
+        }
+        5 => n.b == 0,
+        6 => false,
+        _ => true,
+    }
+}
+
+/// The last stage of `id` that decides what its output is.
+fn Parser.final_stage(p: Parser, id: u32) -> u32 {
+    let n = p.code.nodes[id.to_u64()]
+    if n.op != Op.Pipe { return id }
+    let k = p.code.count(n.a)
+    while k > 1 {
+        let s = p.code.nodes[p.code.item(n.a, k - 1).to_u64()]
+        if s.op != Op.Conn || s.flag != G_TEE { break }
+        k -= 1
+    }
+    if k == 0 { id } else { p.code.item(n.a, k - 1) }
+}
+
+/// Whether some members of a group give records and others bytes. What a
+/// channel carries is checked once its writer is known.
+fn Parser.mixed(mut p: Parser, group: u32, at: u64) -> bool {
+    let n = p.code.nodes[group.to_u64()]
+    let framed = false
+    let bytes = false
+    let channels: Vec<u32> = []
+    for k in 0..p.code.count(n.a) {
+        let last = p.code.nodes[p.final_stage(p.code.item(n.a, k)).to_u64()]
+        if last.op == Op.Conn && last.flag == G_CHANNEL { channels.push(last.a) }
+        if last.op == Op.Conn && last.flag & 15 >= G_CHANNEL { continue }
+        if p.framed(p.code.item(n.a, k)) { framed = true } else { bytes = true }
+    }
+    if framed != bytes { for c in channels { p.wants.push((c, at, if framed { 1 } else { 2 })) } }
+    framed && bytes
+}
+
+fn Parser.need_frames(mut p: Parser, mut errs: Errs, stages: Vec<u32>, at: u64, what: str) fails { Err } {
+    if !stages.is_empty() {
+        // Whether a channel is framed depends on its writer.
+        let last = p.code.nodes[stages[stages.len() - 1].to_u64()]
+        if last.op == Op.Conn && last.flag == G_CHANNEL { p.wants.push((last.a, at, 0)) }
+    }
+    if !stages.is_empty() && !p.framed_end(stages) { fail errs.make("KASH_FRAME_REQUIRED", match what {
+        "merge" => "round-robin merge requires explicit record framing",
+        "lossy" => "lossy broadcast requires explicit record framing",
+        "each" => "per-record workers require explicit record framing",
+        _ => "item-aware operators require explicit line framing",
+    }, at.to_u32() + p.base) }
+}
+
+const OUT_OF_SCOPE: str = "branch rejoin has no valid continuation scope"
+
+const ARITY: str = "process connection has incompatible endpoint cardinality or disposition"
+
+/// `>&` or `>@` at the end of a selected branch.
+fn Parser.leave(mut p: Parser, mut errs: Errs) fails { Err } {
+    let from = p.i
+    if !p.branch || p.exit != 0 { fail errs.make("KASH_REJOIN_OUT_OF_SCOPE", OUT_OF_SCOPE.clone(), from.to_u32() + p.base) }
+    p.exit = if p.at(1) == '@' { 2 } else { 1 }
+    p.i += 2
+    p.all_ws()
+    if p.at(0) != ')' { fail p.fail(mut errs, from, "rejoin must be the final branch disposition") }
+}
+
+/// Whether the records leaving a pipeline are framed.
+fn Parser.framed_end(p: Parser, stages: Vec<u32>) -> bool {
+    let k = stages.len()
+    while k > 0 {
+        let n = p.code.nodes[stages[k - 1].to_u64()]
+        if n.op != Op.Conn || n.flag != G_TEE { return p.framed(stages[k - 1]) }
+        k -= 1
+    }
+    false
+}
+
+/// Checks where the selected branches of a pipeline rejoin it.
+fn Parser.need_rejoins(p: Parser, mut errs: Errs, stages: Vec<u32>) fails { Err } {
+    for pass in 0..2 {
+        for k in 0..stages.len() {
+            let n = p.code.nodes[stages[k].to_u64()]
+            if n.op != Op.Conn || n.flag & 15 != G_FILTER || n.flag & EXITS == 0 { continue }
+            let to = k + 1
+            if n.flag & EXITS == 64 { while to < stages.len() && p.code.nodes[stages[to].to_u64()].op == Op.Conn && p.code.nodes[stages[to].to_u64()].flag & 15 == G_FILTER { to += 1 } }
+            if pass == 0 && to >= stages.len() { fail errs.make("KASH_REJOIN_OUT_OF_SCOPE", ARITY.clone(), n.pos) }
+            if pass == 1 && !p.framed(n.b) { fail errs.make("KASH_FRAME_MISMATCH", "merge/rejoin inputs have incompatible framing", n.pos) }
+        }
+    }
+}
+
+/// Whether a command redirects its own stdout.
+fn Parser.diverted(p: Parser, id: u32) -> bool {
+    let n = p.code.nodes[id.to_u64()]
+    if n.op != Op.Cmd { return false }
+    let k: u64 = 0
+    while k < p.code.count(n.a) {
+        let kind = p.code.item(n.a, k)
+        if kind == ITEM_OUT || kind == ITEM_APPEND || kind == ITEM_TO_OUT || kind == ITEM_TO_ERR || kind == ITEM_CHANNEL { return true }
+        k += 3
+    }
+    false
+}
+
+/// A capture needs one stream, so a graph may not end in separate outputs.
+fn Parser.need_terminal(p: Parser, mut errs: Errs, id: u32, at: u64) fails { Err } {
+    if p.scattered(id) { fail errs.make("KASH_AMBIGUOUS_CAPTURE", "capture requires one unmerged terminal stdout", at.to_u32() + p.base) }
+}
+
+fn Parser.scattered(p: Parser, id: u32) -> bool {
+    let n = p.code.nodes[id.to_u64()]
+    match n.op {
+        .Pipe => {
+            for k in 0..p.code.count(n.a) {
+                let s = p.code.item(n.a, k)
+                if p.code.nodes[s.to_u64()].op == Op.Conn && p.code.nodes[s.to_u64()].flag & 15 == G_FILTER && p.code.nodes[s.to_u64()].flag & EXITS == 0 && !p.settled(p.code.nodes[s.to_u64()].b) { return true }
+            }
+            p.scattered(p.code.item(n.a, p.code.count(n.a) - 1))
+        }
+        .Conn => {
+            if n.flag == G_CHANNELS { return p.scattered(n.a) }
+            if !p.is_mux(id) { return false }
+            let open: u64 = 0
+            for k in 0..p.code.count(n.a) { if !p.settled(p.code.item(n.a, k)) { open += 1 } }
+            open > 1
+        }
+        .Accept => p.scattered(n.a),
+        _ => false,
+    }
+}
+
+/// Whether a graph's last stage sends its output somewhere explicit.
+fn Parser.settled(p: Parser, id: u32) -> bool {
+    let n = p.code.nodes[id.to_u64()]
+    if n.op == Op.Pipe { return p.settled(p.code.item(n.a, p.code.count(n.a) - 1)) }
+    if n.op == Op.Conn && n.flag == G_COPY { return true }
+    p.diverted(id)
+}
+
+fn Parser.is_mux(p: Parser, id: u32) -> bool {
+    let n = p.code.nodes[id.to_u64()]
+    n.op == Op.Conn && (n.flag == G_GROUP || ((n.flag == G_BROADCAST || n.flag == G_BALANCE) && n.b & P_MERGED == 0))
+}
+
+/// Skips blanks, and line breaks when the next line starts with a pipe.
+fn Parser.pipe_ws(mut p: Parser) {
+    p.ws()
+    if !p.newline_at(0) { return }
+    let k = p.i
+    while k < p.end && is_white(p.src[k]) { k += 1 }
+    if k + 1 < p.end && p.src[k] == '|' && p.src[k + 1] != '|' { p.i = k }
+}
+
+fn Parser.pipeline(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    let at = p.i
+    let stages: Vec<u32> = []
+    let bits: u32 = 0
+    if !p.looking("|(") {
+        stages.push(p.stage(mut h, mut errs)?)
+        if !p.piped && p.claims(stages[0]) && p.unbound == NONE { p.unbound = errs.make("KASH_CHANNEL_UNBOUND", "<& requires exactly one current upstream channel", p.code.nodes[stages[0].to_u64()].pos).id }
+    }
+    while true {
+        p.pipe_ws()
+        if p.at(0) != '|' || p.at(1) == '|' { break }
+        if !stages.is_empty() && p.diverted(stages[stages.len() - 1]) { fail p.fail(mut errs, p.i, "stdout redirection conflicts with pipeline output") }
+        if p.at(1) != '(' {
+            let from = p.i
+            p.i += 1
+            p.all_ws()
+            let group = p.at(0) == '(' && p.group_ahead()
+            if group || p.is_mux(stages[stages.len() - 1]) { fail errs.make("KASH_MUX_ARITY", ARITY.clone(), from.to_u32() + p.base) }
+            let next = p.stage(mut h, mut errs)?
+            if !p.claims(next) && p.fed(next) is .Some(place) { fail p.fail(mut errs, place, "stdin redirection conflicts with pipeline input") }
+            stages.push(next)
+            continue
+        }
+        let from = p.i
+        p.i += 2
+        let free = p.free
+        p.free = true
+        p.ws()
+        let kind = p.scan_name()
+        let policy: u32 = 0
+        match kind {
+            "merge" | "broadcast" | "balance" => { policy = p.options(mut errs, kind)? }
+            "frame" | "encode" => {
+                p.ws()
+                if !p.eat(":lines") { fail p.fail(mut errs, p.i, "expected `:lines`") }
+                if kind == "encode" { p.need_frames(mut errs, stages, from, kind)? } else {
+                    let last = if stages.is_empty() { p.code.nodes[0] } else { p.code.nodes[stages[stages.len() - 1].to_u64()] }
+                    if !stages.is_empty() && last.op == Op.Conn && last.flag == G_CHANNEL { p.wants.push((last.a, from, 3)) } else if p.framed_end(stages) { fail errs.make("KASH_FRAME_MISMATCH", "frame :lines requires bytes", from.to_u32() + p.base) }
+                }
+                stages.push(p.add(Op.Conn, G_FRAME, 0, if kind == "encode" { 1 } else { 0 }, 0, from))
+            }
+            "each" => {}
+            "filter" => {
+                p.need_frames(mut errs, stages, from, kind)?
+                p.ws()
+                let pred = p.any(mut h, mut errs)?
+                p.ws()
+                if p.at(0) != '|' { fail p.fail(mut errs, p.i, "expected `|` and a selected branch") }
+                if p.at(1) != '(' { p.i += 1 }
+                p.ws()
+                p.nested += 1
+                let outer = (p.branch, p.exit)
+                p.branch = true
+                p.exit = 0
+                let piped = std.mem.replace(mut p.piped, true)
+                let branch = p.pipeline(mut h, mut errs)?
+                p.piped = piped
+                let exit: u8 = match p.exit {
+                    1 => 32,
+                    2 => 64,
+                    _ => 0,
+                }
+                p.branch = outer.0
+                p.exit = outer.1
+                p.nested -= 1
+                stages.push(p.add(Op.Conn, G_FILTER | exit, pred, branch, 0, from))
+            }
+            "tee" => {
+                p.ws()
+                let items: Vec<u32> = []
+                let append: u32 = 0
+                if p.eat(":append") {
+                    append = 1
+                    p.ws()
+                }
+                p.single_word(mut h, mut errs, mut items)?
+                p.ws()
+                if p.eat(":append") { append = 1 }
+                stages.push(p.add(Op.Conn, G_TEE, items[1], append, 0, from))
+            }
+            _ => { fail p.fail(mut errs, from, "unknown connection `|($kind)`") }
+        }
+        p.ws()
+        p.expect(mut errs, ')', "`)`")?
+        p.free = free
+        if p.free { p.all_ws() } else { p.ws() }
+        bits = bits | (policy & P_COLLECT)
+        match kind {
+            "merge" => {
+                let last = if stages.is_empty() { NONE } else { stages[stages.len() - 1] }
+                if last == NONE || !p.is_mux(last) { fail errs.make("KASH_MUX_ARITY", ARITY.clone(), from.to_u32() + p.base) }
+                if policy & P_ROTATE != 0 { p.need_frames(mut errs, stages, from, kind)? }
+                let i = last.to_u64()
+                if p.mixed(last, from) { fail errs.make("KASH_FRAME_MISMATCH", "merge/rejoin inputs have incompatible framing", from.to_u32() + p.base) }
+                if p.code.nodes[i].flag == G_GROUP { p.code.nodes[i].flag = G_MERGE } else { p.code.nodes[i].b = p.code.nodes[i].b | P_MERGED }
+                p.code.nodes[i].b = p.code.nodes[i].b | (policy & P_ROTATE)
+                p.code.nodes[i].c = from.to_u32() + p.base
+                // Bytes without frames are forwarded as they arrive.
+                if !p.framed_end(stages) { p.code.nodes[i].c = NONE }
+                if policy >> 16 != 0 && p.framed_end(stages) { p.code.nodes[i].b = p.code.nodes[i].b | ((policy >> 16) << 16) | 32 }
+                if !p.at_end() && p.at(0) != '|' && p.at(0) != ')' && p.at(0) != ',' && p.at(0) != '?' && p.at(0) != '&' { stages.push(p.stage(mut h, mut errs)?) }
+            }
+            "broadcast" | "balance" => {
+                if p.at(0) != '(' || !p.group_ahead() { fail errs.make("KASH_MUX_ARITY", ARITY.clone(), from.to_u32() + p.base) }
+                if kind == "balance" { p.need_frames(mut errs, stages, from, kind)? }
+                if (policy >> 3) & 3 != 0 { p.need_frames(mut errs, stages, from, "lossy")? }
+                let group = p.group(mut h, mut errs, if kind == "balance" { G_BALANCE } else { G_BROADCAST })?
+                let policies = (policy >> 3) << 3
+                if (policy >> 3) & 3 == 0 { policies = if policy >> 16 != 0 && p.framed_end(stages) { ((policy >> 16) << 16) | 32 } else { 0 } }
+                p.code.nodes[group.to_u64()].b = p.code.nodes[group.to_u64()].b | policies
+                p.code.nodes[group.to_u64()].c = from.to_u32() + p.base
+                stages.push(group)
+            }
+            "each" => {
+                // The program may follow a pipe of its own.
+                p.pipe_ws()
+                if p.at_end() || p.at(0) == '|' && p.at(1) == '(' { fail errs.make("KASH_MUX_ARITY", ARITY.clone(), from.to_u32() + p.base) }
+                if p.at(0) == '|' && p.at(1) != '|' {
+                    p.i += 1
+                    p.all_ws()
+                }
+                let c = p.command(mut h, mut errs)?
+                if (try p.need_frames(mut errs, stages, (p.code.nodes[c.to_u64()].pos - p.base).to_u64(), kind)) is .Err(e) {
+                    let end = p.i
+                    while end > from && is_white(p.src[end - 1]) { end -= 1 }
+                    errs.all[e.id.to_u64()].past = end.to_u32() + p.base
+                    fail e
+                }
+                if p.code.nodes[c.to_u64()].op == Op.Cmd {
+                    let k: u64 = 0
+                    while k < p.code.count(p.code.nodes[c.to_u64()].a) {
+                        if p.code.item(p.code.nodes[c.to_u64()].a, k) == ITEM_LIVE { fail errs.make("KASH_MUX_ARITY", ARITY.clone(), from.to_u32() + p.base) }
+                        k += 3
+                    }
+                }
+                stages.push(p.add(Op.Conn, G_EACH, c, 0, 0, from))
+            }
+            "frame" | "encode" => {
+                // A final `>&NAME` or `>&` routes the records.
+                if p.looking(">&") && name_start(p.at(2)) { stages.push(p.stage(mut h, mut errs)?) } else if p.looking(">&") || p.looking(">@") {
+                    p.leave(mut errs)?
+                    break
+                }
+            }
+            _ => {}
+        }
+    }
+    p.need_rejoins(mut errs, stages)?
+    if stages.len() == 1 && bits == 0 { return stages[0] }
+    if stages.is_empty() { fail p.fail(mut errs, at, "expected Kash executable") }
+    p.add(Op.Pipe, if bits != 0 { 1 } else { 0 }, p.list(stages), 0, 0, at)
+}
+
+/// Whether a command takes the current stream as an argument.
+fn Parser.claims(p: Parser, id: u32) -> bool {
+    let n = p.code.nodes[id.to_u64()]
+    if n.op != Op.Cmd { return false }
+    for k in 0..p.code.count(n.a) / 3 { if p.code.item(n.a, k * 3) == ITEM_LIVE && p.code.item(n.a, k * 3 + 2) == NONE { return true } }
+    false
+}
+
+/// Where a command redirects its own stdin.
+fn Parser.fed(p: Parser, id: u32) -> Option<u64> {
+    let n = p.code.nodes[id.to_u64()]
+    if n.op != Op.Cmd { return .None }
+    let k: u64 = 0
+    while k < p.code.count(n.a) {
+        if p.code.item(n.a, k) == ITEM_IN { return .Some((p.code.nodes[p.code.item(n.a, k + 1).to_u64()].pos - p.base).to_u64()) }
+        k += 3
+    }
+    .None
+}
+
+fn Parser.stage(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    let at = p.i
+    if p.at(0) == '(' && p.group_ahead() { return p.group(mut h, mut errs, G_GROUP)? }
+    if p.at(0) == '&' && name_start(p.at(1)) {
+        p.i += 1
+        let name = p.scan_name()
+        let id = h.name(name)
+        p.use_channel(mut errs, id, at)?
+        return p.add(Op.Conn, G_CHANNEL, id, 0, 0, at)
+    }
+    p.command(mut h, mut errs)?
+}
+
+/// Notes a channel endpoint of the graph being parsed.
+fn Parser.use_channel(mut p: Parser, mut errs: Errs, name: u32, at: u64) fails { Err } {
+    if !p.streams.contains(name) && p.unbound == NONE { p.unbound = errs.make("KASH_CHANNEL_UNBOUND", "channel is not declared in this graph's lexical scope", at.to_u32() + p.base).id }
+    if !p.channels.contains(name) { p.channels.push(name) }
+}
+
+fn Parser.word_end(p: Parser) -> bool {
+    let c = p.at(0)
+    if c == 0 { return p.eof() }
+    if is_white(c) { return true }
+    match c {
+        ';' | '|' | '<' | '>' | ')' => true,
+        '&' => true,
+        ',' => p.nested > 0 && is_white(p.at(1)),
+        _ => false,
+    }
+}
+
+fn Parser.command(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    let at = p.i
+    let items: Vec<u32> = []
+    let head: u8 = HEAD_AUTO
+    let callee = NONE
+    let words: u64 = 0
+    let keys: Vec<str> = []
+    while true {
+        p.ws()
+        if p.at_end() || p.at(0) == ')' || p.at(0) == '|' { break }
+        let c = p.at(0)
+        if c == ',' && p.nested > 0 && is_white(p.at(1)) { break }
+        if c == '?' {
+            if is_white(p.at(1)) || p.at(1) == ';' || p.at(1) == ')' || p.last_mark() { break }
+            fail p.fail(mut errs, p.i, "command recovery requires whitespace around ?")
+        }
+        if c == '&' {
+            if p.at(1) == '&' || is_white(p.at(1)) || p.at(1) == ';' { break }
+            fail p.fail(mut errs, p.i, "& must terminate the process expression")
+        }
+        if std.text.is_ascii_digit(c) && !(c == '2' && p.at(1) == '>') {
+            let k: u64 = 0
+            while std.text.is_ascii_digit(p.at(k)) { k += 1 }
+            if p.at(k) == '>' || p.at(k) == '<' { fail p.fail(mut errs, p.i, "unsupported descriptor redirection") }
+        }
+        if c == '<' && p.at(1) == '&' && words > 0 {
+            let from = p.i
+            p.i += 2
+            let name = p.scan_name()
+            let id = if name.is_empty() { NONE } else { h.name(name) }
+            if id != NONE { p.use_channel(mut errs, id, from)? } else if p.unbound == NONE {
+                let twice = false
+                for k in 0..items.len() / 3 { if items[k * 3] == ITEM_LIVE && items[k * 3 + 2] == NONE { twice = true } }
+                if twice { p.unbound = errs.make("KASH_DOUBLE_CONSUME", ARITY.clone(), from.to_u32() + p.base).id }
+            }
+            items.push(ITEM_LIVE)
+            items.push(0)
+            items.push(id)
+            continue
+        }
+        if p.looking(">@") || (p.looking(">&") && !name_start(p.at(2))) {
+            if words == 0 { fail errs.make("KASH_REJOIN_OUT_OF_SCOPE", OUT_OF_SCOPE.clone(), p.i.to_u32() + p.base) }
+            p.leave(mut errs)?
+            break
+        }
+        if c == '<' && p.at(1) == '(' {
+            let from = p.i
+            p.i += 1
+            let list = p.nested_commands(mut h, mut errs)?
+            if p.unbound == NONE && (p.scattered(list) || p.settled(list)) { p.unbound = errs.make("KASH_AMBIGUOUS_CAPTURE", ARITY.clone(), from.to_u32() + p.base).id }
+            items.push(ITEM_PROC)
+            items.push(list)
+            items.push(from.to_u32() + p.base)
+            words += 1
+            continue
+        }
+        if c == '>' || c == '<' || (c == '2' && p.at(1) == '>') {
+            p.redirect(mut h, mut errs, mut items)?
+            continue
+        }
+        if words == 0 && name_start(c) {
+            let from = p.i
+            let key = p.scan_name()
+            if (key == "out!" || key == "err!") && p.word_end() {
+                callee = p.add(Op.Qual, 0, h.name("std"), h.name(key), 0, from)
+                p.i = from
+                p.word(mut h, mut errs, mut items)?
+                words += 1
+                continue
+            }
+            if p.at(0) == ':' && is_white(p.at(1)) && !p.newline_at(1) {
+                let known = key == "env" || key == "cwd" || key == "timeout" || key == "accept-exit" || key == "tty" || key == "foreground" || !std.text.is_ascii_lower(std.bytes.of_str(key)[0])
+                if !known { fail p.fail(mut errs, from, "invalid Kash stage setup key") }
+                if keys.contains(key) { fail p.fail(mut errs, from, "duplicate Kash stage setup key") }
+                keys.push(key.clone())
+                p.i += 1
+                p.ws()
+                if key == "env" {
+                    items.push(ITEM_ENV)
+                    items.push(p.setting_record(mut h, mut errs)?)
+                    items.push(0)
+                    continue
+                }
+                let value: Vec<u32> = []
+                if key == "accept-exit" && p.at(0) == '[' { value = [0, p.atom(mut h, mut errs)?] } else { p.single_word(mut h, mut errs, mut value)? }
+                items.push(ITEM_SET)
+                items.push(value[1])
+                items.push(h.name(key))
+                continue
+            }
+            if key == "x" && p.at(0) == '/' && p.at(1) == '"' {
+                // Quotes name an executable that is no identifier.
+                p.i += 1
+                head = HEAD_EXEC
+            } else if (key == "x" || key == "std") && p.at(0) == '/' && name_start(p.at(1)) {
+                p.i += 1
+                if key == "x" { head = HEAD_EXEC } else {
+                    let member = p.scan_name()
+                    callee = p.add(Op.Qual, 0, h.name("std"), h.name(member), 0, from)
+                    p.i = from + 4
+                }
+            } else if p.at(0) == '/' && name_start(p.at(1)) && p.imports_name(key) {
+                p.i += 1
+                let member = p.scan_name()
+                callee = p.add(Op.Qual, 0, h.name(key), h.name(member), 0, from)
+                p.i = from
+            } else { p.i = from }
+        }
+        p.word(mut h, mut errs, mut items)?
+        words += 1
+    }
+    let list = p.list(items)
+    if words == 0 {
+        // Only a destination: the stage copies its input there.
+        let c = p.add(Op.Cmd, head, list, NONE, p.i.to_u32() + p.base, at)
+        if items.is_empty() || !keys.is_empty() || !p.diverted(c) { fail p.fail(mut errs, p.i, "expected Kash executable") }
+        return p.add(Op.Conn, G_COPY, c, 0, 0, at)
+    }
+    // Pre-size `c` as the authored end so diagnostics can underline it.
+    p.add(Op.Cmd, head, list, callee, p.i.to_u32() + p.base, at)
+}
+
+/// Whether the source imports a namespace of this name.
+fn Parser.imports_name(p: Parser, key: str) -> bool {
+    for n in p.code.nodes {
+        if n.op == Op.Import && n.c != NONE { if p.code.sources.len() > 0 && p.import_names(n.c) == key { return true } }
+    }
+    false
+}
+
+fn Parser.import_names(p: Parser, at: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    for k in 0..p.code.count(at) { out.push_byte(p.code.item(at, k).to_u8()) }
+    out.to_str() ?? ""
+}
+
+fn Parser.redirect(mut p: Parser, mut h: Heap, mut errs: Errs, mut items: Vec<u32>) fails { Err } {
+    let at = p.i
+    let kind = ITEM_OUT
+    if p.at(0) == '>' {
+        let k: u64 = 0
+        while k < items.len() {
+            if items[k] == ITEM_OUT || items[k] == ITEM_APPEND || items[k] == ITEM_TO_OUT || items[k] == ITEM_TO_ERR || items[k] == ITEM_CHANNEL { fail p.fail(mut errs, at, "duplicate channel output disposition") }
+            k += 3
+        }
+    }
+    if p.looking("2>&1") {
+        p.i += 4
+        items.push(ITEM_ERR_TO_OUT)
+        items.push(0)
+        items.push(0)
+        return
+    }
+    if p.looking("2>>") { kind = ITEM_ERR_APPEND } else if p.looking("2>") { kind = ITEM_ERR }
+    else if p.looking(">>") { kind = ITEM_APPEND } else if p.at(0) == '<' { kind = ITEM_IN }
+    if p.looking(">&") {
+        p.i += 2
+        let name = p.scan_name()
+        match name {
+            "out" => items.push(ITEM_TO_OUT),
+            "err" => items.push(ITEM_TO_ERR),
+            "" => { fail p.fail(mut errs, at, "expected `>&out`, `>&err` or a stream name") }
+            _ => {
+                let id = h.name(name)
+                p.use_channel(mut errs, id, at)?
+                items.push(ITEM_CHANNEL)
+                items.push(0)
+                items.push(id)
+                return
+            }
+        }
+        items.push(0)
+        items.push(0)
+        return
+    }
+    p.i += if kind == ITEM_ERR_APPEND { 3 } else if kind == ITEM_ERR || kind == ITEM_APPEND { 2 } else { 1 }
+    p.ws()
+    if p.at_end() || p.word_end() { fail p.fail(mut errs, p.i, "expected redirection path") }
+    let word: Vec<u32> = []
+    p.single_word(mut h, mut errs, mut word)?
+    items.push(kind)
+    items.push(word[1])
+    items.push(0)
+}
+
+/// A word that must stay a single value.
+fn Parser.single_word(mut p: Parser, mut h: Heap, mut errs: Errs, mut items: Vec<u32>) fails { Err } {
+    if p.looking("$...") { fail p.fail(mut errs, p.i, "list spread requires a standalone unquoted command argv word") }
+    p.word(mut h, mut errs, mut items)?
+}
+
+/// Appends one `(kind, node, 0)` item for the word at the cursor.
+fn Parser.word(mut p: Parser, mut h: Heap, mut errs: Errs, mut items: Vec<u32>) fails { Err } {
+    let at = p.i
+    if p.looking("$...") {
+        p.i += 4
+        let e: u32 = if p.at(0) == '{' {
+            p.i -= 1
+            p.substitution(mut h, mut errs)?
+        } else {
+            let s = p.need_name(mut errs)?
+            let n = p.add(Op.Name, 0, h.name(s), 0, 0, at)
+            p.fields(mut h, mut errs, n)?
+        }
+        if !p.word_end() { fail p.fail(mut errs, at, "list spread requires a standalone unquoted command argv word") }
+        items.push(ITEM_SPREAD)
+        items.push(e)
+        items.push(0)
+        return
+    }
+    let buf = std.bytes.Bytes.new()
+    let pat = std.bytes.Bytes.new()
+    let parts: Vec<u32> = []
+    let globs: Vec<u32> = []
+    let glob = false
+    let quoted = false
+    let dollar: u32 = if p.at(0) == '$' && p.at(1) != '(' { 1 } else { 0 }
+    if p.at(0) == '~' && (is_white(p.at(1)) || p.at(1) == '/' || p.at(1) == ')') {
+        parts.push(p.add(Op.Tilde, 0, 0, 0, 0, at))
+        globs.push(parts[0])
+        p.i += 1
+    }
+    while !p.word_end() {
+        let c = p.at(0)
+        let from = p.i
+        if c == '"' {
+            let node = p.string(mut h, mut errs, true)?
+            quoted = true
+            let n = p.code.nodes[node.to_u64()]
+            if n.op == Op.Const {
+                if p.code.consts[n.a.to_u64()] is .Str(id) {
+                    buf.push_str(h.s(id))
+                    push_escaped(mut pat, h.s(id))
+                }
+            } else {
+                p.flush_word(mut h, mut buf, mut pat, mut parts, mut globs, from)
+                for k in 0..p.code.count(n.a) {
+                    parts.push(p.code.item(n.a, k))
+                    globs.push(p.code.item(n.a, k))
+                }
+            }
+            continue
+        }
+        if c == '\'' {
+            quoted = true
+            let s = p.single_quoted(mut errs)?
+            buf.push_str(s)
+            push_escaped(mut pat, s)
+            continue
+        }
+        if c == '$' || c == '(' {
+            p.flush_word(mut h, mut buf, mut pat, mut parts, mut globs, from)
+            let free = p.free
+            let node = if c == '$' { p.substitution(mut h, mut errs)? } else { p.atom(mut h, mut errs)? }
+            p.free = free
+            parts.push(node)
+            globs.push(node)
+            continue
+        }
+        if c == '\\' {
+            if p.newline_at(1) { break }
+            p.i += 1
+            pat.push_byte('\\')
+            pat.push_byte(p.at(0))
+            buf.push_byte(p.at(0))
+            p.i += 1
+            continue
+        }
+        if c == '?' {
+            // `cmd?;` attaches recovery to the last word.
+            if p.at(1) == ';' || p.at(1) == ')' || p.last_mark() || (is_white(p.at(1)) && p.i > 0 && (p.src[p.i - 1] == '"' || p.src[p.i - 1] == '\'')) { break }
+            fail p.fail(mut errs, p.i, "command recovery requires whitespace around ?")
+        }
+        if c == '@' && p.at(1) == '{' { fail p.fail(mut errs, p.i, "template interpolation is invalid in a Kash word; use $${expr}, or quote it to pass it literally") }
+        if c == '*' { glob = true }
+        if c == '[' && !is_white(p.at(1)) {
+            // A character class must close within the word.
+            let k = p.i + 1
+            while k < p.src.len() && !is_white(p.src[k]) && p.src[k] != ']' { k += 1 }
+            if k < p.src.len() && p.src[k] == ']' && k > p.i + 1 {
+                glob = true
+                buf.push_bytes(p.src[p.i..k + 1])
+                pat.push_bytes(p.src[p.i..k + 1])
+                p.i = k + 1
+                continue
+            }
+        }
+        if c == '{' { pat.push_byte('\\') }
+        buf.push_byte(c)
+        pat.push_byte(c)
+        p.i += 1
+    }
+    if parts.is_empty() && !glob {
+        let s = buf.to_str() ?? std.text.from_utf8_lossy(buf)
+        items.push(ITEM_TEXT)
+        items.push(p.konst(h.str(move s), at))
+        items.push(if quoted { 1 } else { 0 })
+        return
+    }
+    p.flush_word(mut h, mut buf, mut pat, mut parts, mut globs, at)
+    if glob {
+        items.push(ITEM_GLOB)
+        items.push(p.add(Op.Interp, 2, p.list(globs), 0, 0, at))
+        items.push(0)
+        return
+    }
+    if parts.len() == 1 && !quoted {
+        items.push(ITEM_SUB)
+        items.push(parts[0])
+        items.push(0)
+        return
+    }
+    items.push(ITEM_TEXT)
+    items.push(p.add(Op.Interp, 1, p.list(parts), 0, dollar, at))
+    items.push(1)
+}
+
+/// Whether the `?` here is the last text of its line.
+fn Parser.last_mark(p: Parser) -> bool {
+    let k = p.i + 1
+    while k < p.src.len() && (p.src[k] == ' ' || p.src[k] == '\t') { k += 1 }
+    k >= p.src.len() || p.src[k] == '\n'
+}
+
+fn push_escaped(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    for c in b {
+        match c {
+            '*' | '?' | '[' | ']' | '{' | '}' | '\\' => out.push_byte('\\'),
+            _ => {}
+        }
+        out.push_byte(c)
+    }
+}
+
+fn Parser.flush_word(mut p: Parser, mut h: Heap, mut buf: std.bytes.Bytes, mut pat: std.bytes.Bytes, mut parts: Vec<u32>, mut globs: Vec<u32>, at: u64) {
+    if buf.is_empty() { return }
+    let s = buf.to_str() ?? std.text.from_utf8_lossy(buf)
+    let g = pat.to_str() ?? std.text.from_utf8_lossy(pat)
+    buf.clear()
+    pat.clear()
+    parts.push(p.konst(h.str(move s), at))
+    globs.push(p.konst(Val.Pat(h.text(move g)), at))
+}
+
+// ---------------------------------------------------------------------------
+// Declarations
+
+fn Parser.declaration(mut p: Parser, mut h: Heap, mut errs: Errs) -> Option<u32> fails { Err } {
+    let at = p.i
+    if p.word_is("include") || p.looking("include? ") {
+        if p.indent > 0 && !p.kame { fail p.fail(mut errs, at, "include declarations require a whole top-level line") }
+        let optional: u8 = if p.at(7) == '?' { 1 } else { 0 }
+        p.i += 7 + optional.to_u64()
+        p.ws()
+        let spread = p.looking("...")
+        if spread { p.i += 3 }
+        let e = p.expr(mut h, mut errs)?
+        return .Some(p.add(Op.Include, optional, e, 0, 0, at))
+    }
+    if p.key("import") {
+        let from = p.i
+        let e = p.module_path(mut h, mut errs)?
+        let text = p.slice(from, p.i)
+        p.ws()
+        let named = p.key("as")
+        if !named && !p.at_end() && p.at(0) != '#' { fail p.fail(mut errs, p.i, "expected 'as' followed by a namespace alias") }
+        let alias = if named { p.need_name(mut errs)? } else { path_stem(text) }
+        let valid = !alias.is_empty() && name_start(std.bytes.of_str(alias)[0])
+        for c in std.bytes.of_str(alias) { if !name_char(c) { valid = false } }
+        if !valid || alias == "x" || alias == "env" || alias == "std" || alias == "module" {
+            fail errs.make("DEF_INVALID", if named { "invalid or reserved namespace alias: $alias" } else { "module path requires an unreserved namespace alias: $alias" }, from.to_u32() + p.base)
+        }
+        let bytes: Vec<u32> = [c.to_u32() for c in std.bytes.of_str(alias)]
+        return .Some(p.add(Op.Import, 0, e, h.name(alias), p.list(bytes), at))
+    }
+    if p.key("from") {
+        let e = p.module_path(mut h, mut errs)?
+        p.ws()
+        if !p.key("import") { fail p.fail(mut errs, p.i, "expected `import`") }
+        let names: Vec<u32> = []
+        while true {
+            let name = h.name(p.need_name(mut errs)?)
+            p.ws()
+            let alias = if p.key("as") { h.name(p.need_name(mut errs)?) } else { name }
+            names.push(name)
+            names.push(alias)
+            p.ws()
+            if p.at(0) != ',' { break }
+            p.i += 1
+            p.all_ws()
+        }
+        return .Some(p.add(Op.FromImport, 0, e, p.list(names), 0, at))
+    }
+    if p.key("export") {
+        let names: Vec<u32> = []
+        while true {
+            names.push(h.name(p.need_name(mut errs)?))
+            p.ws()
+            if p.at(0) != ',' { break }
+            p.i += 1
+            p.all_ws()
+        }
+        return .Some(p.add(Op.Export, 0, p.list(names), 0, 0, at))
+    }
+    if !p.kame {
+        // `NAME = …` is a mistake here; `NAME=…` is the name of a program.
+        let name = p.scan_name()
+        let spaced = !name.is_empty() && is_blank(p.at(0))
+        p.ws()
+        let sign: u64 = if p.at(0) == '=' && p.at(1) != '=' && p.at(1) != '>' { 1 } else if p.looking("+=") { 2 } else { 0 }
+        if spaced && sign > 0 && is_blank(p.at(sign)) {
+            let e = p.fail(mut errs, at, "bare binding requires def, let, or set")
+            errs.all[e.id.to_u64()].past = (p.i + sign).to_u32() + p.base
+            fail e
+        }
+        p.i = at
+        return .None
+    }
+    if p.key("generate") {
+        let e = p.expr(mut h, mut errs)?
+        return .Some(p.add(Op.Generate, 0, e, 0, 0, at))
+    }
+    if p.word_is("rule") || p.word_is("task") || p.word_is("service") {
+        let r = p.rule(mut h, mut errs)?
+        return .Some(p.add(Op.Declare, 0, r, 0, 0, at))
+    }
+    let name = p.scan_name()
+    if !name.is_empty() && !reserved(name) {
+        p.ws()
+        let id = h.name(name)
+        if p.at(0) == '=' && p.at(1) != '=' && p.at(1) != '>' {
+            p.i += 1
+            return .Some(p.lazy(mut h, mut errs, id, 0, at)?)
+        }
+        if p.looking("?=") || p.looking("+=") {
+            let flag: u8 = if p.at(0) == '?' { 4 } else { 2 }
+            p.i += 2
+            return .Some(p.lazy(mut h, mut errs, id, flag, at)?)
+        }
+    }
+    p.i = at
+    .None
+}
+
+/// The literal rooted path of a module.
+fn Parser.module_path(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    let at = p.i
+    let e = NONE
+    if p.at(0) == '.' || p.at(0) == '/' || p.at(0) == '~' { e = p.path(mut h, mut errs)? }
+    let plain = false
+    if e != NONE && p.code.nodes[e.to_u64()].op == Op.PathE {
+        let parts = p.code.nodes[e.to_u64()].a
+        plain = true
+        for k in 0..p.code.count(parts) { if p.code.nodes[p.code.item(parts, k).to_u64()].op != Op.Const { plain = false } }
+    }
+    if !plain { fail p.fail(mut errs, at, "expected a literal rooted module path without globs or interpolation") }
+    if p.slice(at, p.i).ends_with(".kmt") { fail errs.make("RES_INVALID", "a document template cannot be imported as a module", at.to_u32() + p.base) }
+    e
+}
+
+fn path_stem(text: str) -> str {
+    let b: [u8] = text
+    let from: u64 = 0
+    if std.bytes.rfind_byte(b, '/') is .Some(k) { from = k + 1 }
+    let to = b.len()
+    if std.bytes.rfind_byte(b, '.') is .Some(k) && k > from { to = k }
+    std.bytes.to_str(b[from..to]) ?? ""
+}
+
+/// Rule fields in `extra`: flags, outputs list, inputs proto, body proto,
+/// meta proto, body kind (0 none, 1 block, 2 expression, 3 template), args.
+pub const R_FLAGS: u64 = 0
+pub const R_OUTPUTS: u64 = 1
+pub const R_INPUTS: u64 = 2
+pub const R_BODY: u64 = 3
+pub const R_META: u64 = 4
+pub const R_KIND: u64 = 5
+pub const R_ARGS: u64 = 6
+pub const R_CAPTURES: u64 = 7
+
+/// Whether a word with an interpolation follows.
+fn Parser.name_ahead(p: Parser) -> bool {
+    let k = p.i
+    while k + 1 < p.src.len() && !is_white(p.src[k]) && p.src[k] != ',' && p.src[k] != ';' && p.src[k] != '|' {
+        if p.src[k] == '$' && p.src[k + 1] == '{' { return true }
+        k += 1
+    }
+    false
+}
+
+/// Lets an interpolated word spell a logical name: 1 an output, 2 an input.
+fn Parser.may_name(mut p: Parser, node: u32, how: u8) {
+    let i = node.to_u64()
+    if p.code.nodes[i].op == Op.PathE || p.code.nodes[i].op == Op.PatE { p.code.nodes[i].flag = how }
+}
+
+fn Parser.header_end(p: Parser) -> bool { p.at_end() || (p.at(0) == '=' && is_white(p.at(1))) || p.at(0) == ')' || p.at(0) == ']' }
+
+/// A rule, whose header ends with its line even inside parentheses.
+fn Parser.rule(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    let free = std.mem.replace(mut p.free, false)
+    let r = try p.rule_parts(mut h, mut errs, free)
+    p.free = free
+    r?
+}
+
+fn Parser.rule_parts(mut p: Parser, mut h: Heap, mut errs: Errs, free: bool) -> u32 fails { Err } {
+    let at = p.i
+    let word = p.scan_name()
+    p.ws()
+    let flags = match word {
+        "task" => RULE_TASK,
+        "service" => RULE_SERVICE,
+        _ => RULE_FILE,
+    }
+    if flags == RULE_FILE && p.key("always") { flags = flags | RULE_ALWAYS }
+    if flags == RULE_TASK && p.key("cached") { flags = flags | RULE_CACHED }
+    let file = word == "rule"
+    let outputs: Vec<u32> = []
+    let args: Vec<u32> = []
+    let captures: Vec<u32> = []
+    p.template = false
+    p.groups = 0
+    while true {
+        p.ws()
+        if p.header_end() || (p.at(0) == ':' && is_white(p.at(1))) { break }
+        let from = p.i
+        // A computed name may be nil, and then a later one is the name.
+        let decided = !outputs.is_empty() && p.code.nodes[outputs[outputs.len() - 1].to_u64()].op == Op.Const
+        if !file && !outputs.is_empty() && (decided || p.at(0) == '{') {
+            if p.at(0) != '{' { fail p.fail(mut errs, from, "a $word declares exactly one name") }
+            p.i += 1
+            let name = p.need_name(mut errs)?
+            let value = NONE
+            if p.at(0) == '=' {
+                let start = p.i + 1
+                while !p.eof() && p.at(0) != '}' { p.i += 1 }
+                let text = p.slice(start, p.i)
+                value = p.konst(h.str(move text), start)
+            }
+            p.expect(mut errs, '}', "`}`")?
+            args.push(h.name(name))
+            args.push(value)
+            continue
+        }
+        let node = NONE
+        if p.at(0) == '(' || p.at(0) == '"' { node = p.atom(mut h, mut errs)? }
+        else if p.path_ahead() || p.name_ahead() {
+            let plain = !p.path_ahead()
+            p.header = true
+            node = p.path(mut h, mut errs)?
+            p.header = false
+            if !file && plain { p.may_name(node, 1) }
+            if !file && p.code.nodes[node.to_u64()].op == Op.PathE && !p.looking("$${") {
+                let n = p.code.nodes[node.to_u64()]
+                if p.code.count(n.a) == 1 { fail p.fail(mut errs, from, "a $word name cannot be a path") }
+            }
+        } else if file { fail p.fail(mut errs, from, "a rule output must be an explicit path such as `./name`") } else {
+            // Name or name template.
+            while !p.header_end() && !is_blank(p.at(0)) && !(p.at(0) == ':' && is_white(p.at(1))) { p.i += 1 }
+            let text = p.slice(from, p.i)
+            if text.is_empty() { fail p.fail(mut errs, from, "expected a target name") }
+            node = p.konst(if text.contains("{") { Val.Pat(h.text(move text)) } else { Val.Str(h.text(move text)) }, from)
+        }
+        p.names_of(mut h, node, mut captures)
+        p.groups = std.num.max(p.groups, p.groups_of(h, node))
+        outputs.push(node)
+    }
+    if outputs.is_empty() { fail p.fail(mut errs, p.i, "a $word needs a target") }
+    if p.groups > 0 {
+        // Every capture is also positional, and `captures` lists them all.
+        for k in 0..p.groups { captures.push(h.name("_$k")) }
+        let all = h.name("captures")
+        if !captures.contains(all) { captures.push(all) }
+    }
+    let groups: Vec<u32> = []
+    let group: i64 = 0
+    let order = false
+    if p.at(0) == ':' {
+        p.i += 1
+        p.template = true
+        while true {
+            p.ws()
+            if p.header_end() { break }
+            let from = p.i
+            if p.at(0) == '|' {
+                order = true
+                group += 1
+                p.i += 1
+                continue
+            }
+            let node = NONE
+            if p.at(0) == '(' || p.at(0) == '"' { node = p.atom(mut h, mut errs)? }
+            else if p.path_ahead() || p.name_ahead() {
+                let plain = !p.path_ahead()
+                node = p.path(mut h, mut errs)?
+                if plain { p.may_name(node, 2) }
+            }
+            else {
+                while !is_white(p.at(0)) && p.at(0) != ',' && p.at(0) != ';' && p.at(0) != '|' { p.i += 1 }
+                let text = p.slice(from, p.i)
+                if text.is_empty() { fail p.fail(mut errs, from, "expected an input") }
+                node = p.konst(Val.Sym(h.name(text)), from)
+            }
+            // A computed member of a later group waits for the earlier ones.
+            if group > 0 && p.code.nodes[node.to_u64()].op != Op.Const { node = p.proto(h.name("group"), [], false, false, node, from) }
+            let entry: Vec<u32> = [p.konst(Val.Int(group), from), p.konst(Val.Bool(order), from), node]
+            groups.push(p.add(Op.ListE, 0, p.list(entry), 0, 0, from))
+            if p.at(0) == ',' {
+                p.i += 1
+                group += 1
+            }
+        }
+        p.template = false
+    }
+    let scope = captures.clone()
+    let k: u64 = 0
+    while k < args.len() {
+        scope.push(args[k])
+        k += 2
+    }
+    let label = h.name(word)
+    let inputs = p.proto(label, scope.clone(), false, false, p.add(Op.ListE, 0, p.list(groups), 0, 0, at), at)
+    let meta = NONE
+    let shell = p.shell
+    if p.at(0) == ';' {
+        p.i += 1
+        p.ws()
+        let from = p.i
+        let e = p.atom(mut h, mut errs)?
+        let text = p.slice(from, p.i)
+        if text.contains("shell:") { shell = !text.contains("shell: kash") }
+        meta = p.proto(label, scope.clone(), false, false, e, from)
+        p.ws()
+    }
+    let full: Vec<u32> = [h.name("inputs"), h.name("outputs"), h.name("changed-inputs")]
+    full.append_copy(scope)
+    let kind: u32 = 0
+    let body = NONE
+    if p.at(0) == '=' {
+        p.i += 1
+        p.all_ws()
+        p.free = free
+        let e = p.expr(mut h, mut errs)?
+        body = p.proto(label, move full, false, false, e, at)
+        kind = 2
+    } else if p.at(0) == ')' || p.at(0) == ']' {
+        // A rule value inside an expression.
+    } else if !p.at_end() { fail p.fail(mut errs, p.i, "unexpected declaration header text") } else if p.body_ahead() {
+        if shell {
+            let t = p.shell_body(mut h, mut errs)?
+            body = p.proto(label, move full, false, false, t, at)
+            kind = 3
+        } else {
+            let b = p.recipe_block(mut h, mut errs)
+            body = p.proto(label, move full, false, true, b, at)
+            kind = 1
+        }
+    }
+    let fields: Vec<u32> = [flags, p.list(outputs), inputs, body, meta, kind, p.list(args), p.list(captures)]
+    p.add(Op.RuleE, 0, p.list(fields), 0, 0, at)
+}
+
+/// A recipe body. A malformed one fails its own target, not the program.
+fn Parser.recipe_block(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 {
+    let from = p.i
+    let end = p.end
+    let indent = p.indent
+    let nested = p.nested
+    let free = p.free
+    let loops = p.loops
+    // The body is Kash, whatever the language around it.
+    let kame = std.mem.replace(mut p.kame, false)
+    let r = try p.block(mut h, mut errs)
+    p.kame = kame
+    if r is .Ok(b) { return b }
+    p.i = from
+    p.end = end
+    p.indent = indent
+    p.nested = nested
+    p.free = free
+    p.loops = loops
+    p.holes = 0
+    p.template = false
+    p.header = false
+    p.document = false
+    p.failure = 0
+    p.streams.clear()
+    p.channels.clear()
+    let next = std.bytes.find_byte(p.src, from, p.src.len(), '\n') + 1
+    p.i = std.num.min(next, p.src.len())
+    while true {
+        let start = p.i
+        let .Some(w) = p.next_line() else { break }
+        if w <= indent {
+            p.i = start
+            break
+        }
+        p.i = std.num.min(std.bytes.find_byte(p.src, p.i, p.src.len(), '\n') + 1, p.src.len())
+    }
+    let id = match r { .Err(e) => e.id, .Ok(_) => 0 }
+    p.add(Op.Broken, 0, id, 0, 0, from)
+}
+
+fn Parser.body_ahead(mut p: Parser) -> bool {
+    let from = p.i
+    p.ws()
+    p.comment()
+    if !p.eof() { p.i += 1 }
+    let w = p.next_line()
+    p.i = from
+    if w is .Some(k) { k > p.indent } else { false }
+}
+
+/// Collects the raw indented body and parses it as a `plain` template.
+fn Parser.shell_body(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { Err } {
+    p.end_line(mut errs)?
+    let width: u64 = 0
+    let end: u64 = 0
+    // Offsets of each dedented line keep diagnostics in authored coordinates.
+    let lines: Vec<(u64, u64)> = []
+    while !p.eof() {
+        let start = p.i
+        let e = std.bytes.find_byte(p.src, start, p.src.len(), '\n')
+        let k = start
+        while k < e && is_blank(p.src[k]) { k += 1 }
+        if k == e || p.src[k] == '\r' {
+            lines.push((if width == 0 { e } else { std.num.min(start + width, e) }, std.num.min(e + 1, p.src.len())))
+        } else {
+            if width == 0 { width = k - start }
+            if k - start < width || k - start <= p.indent { break }
+            lines.push((start + width, std.num.min(e + 1, p.src.len())))
+            end = lines.len()
+        }
+        p.i = std.num.min(e + 1, p.src.len())
+    }
+    lines.truncate(end)
+    let after = p.i
+    let was = p.indent
+    let t = p.template_lines(mut h, mut errs, lines, STYLE_PLAIN)?
+    p.i = after
+    p.indent = was
+    t
+}

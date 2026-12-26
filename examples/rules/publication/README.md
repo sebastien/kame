@@ -10,7 +10,7 @@ This project publishes two notes as uppercase text pages, each with a shared
 banner, and assembles them into an index. Its recipes use `cat`, `tr`, `echo`, and `grep`.
 
 Run these commands from this directory with `kame` on PATH, or substitute the
-absolute path to the repository's `build/kame.debug`.
+absolute path to the repository's `dist/kame`.
 
 ## Inspect, then request
 

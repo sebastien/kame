@@ -1,0 +1,876 @@
+// Sources, modules, and rule declarations.
+namespace kame
+
+pub fn Vm.module_at(vm: Vm, pos: u32) -> u32 {
+    if vm.code.sources.len() < 2 { return 0 }
+    vm.code.sources[vm.source_of(pos)].module
+}
+
+/// Parses, resolves and returns a source's prototype.
+pub fn Vm.compile(mut vm: Vm, name: str, move text: Vec<u8>, kame: bool, module: u32) -> u32 needs { Posix, std.os.Libc } fails { Err } {
+    let code = std.mem.replace(mut vm.code, Code.new())
+    let p = Parser.new(move code, name, move text, kame)
+    let r = try p.program(mut vm.h, mut vm.errs)
+    vm.code = p.finish()
+    if r is .Err(e) { vm.reparse(e, vm.code.sources.len() - 1, kame) }
+    let root = r?
+    let last = vm.code.sources.len() - 1
+    vm.vet(last, kame)?
+    vm.code.sources[last].module = module
+    vm.code.sources[last].from = vm.including
+    let proto = resolve_with(mut vm.code, mut vm.h, mut vm.g, module, root, vm.lexical_names.clone())
+    let faults = std.mem.take(mut vm.code.faults)
+    if !faults.is_empty() {
+        let e = vm.err(faults[0].code, faults[0].message.clone(), faults[0].pos)
+        let text = vm.code.sources[last].text.view_of()
+        let base = vm.code.sources[last].base
+        let end = std.bytes.find_byte(text, (faults[0].pos - base).to_u64(), text.len, '\n')
+        vm.errs.all[e.id.to_u64()].past = base + end.to_u32()
+        vm.reparse(e, last, kame)
+        fail e
+    }
+    for x in vm.g.sets {
+        if !vm.g.caught.contains(x.0) { continue }
+        let e = vm.err("PARSE_ERR", "set cannot assign a captured let", x.1)
+        vm.whole_line(e, x.1)
+        fail e
+    }
+    vm.check_imports(vm.code.nodes[vm.code.protos[proto.to_u64()].body.to_u64()])?
+    proto
+}
+
+/// Sources above this size are vetted once and remembered by digest.
+const LARGE: u64 = 4096
+pub const PARSED: str = ".kame/parsed"
+
+/// The compiler accepts some sources that the language does not. The full
+/// parser has the last word.
+fn Vm.vet(mut vm: Vm, source: u64, builds: bool) needs { Posix, std.os.Libc } fails { Err } {
+    let text = vm.code.sources[source].text.view_of()
+    let digest = ""
+    if text.len > LARGE {
+        digest = "${if builds { "m" } else { "s" }}${std.text.to_hex(std.crypto.sha256(text).to_vec())}\n"
+        if slurp(PARSED) is .Some(known) && std.bytes.find(known.view_of(), 0, known.view_of().len, digest) < known.view_of().len { return }
+    }
+    let p = kame.syntax.Px.new(vm.code.sources[source].text.clone())
+    p.rule_values = builds
+    if vm.desk.on && !builds {
+        p.session = true
+    }
+    if !builds {
+        for k in 0..vm.g.vals.len() { if vm.g.eager[k] && vm.g.owners[k] == 0 { p.lets.push(vm.h.names[vm.g.names[k].to_u64()].clone()) } }
+    }
+    p.lean = !builds && std.bytes.find(text, 0, text.len, "set") >= text.len
+    let s = if builds { p.program(!vm.code.sources[source].name.starts_with("<")) } else { p.kash_script(false) }
+    p.check_assignments(s)
+    if p.diags.any({ d => !d.warning }) {
+        let e = vm.err("PARSE_ERR", "", 0)
+        vm.take_mistakes(e, source, p.diags.clone())
+        fail e
+    }
+    if !digest.is_empty() { vm.vetted.push_str(digest) }
+}
+
+/// The full parser's view of one expression, or of one template when `style`
+/// is given: replaces `e`, or fails when the compiler accepted a mistake.
+fn Vm.vet_text(mut vm: Vm, e: Option<Err>, style: Option<str>, more: str) fails { Err } {
+    let source = vm.code.sources.len() - 1
+    if e is .Some(x) {
+        let i = x.id.to_u64()
+        let code = if i < vm.errs.all.len() { vm.errs.all[i].code } else { "" }
+        if code != "PARSE_ERR" && !code.starts_with("TPL_") && code != "PAT_INVALID" { fail x }
+    }
+    let p = kame.syntax.Px.new(vm.code.sources[source].text.clone())
+    let diags: Vec<kame.syntax.Dg> = []
+    if style is .Some(s) {
+        let r = p.document(0, p.n, if s.is_empty() { p.auto_style("") } else { s }, "")
+        diags = r.1
+    } else {
+        p.rule_values = true
+        let _ = p.whole()
+        diags = p.diags.clone()
+        for k in 0..diags.len() { if diags[k].message == "unexpected trailing input" { diags[k].message = "unexpected trailing input$more" } }
+    }
+    let wrong = diags.any({ d => !d.warning })
+    if e is .Some(x) {
+        if wrong { vm.take_mistakes(x, source, diags) }
+        fail x
+    }
+    if wrong {
+        let x = vm.err("PARSE_ERR", "", 0)
+        vm.take_mistakes(x, source, diags)
+        fail x
+    }
+}
+
+/// An imported name may not be defined or imported again by the same source.
+fn Vm.check_imports(mut vm: Vm, body: Node) fails { Err } {
+    let taken: Vec<u32> = []
+    for pass in 0..2 {
+        for k in 0..vm.code.count(body.a) {
+            let n = vm.code.nodes[vm.code.item(body.a, k).to_u64()]
+            if pass == 0 {
+                if n.op == Op.Def || n.op == Op.Lazy { taken.push(n.a) }
+                continue
+            }
+            if n.op != Op.FromImport { continue }
+            let j: u64 = 1
+            while j < vm.code.count(n.b) {
+                let name = vm.code.item(n.b, j)
+                if taken.contains(name) { fail vm.err("DEF_INVALID", "duplicate imported binding: ${vm.h.names[name.to_u64()]}", n.pos) }
+                taken.push(name)
+                j += 2
+            }
+        }
+    }
+}
+
+/// The full parser explains a rejected source better: it recovers, finds every
+/// mistake, and knows their exact extents. It runs only after a failure.
+fn Vm.reparse(mut vm: Vm, e: Err, source: u64, builds: bool) {
+    let i = e.id.to_u64()
+    if i >= vm.errs.all.len() || vm.errs.all[i].code != "PARSE_ERR" { return }
+    let p = kame.syntax.Px.new(vm.code.sources[source].text.clone())
+    p.rule_values = builds
+    let s = if builds { p.program(!vm.code.sources[source].name.starts_with("<")) } else { p.kash_script(false) }
+    p.check_assignments(s)
+    vm.take_mistakes(e, source, p.diags.clone())
+}
+
+fn Vm.take_mistakes(mut vm: Vm, e: Err, source: u64, diags: Vec<kame.syntax.Dg>) {
+    let i = e.id.to_u64()
+    let base = vm.code.sources[source].base
+    let first = true
+    for d in diags {
+        if d.warning { continue }
+        let at = i
+        if !first {
+            let x = vm.err(d.code, d.message.clone(), 0)
+            at = x.id.to_u64()
+            vm.errs.all[i].more.push(x)
+        }
+        first = false
+        vm.errs.all[at].code = d.code.clone()
+        vm.errs.all[at].message = d.message.clone()
+        vm.errs.all[at].pos = base + d.span.start.to_u32()
+        vm.errs.all[at].past = base + d.span.end.to_u32()
+    }
+}
+
+/// Runs a compiled source in a fresh frame.
+pub fn Vm.run_proto(mut vm: Vm, proto: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let base = vm.base
+    let func = vm.func
+    let mark = vm.stack.len()
+    for _ in 0..vm.code.protos[proto.to_u64()].slots { vm.stack.push(Val.Nil) }
+    for k in 0..std.num.min(vm.lexical_vals.len(), vm.code.protos[proto.to_u64()].params.len()) {
+        let v = vm.lexical_vals[k]
+        vm.stack[mark + k] = if vm.code.protos[proto.to_u64()].boxed.contains(k.to_u32()) { vm.h.cell(v) } else { v }
+    }
+    vm.base = mark
+    vm.func = NONE
+    let _ = vm.finalized(vm.code.protos[proto.to_u64()].body)?
+    vm.base = base
+    vm.func = func
+    vm.stack.truncate(mark)
+}
+
+fn joined(xs: Vec<str>, sep: str) -> str {
+    let out = ""
+    for k in 0..xs.len() {
+        if k > 0 { out.push(sep) }
+        out.push(xs[k])
+    }
+    out
+}
+
+/// The name of a file source. Names in angle brackets stand for inline text.
+fn file_label(path: str) -> str { if path.starts_with("<") { "./$path" } else { path.clone() } }
+
+fn kash_path(path: str) -> bool { path.ends_with(".kash") || path.ends_with(".ksh") }
+
+fn Vm.load(mut vm: Vm, path: str, module: u32, pos: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let full = normalize(absolute(vm.dir, path))
+    if vm.loading.contains(full) {
+        let e = vm.err("DEP_CYCLE", "include cycle: ${vm.loading_from(full)} -> $full", pos)
+        vm.whole_line(e, pos)
+        fail e
+    }
+    vm.watch_for('r', full, full)
+    let .Some(text) = slurp(path) else { fail vm.err("FS_ERR", "cannot read source: $full", pos) }
+    vm.loading.push(full.clone())
+    let kame = !kash_path(path)
+    let ready = vm.announced.lookup_str(full)
+    let shown = if vm.lexical_names.is_empty() && module == 0 { file_label(path) } else { full.clone() }
+    let proto = if ready is .Some(p) { p } else { vm.compile(shown, text.into_vec(), kame, module)? }
+    if ready is .Some(_) { let _ = vm.announced.remove(full) }
+    if !kame { vm.only_definitions(proto)? }
+    vm.run_proto(proto)?
+    vm.loading.truncate(vm.loading.len() - 1)
+}
+
+/// The sources being loaded since `full`.
+fn Vm.loading_from(vm: Vm, full: str) -> str {
+    let k = 0
+    for j in 0..vm.loading.len() { if vm.loading[j] == full { k = j } }
+    joined([x.clone() for x in vm.loading[k..]], " -> ")
+}
+
+/// Compiles a source of a batch early and runs its plain definitions.
+fn Vm.announce(mut vm: Vm, path: str, module: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let full = normalize(absolute(vm.dir, path))
+    if vm.loading.contains(full) || vm.announced.contains(full) { return }
+    let .Some(text) = slurp(path) else { return }
+    // A mistake is reported when the source is included.
+    let .Ok(proto) = (try vm.compile(path, text.into_vec(), !kash_path(path), module)) else { return }
+    let body = vm.code.nodes[vm.code.protos[proto.to_u64()].body.to_u64()]
+    let rest: Vec<u32> = []
+    for k in 0..vm.code.count(body.a) {
+        let s = vm.code.item(body.a, k)
+        let op = vm.code.nodes[s.to_u64()].op
+        if (op == Op.Lazy || op == Op.Default) && (try vm.exec(s)) is .Ok(_) { continue }
+        rest.push(s)
+    }
+    vm.code.reorder(vm.code.protos[proto.to_u64()].body, rest)
+    vm.announced.insert(full, proto)
+}
+
+/// A Kash library holds definitions; it does nothing when included.
+fn Vm.only_definitions(mut vm: Vm, proto: u32) fails { Err } {
+    let list = vm.code.nodes[vm.code.protos[proto.to_u64()].body.to_u64()].a
+    for k in 0..vm.code.count(list) {
+        let n = vm.code.nodes[vm.code.item(list, k).to_u64()]
+        match n.op {
+            .Def | .Lazy | .Include | .Import | .FromImport | .Export | .Nop | .Default => {}
+            _ => {
+                let e = vm.err("DEF_INVALID", "Kash modules allow only definitions, comments, and top-level source declarations", n.pos)
+                vm.whole_line(e, n.pos)
+                fail e
+            }
+        }
+    }
+}
+
+/// A path operand resolved against the directory of the current source.
+fn Vm.source_path(mut vm: Vm, v: Val, pos: u32) -> str fails { Err } {
+    let .Path(id) = v else { fail vm.err("EXPR_INVALID", "expected a path; got ${vm.h.kind(v)}", pos) }
+    let s = vm.h.strs[id.to_u64()].clone()
+    if s.starts_with("/") { return s }
+    if vm.code.sources[vm.source_of(pos)].name.starts_with("<") {
+        let e = vm.err("RES_INVALID", "relative include requires a file-backed source; this fragment was supplied inline", pos)
+        vm.errs.all[e.id.to_u64()].tips.push("save this fragment as a .km or .kash file and run that file")
+        fail e
+    }
+    let d = dirname(vm.code.sources[vm.source_of(pos)].name)
+    normalize("$d/$s")
+}
+
+fn Vm.include(mut vm: Vm, n: Node) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let selects = vm.planning && !vm.selecting_sources && vm.iterating == 0 && !(vm.code.nodes[n.a.to_u64()].op == Op.PathE || vm.code.nodes[n.a.to_u64()].op == Op.Const)
+    if selects { vm.selecting_sources = true }
+    let got = try vm.operand(n.a)
+    if got is .Err(e) && selects {
+        vm.frame(e, "condition", "source selection", vm.code.nodes[n.a.to_u64()].pos)
+        vm.include_frames(e.id.to_u64())
+    }
+    if selects { vm.selecting_sources = false }
+    let v = got?
+    let all: Vec<Val> = []
+    if v is .List(id) { for x in vm.h.lists[id.to_u64()] { all.push(x) } } else { all.push(v) }
+    let plain = vm.code.nodes[n.a.to_u64()].op == Op.PathE || vm.code.nodes[n.a.to_u64()].op == Op.Const
+    let paths: Vec<str> = []
+    for x in all {
+        if !plain && !(x is .Path(_)) {
+            let e = vm.err("EXPR_INVALID", if v is .List(_) { "batch include requires a list of rooted local paths" } else { "computed include requires a rooted local Path" }, n.pos)
+            vm.whole_line(e, n.pos)
+            fail e
+        }
+        let r = try vm.source_path(x, n.pos)
+        if r is .Err(e) { vm.whole_line(e, n.pos) }
+        let path = r?
+        if (v is .List(_) || !plain) && !vm.may_read(path) {
+            let e = vm.err("CAP_DENIED", "${if v is .List(_) { "batch" } else { "computed" }} include requires read access; grant the required path with --allow-read=ROOT", if v is .List(_) { vm.code.nodes[n.a.to_u64()].pos } else { n.pos })
+            if v is .List(_) { vm.frame(e, "condition", "source selection", vm.code.nodes[n.a.to_u64()].pos) } else { vm.whole_line(e, n.pos) }
+            fail e
+        }
+        paths.push(path)
+    }
+    let batch: Vec<str> = []
+    for path in paths {
+        vm.watch_for('r', path, normalize(absolute(vm.dir, path)))
+        if n.flag == 1 && !exists(path) { continue }
+        batch.push(path.clone())
+    }
+    if vm.unit > 0 && v is .List(_) {
+        let e = vm.err("FEATURE_UNSUP", "batch includes require file source composition before declaration registration", n.pos)
+        vm.whole_line(e, n.pos)
+        fail e
+    }
+    let outer = std.mem.replace(mut vm.including, n.pos + 1)
+    let mark = vm.stack.len()
+    let lexical: (Vec<u32>, Vec<Val>) = ([], [])
+    if n.b != NONE && batch.len() == 1 {
+        let scope = vm.eval(n.b)?
+        vm.stack.push(scope)
+        lexical = vm.scope_of(scope)
+        if vm.unit > 0 {
+            // The sources of an iteration share one scope, with its bindings.
+            for k in 0..lexical.0.len() {
+                let at = vm.g.declare(vm.unit, lexical.0[k]).to_u64()
+                if vm.g.vals[at] is .Unset { vm.g.vals[at] = lexical.1[k] }
+            }
+            lexical = ([], [])
+        }
+    }
+    let held_names = std.mem.replace(mut vm.lexical_names, lexical.0.clone())
+    let held_vals = std.mem.replace(mut vm.lexical_vals, lexical.1.clone())
+    let r = try vm.include_all(n, batch)
+    vm.lexical_names = held_names
+    vm.lexical_vals = held_vals
+    vm.including = outer
+    vm.stack.truncate(mark)
+    r?
+}
+
+fn Vm.include_all(mut vm: Vm, n: Node, batch: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    // Files included together see each other's definitions.
+    for path in batch { if batch.len() > 1 && exists(path) && !is_dir(path) { vm.announce(path, vm.module_at(n.pos)) } }
+    for path in batch {
+        if !exists(path) || is_dir(path) {
+            let e = vm.err("FS_ERR", "cannot read included source: $path", n.pos)
+            vm.whole_line(e, n.pos)
+            fail e
+        }
+        if kash_path(vm.code.sources[vm.source_of(n.pos)].name) && !kash_path(path) {
+            let e = vm.err("RES_INVALID", "Kash includes require a .kash or .ksh source: $path", n.pos)
+            vm.whole_line(e, n.pos)
+            fail e
+        }
+        let unit = std.mem.replace(mut vm.unit, 0)
+        let r = try vm.load(path, if unit > 0 { unit } else { vm.module_at(n.pos) }, n.pos)
+        vm.unit = unit
+        if r is .Err(e) && e.id.to_u64() < vm.errs.all.len() && vm.errs.all[e.id.to_u64()].code != "FS_ERR" && !(vm.errs.all[e.id.to_u64()].code == "DEP_CYCLE" && vm.errs.all[e.id.to_u64()].pos == n.pos) && !vm.errs.all[e.id.to_u64()].included { vm.frame(e, "include", path, n.pos) }
+        r?
+    }
+}
+
+/// A failure at a declaration spans its line.
+fn Vm.whole_line(mut vm: Vm, e: Err, pos: u32) {
+    let i = e.id.to_u64()
+    if i >= vm.errs.all.len() || vm.errs.all[i].pos != pos { return }
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let text = vm.code.sources[s].text.view_of()
+    let end = std.bytes.find_byte(text, (pos - base).to_u64(), text.len, '\n')
+    while end > 0 && is_white(text[end - 1]) { end -= 1 }
+    vm.errs.all[i].past = base + end.to_u32()
+}
+
+/// Where a rule names one of its outputs.
+fn Vm.output_span(vm: Vm, rule: u32, name: str) -> (u32, u32) {
+    let pos = vm.rules[rule.to_u64()].pos
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let text = vm.code.sources[s].text.view_of()
+    let from = (pos - base).to_u64()
+    let k = from
+    let end = std.bytes.find_byte(text, from, text.len, '\n')
+    while k < end {
+        k = std.bytes.find(text, k, end, name)
+        if k >= end { break }
+        if k > from && is_white(text[k - 1]) { return (base + k.to_u32(), base + (k + name.len()).to_u32()) }
+        k += 1
+    }
+    // A computed output is spelled with interpolations.
+    k = from
+    while k < end {
+        while k < end && is_white(text[k]) { k += 1 }
+        let word = k
+        let depth: u64 = 0
+        while k < end && (depth > 0 || !is_white(text[k])) {
+            if text[k] == '{' || text[k] == '(' { depth += 1 } else if (text[k] == '}' || text[k] == ')') && depth > 0 { depth -= 1 }
+            k += 1
+        }
+        if std.bytes.find_byte(text, word, k, '$') < k { return (base + word.to_u32(), base + k.to_u32()) }
+    }
+    (pos, base + vm.span_end(s, from).to_u32())
+}
+
+/// Two rules claim one output.
+fn Vm.ambiguous(mut vm: Vm, name: str, first: u32, a: str, second: u32, b: str) -> Err {
+    let old = vm.output_span(first, a)
+    let new = vm.output_span(second, b)
+    let e = vm.err("TGT_AMBIG", "multiple producers for output: $name", new.0)
+    let i = e.id.to_u64()
+    vm.errs.all[i].past = new.1
+    vm.errs.all[i].notes.push("conflicting producer: $b")
+    vm.errs.all[i].related.push(("competing producer: $a", old.0, old.1))
+    vm.errs.all[i].tips.push("Use disjoint output patterns or one grouped producer; source-file existence never selects a producer.")
+    vm.errs.all[i].target = name.clone()
+    for r in [first, second] { for f in vm.rules[r.to_u64()].origin.clone() { vm.frame(e, f.kind, f.label, f.pos) } }
+    e
+}
+
+/// Adds the import that led to a failure.
+fn Vm.import_frame(mut vm: Vm, e: Err, full: str, pos: u32) {
+    let i = e.id.to_u64()
+    if i < vm.errs.all.len() { vm.errs.all[i].frames.push(Frame { kind: "import", label: full.clone(), pos, whole: true }) }
+}
+
+/// A relative import needs a source with a place of its own.
+fn Vm.need_file_import(mut vm: Vm, v: Val, pos: u32) fails { Err } {
+    let .Path(id) = v else { return }
+    if vm.h.strs[id.to_u64()].starts_with("/") || !vm.code.sources[vm.source_of(pos)].name.starts_with("<") { return }
+    fail vm.err("RES_INVALID", "relative import requires file-backed source", pos)
+}
+
+/// Whether the body of `proto` only imports, which asks for nothing more.
+fn Vm.only_imports(vm: Vm, proto: u32) -> bool {
+    let body = vm.code.nodes[vm.code.protos[proto.to_u64()].body.to_u64()]
+    for k in 0..vm.code.count(body.a) { match vm.code.nodes[vm.code.item(body.a, k).to_u64()].op { .Import | .FromImport | .Nop => {}, _ => { return false } } }
+    true
+}
+
+/// Loads a module once and returns its id.
+fn Vm.module(mut vm: Vm, v: Val, pos: u32) -> u32 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.need_file_import(v, pos)?
+    let path = vm.source_path(v, pos)?
+    if !exists(path) || is_dir(path) {
+        let full = normalize(absolute(vm.dir, path))
+        let tried: Vec<str> = []
+        if source_suffix(path) { tried.push(full.clone()) } else { for suffix in [".km", ".kame", ".kash", ".ksh"] { tried.push("$full$suffix") } }
+        let found: Vec<str> = []
+        for k in 0..tried.len() {
+            vm.watch_for('r', tried[k], tried[k])
+            if !source_suffix(path) && exists(tried[k]) && !is_dir(tried[k]) { found.push("$path${[".km", ".kame", ".kash", ".ksh"][k]}") }
+        }
+        if found.is_empty() { fail vm.err("FS_ERR", "cannot find module; tried ${joined(tried, ", ")}", pos) }
+        if found.len() > 1 { fail vm.err("RES_INVALID", "ambiguous module: ${joined(found, ", ")}", pos) }
+        path = found[0].clone()
+    }
+    let full = normalize(absolute(vm.dir, path))
+    if vm.modules.lookup_str(full) is .Some(m) {
+        if vm.loading.contains(full) { fail vm.err("DEP_CYCLE", "module import cycle: ${vm.loading_from(full)} -> $full", pos) }
+        return m
+    }
+    let m = (vm.modules.len() + 1).to_u32()
+    vm.modules.insert(full.clone(), m)
+    let declared = vm.declared.len()
+    let outer = std.mem.replace(mut vm.including, 0)
+    let names = std.mem.take(mut vm.lexical_names)
+    let vals = std.mem.take(mut vm.lexical_vals)
+    let importing = std.mem.replace(mut vm.importing, true)
+    let r = try vm.load(path, m, pos)
+    vm.importing = importing
+    if r is .Err(e) { vm.import_frame(e, full, pos) }
+    vm.lexical_names = names
+    vm.lexical_vals = vals
+    vm.including = outer
+    r?
+    for e in vm.exports.clone() {
+        if e.0 != m { continue }
+        let known = false
+        if vm.g.find(m, e.1) is .Some(k) {
+            let i = k.to_u64()
+            known = vm.g.owners[i] == m && !(vm.g.vals[i] is .Unset && vm.g.lazy[i] == NONE && vm.g.more[i].is_empty())
+        }
+        if !known {
+            let e = vm.err("DEF_INVALID", "cannot export unknown definition: ${vm.h.names[e.1.to_u64()]}", e.2)
+            vm.import_frame(e, full, pos)
+            fail e
+        }
+    }
+    // Importing a module registers none of its declarations.
+    while vm.declared.len() > declared {
+        let .Some(id) = vm.declared.try_pop() else { break }
+        for s in vm.rules[id.to_u64()].outputs { let _ = vm.claimed.remove(claim_key(s)) }
+    }
+    m
+}
+
+fn Vm.import(mut vm: Vm, n: Node) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let v = vm.operand(n.a)?
+    vm.need_file_import(v, vm.code.nodes[n.a.to_u64()].pos)?
+    let loading = vm.loading.len()
+    let saved = vm.save()
+    let got = try vm.module(v, vm.code.nodes[n.a.to_u64()].pos)
+    if got is .Err(e) && e.id < STOPPING && !vm.importing && !kash_path(vm.code.sources[vm.source_of(n.pos)].name) {
+        vm.restore(saved)
+        vm.loading.truncate(loading)
+        vm.lost_imports.push((vm.module_at(n.pos), n.b, e))
+        return
+    }
+    let m = got?
+    if vm.spaces.lookup(vm.module_at(n.pos).to_u64() * 4294967296 + n.b.to_u64()).is_some() {
+        fail vm.err("DEF_INVALID", "duplicate module namespace: ${vm.h.names[n.b.to_u64()]}", n.pos)
+    }
+    vm.spaces.insert(vm.module_at(n.pos).to_u64() * 4294967296 + n.b.to_u64(), m)
+}
+
+fn Vm.import_names(mut vm: Vm, n: Node) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let v = vm.operand(n.a)?
+    let m = vm.module(v, vm.code.nodes[n.a.to_u64()].pos)?
+    let k: u64 = 0
+    while k < vm.code.count(n.b) {
+        let name = vm.code.item(n.b, k)
+        let alias = vm.code.item(n.b, k + 1)
+        let public = false
+        for e in vm.exports { if e.0 == m && e.1 == name { public = true } }
+        let slot = vm.g.find(m, name)
+        if !public || slot.is_none() { fail vm.err("REF_MISSING", "module does not export `${vm.h.names[name.to_u64()]}`", n.pos) }
+        vm.g.alias(vm.module_at(n.pos), alias, slot ?? 0)
+        k += 2
+    }
+}
+
+/// `source PATH [-- ARG...]`: runs a Kash file and publishes its functions.
+/// Runs a script in the current unit. Its definitions, environment and
+/// directory reach the caller only if all of it succeeds.
+fn Vm.source_file(mut vm: Vm, argv: Vec<str>, pos: u32) -> Exit needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if argv.len() > 2 && argv[2] != "--" { fail vm.err("PARSE_ERR", "expected source PATH [-- ARG …] or source SHELL PATH as NAME", pos) }
+    let at = vm.word_pos(pos, 1)
+    let path = argv[1].clone()
+    if path.is_empty() { fail vm.err("EXPR_INVALID", "source requires a nonempty local path", at) }
+    if path.starts_with("~/") {
+        let home = vm.env_get("HOME") ?? ""
+        if !home.starts_with("/") { fail vm.err("RES_INVALID", "source requires an absolute HOME for ~/", at) }
+        path = "$home${path[1..]}"
+    }
+    let full = normalize(absolute(vm.dir, path))
+    // The default grants cover the profiles that a user names.
+    if !vm.caps.read.here && !vm.may_read(full) { fail vm.err("CAP_DENIED", "source path requires read authority", at) }
+    if vm.sourcing.contains(full) { fail vm.err("DEP_CYCLE", "active Kash source: $full", at) }
+    vm.watch_for('r', full, full)
+    let .Some(text) = slurp(full) else { fail vm.err("FS_ERR", "cannot read source: $full", pos) }
+    let caller = vm.module_at(pos)
+    let own = vm.g.open_unit(caller)
+    let args: Vec<Val> = []
+    if argv.len() > 2 { for k in 3..argv.len() { args.push(vm.h.str(argv[k].clone())) } } else { for v in vm.args { args.push(v) } }
+    let held = std.mem.replace(mut vm.args, args)
+    let including = std.mem.replace(mut vm.including, 0)
+    let names = std.mem.take(mut vm.lexical_names)
+    let vals = std.mem.take(mut vm.lexical_vals)
+    let saved = vm.save()
+    vm.sourcing.push(full.clone())
+    let unit = vm.unit_begin()
+    let r = try vm.run_sourced(full, text.into_vec(), own)
+    let _ = vm.sourcing.try_pop()
+    vm.lexical_names = names
+    vm.lexical_vals = vals
+    vm.including = including
+    vm.args = held
+    if r is .Err(e) {
+        vm.unit_end(unit)
+        if e.id < STOPPING && vm.errs.all[e.id.to_u64()].code == "RECIPE_FAIL" && vm.errs.all[e.id.to_u64()].status != 0 {
+            vm.restore(saved)
+            vm.fault = .Some(e)
+            return vm.status_of(e)
+        }
+        fail e
+    }
+    let made = r?
+    let main = vm.at_top()
+    if main { for name in made { if vm.g.find(caller, name) is .Some(k) { if vm.g.known(k) {
+        vm.unit_end(unit)
+        fail vm.err("DEF_INVALID", "source definition conflicts with caller binding: ${vm.h.names[name.to_u64()]}", pos)
+    } } } }
+    for name in made {
+        let .Some(slot) = vm.g.find(own, name) else { continue }
+        if main { vm.g.sourced.insert(global_key(caller, name), slot) } else { vm.local_defs.push((vm.depth, name, slot)) }
+    }
+    // What it changed stays.
+    vm.units -= 1
+    Exit { status: 0, signal: 0, raw: 0 }
+}
+
+/// Runs the text of a sourced file and returns the names it defines.
+fn Vm.run_sourced(mut vm: Vm, path: str, move text: Vec<u8>, module: u32) -> Vec<u32> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let proto = vm.compile(path, move text, false, module)?
+    let list = vm.code.nodes[vm.code.protos[proto.to_u64()].body.to_u64()].a
+    let made: Vec<u32> = []
+    for k in 0..vm.code.count(list) {
+        let n = vm.code.nodes[vm.code.item(list, k).to_u64()]
+        if n.op == Op.Include || n.op == Op.Export { fail vm.err("PARSE_ERR", "runtime source does not support include or export", n.pos) }
+        if (n.op == Op.Def || n.op == Op.Lazy) && !made.contains(n.a) { made.push(n.a) }
+    }
+    vm.run_proto(proto)?
+    made
+}
+
+/// Whether statements of a script run now, rather than those of a function.
+fn Vm.at_top(vm: Vm) -> bool {
+    if vm.func == NONE || vm.depth == 0 { return true }
+    let p = vm.h.funcs[vm.func.to_u64()].proto.to_u64()
+    vm.h.names[vm.code.protos[p].name.to_u64()] == "main"
+}
+
+/// The definition of `name` that a command or an unresolved name refers to.
+fn Vm.find_name(vm: Vm, module: u32, name: u32) -> Option<u32> {
+    let k = vm.local_defs.len()
+    while k > 0 && vm.local_defs[k - 1].0 == vm.depth {
+        if vm.local_defs[k - 1].1 == name { return .Some(vm.local_defs[k - 1].2) }
+        k -= 1
+    }
+    let m = module
+    while m >= UNITS {
+        if vm.g.sourced.lookup(global_key(m, name)) is .Some(s) { return .Some(s) }
+        if vm.g.find(m, name) is .Some(s) { if vm.g.known(s) { return .Some(s) } }
+        m = vm.g.parents.lookup(m) ?? 0
+    }
+    if vm.g.sourced.lookup(global_key(m, name)) is .Some(s) { return .Some(s) }
+    vm.g.find(m, name)
+}
+
+fn fixed_path(code: Code, parts: u32) -> bool {
+    for k in 0..code.count(parts) {
+        let op = code.nodes[code.item(parts, k).to_u64()].op
+        if op != Op.Const && op != Op.Tilde { return false }
+    }
+    true
+}
+
+/// Whether a node is a literal: no names, interpolation, patterns or calls.
+fn literal(code: Code, id: u32) -> bool {
+    let n = code.nodes[id.to_u64()]
+    match n.op {
+        .Const => !(code.consts[n.a.to_u64()] is .Pat(_) || code.consts[n.a.to_u64()] is .Op(_)),
+        .Group => false,
+        // A whole path, home included, but nothing computed inside it.
+        .PathE => fixed_path(code, n.a),
+        .Tilde => true,
+        .ListE => {
+            for k in 0..code.count(n.a) { if !literal(code, code.item(n.a, k)) { return false } }
+            true
+        }
+        .RecE => {
+            let k: u64 = 1
+            while k < code.count(n.a) {
+                if !literal(code, code.item(n.a, k)) { return false }
+                for j in 0..k / 2 { if code.item(n.a, j * 2) == code.item(n.a, k - 1) { return false } }
+                k += 2
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The value of a literal, or `.None` for any other text.
+pub fn Vm.eval_literal(mut vm: Vm, text: str) -> Option<Val> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let code = std.mem.replace(mut vm.code, Code.new())
+    let p = Parser.new(move code, "<set>", std.bytes.of_str(text), true)
+    let r = try p.single(mut vm.h, mut vm.errs)
+    vm.code = p.finish()
+    let .Ok(node) = r else { return .None }
+    if !literal(vm.code, node) { return .None }
+    let v: Result<Val, Err> = try vm.eval(node)
+    v.ok()
+}
+
+pub fn Vm.eval_text(mut vm: Vm, text: str, names: Vec<u32>, vals: Vec<Val>, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let code = std.mem.replace(mut vm.code, Code.new())
+    let p = Parser.new(move code, "<eval>", std.bytes.of_str(text), true)
+    let r = try p.single(mut vm.h, mut vm.errs)
+    vm.code = p.finish()
+    vm.vet_text(r.err(), .None, "")?
+    let node = r?
+    let proto = resolve_with(mut vm.code, mut vm.h, mut vm.g, vm.module_at(pos), node, names.clone())
+    vm.code.protos[proto.to_u64()].block = false
+    let f = vm.h.func(proto, [])
+    vm.stack.push(f)
+    let mark = vm.stack.len()
+    for v in vals { vm.stack.push(v) }
+    vm.apply(mark, pos)?
+}
+
+// ---------------------------------------------------------------------------
+// Rules
+
+/// Builds a `Rule` value: outputs are evaluated now; inputs, metadata and
+/// body stay closures over the declaring scope.
+fn Vm.make_rule(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let n = vm.code.nodes[id.to_u64()]
+    let outs = vm.code.item(n.a, R_OUTPUTS)
+    let flags = vm.code.item(n.a, R_FLAGS)
+    let outputs: Vec<str> = []
+    let saved = (vm.inert, vm.declaring)
+    vm.inert = true
+    vm.declaring = true
+    let r = try vm.rule_outputs(outs, mut outputs)
+    if r is .Err(e) { vm.refused_output(e, outs) }
+    vm.inert = saved.0
+    vm.declaring = saved.1
+    r?
+    if outputs.is_empty() { fail vm.err("EXPR_INVALID", "a rule needs at least one output", n.pos) }
+    let word = match flags & 3 {
+        RULE_FILE => "rule",
+        RULE_SERVICE => "service",
+        _ => "task",
+    }
+    if word != "rule" && outputs.len() != 1 { fail vm.err("PARSE_ERR", "a $word declares exactly one name", n.pos) }
+    let canonical: Vec<str> = []
+    for s in outputs {
+        if s.is_empty() { fail vm.err("EXPR_INVALID", "a rule output must not be empty", n.pos) }
+        if unbalanced(s) { fail vm.err("PARSE_ERR", "malformed output pattern: $s", n.pos) }
+        let path = s.starts_with("./") || s.starts_with("../") || s.starts_with("/")
+        if word == "rule" && !path { fail vm.err("PARSE_ERR", "a rule output must be an explicit path such as `./$s`", n.pos) }
+        if word != "rule" && path { fail vm.err("PARSE_ERR", "a $word name cannot be a path", n.pos) }
+        let full = if path { normalize(s) } else { s.clone() }
+        if canonical.contains(full) { fail vm.err("PARSE_ERR", "duplicate output path: $s", n.pos) }
+        canonical.push(full)
+    }
+    let part: Vec<Val> = []
+    for k in [R_INPUTS, R_BODY, R_META] {
+        let node = vm.code.item(n.a, k)
+        let v = if node == NONE { Val.Nil } else { vm.eval(node)? }
+        vm.stack.push(v)
+        part.push(v)
+    }
+    vm.stack.truncate(vm.stack.len() - 3)
+    let args: Vec<u32> = []
+    let defaults: Vec<Val> = []
+    let list = vm.code.item(n.a, R_ARGS)
+    let k: u64 = 0
+    while k < vm.code.count(list) {
+        args.push(vm.code.item(list, k))
+        let d = vm.code.item(list, k + 1)
+        defaults.push(if d == NONE { Val.Unset } else { vm.eval(d)? })
+        k += 2
+    }
+    let captures: Vec<u32> = []
+    let caps = vm.code.item(n.a, R_CAPTURES)
+    for j in 0..vm.code.count(caps) { captures.push(vm.code.item(caps, j)) }
+    // The recipe text up to the next declaration identifies the body.
+    let s = vm.source_of(n.pos)
+    let from = (n.pos - vm.code.sources[s].base).to_u64()
+    let text = vm.code.sources[s].text.view_of()
+    let end = std.bytes.find_byte(text, from, text.len, '\n')
+    while end + 1 < text.len && (is_blank(text[end + 1]) || text[end + 1] == '\n') { end = std.bytes.find_byte(text, end + 1, text.len, '\n') }
+    let body_text = std.text.from_utf8_lossy(text[from..end])
+    vm.rules.push(RuleDef {
+        flags, outputs, inputs: part[0], body: part[1], meta: part[2], kind: vm.code.item(n.a, R_KIND), args, defaults, captures, pos: n.pos,
+        body_text: body_text.trim_end(),
+    })
+    Val.Rule((vm.rules.len() - 1).to_u32())
+}
+
+/// Whether a `{` of an output pattern is never closed.
+fn unbalanced(s: str) -> bool {
+    let b: [u8] = s
+    let open = false
+    let k: u64 = 0
+    while k < b.len {
+        if b[k] == '\\' { k += 1 } else if b[k] == '{' { open = true } else if b[k] == '}' { open = false }
+        k += 1
+    }
+    open
+}
+
+/// An effect or a read in an output is a mistake of the whole output.
+fn Vm.refused_output(mut vm: Vm, e: Err, outs: u32) {
+    let i = e.id.to_u64()
+    if i >= vm.errs.all.len() || !vm.planning || vm.errs.all[i].code == "PARSE_ERR" { return }
+    let pos: u32 = 0
+    for k in 0..vm.code.count(outs) {
+        let at = vm.code.nodes[vm.code.item(outs, k).to_u64()].pos
+        if pos == 0 || (at <= vm.errs.all[i].pos && at > pos) { pos = at }
+    }
+    let s = vm.source_of(pos)
+    let base = vm.code.sources[s].base
+    let text = vm.code.sources[s].text.view_of()
+    let k = (pos - base).to_u64()
+    let depth: u64 = 0
+    while k < text.len && text[k] != '\n' && (depth > 0 || !is_white(text[k])) {
+        if text[k] == '{' || text[k] == '(' { depth += 1 } else if (text[k] == '}' || text[k] == ')') && depth > 0 { depth -= 1 }
+        k += 1
+    }
+    vm.errs.all[i].pos = pos
+    vm.errs.all[i].past = base + k.to_u32()
+    vm.errs.all[i].whole = false
+    vm.errs.all[i].arg = 0
+    vm.errs.all[i].frames = []
+    if vm.errs.all[i].code != "PHASE_INVALID" { return }
+    vm.errs.all[i].tips = ["Declare a source-independent output pattern or a pure configured output list; discover file membership in prerequisites, not during registration."]
+}
+
+/// Whether an interpolation of a path supplies a pattern.
+fn Vm.pattern_part(mut vm: Vm, list: u32) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let hit = false
+    for k in 0..vm.code.count(list) {
+        let id = vm.code.item(list, k)
+        if vm.code.nodes[id.to_u64()].op == Op.Const { continue }
+        if (try vm.eval(id)) is .Ok(v) { if v is .Pat(_) { hit = true } }
+    }
+    hit
+}
+
+fn Vm.rule_outputs(mut vm: Vm, outs: u32, mut outputs: Vec<str>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    for k in 0..vm.code.count(outs) {
+        let node = vm.code.item(outs, k)
+        let n = vm.code.nodes[node.to_u64()]
+        if (n.op == Op.Interp && n.flag == 0) || (n.op == Op.PathE && vm.pattern_part(n.a)?) {
+            // Patterns keep their meaning inside a quoted output.
+            let buf = std.bytes.Bytes.new()
+            for j in 0..vm.code.count(n.a) {
+                let id = vm.code.item(n.a, j)
+                let v = vm.eval(id)?
+                let text = std.bytes.Bytes.new()
+                if !vm.h.push_interp(mut text, v) { fail vm.err("EXPR_INVALID", "cannot convert ${vm.h.kind(v)} to text", vm.code.nodes[id.to_u64()].pos) }
+                let s = text.to_str() ?? ""
+                buf.push_str(if v is .Pat(_) { s } else if v is .Path(_) { escape_glob(s) } else { s.replace("\\", "\\\\") })
+            }
+            outputs.push(buf.to_str() ?? "")
+            continue
+        }
+        let r = try vm.eval(node)
+        if r is .Err(e) && e.id.to_u64() < vm.errs.all.len() && vm.errs.all[e.id.to_u64()].message.starts_with("interpolated path requires") { vm.errs.all[e.id.to_u64()].code = "PARSE_ERR" }
+        vm.add_output(r?, n.pos, mut outputs)?
+    }
+}
+
+fn Vm.add_output(mut vm: Vm, v: Val, pos: u32, mut out: Vec<str>) fails { Err } {
+    match v {
+        .Pat(id) => out.push(vm.h.strs[id.to_u64()].clone()),
+        // Outputs are templates, where a backslash escapes.
+        .Str(id) | .Path(id) => out.push(vm.h.strs[id.to_u64()].replace("\\", "\\\\")),
+        .List(id) => {
+            for k in 0..vm.h.lists[id.to_u64()].len() {
+                let x = vm.h.lists[id.to_u64()][k]
+                vm.add_output(x, pos, mut out)?
+            }
+        }
+        .Nil => {}
+        _ => { fail vm.err("EXPR_INVALID", "a rule output expects a path; got ${vm.h.kind(v)}", pos) }
+    }
+}
+
+/// One name for all spellings of an output. The file `./x` is not the task `x`.
+fn claim_key(s: str) -> str { if pathlike(s) { "file ${normalize(s)}" } else { s.clone() } }
+
+fn Vm.register(mut vm: Vm, v: Val, pos: u32) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    match v {
+        .Rule(id) => {
+            for s in vm.rules[id.to_u64()].outputs {
+                if has_glob(s) { continue }
+                if vm.claimed.lookup_str(claim_key(s)) is .Some(other) {
+                    let old = s.clone()
+                    for x in vm.rules[other.to_u64()].outputs { if claim_key(x) == claim_key(s) { old = x.clone() } }
+                    fail vm.ambiguous(s, other, old, id, s)
+                }
+            }
+            for s in vm.rules[id.to_u64()].outputs { if !has_glob(s) { vm.claimed.insert(claim_key(s), id) } }
+            vm.declared.push(id)
+        }
+        .List(id) => {
+            for k in 0..vm.h.lists[id.to_u64()].len() {
+                let x = vm.h.lists[id.to_u64()][k]
+                vm.register(x, pos)?
+            }
+        }
+        _ => {
+            let e = vm.err("EXPR_INVALID", "generate requires a Rule or a list of Rule values", pos)
+            vm.whole_line(e, pos)
+            fail e
+        }
+    }
+}

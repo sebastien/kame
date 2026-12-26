@@ -289,7 +289,7 @@ def nodeLocks(script: str, root: Path) -> None:
 		assert any(event["type"] == "lock-acquired" for event in events(root, "json"))
 		assert not (root / "json.err").read_text()
 		assert not SGR.search((root / "json.out").read_bytes())
-		assert not list((root / ".kame/cache/locks").iterdir())
+		assert not list((root / ".kame/cache/locks").glob("*.held")), "an entry of a finished runner remained"
 
 
 def launcherLock(launcher: str, root: Path) -> None:

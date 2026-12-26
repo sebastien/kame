@@ -1,0 +1,1286 @@
+// `kame` invocations: option parsing, ordered source sessions, and results.
+namespace kame
+
+/// Exit status 2 reports misuse of the command line.
+fn usage_error(json: bool, code: str, message: str) -> (u8, bool) needs { Posix, std.os.Libc } {
+    if json {
+        let _ = write_fd(1, "{\"schema\":1,\"type\":\"diagnostic\",\"diagnostic\":{\"code\":\"$code\",\"severity\":\"error\",\"message\":${json_text(message)}}}\n")
+        return (2, false)
+    }
+    let _ = write_fd(2, "error[$code]: $message\n")
+    (2, false)
+}
+
+/// Refuses an invocation. Commands that report events frame the diagnostic.
+fn Request.refuse(q: Request, json: bool, code: str, message: str) -> (u8, bool) needs { Posix, std.os.Libc } {
+    let status: u8 = if code == "FS_ERR" { 1 } else { 2 }
+    let framed = json && (q.command == "cat" || q.command == "render" || q.command == "run" && !q.built || q.command == "tools" && q.check)
+    if framed { let _ = write_fd(1, "{\"schema\":1,\"type\":\"invocation-started\",\"command\":\"${q.command}\"}\n") }
+    let _ = usage_error(json, code, message)
+    if framed { let _ = write_fd(1, "{\"schema\":1,\"type\":\"summary\"${summary_event(q.command, status.to_u64(), 0, 0, 0)}}\n") }
+    (status, false)
+}
+
+fn source_suffix(s: str) -> bool { s == "Kamefile" || s.ends_with("/Kamefile") || s.ends_with(".km") || s.ends_with(".kame") || kash_path(s) }
+
+/// Splits `NAME=VALUE`; `.None` when the name is not an identifier.
+fn assignment(s: str) -> Option<(str, str)> {
+    let b: [u8] = s
+    let k = std.bytes.find_byte(b, 0, b.len, '=')
+    if k == 0 || k >= b.len || std.text.is_ascii_digit(b[0]) { return .None }
+    for j in 0..k { if !name_char(b[j]) { return .None } }
+    .Some((s[..k].clone(), s[k + 1..].clone()))
+}
+
+@derive(Copy, Eq)
+enum Lang { Km, Kash, Expr }
+
+/// One source of a session, in command-line order.
+struct Fragment { name: str, text: Vec<u8>, lang: Lang, inline: bool, entries: Vec<str>, proto: u32, done: bool }
+
+struct Request {
+    command: str
+    sources: Vec<Fragment>
+    /// Operands before any source: targets of the discovered build file.
+    rest: Vec<str>
+    args: Vec<str>
+    defines: Vec<(str, str)>
+    typed: Vec<(str, str)>
+    /// An option that only rules have was given.
+    ruled: bool = false
+    env: Vec<(str, str)>
+    opt: Options
+    read: Option<Grant>
+    write: Option<Grant>
+    run: Option<Grant>
+    allow: Option<Grant>
+    closed: bool
+    print: bool
+    capture: u64
+    json: bool
+    tools: Vec<(str, str)>
+    dir: str
+    from: str
+    /// `render` only: comment style, and whether to stop after parsing.
+    style: u8
+    check: bool
+    plain: bool
+    human: bool = false
+    color: str
+    /// A plain `kame SOURCE…`, which runs as a session.
+    built: bool = false
+    /// Entries follow the sources, and the login profile comes first.
+    interactive: bool = false
+    login: bool = false
+    text: bool
+    query: Query
+}
+
+fn grant_of(value: Option<str>, paths: bool, dir: str) -> Grant {
+    let .Some(s) = value else { return Grant.any() }
+    let g = Grant.none()
+    let b: [u8] = s
+    let k: u64 = 0
+    while k <= b.len {
+        let e = std.bytes.find_byte(b, k, b.len, ',')
+        let item = std.bytes.to_str(b[k..e]) ?? ""
+        if !item.is_empty() { g.roots.push(if paths { normalize(absolute(dir, item)) } else { item }) }
+        k = e + 1
+    }
+    g
+}
+
+/// A repeated option adds to what the earlier ones granted.
+fn joined_grant(mut before: Option<Grant>, next: Grant) -> Option<Grant> {
+    let out = next.clone()
+    if std.mem.take(mut before) is .Some(g) {
+        if g.all { out.all = true }
+        for r in g.roots { out.roots.push(r.clone()) }
+    }
+    .Some(out)
+}
+
+fn read_input() -> Vec<u8> needs { Posix, std.os.Libc } {
+    let b = std.bytes.Bytes.new()
+    while read_fd(0, mut b, 65536) > 0 {}
+    b.into_vec()
+}
+
+/// Commands that explain the build without running any of it.
+fn only_describes(command: str) -> bool {
+    match command {
+        "plan" | "inputs" | "outputs" | "span" | "tools" | "list" => true,
+        _ => false,
+    }
+}
+
+fn wants_value(name: str) -> bool {
+    for f in FLAGS_WITH_VALUES { if f == name { return true } }
+    false
+}
+
+const FLAGS_WITH_VALUES: [str; 27] = [
+    "-f", "--file", "-c", "--command", "-C", "--directory", "-j", "--jobs", "--define", "--set", "--env", "-l", "--lang", "--entry", "--capture-limit",
+    "--log-limit", "--timeout", "--retry", "--tool", "--shell", "--color", "--diagnostic-format", "-o", "--output", "--depth", "--comment", "--cache-dir",
+]
+
+/// Options that only make sense when recipes run.
+const EXECUTION: [str; 13] = [
+    "-n", "--dry-run", "--force", "--verbose", "-j", "--jobs", "--shell", "--timeout", "--retry", "--log-limit", "--capture-limit", "--env", "",
+]
+
+/// Runs one kame invocation; the flag asks the caller to start over.
+fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let json = false
+    for k in start..argv.len() {
+        if argv[k] == "--" { break }
+        if argv[k] == "--json" || argv[k] == "--output=json" || (argv[k] == "json" && (argv[k - 1] == "-o" || argv[k - 1] == "--output")) { json = true }
+    }
+    if early_action(argv, start, json) { return (0, false) }
+    let q = Request {
+        command: "build", sources: [], rest: [], args: [], defines: [], typed: [], env: [],
+        opt: Options { jobs: 1, dry: false, force: false, verbose: false, quiet: false, watch: -1, retry: 0, shell: [] }, read: .None, write: .None, run: .None,
+        allow: .None, closed: false, print: false, capture: 1048576, json: false, tools: [], dir: "", from: "", style: STYLE_AUTO + 1, check: false, plain: false, color: "auto", text: false,
+        query: Query { depth: -1, expand: false, affected: false, verbose: false },
+    }
+    q.opt.who = lock_command(argv, start)
+    let k = start
+    // Presentation options may stand anywhere around `do COMMAND`.
+    let bare = plain_arguments(argv, start)
+    if !bare.is_empty() && bare[0] == "do" {
+        if bare.len() == 1 {
+            write_help("do", json, report_colors(argv))
+            return (0, false)
+        }
+        if bare[1] != "help" && bare[1] != "expr" && !known_command(bare[1]) { return (help_main(["help", bare[1].clone()], 1, json), false) }
+        let at = start
+        while argv[at] != "do" { at += 1 }
+        if argv[at + 1] != bare[1] {
+            let moved: Vec<str> = ["do", bare[1].clone()]
+            let gone = false
+            for j in start..argv.len() {
+                if j == at { continue }
+                if j > at && !gone && argv[j] == bare[1] {
+                    gone = true
+                    continue
+                }
+                moved.push(argv[j].clone())
+            }
+            return kame_main(moved, 0, mut w)
+        }
+    }
+    // Options may precede `do COMMAND`.
+    let at = start
+    while at < argv.len() && argv[at].starts_with("-") && argv[at].len() > 1 && argv[at] != "--" {
+        let takes = false
+        for f in FLAGS_WITH_VALUES { if f == argv[at] { takes = true } }
+        at += if takes { 2 } else { 1 }
+    }
+    let known = false
+    if at + 1 < argv.len() { match argv[at + 1] {
+        "build" | "run" | "list" | "plan" | "cat" | "render" | "inputs" | "outputs" | "span" | "tools" | "pick" | "clean" | "expr" | "fmt" | "parse" | "help" | "cache" | "kash" | "shell" => { known = true }
+        _ => {}
+    } }
+    if !known && at > start && at < argv.len() && argv[at] == "do" {
+        // `--set A=1 do -j 2 plan` is a misplaced option too.
+        let j = at + 1
+        while j < argv.len() && argv[j].starts_with("-") && argv[j].len() > 1 && argv[j] != "--" {
+            let takes = false
+            for f in FLAGS_WITH_VALUES { if f == argv[j] { takes = true } }
+            j += if takes { 2 } else { 1 }
+        }
+        if j < argv.len() { match argv[j] {
+            "plan" | "cat" | "inputs" | "outputs" | "span" | "tools" | "list" => { return usage_error(json, "OPT_CONFLICT", "options must follow the subcommand; use 'kame do ${argv[j]} [OPTIONS]' (example: kame do plan --set NAME=VALUE TARGET)") }
+            _ => {}
+        } }
+    }
+    if known && at > start && argv[at] == "do" {
+        if at + 1 < argv.len() {
+            let options = false
+            for a in plain_arguments(argv[start..at].to_vec(), 0) { options = true }
+            match argv[at + 1] {
+                "plan" | "cat" | "inputs" | "outputs" | "span" | "tools" | "list" if options => {
+                    for j in start..at { if argv[j] == "-n" || argv[j] == "--dry-run" { if !json { let _ = write_fd(2, "info build: dry-run · no effects or processes\n") } } }
+                    return usage_error(json, "OPT_CONFLICT", "options must follow the subcommand; use 'kame do ${argv[at + 1]} [OPTIONS]' (example: kame do plan --set NAME=VALUE TARGET)")
+                }
+                _ => {}
+            }
+        }
+        let moved: Vec<str> = ["do"]
+        if at + 1 < argv.len() { moved.push(argv[at + 1].clone()) }
+        for j in start..at { moved.push(argv[j].clone()) }
+        for j in at + 2..argv.len() { moved.push(argv[j].clone()) }
+        return kame_main(moved, 0, mut w)
+    }
+    if k < argv.len() && argv[k] == "do" {
+        q.command = if k + 1 < argv.len() { argv[k + 1].clone() } else { "help" }
+        k += 2
+    }
+    if q.command == "span" { q.query.depth = 1 }
+    let lang: Option<Lang> = .None
+    let limit: i64 = 0
+    let cancel = false
+    let output = ""
+    if q.command == "kash" {
+        q.command = "run"
+        lang = .Some(Lang.Kash)
+    }
+    if q.command == "help" { return (help_main(argv, k, json), false) }
+    if q.command == "cache" { return (cache_main(argv, k, json), false) }
+    if q.command == "fmt" || q.command == "parse" { return (language_main(argv, k, json, q.command == "fmt"), false) }
+    match q.command {
+        "build" | "run" | "list" | "plan" | "cat" | "render" | "inputs" | "outputs" | "span" | "tools" => {}
+        "pick" => { if !w.picking { return pick_main(argv, k, json, mut w) } }
+        "clean" => {
+            let c = match clean_options(plain_arguments(argv, k), json) {
+                .Ok(c) => c,
+                .Err(code) => { return (code, false) }
+            }
+            if !c.dir.is_empty() && !chdir(c.dir) {
+                let _ = usage_error(json, "FS_ERR", "cannot use working directory: ${c.dir}")
+                return (1, false)
+            }
+            if c.keep || c.release { return (protect_outputs(cwd(), c.names, c.release, json), false) }
+            // Already there: only messages need it.
+            q.from = c.dir.clone()
+            q.opt.dry = c.dry
+            q.json = json
+            k = argv.len()
+            if !BUILD_FILES.any({ s => exists(s) }) {
+                let vm = Vm.new()
+                let b = Build.new(q.options(true))
+                return (if vm.clean(mut b, false, false, c.dry, json) { 0 } else { 1 }, false)
+            }
+        }
+        "expr" => { return usage_error(json, "CMD_UNKNOWN", "unknown command: expr. Use kame do run --lang expr -c TEXT (or - for stdin)${if json { "" } else { "\nhelp: run 'kame do --help' to list commands" }}") }
+        _ => { return usage_error(json, "CMD_UNKNOWN", "unknown command: ${q.command}${if json { "" } else { "\nhelp: run 'kame do --help' to list commands" }}") }
+    }
+    // Sources are read once every option is known, because `-C` applies to all.
+    let files: Vec<(u64, str)> = []
+    let inspects = only_describes(q.command)
+    let count: u64 = 0
+    while k < argv.len() {
+        let a = argv[k].clone()
+        k += 1
+        if a == "--" {
+            while k < argv.len() {
+                if q.command == "run" || (q.command == "build" && count > 0) { q.args.push(argv[k].clone()) } else { q.rest.push(argv[k].clone()) }
+                k += 1
+            }
+            break
+        }
+        if a == "-" || !a.starts_with("-") {
+            if a.starts_with("env/") && a.contains("=") {
+                let .Some(v) = assignment(a[4..].clone()) else { return q.refuse(json, "OPT_VALUE_INVALID", "environment assignment must be env/NAME=VALUE") }
+                q.env.push(v)
+                continue
+            }
+            let first = q.command == "run" && count == 0
+            if (a == "-" && q.command != "render") || (source_suffix(a) && assignment(a).is_none() && (q.command == "build" || q.command == "run")) || (first && assignment(a).is_none()) {
+                if a != "-" && !source_suffix(a) && lang.is_none() { return q.refuse(json, "OPT_VALUE_INVALID", "source requires a recognized suffix or explicit language") }
+                files.push((count, a))
+                q.sources.push(Fragment { name: "", text: [], lang: lang ?? Lang.Km, inline: false, entries: [], proto: 0, done: false })
+                if lang.is_none() && kash_path(files[files.len() - 1].1) { q.sources[count].lang = Lang.Kash }
+                count += 1
+                continue
+            }
+            if count > 0 { q.sources[count - 1].entries.push(a) } else { q.rest.push(a) }
+            continue
+        }
+        let value: Option<str> = .None
+        let whole = a.clone()
+        if a.starts_with("--") && a.contains("=") {
+            let at = a.find("=") ?? 0
+            value = .Some(a[at + 1..].clone())
+            a = a[..at].clone()
+        }
+        if inspects {
+            for f in EXECUTION { if f == a && !(a == "--verbose" && q.command == "plan") { return q.refuse(json, "OPT_UNKNOWN", "execution option is not supported by ${q.command}: $a") } }
+        }
+        if a.starts_with("--allow-") && value is .Some(s) && s.is_empty() { return q.refuse(json, "OPT_VALUE_INVALID", "empty value for $a") }
+        if value.is_some() && !a.starts_with("--allow-") && a != "--watch" && a != "--define-value" && !wants_value(a) { return q.refuse(json, "OPT_UNKNOWN", "unknown option: $whole") }
+        if value is .Some(s) && s.is_empty() {
+            for f in ["--jobs", "--directory", "--log-limit", "--timeout", "--retry", "--capture-limit", "--shell", "--env"] { if f == a { return q.refuse(json, "OPT_VALUE_INVALID", "empty value for $a") } }
+        }
+        match a {
+            "-n" | "--dry-run" => {
+                q.opt.dry = true
+                continue
+            }
+            "--force" => {
+                q.opt.force = true
+                q.ruled = true
+                continue
+            }
+            "--cancel" => {
+                cancel = true
+                continue
+            }
+            "--verbose" => {
+                q.opt.verbose = true
+                q.query.verbose = true
+                continue
+            }
+            "--print-result" => {
+                q.print = true
+                continue
+            }
+            "-i" | "--interactive" if q.command == "run" => {
+                q.interactive = true
+                continue
+            }
+            "--login" if q.command == "run" => {
+                q.login = true
+                continue
+            }
+            "--json" => {
+                if !output.is_empty() && output != "json" { return q.refuse(json, "OPT_CONFLICT", "conflicting output modes") }
+                output = "json"
+                q.json = true
+                continue
+            }
+            "--watch" => {
+                q.opt.watch = parse_int(value ?? "100") ?? -1
+                if q.opt.watch < 0 { return q.refuse(json, "OPT_VALUE_INVALID", "watch debounce must be a nonnegative number of milliseconds") }
+                continue
+            }
+            "--expand" if q.command == "span" => {
+                q.query.expand = true
+                continue
+            }
+            "--affected" if q.command == "plan" => {
+                q.query.affected = true
+                continue
+            }
+            "--check" if q.command == "render" => {
+                q.check = true
+                continue
+            }
+            "--no-default-grants" => {
+                q.closed = true
+                continue
+            }
+            "--allow-read" => {
+                q.read = joined_grant(mut q.read, grant_of(value, false, ""))
+                continue
+            }
+            "--allow-write" => {
+                q.write = joined_grant(mut q.write, grant_of(value, false, ""))
+                continue
+            }
+            "--allow-run" => {
+                q.run = joined_grant(mut q.run, grant_of(value, false, ""))
+                continue
+            }
+            "--allow-env" => {
+                q.allow = joined_grant(mut q.allow, grant_of(value, false, ""))
+                continue
+            }
+            _ => {}
+        }
+        if !wants_value(a) || (q.command == "render" && a == "--set") { return q.refuse(json, "OPT_UNKNOWN", if a == "--define-value" { "unknown option: $a. Use --set NAME=LITERAL for typed data" } else { "unknown option: $a" }) }
+        let v = ""
+        if value is .Some(s) { v = s } else {
+            if k >= argv.len() { return q.refuse(json, "OPT_NO_VALUE", "missing value for $a") }
+            v = argv[k].clone()
+            k += 1
+        }
+        match a {
+            "-f" | "--file" => {
+                if v != "-" && !source_suffix(v) && lang.is_none() && (v.is_empty() || q.command == "run" || q.command == "build") { return q.refuse(json, "OPT_VALUE_INVALID", "source requires a recognized suffix or explicit language") }
+                q.sources.push(Fragment { name: "", text: [], lang: lang ?? (if kash_path(v) { Lang.Kash } else { Lang.Km }), inline: false, entries: [], proto: 0, done: false })
+                files.push((count, v))
+                count += 1
+            }
+            "-c" | "--command" => {
+                q.sources.push(Fragment { name: if (inspects || q.command == "cat") && count == 0 { "<command>" } else { "<command:${count + 1}>" }, text: std.bytes.of_str(v), lang: lang ?? Lang.Km, inline: true, entries: [], proto: 0, done: false })
+                count += 1
+            }
+            "--comment" if q.command == "render" => {
+                q.style = style_named(v)
+                if q.style == STYLE_UNKNOWN { return q.refuse(json, "OPT_VALUE_INVALID", "unknown comment style") }
+            }
+            "--depth" if q.command == "plan" || q.command == "inputs" || q.command == "outputs" || q.command == "span" => {
+                let n = parse_int(v) ?? -2
+                if n < -1 { return q.refuse(json, "OPT_VALUE_INVALID", "depth must be -1 or a nonnegative integer") }
+                q.query.depth = n
+            }
+            "--timeout" => {
+                let n = parse_int(v) ?? 0
+                if parse_int(v).is_none() { return q.refuse(json, "OPT_VALUE_INVALID", "invalid numeric option value") }
+                if n < 0 { return q.refuse(json, "OPT_VALUE_INVALID", "timeout must be nonnegative") }
+                limit = n
+            }
+            "-l" | "--lang" => {
+                lang = .Some(match v {
+                    "km" => Lang.Km,
+                    "kash" => Lang.Kash,
+                    "expr" => Lang.Expr,
+                    _ => { return q.refuse(json, "OPT_VALUE_INVALID", "invalid language: $v") }
+                })
+            }
+            "--entry" => { if count > 0 { q.sources[count - 1].entries.push(v) } else { return q.refuse(json, "OPT_CONFLICT", "--entry must follow a source") } }
+            "-C" | "--directory" => {
+                if v.is_empty() { return q.refuse(json, "OPT_VALUE_INVALID", "empty value for $a") }
+                q.dir = v
+            }
+            "-j" | "--jobs" if q.command != "render" => {
+                if q.command == "cat" && parse_int(v).is_none() { return q.refuse(json, "OPT_VALUE_INVALID", "invalid numeric option value") }
+                let n = parse_int(v) ?? 0
+                if n < 1 { return q.refuse(json, "OPT_VALUE_INVALID", "jobs must be a positive integer") }
+                q.opt.jobs = n.to_u64()
+                q.ruled = true
+            }
+            "--capture-limit" => {
+                let n = parse_int(v) ?? 0
+                if n < 1 { return q.refuse(json, "OPT_VALUE_INVALID", "capture limit must be positive") }
+                q.capture = n.to_u64()
+            }
+            "--define" | "--set" | "--env" => {
+                let .Some(d) = assignment(v) else { return q.refuse(json, "OPT_VALUE_INVALID", if a == "--set" { "--set requires NAME=LITERAL with a valid name" } else if a == "--env" { "environment entry must be NAME=VALUE" } else { "define must be NAME=VALUE with a valid name" }) }
+                if a == "--define" { q.defines.push(d) } else if a == "--set" {
+                    // The later of two options for one name wins.
+                    q.defines = [x.clone() for x in q.defines if x.0 != d.0]
+                    let probe = Vm.new()
+                    if probe.eval_literal(d.1).is_none() { return q.refuse(json, "OPT_VALUE_INVALID", "--set requires NAME=LITERAL (no names, interpolation, patterns, or calls)") }
+                    q.typed.push(d)
+                } else { q.env.push(d) }
+            }
+            "--retry" => {
+                let n = parse_int(v) ?? -2
+                if n == -2 { return q.refuse(json, "OPT_VALUE_INVALID", "invalid numeric option value") }
+                if n < 0 { return q.refuse(json, "OPT_VALUE_INVALID", "retry must be nonnegative") }
+                q.opt.retry = n.to_u64()
+                q.ruled = true
+            }
+            "--log-limit" => {
+                let n = parse_int(v) ?? -1
+                if parse_int(v) is .None { return q.refuse(json, "OPT_VALUE_INVALID", "invalid numeric option value") }
+                if n < 1 { return q.refuse(json, "OPT_VALUE_INVALID", "log limit must be positive") }
+                q.opt.logs = n.to_u64()
+                q.opt.limited = true
+                q.ruled = true
+            }
+            "--shell" => {
+                if v.is_empty() { return q.refuse(json, "OPT_VALUE_INVALID", "empty value for --shell") }
+                q.opt.shell.push(v)
+                q.ruled = true
+            }
+            "-o" | "--output" => {
+                if v != "ansi" && v != "text" && v != "json" { return q.refuse(json, "OPT_VALUE_INVALID", "output must be ansi, text, or json") }
+                if !output.is_empty() && output != v { return q.refuse(json, "OPT_CONFLICT", "conflicting output modes") }
+                output = v.clone()
+                q.json = v == "json"
+                q.text = v == "text"
+            }
+            "--tool" => {
+                let .Ok(at) = (try v.find("=")) else { return q.refuse(json, "OPT_VALUE_INVALID", "tool must be NAME=PATH with a nonempty path") }
+                if at == 0 || at + 1 >= v.len() { return q.refuse(json, "OPT_VALUE_INVALID", "tool must be NAME=PATH with a nonempty path") }
+                let name = v[..at].clone()
+                let path = v[at + 1..].clone()
+                q.tools.push((name, path))
+            }
+            "--color" => {
+                q.color = v.clone()
+                if v != "auto" && v != "always" && v != "never" { return q.refuse(json, "OPT_VALUE_INVALID", "color must be auto, always, or never") }
+            }
+            "--diagnostic-format" => {
+                if v != "human" && v != "plain" { return q.refuse(json, "OPT_VALUE_INVALID", "diagnostic format must be human or plain") }
+                q.plain = v == "plain"
+                q.human = v == "human"
+            }
+            // Accepting an option without honouring it would mislead.
+            _ => {
+                if q.command == "render" { return q.refuse(json, "OPT_UNKNOWN", "unknown option: $a") }
+                return (unsupported("option $a"), false)
+            }
+        }
+    }
+    if q.login && lang is .Some(l) && l != Lang.Kash || q.login && lang.is_none() && !q.interactive { return q.refuse(json, "OPT_CONFLICT", "--login requires --lang kash") }
+    if q.interactive {
+        for f in files { if f.1 == "-" { return q.refuse(json, "OPT_CONFLICT", "--interactive reads entries from stdin; it cannot also load source from stdin") } }
+        if lang is .Some(l) && l != Lang.Kash { return q.refuse(json, "OPT_CONFLICT", "--interactive requires --lang kash") }
+    }
+    if cancel && q.opt.watch < 0 { return q.refuse(json, "OPT_CONFLICT", "--cancel requires --watch") }
+    if q.opt.watch >= 0 && q.command != "build" && q.command != "run" { return q.refuse(json, "OPT_CONFLICT", "--watch is supported only for builds") }
+    if q.opt.watch >= 0 && w.cycle == 0 {
+        w.quiet = q.opt.watch
+        w.cancel = cancel
+        w.json = q.json
+        w.text = q.text
+    }
+    if !q.dir.is_empty() && w.cycle == 0 {
+        let raw: Vec<u8> = std.bytes.of_str(q.dir)
+        raw.push(0)
+        if !((try Posix.chdir_bytes(raw)) is .Ok(_)) { return q.refuse(json, "FS_ERR", "cannot use working directory: ${q.dir}") }
+    }
+    if q.command == "list" || q.command == "cat" || q.command == "inputs" || q.command == "outputs" || q.command == "span" {
+        let names = q.rest.len()
+        for x in q.sources { names += x.entries.len() }
+        if names > 1 && q.command == "list" { return q.refuse(json, "OPT_VALUE_INVALID", "list accepts at most one query") }
+        if names > 1 && q.command == "cat" { return q.refuse(json, "OPT_VALUE_INVALID", "cat accepts at most one target") }
+        if q.command == "cat" && q.opt.dry { return q.refuse(json, "OPT_CONFLICT", "cat does not support dry-run") }
+    }
+    if q.sources.len() > 1 && (inspects || q.command == "cat") {
+        return q.refuse(json, "OPT_CONFLICT", if q.sources[0].inline != q.sources[1].inline { "--file and --command cannot be used together" } else if q.sources[0].inline { "command accepts only one inline source" } else { "command accepts only one file source" })
+    }
+    if q.command == "tools" {
+        for j in 0..q.sources.len() { for x in std.mem.take(mut q.sources[j].entries) { q.rest.push(x.clone()) } }
+    }
+    if q.command == "tools" && !q.rest.is_empty() {
+        if q.rest[0] != "check" { return q.refuse(json, "OPT_VALUE_INVALID", "tools does not accept targets") }
+        q.check = true
+        let _ = try q.rest.remove(0)
+        if q.rest.is_empty() { return q.refuse(json, "OPT_NO_VALUE", "tools check requires at least one target") }
+    }
+    if q.command == "render" {
+        for s in std.mem.take(mut q.rest) {
+            files.push((q.sources.len(), s.clone()))
+            q.sources.push(Fragment { name: "", text: [], lang: Lang.Km, inline: false, entries: [], proto: 0, done: false })
+        }
+        let extra = false
+        for f in q.sources { if !f.entries.is_empty() { extra = true } }
+        if q.sources.len() > 1 || extra { return q.refuse(json, "OPT_CONFLICT", "render accepts one source") }
+        if q.sources.is_empty() {
+            files.push((0, "-"))
+            q.sources.push(Fragment { name: "", text: [], lang: Lang.Km, inline: true, entries: [], proto: 0, done: false })
+        }
+    }
+    let explicit = !q.sources.is_empty()
+    if q.command == "build" {
+        // Operands before inline sources belong to the discovered build.
+        let inline = explicit
+        for f in q.sources { if !f.inline || f.lang == Lang.Kash { inline = false } }
+        for f in files { if f.1 == "-" { inline = false } }
+        if inline && !q.rest.is_empty() {
+            for s in BUILD_FILES {
+                if !exists(s) { continue }
+                for k in 0..files.len() { files[k].0 += 1 }
+                for k in 0..q.sources.len() { q.sources[k].name = "<command:${k + 2}>" }
+                files.push((0, s.clone()))
+                let _ = try q.sources.insert(0, Fragment { name: "", text: [], lang: Lang.Km, inline: false, entries: std.mem.take(mut q.rest), proto: 0, done: false })
+                break
+            }
+        }
+        // Naming the sources makes it a session: values are entries too.
+        if explicit {
+            q.command = "run"
+            q.built = true
+        } else if q.print { return q.refuse(json, "OPT_UNKNOWN", "unknown option: --print-result") }
+    }
+    if q.command == "run" && q.print && explicit {
+        let km = false
+        for f in q.sources { if f.lang == Lang.Km { km = true } }
+        if !km { return q.refuse(json, "OPT_CONFLICT", "--print-result requires km source work") }
+    }
+    if q.sources.is_empty() && q.command != "render" && !q.interactive {
+        if q.command == "run" { return q.refuse(json, "OPT_NO_VALUE", "run requires a source input") }
+        for s in BUILD_FILES {
+            if exists(s) {
+                files.push((0, s.clone()))
+                q.sources.push(Fragment { name: "", text: [], lang: Lang.Km, inline: false, entries: std.mem.take(mut q.rest), proto: 0, done: false })
+                break
+            }
+        }
+        if q.sources.is_empty() {
+            if q.rest.is_empty() && argv.len() <= start {
+                write_help("", json, report_colors(argv))
+                return (0, false)
+            }
+            return w.no_source(BUILD_FILES.to_vec(), "BUILD_NO_SOURCE", "no build source found (tried Kamefile, Makefile.km, make.km, src/km/main.km)")
+        }
+    } else if q.command != "render" && !q.rest.is_empty() { for s in std.mem.take(mut q.rest) { q.sources[0].entries.push(s.clone()) } }
+    let stdin_used = false
+    for f in files {
+        let i = f.0
+        if f.1 == "-" {
+            if stdin_used { return q.refuse(json, "OPT_CONFLICT", "stdin can be a source only once") }
+            stdin_used = true
+            q.sources[i].name = "<stdin>"
+            q.sources[i].inline = true
+            q.sources[i].text = read_input()
+            continue
+        }
+        q.sources[i].name = if f.1.starts_with("./") && f.1.len() > 2 { file_label(f.1[2..].clone()) } else { file_label(f.1) }
+        let data: Option<std.bytes.Bytes> = if is_dir(f.1) { .None } else { slurp(f.1) }
+        let .Some(b) = data else {
+            // Mistakes in the scripts before it come first.
+            let early = Vm.new()
+            for j in 0..i {
+                if q.sources[j].lang != Lang.Kash { continue }
+                if (try early.compile(q.sources[j].name, q.sources[j].text.clone(), false, 0)) is .Err(e) { return (early.finish(.Err(e)), false) }
+            }
+            if q.json && q.opt.watch < 0 { return q.refuse(true, "FS_ERR", "cannot read source: ${f.1}") }
+            return w.no_source([f.1.clone()], "FS_ERR", "cannot read source: ${f.1}")
+        }
+        q.sources[i].text = b.into_vec()
+    }
+    // A build limits each recipe, and a session all it does.
+    let shared = q.command == "run" || (explicit && q.command != "tools")
+    if limit > 0 && shared && !q.interactive {
+        w.until = now_ns() + (limit.to_u64() + 1000) * 1000000
+        // A supervisor enforces the limit on the whole invocation.
+        w.guard()
+        if (try Posix.fork()) is .Ok(pid) && pid > 0 {
+            let _ = Posix.setpgid(pid, pid)
+            // The invocation stops itself first, which leaves time for cleanup.
+            let e = supervise(pid, limit + 5500, w.signals)
+            if e.status == TIMED_OUT {
+                let _ = write_fd(2, "error[RECIPE_TIMEOUT]: invocation timed out\n")
+                return (1, false)
+            }
+            return (e.status.to_u8(), false)
+        }
+        let _ = Posix.setpgid(0, 0)
+        w.let_go()
+    }
+    let vm = Vm.new()
+    vm.text = q.text
+    vm.plain = q.plain || (q.text && !q.human)
+    vm.color = q.color == "always" || (q.color == "auto" && vm.wants_color(2))
+    if q.interactive { vm.desk.limit = limit.to_u64() * 1000000 } else if limit > 0 && shared { vm.deadline = now_ns() + limit.to_u64() * 1000000 } else { vm.each = std.num.max(limit, 0).to_u64() * 1000000 }
+    let watching = q.opt.watch >= 0 && (q.command == "build" || q.command == "run")
+    vm.look = match q.command { "plan" | "inputs" | "outputs" | "span" | "tools" => true, _ => false }
+    vm.json = q.json && q.command != "list" && q.command != "pick" && q.command != "clean" && !(vm.look && !q.check)
+    vm.shown_dir = if q.from.is_empty() { q.dir.clone() } else { q.from.clone() }
+    vm.entries = q.command == "run"
+    vm.composed = shared
+    // What arrives on stdin is an input that no record accounts for.
+    if vm.composed && !vm.look && !watching && Posix.isatty(0) != 1 { q.opt.force = true }
+    for t in q.tools { vm.tools.insert(t.0.clone(), t.1.clone()) }
+    let began = now_ns()
+    let command = if q.command == "cat" || q.command == "render" { q.command.clone() } else if vm.composed { "run" } else { q.command.clone() }
+    let document = q.json && !vm.json
+    w.color = vm.color
+    if vm.json && w.cycle == 0 { vm.event("invocation-started", ",\"command\":\"$command\"${if q.opt.dry { ",\"dryRun\":true" } else { "" }}") }
+    if watching {
+        w.guard()
+        w.begin()
+    }
+    vm.watch = std.mem.replace(mut w, Watch.new())
+    let r = try vm.session(mut q)
+    vm.close_shells()
+    if vm.desk.on {
+        if q.interactive { return (vm.close_desk(), false) }
+        if r is .Err(e) && e.id != EXITING { vm.desk.status = vm.finish(.Err(e)).to_i64() } else if r is .Err(_) { vm.desk.status = vm.exit_code }
+        return (vm.close_desk(), false)
+    }
+    if !vm.jobs.is_empty() && vm.join_jobs(0, r.err()) is .Some(e) && r is .Ok(_) { r = .Err(e) }
+    if watching && vm.watch.stop == 0 {
+        if !vm.watch.settled {
+            // Nothing is kept of this version of the program.
+            vm.flush()
+            if r is .Err(e) && e.id < STOPPING { if vm.json { if vm.failed == 0 { for x in vm.failure_lines(e) { let _ = write_fd(1, "$x\n") } } } else { let _ = vm.finish(.Err(e)) } }
+            vm.watch.settle(r is .Ok(true), vm.completed, vm.failed, vm.cancelled)
+            let _ = vm.await_change()
+        }
+        if vm.watch.stop == 0 {
+            w = std.mem.replace(mut vm.watch, Watch.new())
+            w.seen = []
+            return (0, true)
+        }
+    }
+    if watching { vm.watch.release() }
+    vm.watch.screen.finish(if vm.watch.stop != 0 { "cancelled" } else if r is .Ok(true) { "success" } else { "failure" })
+    if q.command == "pick" && r is .Ok(_) {
+        w.rows = std.mem.replace(mut vm.watch.rows, "")
+        return (0, false)
+    }
+    let stop = vm.watch.stop
+    if stop != 0 {
+        vm.flush()
+        if watching && !vm.json && !vm.text { began = now_ns() - vm.watch.took }
+        let code = if watching || vm.composed || std.os.target() is .Wasm { 128 + stop } else { 1 }
+        let took = now_ns() - began
+        if vm.json { vm.event("summary", summary_event(command, 130, took / 1000000, vm.completed, vm.failed).replace("\"exitStatus\":130", "\"exitStatus\":$code").replace("\"cancelled\":0", "\"cancelled\":${vm.cancelled}")) } else if watching || vm.composed && !vm.stage_held {
+            let _ = write_fd(2, summary_line(vm.text, vm.color, if vm.composed { "run" } else { "build" }, "cancelled", if watching { vm.watch.last.0 } else { vm.tally.0 }, if watching { vm.watch.last.1 } else { vm.tally.1 }, vm.cancelled, took))
+        }
+        return (code.to_u8(), false)
+    }
+    if vm.json {
+        let code: u8 = match r {
+            .Ok(good) => if good && !vm.io_error { 0 } else { vm.build_status() },
+            .Err(e) => if e.id == EXITING { vm.exit_code.to_u8() } else { vm.status_of(e).status.to_u8() },
+        }
+        // Failures of a statement or target were reported with it.
+        if r is .Err(e) && e.id < STOPPING && vm.failed == 0 { for x in vm.failure_lines(e) { let _ = write_fd(1, "$x\n") } }
+        vm.event("summary", summary_event(command, code.to_u64(), (now_ns() - began) / 1000000, vm.completed, vm.failed).replace("\"cancelled\":0", "\"cancelled\":${vm.cancelled}"))
+        return (code, false)
+    }
+    if q.command == "clean" && r is .Err(e) && e.id < STOPPING {
+        // Removals of a build that cannot be read are withheld.
+        if q.json { for x in vm.failure_lines(e) { let _ = write_fd(2, "$x\n") } } else { let _ = vm.finish(.Err(e)) }
+        let b = Build.new(q.options(true))
+        let _ = vm.clean(mut b, false, true, q.opt.dry, q.json)
+        return (1, false)
+    }
+    if q.command == "clean" { return (if r is .Ok(true) { 0 } else { 1 }, false) }
+    if document && r is .Err(e) && e.id < STOPPING {
+        // A failed document command reports its diagnostic as the document.
+        vm.flush()
+        let all = vm.failure_lines(e)
+        let _ = write_fd(1, if all.len() == 1 || q.command == "plan" { "${joined(all, "\n")}\n" } else { "[${joined(all, ",")}]\n" })
+        return (vm.status_of(e).status.to_u8(), false)
+    }
+    match r {
+        .Ok(good) => {
+            vm.flush()
+            vm.session_summary(good, now_ns() - began)
+            (if good && !vm.io_error { 0 } else { vm.build_status() }, false)
+        }
+        .Err(e) => {
+            let code = vm.finish(.Err(e))
+            vm.session_summary(code == 0, now_ns() - began)
+            (code, false)
+        }
+    }
+}
+
+/// The status of a failed build; a run passes on that of the failed process.
+const BUILD_FILES: [str; 4] = ["Kamefile", "Makefile.km", "make.km", "src/km/main.km"]
+
+/// Evaluates a definition named on the command line, or the default one.
+fn Vm.entry(mut vm: Vm, name: str, g: u32, print: bool) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if !vm.json {
+        let v = vm.global(g, 0)?
+        if print && !vm.dry { vm.show(v)? }
+        return
+    }
+    let who = target_fields(name, 1, "definition", name)
+    let relay = vm.start_relay(",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0", -1, 0)?
+    let r = try vm.global(g, 0)
+    vm.flush()
+    let _ = vm.stop_relay(relay)
+    if r is .Err(e) {
+        vm.failed += 1
+        vm.event("target-failed", "$who,\"diagnostic\":${vm.failure_json(e, "")}")
+        fail e
+    }
+    who = who.replace("\"attempt\":1", "\"attempt\":2")
+    if print { vm.event("target-value", "$who,\"value\":${vm.typed(r?)}") }
+    vm.completed += 1
+    vm.event("target-completed", who)
+}
+
+fn Vm.build_status(vm: Vm) -> u8 { if vm.composed && vm.recipe_status > 0 { vm.recipe_status.to_u8() } else { 1 } }
+
+/// Reports a feature of the Go implementation that this one lacks.
+fn unsupported(what: str) -> u8 needs { Posix, std.os.Libc } {
+    let _ = write_fd(2, "error[FEATURE_UNSUP]: $what is not supported by this build\n")
+    1
+}
+
+fn Vm.absolute_roots(vm: Vm, mut g: Grant) { for k in 0..g.roots.len() { g.roots[k] = normalize(absolute(vm.dir, vm.host_file(vm.homed(g.roots[k])))) } }
+
+/// Explicit grants replace the defaults of their capability only.
+fn Vm.grant(mut vm: Vm, mut q: Request, builds: bool) {
+    let kash = if q.sources.is_empty() { q.interactive } else { q.sources[0].lang == Lang.Kash }
+    let open = !q.closed && (kash || builds)
+    vm.caps = Grants {
+        read: if open { Grant.local() } else { Grant.none() }, write: if open { Grant.local() } else { Grant.none() },
+        run: if open { Grant.any() } else { Grant.none() }, env: if kash && !q.closed { Grant.any() } else { Grant.none() }, start: vm.dir.clone(),
+    }
+    if std.mem.take(mut q.read) is .Some(g) {
+        vm.absolute_roots(mut g)
+        vm.caps.read = g
+    }
+    if std.mem.take(mut q.write) is .Some(g) {
+        vm.absolute_roots(mut g)
+        vm.caps.write = g
+    }
+    if std.mem.take(mut q.run) is .Some(g) {
+        vm.absolute_roots(mut g)
+        vm.caps.run = g
+    }
+    if std.mem.take(mut q.allow) is .Some(g) { vm.caps.env = g }
+}
+
+/// Canonical display of a result: source text, with bytes shown raw.
+fn Vm.display(mut vm: Vm, mut out: std.bytes.Bytes, v: Val) fails { Err } {
+    match v {
+        .List(id) => {
+            out.push_byte('[')
+            for k in 0..vm.h.lists[id.to_u64()].len() {
+                if k > 0 { out.push_str(", ") }
+                vm.display(mut out, vm.h.lists[id.to_u64()][k])?
+            }
+            out.push_byte(']')
+        }
+        .Rec(id) => {
+            out.push_byte('{')
+            for k in 0..vm.h.recs[id.to_u64()].keys.len() {
+                if k > 0 { out.push_str(", ") }
+                let name = vm.h.names[vm.h.recs[id.to_u64()].keys[k].to_u64()].clone()
+                if is_name(name) { out.push_str(name) } else { push_quoted(mut out, name) }
+                out.push_str(": ")
+                vm.display(mut out, vm.h.recs[id.to_u64()].vals[k])?
+            }
+            out.push_byte('}')
+        }
+        .Bytes(id) => out.push_bytes(vm.h.blobs[id.to_u64()]),
+        .Func(id) => {
+            let p = vm.h.funcs[id.to_u64()].proto.to_u64()
+            fail vm.err("EXPR_INVALID", "callable is invocation-scoped; apply it immediately instead of publishing it", vm.code.nodes[vm.code.protos[p].body.to_u64()].pos)
+        }
+        .Op(op) => out.push_str("<operation:${op.name()}>"),
+        _ => { let _ = vm.h.push_source(mut out, v) }
+    }
+}
+
+fn Vm.show(mut vm: Vm, v: Val) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.stack.push(v)
+    let out = std.bytes.Bytes.new()
+    vm.display(mut out, v)?
+    vm.emit(out.view_of())
+    vm.stack.truncate(vm.stack.len() - 1)
+}
+
+/// The module-level definition named `name`, if any.
+fn Vm.defined(vm: Vm, name: str) -> Option<u32> {
+    let .Some(id) = vm.h.name_ids_find(name) else { return .None }
+    let .Some(k) = vm.g.find(0, id) else {
+        for u in 0..vm.g.parents.len() { if vm.g.find(UNITS + u.to_u32(), id) is .Some(k) { if vm.g.known(k) { return .Some(k) } } }
+        return .None
+    }
+    let i = k.to_u64()
+    if vm.g.vals[i] is .Unset && vm.g.lazy[i] == NONE && vm.g.more[i].is_empty() { .None } else { .Some(k) }
+}
+
+/// Whether the source text declares a target parameter `{name}`.
+fn only_operands(entries: Vec<str>) -> bool {
+    for s in entries { if assignment(s).is_none() { return false } }
+    true
+}
+
+/// Whether a declared rule takes an argument `name`.
+fn Vm.takes_argument(vm: Vm, name: str) -> bool {
+    for id in vm.declared { for a in vm.rules[id.to_u64()].args { if vm.h.names[a.to_u64()] == name { return true } } }
+    false
+}
+
+/// `NAME=VALUE` operands set a definition or a target argument. Which one is
+/// known only once every declaration is; a name that is neither is a mistake.
+fn Vm.check_operands(mut vm: Vm, q: Request) fails { Err } {
+    for id in vm.declared {
+        let r = id.to_u64()
+        for k in 0..vm.rules[r].args.len() {
+            let name = vm.h.names[vm.rules[r].args[k].to_u64()].clone()
+            if vm.defined(name).is_none() { continue }
+            let pos = vm.rules[r].pos
+            let source = vm.source_of(pos)
+            let base = vm.code.sources[source].base
+            let text = vm.code.sources[source].text.view_of()
+            let from = (pos - base).to_u64()
+            let at = std.num.min(std.bytes.find(text, from, text.len, "{$name}"), std.bytes.find(text, from, text.len, "{$name="))
+            let e = vm.err("TGT_ARGUMENT", "target argument shadows definition: $name", pos)
+            if at < text.len {
+                vm.errs.all[e.id.to_u64()].pos = base + at.to_u32()
+                vm.errs.all[e.id.to_u64()].past = base + (closing(text, at) ?? at + 1).to_u32()
+            }
+            fail e
+        }
+    }
+    if q.command == "list" || q.command == "pick" { return }
+    for f in q.sources { for s in f.entries {
+        let .Some(v) = assignment(s) else { continue }
+        if vm.defined(v.0).is_some() || vm.takes_argument(v.0) || vm.targets.tasks.lookup_str(s).is_some() { continue }
+        fail vm.err("TGT_ARGUMENT", "unknown parameter: ${v.0}", 0)
+    } }
+}
+
+/// Runs the sources of an invocation in order over one shared scope.
+fn Vm.session(mut vm: Vm, mut q: Request) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    for v in q.env {
+        vm.env_set(v.0, .Some(v.1.clone()))
+        vm.env_given.push(v.0.clone())
+    }
+    vm.capture_limit = q.capture
+    vm.keep = q.print
+    for f in q.sources { if !f.inline && !f.name.is_empty() { vm.watch_for('r', f.name, f.name) } }
+    for s in q.args { vm.args.push(vm.h.str(s.clone())) }
+    if q.command == "render" { return vm.render_files(mut q)? }
+    let dry = q.opt.dry && q.command == "run"
+    if q.command == "run" {
+        for f in q.sources {
+            if f.lang != Lang.Kash { continue }
+            for s in f.entries {
+                if assignment(s).is_some() { continue }
+                if dry && !vm.json { let _ = write_fd(2, "info run: dry-run · no effects or processes\n") }
+                fail vm.err("OPT_VALUE_INVALID", "entry is invalid for this source language", 0)
+            }
+        }
+    }
+    // Everything is parsed before anything runs.
+    let empty = true
+    for k in 0..q.sources.len() {
+        let text = q.sources[k].text.clone()
+        let blank = text.view_of().is_empty()
+        if q.sources[k].lang == Lang.Expr { q.sources[k].proto = vm.compile_expr(q.sources[k].name, move text)? } else {
+            q.sources[k].proto = vm.compile(q.sources[k].name, move text, q.sources[k].lang == Lang.Km, 0)?
+        }
+        if !blank && !(q.sources[k].lang == Lang.Km && vm.only_imports(q.sources[k].proto)) { empty = false }
+    }
+    if dry {
+        if !vm.json { let _ = write_fd(2, "info run: dry-run · no effects or processes\n") }
+        vm.dry = true
+    }
+    let builds = q.command != "run"
+    // The first source of a run decides its default grants.
+    let first = if q.command == "run" && !q.sources.is_empty() { vm.source_of(vm.code.nodes[vm.code.protos[q.sources[0].proto.to_u64()].body.to_u64()].pos) } else { vm.code.sources.len() }
+    for n in vm.code.nodes { if (n.op == Op.RuleE || n.op == Op.Include) && (first == vm.code.sources.len() || vm.source_of(n.pos) == first) { builds = true } }
+    vm.grant(mut q, builds)
+    for d in q.defines { vm.settings.push("${d.0}=${d.1}") }
+    for d in q.defines { vm.overrides.insert(d.0.clone(), vm.h.str(d.1.clone())) }
+    for d in q.typed { vm.settings.push("${d.0}:=${d.1}") }
+    for d in q.typed {
+        let .Some(v) = vm.eval_literal(d.1) else {
+            vm.exit_code = 2
+            let _ = write_fd(2, "error[OPT_VALUE_INVALID]: --set requires NAME=LITERAL (no names, interpolation, patterns, or calls)\n")
+            fail Err { id: EXITING }
+        }
+        // `--define` wins over `--set`.
+        if !vm.overrides.contains_str(d.0) { vm.overrides.insert(d.0.clone(), v) }
+    }
+    for f in q.sources { for s in f.entries { if assignment(s) is .Some(v) { vm.overrides.insert(v.0.clone(), vm.h.str(v.1.clone())) } } }
+    // Sources without statements only declare, so they register first.
+    vm.planning = true
+    vm.session = q.command == "run"
+    for k in 0..q.sources.len() {
+        if q.sources[k].lang != Lang.Km || !vm.declares_only(q.sources[k].proto) { continue }
+        q.sources[k].done = true
+        if !q.sources[k].inline { vm.loading.push(normalize(absolute(vm.dir, q.sources[k].name))) }
+        vm.run_proto(q.sources[k].proto)?
+        vm.loading.clear()
+    }
+    for d in q.defines {
+        if vm.defined(d.0).is_none() { fail vm.err("DEF_INVALID", "--define must name a declared value definition", 0) }
+    }
+    for d in q.typed {
+        if vm.defined(d.0).is_none() { fail vm.err("DEF_INVALID", "--set must name a declared value definition", 0) }
+    }
+    vm.planning = false
+    if q.command == "run" && !q.built && q.ruled && vm.declared.is_empty() {
+        vm.exit_code = usage_error(q.json, "OPT_CONFLICT", "option requires rule or process source work").0.to_i64()
+        fail Err { id: EXITING }
+    }
+    vm.index_targets()
+    vm.check_searches()?
+    if only_describes(q.command) {
+        vm.scouting = true
+        vm.deciding = true
+    }
+    if q.command == "clean" {
+        let b = Build.new(q.options(true))
+        return vm.clean(mut b, true, false, q.opt.dry, q.json)
+    }
+    if q.command == "pick" {
+        for x in q.sources { for t in x.entries { if assignment(t).is_none() {
+            vm.exit_code = usage_error(q.json, "OPT_VALUE_INVALID", "pick does not accept targets").0.to_i64()
+            fail Err { id: EXITING }
+        } } }
+        vm.watch.rows = target_rows(vm.standings(q, ""))
+        return true
+    }
+    if q.command != "list" { vm.offer_clean() }
+    if q.command == "list" {
+        let names: Vec<str> = []
+        for x in q.sources { for t in x.entries { names.push(t.clone()) } }
+        vm.list(q, if names.is_empty() { "" } else { names[0].clone() })
+        return true
+    }
+    // A bare name with a dot or a slash can only be meant as a file.
+    for k in 0..q.sources.len() {
+        for j in 0..q.sources[k].entries.len() {
+            let s = q.sources[k].entries[j].clone()
+            if s.is_empty() || assignment(s).is_some() || !(s.contains(".") || s.contains("/")) || s.starts_with(".") || s.starts_with("/") || s.starts_with("~") || is_uri(s) { continue }
+            if vm.defined(s).is_none() && vm.choose(s, false)?.is_none() { q.sources[k].entries[j] = "./$s" }
+        }
+    }
+    // So can the name of an existing file or a declared output, unless it is
+    // first of all a target.
+    if q.command == "cat" || (vm.look && q.command != "tools") || q.command == "tools" && q.check {
+        for k in 0..q.sources.len() {
+            for j in 0..q.sources[k].entries.len() {
+                let s = q.sources[k].entries[j].clone()
+                if s.is_empty() || assignment(s).is_some() || pathlike(s) || s.starts_with("~") || is_uri(s) { continue }
+                if vm.defined(s).is_some() || vm.choose(s, false)?.is_some() { continue }
+                if exists(s) && !is_dir(s) || vm.choose(normalize(absolute(vm.dir, s)), true)?.is_some() { q.sources[k].entries[j] = "./$s" }
+            }
+        }
+    }
+    let open = false
+    for f in q.sources { if !f.done { open = true } }
+    if !open { vm.check_operands(q)? }
+    if q.command == "run" || q.command == "build" {
+        // Every requested name is checked before the first one has effects.
+        let missing: Option<Err> = .None
+        for k in 0..q.sources.len() {
+            for s in q.sources[k].entries.clone() {
+                if assignment(s).is_some() || pathlike(s) || vm.defined(s).is_some() || vm.choose(s, false)?.is_some() || vm.choose(normalize(absolute(vm.dir, s)), true)?.is_some() { continue }
+                if first_space(s) is .Some(at) && vm.choose(s[..at].clone(), false)? is .Some(c) {
+                    let _ = vm.target_words(s, at, c.rule, true)?
+                    continue
+                }
+                let x = vm.no_rule(s)
+                if vm.declared.is_empty() && vm.entries { vm.errs.all[x.id.to_u64()].message = "unknown value entry: $s" }
+                if missing is .Some(f) { vm.errs.all[f.id.to_u64()].more.push(x) } else { missing = .Some(x) }
+            }
+        }
+        if missing is .Some(f) {
+            if q.command == "build" && q.opt.dry && !q.opt.quiet && !vm.json { let _ = write_fd(2, "info build: dry-run · no effects or processes\n") }
+            fail f
+        }
+    }
+    if q.interactive || q.login {
+        vm.interact(q)
+        if q.interactive || vm.desk.ending { return true }
+    }
+    let good = true
+    let worked = false
+    let result: Option<Val> = .None
+    let roots: Vec<(str, Vec<(str, str)>)> = []
+    for k in 0..q.sources.len() {
+        for j in 0..q.sources[k].entries.len() {
+            let s = q.sources[k].entries[j].clone()
+            if assignment(s) is .Some(v) {
+                if vm.defined(v.0).is_some() { continue }
+                if q.sources[k].lang == Lang.Kash && !vm.takes_argument(v.0) { fail vm.err("TGT_ARGUMENT", "unknown parameter: ${v.0}", 0) }
+                // An argument belongs to the target before it, or to the default.
+                if roots.is_empty() && vm.entries && !only_operands(q.sources[k].entries) { continue }
+                if roots.is_empty() { roots.push(("default", [])) }
+                worked = true
+                roots[roots.len() - 1].1.push(v)
+                continue
+            }
+            worked = true
+            if q.command != "run" && q.command != "build" || vm.choose(s, false)?.is_some() || pathlike(s) || vm.choose(normalize(absolute(vm.dir, s)), true)?.is_some() {
+                roots.push((s, []))
+                continue
+            }
+            // The arguments may come in the same word as the target.
+            if first_space(s) is .Some(at) && vm.choose(s[..at].clone(), false)?.is_some() {
+                roots.push((s, []))
+                continue
+            }
+            let .Some(g) = vm.defined(s) else {
+                if vm.declared.is_empty() { fail vm.err("TGT_NO_RULE", "unknown value entry: $s", 0) }
+                fail vm.no_rule(s)
+            }
+            if !roots.is_empty() && q.command == "run" { good = vm.build(q, std.mem.take(mut roots), false)? && good }
+            if vm.watch.on() { good = vm.entry_apart(s, g, true)? && good } else { vm.entry(s, g, true)? }
+        }
+        if q.sources[k].done { continue }
+        if !roots.is_empty() { good = vm.build(q, std.mem.take(mut roots), false)? && good }
+        let runs = q.sources[k].lang == Lang.Expr || only_operands(q.sources[k].entries) || q.sources[k].lang == Lang.Kash
+        if !runs { continue }
+        worked = true
+        vm.linger = k + 1 < q.sources.len() || !q.sources[k].entries.is_empty()
+        if vm.json && q.command == "run" { let _ = vm.statement(q, k)? } else if vm.fragment(q, k)? { result = .Some(vm.shown) }
+        vm.linger = false
+        if q.sources[k].lang != Lang.Expr { vm.index_targets() }
+    }
+    if q.command == "tools" && !q.check { return vm.inspect(q, [])? }
+    if !worked && !empty {
+        if q.command == "run" && vm.targets.tasks.lookup_str("default").is_none() {
+            let .Some(g) = vm.defined("default") else { 
+                if q.built || !vm.declared.is_empty() {
+                    vm.entries = false
+                    fail vm.no_default()
+                }
+                fail vm.err("TGT_NO_DEFAULT", "unknown value entry: default", 0)
+            }
+            if vm.watch.on() { good = vm.entry_apart("default", g, q.print)? && good } else { vm.entry("default", g, q.print)? }
+            return good
+        }
+        if q.command != "run" && vm.choose("default", false)?.is_none() && vm.defined("default").is_none() {
+            if q.command == "build" && vm.declared.is_empty() { fail vm.err("TGT_NO_DEFAULT", "unknown value entry: default", 0) }
+            fail vm.no_default()
+        }
+        roots.push(("default", []))
+    }
+    if vm.look { return vm.inspect(q, roots)? }
+    if q.command == "cat" { return vm.cat(q, roots)? }
+    if !roots.is_empty() { good = vm.build(q, roots, good)? && good }
+    if result.is_some() { vm.show(vm.shown)? }
+    good
+}
+
+fn Vm.unshown(mut vm: Vm, proto: u32) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.stack.push(vm.h.func(proto, []))
+    let _ = vm.apply(vm.stack.len(), 0)?
+}
+
+/// Runs one source; true when it leaves a result to show in `vm.shown`.
+fn Vm.fragment(mut vm: Vm, q: Request, k: u64) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if vm.dry {
+        let r = if q.sources[k].lang == Lang.Expr { try vm.unshown(q.sources[k].proto) } else { try vm.run_proto(q.sources[k].proto) }
+        if r is .Err(e) && e.id != DEFERRED { fail e }
+        return false
+    }
+    if q.sources[k].lang == Lang.Expr {
+        vm.stack.push(vm.h.func(q.sources[k].proto, []))
+        vm.shown = vm.apply(vm.stack.len(), 0)?
+        return true
+    }
+    if q.sources[k].lang == Lang.Km {
+        // Statements of a build source are values, captures included.
+        let body = vm.code.nodes[vm.code.protos[q.sources[k].proto.to_u64()].body.to_u64()].a
+        for j in 0..vm.code.count(body) {
+            let i = vm.code.item(body, j).to_u64()
+            if vm.code.nodes[i].op == Op.Eval { vm.code.nodes[i].flag = 1 }
+        }
+    }
+    vm.run_proto(q.sources[k].proto)?
+    q.sources[k].lang == Lang.Km && q.print
+}
+
+/// Whether a top-level body holds declarations but no statements to run.
+fn Vm.declares_only(vm: Vm, proto: u32) -> bool {
+    let body = vm.code.nodes[vm.code.protos[proto.to_u64()].body.to_u64()]
+    for k in 0..vm.code.count(body.a) { if vm.code.nodes[vm.code.item(body.a, k).to_u64()].op == Op.Eval { return false } }
+    true
+}
+
+/// Compiles a source holding exactly one expression.
+fn Vm.compile_expr(mut vm: Vm, name: str, move text: Vec<u8>) -> u32 fails { Err } {
+    let code = std.mem.replace(mut vm.code, Code.new())
+    let p = Parser.new(move code, name, move text, true)
+    let r = try p.single(mut vm.h, mut vm.errs)
+    vm.code = p.finish()
+    vm.vet_text(r.err(), .None, "; expected one Kame expression")?
+    let node = r?
+    let proto = resolve(mut vm.code, mut vm.h, mut vm.g, 0, node)
+    vm.code.protos[proto.to_u64()].block = false
+    proto
+}
+
+fn Request.options(q: Request, quiet: bool) -> Options {
+    Options { jobs: q.opt.jobs, dry: q.opt.dry, force: q.opt.force, verbose: q.opt.verbose, quiet: quiet || q.json, watch: q.opt.watch, retry: q.opt.retry, shell: q.opt.shell.clone(), logs: q.opt.logs, limited: q.opt.limited, who: q.opt.who.clone() }
+}
+
+/// Builds targets of the session; the `last` build of it may watch.
+fn Vm.build(mut vm: Vm, q: Request, roots: Vec<(str, Vec<(str, str)>)>, last: bool) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let e: reactive.Engine<Val, u32> = reactive.Engine.new()
+    let b = Build.new(q.options(false))
+    let r = try b.run(mut vm, mut e, roots)
+    if r is .Err(x) {
+        b.leave_producers()
+        fail x
+    }
+    if vm.watch.on() && vm.watch.stop == 0 {
+        if last { b.watch(mut vm, mut e) } else {
+            for x in b.insts { if x.rule == NONE { vm.watch_for('r', x.name, x.name) } }
+            b.release_services(mut vm)
+        }
+    }
+    b.leave_producers()
+    if vm.watch.stop != 0 { fail Err { id: STOPPING } }
+    r?
+}
+
+/// The captured output of a shell result reads as text.
+fn Vm.readable_result(mut vm: Vm, v: Val) {
+    let .Rec(id) = v else { return }
+    let r = id.to_u64()
+    let n = vm.h.recs[r].keys.len()
+    if n < 2 || vm.h.names[vm.h.recs[r].keys[0].to_u64()] != "status" { return }
+    for k in 0..n {
+        if vm.h.recs[r].vals[k] is .Bytes(b) {
+            let text = std.text.from_utf8_lossy(vm.h.blobs[b.to_u64()])
+            vm.h.recs[r].vals[k] = vm.h.str(text)
+        }
+    }
+}
+
+/// Builds one target and prints its bytes, or prints a definition.
+fn Vm.cat(mut vm: Vm, q: Request, roots: Vec<(str, Vec<(str, str)>)>) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let name = roots[0].0.clone()
+    let rule = vm.choose(name, false)?
+    if rule.is_none() && !pathlike(name) && vm.defined(name) is .Some(k) {
+        let v = vm.global(k, 0)?
+        if vm.json {
+            let who = target_fields(name, k.to_u64() + 1, "definition", name).replace("\"attempt\":1", "\"attempt\":2")
+            vm.event("target-value", "$who,\"value\":${vm.typed(v)}")
+            return true
+        }
+        vm.readable_result(v)
+        let out = std.bytes.Bytes.new()
+        if v is .Bytes(id) { out.push_bytes(vm.h.blobs[id.to_u64()]) } else if v is .Nil || v is .Pat(_) || vm.h.holds_path(v) || !vm.h.push_scalar(mut out, v) {
+            vm.h.keep_order = true
+            let good = !(v is .Pat(_)) && !vm.h.holds_path(v) && vm.h.push_json(mut out, v)
+            vm.h.keep_order = false
+            if !good && vm.h.kind(v) == "callable" { fail vm.err("EXPR_INVALID", "callable is invocation-scoped and cannot be stored as a definition; apply it immediately (for example, with map)", vm.value_pos(vm.g.lazy[k.to_u64()])) }
+            if !good { fail vm.err("VAL_NOT_JSON", "definition value has no JSON representation", 0) }
+        }
+        vm.emit(out.view_of())
+        return true
+    }
+    if rule.is_none() { rule = vm.choose(normalize(absolute(vm.dir, name)), true)? }
+    if rule is .Some(c) {
+        // Only the artifact is wanted: recipe output and progress are dropped.
+        let e: reactive.Engine<Val, u32> = reactive.Engine.new()
+        let b = Build.new(q.options(true))
+        let old = (vm.out_fd, vm.err_fd)
+        let null = vm.open("/dev/null", O_WRONLY, 0)?
+        vm.flush()
+        vm.out_fd = null
+        vm.err_fd = null
+        vm.hushed = true
+        let r = try b.run(mut vm, mut e, roots)
+        b.leave_producers()
+        vm.flush()
+        vm.hushed = false
+        vm.out_fd = old.0
+        vm.err_fd = old.1
+        let _ = Posix.close(null)
+        if !r? { return false }
+        if vm.rules[c.rule.to_u64()].flags & 3 != RULE_FILE { fail vm.err("NO_ARTIFACT", "target has no readable artifact", 0) }
+    } else if !exists(name) || is_dir(name) { fail vm.no_rule(name) }
+    let .Some(data) = slurp(name) else { fail vm.err("NO_ARTIFACT", "target has no readable artifact", 0) }
+    if vm.json {
+        let from: u64 = 0
+        while from == 0 || from < data.len() {
+            let to = std.num.min(from + 32768, data.len())
+            let out = std.bytes.Bytes.new()
+            push_data(mut out, data.view_range(from, to))
+            vm.event("artifact", ",\"target\":${json_text(name)}${out.to_str() ?? ""}")
+            from += 32768
+        }
+        return true
+    }
+    vm.emit(data.view_of())
+    true
+}
+
+fn Vm.render_files(mut vm: Vm, mut q: Request) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    vm.grant(mut q, false)
+    for d in q.defines { vm.g.vals[vm.g.declare(0, vm.h.name(d.0)).to_u64()] = vm.h.str(d.1.clone()) }
+    let name = q.sources[0].name.clone()
+    let style = q.style
+    if style > STYLE_AUTO {
+        style = if q.sources[0].inline { STYLE_PLAIN } else { style_of_path(name) }
+        if style == STYLE_UNKNOWN {
+            // Registers the source, so that the diagnostic can show it.
+            let p = Parser.new(std.mem.replace(mut vm.code, Code.new()), name, q.sources[0].text.clone(), true)
+            vm.code = p.finish()
+            let e = vm.err("TPL_STYLE", "unknown comment style", vm.code.sources[vm.code.sources.len() - 1].base)
+            vm.errs.all[e.id.to_u64()].past = vm.code.sources[vm.code.sources.len() - 1].base
+            fail e
+        }
+    }
+    if q.check {
+        let _ = vm.compile_template(name, q.sources[0].text.clone(), style, Val.Nil, 0)?
+        if vm.json { vm.event("render-result", ",\"source\":${json_text(name)},\"action\":\"check\"") } else { let _ = write_fd(2, "done render check $name\n") }
+        return true
+    }
+    let v = vm.render_text(name, q.sources[0].text.clone(), style, Val.Nil, 0)?
+    let text: Vec<u8> = if v is .Str(id) { std.bytes.of_str(vm.h.strs[id.to_u64()]) } else { std.bytes.of_str(vm.text_of(v, 0)?) }
+    if vm.json {
+        let out = std.bytes.Bytes.new()
+        push_data(mut out, text.view_of())
+        vm.event("render-result", ",\"source\":${json_text(name)},\"action\":\"render\"${out.to_str() ?? ""}")
+        return true
+    }
+    vm.emit(text)
+    true
+}

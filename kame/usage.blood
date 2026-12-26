@@ -1,0 +1,1556 @@
+// Command-line interfaces for completion: subcommands, options and operands,
+// read from Usage KDL files, man pages and fish completion files.
+namespace kame
+
+/// One command: the executable at the root, or a subcommand.
+struct Spec { name: str = "", help: str = "", aliases: Vec<str> = [], flags: Vec<Opt> = [], args: Vec<Operand> = [], commands: Vec<Spec> = [] }
+
+/// One option with all its spellings, dashes included. An empty `value`
+/// makes a switch; an `optional` value can only be attached.
+struct Opt { names: Vec<str> = [], help: str = "", value: str = "", optional: bool = false, global: bool = false, choices: Vec<str> = [], complete: str = "" }
+
+struct Operand { name: str = "", help: str = "", optional: bool = false, variadic: bool = false, choices: Vec<str> = [], complete: str = "" }
+
+fn Spec.at(s: Spec, name: str) -> u64 {
+    for k in 0..s.flags.len() { if s.flags[k].names.contains(name) { return k } }
+    s.flags.len()
+}
+
+fn merge_spec(mut dst: Spec, src: Spec) {
+    if dst.name.is_empty() { dst.name = src.name.clone() }
+    if dst.help.is_empty() { dst.help = src.help.clone() }
+    for a in src.aliases { if !dst.aliases.contains(a) { dst.aliases.push(a.clone()) } }
+    for f in src.flags {
+        let at = dst.flags.len()
+        for k in 0..dst.flags.len() { if at == dst.flags.len() && f.names.any({ n => dst.flags[k].names.contains(n) }) { at = k } }
+        let fresh: Vec<str> = []
+        for n in f.names { if dst.at(n) == dst.flags.len() { fresh.push(n.clone()) } }
+        if at == dst.flags.len() {
+            if fresh.is_empty() { continue }
+            let g = f.clone()
+            g.names = fresh
+            dst.flags.push(g)
+            continue
+        }
+        // The higher option keeps its meaning and gains spellings and help.
+        for n in fresh { dst.flags[at].names.push(n.clone()) }
+        if dst.flags[at].help.is_empty() { dst.flags[at].help = f.help.clone() }
+    }
+    // A trailing variadic operand covers every following position.
+    let n = dst.args.len()
+    if n < src.args.len() && (n == 0 || !dst.args[n - 1].variadic) { for k in n..src.args.len() { dst.args.push(src.args[k].clone()) } }
+    for c in src.commands {
+        let at = dst.commands.len()
+        for k in 0..dst.commands.len() { if at == dst.commands.len() && dst.commands[k].name == c.name { at = k } }
+        if at < dst.commands.len() { merge_spec(mut dst.commands[at], c) } else { dst.commands.push(c.clone()) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// KDL
+
+struct Unread { why: str }
+
+struct Knot { name: str, args: Vec<str> = [], props: Vec<(str, str)> = [], children: Vec<Knot> = [] }
+
+struct Kdl { b: Vec<u8>, pos: u64 }
+
+fn piece(b: [u8], from: u64, to: u64) -> str { std.text.from_utf8_lossy(b[from..to]) }
+
+/// Where `what` starts in `b` at or after `from`, or the length.
+fn seek_bytes(b: [u8], what: str, from: u64) -> u64 {
+    let w = std.bytes.of_str(what)
+    let k = from
+    while k + w.len() <= b.len {
+        let j: u64 = 0
+        while j < w.len() && b[k + j] == w[j] { j += 1 }
+        if j == w.len() { return k }
+        k += 1
+    }
+    b.len
+}
+
+fn Kdl.has(p: Kdl, s: str) -> bool { begins(p.b, p.pos, s) }
+
+/// Skips blanks, comments and continued lines, and line ends with `lines`.
+fn Kdl.space(mut p: Kdl, lines: bool) fails { Unread } {
+    while p.pos < p.b.len() {
+        let c = p.b[p.pos]
+        if c == ' ' || c == '\t' || lines && (c == '\n' || c == '\r') {
+            p.pos += 1
+        } else if p.has("\u{feff}") {
+            p.pos += 3
+        } else if p.has("//") {
+            while p.pos < p.b.len() && p.b[p.pos] != '\n' { p.pos += 1 }
+        } else if p.has("/*") {
+            let depth: u64 = 0
+            let start = p.pos
+            loop {
+                if p.pos >= p.b.len() {
+                    p.pos = start
+                    fail Unread { why: "unclosed comment" }
+                }
+                if p.has("/*") {
+                    depth += 1
+                    p.pos += 2
+                } else if p.has("*/") {
+                    depth -= 1
+                    p.pos += 2
+                    if depth == 0 { break }
+                } else { p.pos += 1 }
+            }
+        } else if c == '\\' {
+            p.pos += 1
+            p.space(false)?
+            if p.has("\r") { p.pos += 1 }
+            if p.has("\n") { p.pos += 1 }
+        } else { return }
+    }
+}
+
+fn Kdl.slashdash(mut p: Kdl) -> bool fails { Unread } {
+    if !p.has("/-") { return false }
+    p.pos += 2
+    p.space(true)?
+    if p.pos >= p.b.len() { fail Unread { why: "expected a node or entry after /-" } }
+    true
+}
+
+fn Kdl.annotation(mut p: Kdl) {
+    if !p.has("(") { return }
+    let end = seek_bytes(p.b, ")", p.pos)
+    if end < p.b.len() { p.pos = end + 1 }
+}
+
+fn Kdl.nodes(mut p: Kdl, nested: bool) -> Vec<Knot> fails { Unread } {
+    let out: Vec<Knot> = []
+    loop {
+        p.space(true)?
+        if p.pos >= p.b.len() {
+            if nested { fail Unread { why: "unclosed children block" } }
+            return out
+        }
+        if p.b[p.pos] == '}' {
+            if !nested { fail Unread { why: "unexpected }" } }
+            p.pos += 1
+            return out
+        }
+        if p.b[p.pos] == ';' {
+            p.pos += 1
+            continue
+        }
+        let skip = p.slashdash()?
+        let n = p.node()?
+        if !skip { out.push(n) }
+    }
+}
+
+fn Kdl.node(mut p: Kdl) -> Knot fails { Unread } {
+    p.annotation()
+    let .Some(name) = p.value()? else { fail Unread { why: "expected a node name, found ${json_text(piece(p.b, p.pos, p.pos + 1))}" } }
+    let n = Knot { name }
+    loop {
+        p.space(false)?
+        if p.pos >= p.b.len() { return n }
+        let c = p.b[p.pos]
+        if c == '\n' || c == '\r' || c == ';' || c == '}' { return n }
+        let skip = p.slashdash()?
+        if p.b[p.pos] == '{' {
+            p.pos += 1
+            for x in p.nodes(true)? { if !skip { n.children.push(x.clone()) } }
+            continue
+        }
+        p.annotation()
+        let .Some(value) = p.value()? else { fail Unread { why: "unexpected ${json_text(piece(p.b, p.pos, p.pos + 1))}" } }
+        if p.pos < p.b.len() && p.b[p.pos] == '=' {
+            p.pos += 1
+            p.annotation()
+            let .Some(v) = p.value()? else { fail Unread { why: "expected a property value" } }
+            if !skip { n.props.push((value, v)) }
+            continue
+        }
+        if !skip { n.args.push(value) }
+    }
+}
+
+fn kdl_stop(c: u8) -> bool { kame.syntax.one_of("\\/(){};[]\"#= \t\r\n", c) }
+
+/// A string, keyword, number or bare word; `.None` when there is none.
+fn Kdl.value(mut p: Kdl) -> Option<str> fails { Unread } {
+    if p.pos >= p.b.len() { fail Unread { why: "unexpected end of input" } }
+    if p.has("\"\"\"") {
+        let from = p.pos + 3
+        let end = seek_bytes(p.b, "\"\"\"", from)
+        if end >= p.b.len() { fail Unread { why: "unclosed multi-line string" } }
+        p.pos = end + 3
+        return .Some(dedent_text(piece(p.b, from, end)))
+    }
+    let c = p.b[p.pos]
+    if c == '"' { return .Some(p.quoted()?) }
+    if c == 'r' && (p.has("r\"") || p.has("r#")) {
+        p.pos += 1
+        return .Some(p.raw()?)
+    }
+    if p.has("#\"") || p.has("##") { return .Some(p.raw()?) }
+    let end = p.pos
+    if c == '#' { end += 1 }
+    while end < p.b.len() && !kdl_stop(p.b[end]) { end += 1 }
+    if end == p.pos { return .None }
+    let word = piece(p.b, p.pos, end)
+    p.pos = end
+    if word == "true" || word == "false" || word == "null" { word = "#$word" }
+    .Some(word)
+}
+
+fn Kdl.quoted(mut p: Kdl) -> str fails { Unread } {
+    let out = std.bytes.Bytes.new()
+    let i = p.pos + 1
+    while i < p.b.len() {
+        let c = p.b[i]
+        if c == '"' {
+            p.pos = i + 1
+            return std.text.from_utf8_lossy(out.view_of())
+        }
+        if c != '\\' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= p.b.len() { break }
+        let e = p.b[i]
+        match e {
+            'n' => { out.push_byte('\n') }
+            't' => { out.push_byte('\t') }
+            'r' => { out.push_byte('\r') }
+            'b' => { out.push_byte(8) }
+            'f' => { out.push_byte(12) }
+            's' => { out.push_byte(' ') }
+            'u' => {
+                let end = seek_bytes(p.b, "}", i)
+                if !begins(p.b, i, "u{") || end >= p.b.len() || end == i + 2 || end > i + 10 { fail Unread { why: "invalid unicode escape" } }
+                let code: u32 = 0
+                for k in i + 2..end {
+                    if !is_hex(p.b[k]) { fail Unread { why: "invalid unicode escape" } }
+                    code = code * 16 + kame.syntax.digit_value(p.b[k]).to_u32()
+                }
+                let s = ""
+                std.text.push_scalar(mut s, if code > 1114111 || code >= 55296 && code < 57344 { 65533 } else { code })
+                out.push_str(s)
+                i = end
+            }
+            ' ' | '\t' | '\n' | '\r' => { while i + 1 < p.b.len() && (p.b[i + 1] == ' ' || p.b[i + 1] == '\t' || p.b[i + 1] == '\r' || p.b[i + 1] == '\n') { i += 1 } }
+            _ => { out.push_byte(e) }
+        }
+        i += 1
+    }
+    fail Unread { why: "unclosed string" }
+}
+
+fn is_hex(c: u8) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' }
+
+fn Kdl.raw(mut p: Kdl) -> str fails { Unread } {
+    let k = p.pos
+    while k < p.b.len() && p.b[k] == '#' { k += 1 }
+    let hashes = std.text.repeat("#", k - p.pos)
+    if k >= p.b.len() || p.b[k] != '"' { fail Unread { why: "invalid raw string" } }
+    let multi = begins(p.b, k, "\"\"\"")
+    let quote = if multi { "\"\"\"" } else { "\"" }
+    let from = k + quote.len()
+    let end = seek_bytes(p.b, "$quote$hashes", from)
+    if end >= p.b.len() { fail Unread { why: "unclosed raw string" } }
+    p.pos = end + quote.len() + hashes.len()
+    let body = piece(p.b, from, end)
+    if multi { dedent_text(body) } else { body }
+}
+
+/// Drops the first and last lines, and the indentation of the last one.
+fn dedent_text(body: str) -> str {
+    let lines = body.split("\n")
+    if lines.len() < 2 { return body.clone() }
+    let indent = lines[lines.len() - 1].clone()
+    let out: Vec<str> = []
+    for k in 1..lines.len() - 1 { out.push(if lines[k].starts_with(indent) { lines[k][indent.len()..].clone() } else { lines[k].clone() }) }
+    std.text.join(out, "\n")
+}
+
+fn Knot.prop(n: Knot, key: str) -> str { value_of(n.props, key) ?? "" }
+
+fn read_usage(text: str) -> Spec fails { Unread } {
+    let p = Kdl { b: std.bytes.of_str(text), pos: 0 }
+    let read = try p.nodes(false)
+    match read {
+        .Ok(all) => {
+            let s = Spec {}
+            fill_spec(mut s, all, [], true)
+            s
+        }
+        .Err(e) => {
+            let line: u64 = 1
+            for k in 0..std.num.min(p.pos, p.b.len()) { if p.b[k] == '\n' { line += 1 } }
+            fail Unread { why: "line $line: ${e.why}" }
+        }
+    }
+}
+
+/// Named complete nodes apply to operands of that name here and below.
+fn fill_spec(mut s: Spec, nodes: Vec<Knot>, outer: Vec<(str, str)>, root: bool) {
+    let named = outer.clone()
+    for n in nodes { if n.name == "complete" && !n.args.is_empty() { named.push((n.args[0].clone(), completer(n))) } }
+    for n in nodes {
+        if n.prop("hide") == "#true" { continue }
+        let first = if n.args.is_empty() { "" } else { n.args[0].clone() }
+        match n.name {
+            "bin" => { if root && !n.args.is_empty() { s.name = first } }
+            "about" => { if root && s.help.is_empty() { s.help = first } }
+            "alias" => { if !root { for a in n.args { s.aliases.push(a.clone()) } } }
+            "flag" => { if read_flag(n, named) is .Some(f) { s.flags.push(f) } }
+            "arg" => { if !n.args.is_empty() { s.args.push(read_operand(n, named)) } }
+            "cmd" => { if !n.args.is_empty() {
+                let sub = Spec { name: first, help: n.prop("help") }
+                fill_spec(mut sub, n.children, named, false)
+                s.commands.push(sub)
+            } }
+            _ => {}
+        }
+    }
+}
+
+/// `run=` completers are never executed and leave the default.
+fn completer(n: Knot) -> str {
+    let t = n.prop("type")
+    if t == "dir" || t == "directory" { "dir" } else if t == "file" || t == "path" || t.starts_with("path:") || t.starts_with("file:") { "file" } else if t == "none" { "none" } else { "" }
+}
+
+fn choices_of(children: Vec<Knot>) -> (Vec<str>, str) {
+    let choices: Vec<str> = []
+    let complete = ""
+    for c in children {
+        if c.name == "choices" { for a in c.args { choices.push(a.clone()) } }
+        if c.name == "complete" { complete = completer(c) }
+    }
+    (choices, complete)
+}
+
+fn read_flag(n: Knot, named: Vec<(str, str)>) -> Option<Opt> {
+    if n.args.is_empty() { return .None }
+    let f = Opt { help: n.prop("help"), global: n.prop("global") == "#true" }
+    for field in std.text.split_whitespace(std.text.replace(n.args[0], ",", " ")) {
+        let cut = field.find("=") ?? field.len()
+        let name = field[..cut].clone()
+        let value = if cut < field.len() { field[cut + 1..].clone() } else { "" }
+        if name.starts_with("-") && name.len() > 1 {
+            f.names.push(name)
+            if !value.is_empty() {
+                f.value = std.text.trim_matches(value, "<>[]")
+                f.optional = value.starts_with("[")
+            }
+        } else if field.starts_with("<") {
+            f.value = std.text.trim_matches(field, "<>.")
+        } else if field.starts_with("[") {
+            f.value = std.text.trim_matches(field, "[].")
+            f.optional = true
+        }
+    }
+    let (choices, complete) = choices_of(n.children)
+    f.choices = choices.clone()
+    f.complete = complete.clone()
+    for c in n.children {
+        if c.name != "arg" || c.args.is_empty() { continue }
+        let a = read_operand(c, named)
+        if f.value.is_empty() {
+            f.value = a.name.clone()
+            f.optional = a.optional
+        }
+        for x in a.choices { f.choices.push(x.clone()) }
+        if f.complete.is_empty() { f.complete = a.complete.clone() }
+    }
+    if f.complete.is_empty() && !f.value.is_empty() { f.complete = value_of(named, f.value) ?? "" }
+    if f.names.is_empty() { .None } else { .Some(f) }
+}
+
+fn read_operand(n: Knot, named: Vec<(str, str)>) -> Operand {
+    let text = n.args[0].clone()
+    let many = text.ends_with("...")
+    if many { text = text[..text.len() - 3].clone() }
+    let (choices, complete) = choices_of(n.children)
+    let a = Operand { name: std.text.trim_matches(text, "<>[]"), help: n.prop("help"), variadic: many || n.prop("var") == "#true", optional: text.starts_with("[") || n.prop("required") == "#false", choices: choices.clone(), complete: complete.clone() }
+    if a.complete.is_empty() { a.complete = value_of(named, a.name) ?? "" }
+    a
+}
+
+fn render_usage(s: Spec) -> str {
+    let out = std.bytes.Bytes.new()
+    if !s.name.is_empty() { out.push_str("bin ${kdl_text(s.name)}\n") }
+    if !s.help.is_empty() { out.push_str("about ${kdl_text(s.help)}\n") }
+    render_body(mut out, s, "")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn render_body(mut out: std.bytes.Bytes, s: Spec, indent: str) {
+    if !s.aliases.is_empty() { out.push_str("${indent}alias ${kdl_texts(s.aliases)}\n") }
+    for f in s.flags {
+        let text = std.text.join(f.names, " ")
+        if !f.value.is_empty() { text = if f.optional { "$text [${f.value}]" } else { "$text <${f.value}>" } }
+        out.push_str("${indent}flag ${kdl_text(text)}")
+        if !f.help.is_empty() { out.push_str(" help=${kdl_text(f.help)}") }
+        if f.global { out.push_str(" global=#true") }
+        render_values(mut out, f.choices, f.complete, indent)
+    }
+    for a in s.args {
+        out.push_str("${indent}arg ${kdl_text(if a.optional { "[${a.name}]" } else { "<${a.name}>" })}")
+        if !a.help.is_empty() { out.push_str(" help=${kdl_text(a.help)}") }
+        if a.variadic { out.push_str(" var=#true") }
+        render_values(mut out, a.choices, a.complete, indent)
+    }
+    for c in s.commands {
+        out.push_str("${indent}cmd ${kdl_text(c.name)}")
+        if !c.help.is_empty() { out.push_str(" help=${kdl_text(c.help)}") }
+        if c.aliases.len() + c.flags.len() + c.args.len() + c.commands.len() == 0 {
+            out.push_str("\n")
+            continue
+        }
+        out.push_str(" {\n")
+        render_body(mut out, c, "$indent    ")
+        out.push_str("$indent}\n")
+    }
+}
+
+fn render_values(mut out: std.bytes.Bytes, choices: Vec<str>, complete: str, indent: str) {
+    if choices.is_empty() && complete.is_empty() {
+        out.push_str("\n")
+        return
+    }
+    out.push_str(" {\n")
+    if !choices.is_empty() { out.push_str("$indent    choices ${kdl_texts(choices)}\n") }
+    if !complete.is_empty() { out.push_str("$indent    complete type=${kdl_text(complete)}\n") }
+    out.push_str("$indent}\n")
+}
+
+fn kdl_texts(all: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in all { out.push(kdl_text(s)) }
+    std.text.join(out, " ")
+}
+
+fn kdl_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for c in std.bytes.of_str(s) {
+        match c {
+            '"' | '\\' => {
+                out.push_byte('\\')
+                out.push_byte(c)
+            }
+            '\n' => { out.push_str("\\n") }
+            '\t' => { out.push_str("\\t") }
+            '\r' => { out.push_str("\\r") }
+            _ => { if c < 32 {
+                out.push_str("\\u{")
+                if c >= 16 { out.push_byte('1') }
+                let low = c % 16
+                out.push_byte(if low < 10 { '0' + low } else { 'a' + (low - 10) })
+                out.push_byte('}')
+            } else { out.push_byte(c) } }
+        }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// fish
+
+/// A word, and whether it holds an expansion.
+struct Fin { text: str, live: bool }
+
+struct Shoal { all: Vec<Vec<Fin>>, words: Vec<Fin>, word: Vec<u8>, within: bool, live: bool }
+
+fn Shoal.end(mut s: Shoal) {
+    if s.within { s.words.push(Fin { text: std.text.from_utf8_lossy(s.word), live: s.live }) }
+    s.word = []
+    s.within = false
+    s.live = false
+}
+
+fn Shoal.close(mut s: Shoal) {
+    s.end()
+    let words = std.mem.replace(mut s.words, [])
+    if !words.is_empty() { s.all.push(words) }
+}
+
+/// Splits a fish file into statements; `.None` when it cannot be split.
+fn fish_statements(text: str) -> Option<Vec<Vec<Fin>>> {
+    let b = std.bytes.of_str(text)
+    let s = Shoal { all: [], words: [], word: [], within: false, live: false }
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '#' && !s.within {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+            s.close()
+        } else if c == '\n' || c == ';' {
+            s.close()
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            s.end()
+        } else if c == '|' || c == '&' || c == '<' || c == '>' {
+            s.end()
+            s.words.push(Fin { text: piece(b, i, i + 1), live: true })
+        } else if c == '\\' {
+            i += 1
+            if i >= b.len() { return .None }
+            if b[i] == '\n' { s.end() } else {
+                s.word.push(match b[i] { 'n' => '\n', 't' => '\t', x => x })
+                s.within = true
+            }
+        } else if c == '\'' || c == '"' {
+            s.within = true
+            i += 1
+            loop {
+                if i >= b.len() { return .None }
+                let d = b[i]
+                let more = i + 1 < b.len()
+                if d == '\\' && more && (b[i + 1] == c || b[i + 1] == '\\' || c == '"' && (b[i + 1] == '$' || b[i + 1] == '\n')) {
+                    i += 1
+                } else if d == c { break } else if c == '"' && (d == '$' || d == '(') { s.live = true }
+                s.word.push(b[i])
+                i += 1
+            }
+        } else {
+            if kame.syntax.one_of("$$(){}*?~", c) { s.live = true }
+            s.word.push(c)
+            s.within = true
+        }
+        i += 1
+    }
+    s.close()
+    .Some(s.all)
+}
+
+struct Fishy { command: str = "", names: Vec<str> = [], olds: Vec<str> = [], shorts: Vec<str> = [], help: str = "", args: Vec<str> = [], valued: bool = false, none: bool = false, files: bool = false }
+
+/// The long name of an option of `complete`, and whether it takes a value.
+fn fish_option(letter: str) -> str {
+    match letter { "c" => "command", "s" => "short-option", "l" => "long-option", "o" => "old-option", "d" => "description", "a" => "arguments", "n" => "condition", "w" => "wraps", "p" => "path", "C" => "do-complete", "r" => "require-parameter", "f" => "no-files", "F" => "force-files", "x" => "exclusive", "k" => "keep-order", "e" => "erase", "h" => "help", _ => "" }
+}
+
+fn fish_valued(name: str) -> bool { match name { "command" | "short-option" | "long-option" | "old-option" | "description" | "arguments" | "condition" | "wraps" | "path" | "do-complete" => true, _ => false } }
+
+fn Fishy.set(mut d: Fishy, name: str, v: Fin) -> bool {
+    if v.live { return false }
+    match name {
+        "command" => { d.command = v.text.clone() }
+        "short-option" => { d.shorts.push(v.text.clone()) }
+        "long-option" => { d.names.push(v.text.clone()) }
+        "old-option" => { d.olds.push(v.text.clone()) }
+        "description" => { d.help = v.text.clone() }
+        "arguments" => {
+            // fish expands these when completing, whatever their quoting.
+            if v.text.contains("$$") || v.text.contains("(") { return false }
+            for x in std.text.split_whitespace(v.text) { d.args.push(x.clone()) }
+        }
+        _ => { return false }
+    }
+    true
+}
+
+fn Fishy.flag(mut d: Fishy, name: str) -> bool {
+    match name {
+        "require-parameter" => { d.valued = true }
+        "no-files" => { d.none = true }
+        "force-files" => { d.files = true }
+        "exclusive" => {
+            d.valued = true
+            d.none = true
+        }
+        "keep-order" => {}
+        _ => { return false }
+    }
+    true
+}
+
+fn fish_declaration(words: Vec<Fin>) -> Option<Fishy> {
+    let d = Fishy {}
+    let operands: Vec<str> = []
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i].clone()
+        i += 1
+        if w.live && !w.text.starts_with("-") { return .None }
+        if w.text.starts_with("--") && w.text.len() > 2 {
+            let cut = w.text.find("=") ?? w.text.len()
+            let name = w.text[2..cut].clone()
+            let attached = cut < w.text.len()
+            if fish_valued(name) {
+                if attached {
+                    if !d.set(name, Fin { text: w.text[cut + 1..].clone(), live: w.live }) { return .None }
+                } else {
+                    if i >= words.len() { return .None }
+                    if !d.set(name, words[i]) { return .None }
+                    i += 1
+                }
+            } else if attached || !d.flag(name) { return .None }
+        } else if w.text.starts_with("-") && w.text.len() > 1 {
+            let b = std.bytes.of_str(w.text)
+            let j: u64 = 1
+            while j < b.len() {
+                let name = fish_option(piece(b, j, j + 1))
+                j += 1
+                if name.is_empty() { return .None }
+                if !fish_valued(name) {
+                    if !d.flag(name) { return .None }
+                    continue
+                }
+                if j < b.len() {
+                    if !d.set(name, Fin { text: piece(b, j, b.len()), live: w.live }) { return .None }
+                } else {
+                    if i >= words.len() { return .None }
+                    if !d.set(name, words[i]) { return .None }
+                    i += 1
+                }
+                break
+            }
+        } else { operands.push(w.text.clone()) }
+    }
+    if d.command.is_empty() && operands.len() == 1 { d.command = operands[0].clone() } else if !operands.is_empty() { return .None }
+    if d.command.is_empty() { .None } else { .Some(d) }
+}
+
+fn Fishy.apply(d: Fishy, mut s: Spec) {
+    let complete = if d.files { "file" } else if d.none { "none" } else { "" }
+    if d.shorts.is_empty() && d.names.is_empty() && d.olds.is_empty() {
+        if s.args.is_empty() { s.args.push(Operand { name: "argument", variadic: true, optional: true }) }
+        for c in d.args { if !s.args[0].choices.contains(c) { s.args[0].choices.push(c.clone()) } }
+        if !complete.is_empty() && s.args[0].complete != "file" { s.args[0].complete = complete }
+        return
+    }
+    let f = Opt { help: d.help.clone() }
+    for n in d.shorts { f.names.push("-$n") }
+    for n in d.names { f.names.push("--$n") }
+    for n in d.olds { f.names.push("-$n") }
+    if d.valued || !d.args.is_empty() {
+        f.value = "value"
+        f.optional = !d.valued
+        f.choices = d.args.clone()
+        if d.args.is_empty() { f.complete = complete }
+    }
+    merge_spec(mut s, Spec { flags: [f] })
+}
+
+/// The static completions for `command`. Declarations with a variable, a
+/// substitution, a condition or an unknown option are skipped whole.
+fn read_fish(command: str, text: str) -> Spec {
+    let s = Spec { name: command.clone() }
+    let depth: u64 = 0
+    for words in fish_statements(text) ?? [] {
+        match words[0].text {
+            "function" | "if" | "for" | "while" | "switch" | "begin" => { depth += 1 }
+            "end" => { if depth > 0 { depth -= 1 } }
+            "complete" => { if depth == 0 && fish_declaration(words) is .Some(d) && d.command == command { d.apply(mut s) } }
+            _ => {}
+        }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Manual pages
+
+const MAN_LIMIT: u64 = 8388608
+
+/// The text of a page as stored, or `.None` for a form that cannot be read.
+fn man_text(data: [u8]) -> Option<str> {
+    if data.len > 2 && data[0] == 31 && data[1] == 139 {
+        let .Ok(all) = try std.compress.gzip.decompress(data, MAN_LIMIT) else { return .None }
+        return .Some(std.text.from_utf8_lossy(all))
+    }
+    if begins(data, 0, "BZh") {
+        let .Some(all) = bunzip(data, MAN_LIMIT) else { return .None }
+        return .Some(std.text.from_utf8_lossy(all))
+    }
+    if data.len > 4 && (data[0] == 253 && data[1] == '7' && data[2] == 'z' || data[0] == 40 && data[1] == 181 && data[2] == 47 && data[3] == 253) { return .None }
+    .Some(std.text.from_utf8_lossy(data))
+}
+
+/// The page that a page consisting of an include names, or "".
+fn man_target(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let at: u64 = 0
+    while at < b.len() {
+        let end = at
+        while end < b.len() && b[end] != '\n' { end += 1 }
+        let line = std.text.trim(piece(b, at, end))
+        at = end + 1
+        if line.is_empty() || roff_comment(line) { continue }
+        return if line.starts_with(".so ") { std.text.trim(line[4..].clone()) } else { "" }
+    }
+    ""
+}
+
+fn roff_comment(line: str) -> bool { line == "." || line.starts_with(".\\\"") || line.starts_with("'\\\"") || line.starts_with(".\\#") }
+
+fn font_macro(m: str) -> bool { match m { "B" | "I" | "BR" | "RB" | "BI" | "IB" | "IR" | "RI" | "SM" | "SB" | "OP" => true, _ => false } }
+
+fn inline_macro(m: str) -> bool { match m { "Fl" | "Ar" | "Cm" | "Ic" | "Li" | "Sy" | "Em" | "Pa" | "Va" | "Op" | "Oo" | "Oc" | "Dq" | "Ql" | "Xr" | "Nm" | "Ev" | "Ns" => true, _ => false } }
+
+fn mdoc_macro(m: str) -> bool {
+    match m {
+        "Ad" | "An" | "Ar" | "Aq" | "At" | "Bq" | "Brq" | "Bx" | "Cd" | "Cm" | "Dq" | "Dv" | "Em" | "Er" | "Ev" | "Fa" | "Fn" | "Ft" | "Ic" | "Li" | "Lk" | "Mt" => true,
+        "No" | "Pa" | "Pq" | "Ql" | "Qq" | "Sq" | "Sx" | "Sy" | "Tn" | "Ux" | "Va" | "Xo" | "Xc" => true,
+        _ => false,
+    }
+}
+
+/// Splits a control line into its macro and the text of its arguments.
+fn roff_macro(line: str) -> (str, str) {
+    if !line.starts_with(".") && !line.starts_with("'") { return ("", "") }
+    let rest = std.text.trim_start(line[1..].clone())
+    let cut = rest.find(" ") ?? rest.len()
+    (rest[..cut].clone(), std.text.trim(rest[cut..].clone()))
+}
+
+fn roff_args(line: str) -> Vec<str> {
+    let b = std.bytes.of_str(line)
+    let out: Vec<str> = []
+    let k: u64 = 0
+    loop {
+        while k < b.len() && is_white(b[k]) { k += 1 }
+        if k >= b.len() { return out }
+        let from = k
+        if b[k] == '"' {
+            from += 1
+            k += 1
+            while k < b.len() && b[k] != '"' { k += 1 }
+            out.push(piece(b, from, k))
+            k += 1
+        } else {
+            while k < b.len() && b[k] != ' ' { k += 1 }
+            out.push(piece(b, from, k))
+        }
+    }
+}
+
+/// Alternating fonts join their arguments, single fonts space them.
+fn roff_font(m: str, args: str) -> str {
+    let words = roff_args(args)
+    if m == "OP" { return "[${roff_text(std.text.join(words, " "))}]" }
+    roff_text(std.text.join(words, if m.len() == 2 && m != "SM" && m != "SB" { "" } else { " " }))
+}
+
+fn roff_special(name: str) -> str {
+    match name { "aq" | "oq" | "cq" => "'", "dq" | "lq" | "rq" => "\"", "em" | "en" | "hy" | "mi" => "-", "bu" => "*", "ga" => "`", "ti" => "~", "ha" => "^", "rs" => "\\", "co" => "(c)", _ => "" }
+}
+
+/// The length of the name after \f, \* or \n.
+fn roff_name(b: [u8], i: u64) -> u64 {
+    if i >= b.len { return 0 }
+    if b[i] == '(' { return std.num.min(3, b.len - i) }
+    if b[i] == '[' {
+        let end = seek_bytes(b, "]", i)
+        if end < b.len { return end - i + 1 }
+    }
+    1
+}
+
+/// Text without escapes and font changes.
+fn roff_text(line: str) -> str {
+    let (m, args) = roff_macro(line)
+    if !m.is_empty() && font_macro(m) { return roff_font(m, args) }
+    let b = std.bytes.of_str(if m.is_empty() { line.clone() } else { args.clone() })
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c != '\\' || i + 1 >= b.len() {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        i += 1
+        let e = b[i]
+        match e {
+            'e' => { out.push_byte('\\') }
+            ' ' | '~' | '0' => { out.push_byte(' ') }
+            '&' | '|' | '^' | ',' | '/' | '%' | 'c' | ':' | ')' => {}
+            '"' => { break }
+            '(' => { if i + 2 < b.len() {
+                out.push_str(roff_special(piece(b, i + 1, i + 3)))
+                i += 2
+            } }
+            '[' => {
+                let end = seek_bytes(b, "]", i)
+                if end < b.len() {
+                    out.push_str(roff_special(piece(b, i + 1, end)))
+                    i = end
+                }
+            }
+            'f' | '*' | 'n' => { i += roff_name(b, i + 1) }
+            's' => {
+                if i + 1 < b.len() && (b[i + 1] == '+' || b[i + 1] == '-') { i += 1 }
+                if i + 1 < b.len() && b[i + 1] >= '0' && b[i + 1] <= '9' { i += 1 }
+            }
+            'X' | 'h' | 'v' | 'w' | 'o' | 'l' | 'L' | 'D' | 'k' | 'Z' | 'A' | 'b' => { if i + 1 < b.len() && b[i + 1] == '\'' {
+                let end = seek_bytes(b, "'", i + 2)
+                if end < b.len() { i = end }
+            } }
+            _ => { out.push_byte(e) }
+        }
+        i += 1
+    }
+    std.text.trim(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// The option text of an mdoc `.It` line.
+fn mdoc_tag(args: str, name: str) -> str {
+    let out = ""
+    let space = false
+    let open: u64 = 0
+    let words = roff_args(args)
+    let i: u64 = 0
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if word == "Nm" {
+            if i < words.len() && !mdoc_macro(words[i]) { continue }
+            word = name.clone()
+        } else if word == "Xr" && i + 1 < words.len() {
+            word = "${words[i]}(${words[i + 1]})"
+            i += 2
+        }
+        match word {
+            "Fl" | "Op" | "Oo" => {
+                if space { out.push(" ") }
+                out.push(if word == "Fl" { "-" } else { "[" })
+                if word != "Fl" { open += 1 }
+                space = false
+                continue
+            }
+            "Ns" => {
+                space = false
+                continue
+            }
+            "Oc" => {
+                out.push("]")
+                if open > 0 { open -= 1 }
+                continue
+            }
+            "" => { continue }
+            _ => {}
+        }
+        if mdoc_macro(word) { continue }
+        let text = roff_text(word)
+        if space && !",|.;:)".contains(text) { out.push(" ") }
+        out.push(text)
+        space = true
+    }
+    "$out${std.text.repeat("]", open)}"
+}
+
+struct Page { s: Spec, tag: str, about: Vec<str>, item: Vec<str> }
+
+/// Files the item read so far.
+fn Page.flush(mut p: Page) {
+    let tag = std.mem.replace(mut p.tag, "")
+    let about = std.mem.replace(mut p.about, [])
+    p.item = []
+    if tag.is_empty() { return }
+    let .Some(f) = option_tag(tag) else { return }
+    if p.s.at(f.names[0]) < p.s.flags.len() { return }
+    f.help = first_sentence(about)
+    p.s.flags.push(f)
+}
+
+/// The summary and options of a man(7) or mdoc(7) page. Only lists of tagged
+/// items whose tag starts with a dash are read. The words that start the
+/// synopsis, such as "git commit", name the command.
+fn read_man(text: str) -> Spec {
+    let p = Page { s: Spec {}, tag: "", about: [], item: [] }
+    let section = ""
+    let name = ""
+    let within = false
+    let waiting = false
+    let raw = std.text.replace(text, "\r\n", "\n").split("\n")
+    let i: u64 = 0
+    while i < raw.len() {
+        let line = raw[i].clone()
+        i += 1
+        while line.ends_with("\\") && !line.ends_with("\\\\") && i < raw.len() {
+            line = "${line[..line.len() - 1]}${raw[i]}"
+            i += 1
+        }
+        if roff_comment(std.text.trim(line)) { continue }
+        let (m, args) = roff_macro(line)
+        if within {
+            if m == "Xc" {
+                within = false
+                p.tag = mdoc_tag(std.text.join(p.item, " "), name)
+            } else if !m.is_empty() { p.item.push("$m $args") }
+            continue
+        }
+        if section == "SYNOPSIS" && p.s.name.is_empty() {
+            if m == "Nm" && args.is_empty() { p.s.name = name.clone() } else if m.is_empty() || font_macro(m) || m == "Nm" { p.s.name = leading_command(roff_text(line)) }
+        }
+        if waiting && !m.is_empty() && !font_macro(m) && m != "Fl" {
+            // A request such as .sp before the line of the tag.
+            if m == "TP" || m == "SH" || m == "Sh" || m == "SS" { waiting = false } else { continue }
+        }
+        if waiting {
+            waiting = false
+            p.tag = roff_text(line)
+            continue
+        }
+        match m {
+            "" => {
+                let t = roff_text(line)
+                // DocBook and asciidoc: an option line, then its description.
+                let after = if t.starts_with("-") { next_macro(raw, i) } else { "" }
+                if (p.tag.is_empty() || !p.about.is_empty()) && (after == "RS" || after == "INDENT") {
+                    p.flush()
+                    p.tag = t
+                    continue
+                }
+                if !p.tag.is_empty() || section == "NAME" { p.about.push(t) }
+            }
+            "SH" | "Sh" => {
+                p.flush()
+                section = std.text.upper(std.text.trim_matches(roff_text(args), "\" "))
+            }
+            "SS" | "Ss" | "PP" | "LP" | "P" | "El" | "Bl" | "RE" | "UNINDENT" => { p.flush() }
+            "RS" | "INDENT" => {}
+            "TP" => {
+                p.flush()
+                waiting = true
+            }
+            "IP" | "HP" => {
+                let fields = roff_args(args)
+                if !fields.is_empty() || m == "HP" {
+                    p.flush()
+                    if fields.is_empty() { waiting = true } else { p.tag = roff_text(fields[0]) }
+                }
+            }
+            "It" => {
+                p.flush()
+                if args == "Xo" || args.ends_with(" Xo") {
+                    within = true
+                    p.item = [args[..args.len() - 2].clone()]
+                    continue
+                }
+                p.tag = mdoc_tag(args, name)
+            }
+            "Nm" => {
+                if name.is_empty() && section == "NAME" { name = roff_text(args) }
+                if !p.tag.is_empty() { p.about.push(mdoc_tag("Nm $args", name)) }
+            }
+            "Nd" => { p.s.help = roff_text(args) }
+            _ => { if (font_macro(m) || inline_macro(m)) && (!p.tag.is_empty() || section == "NAME") { p.about.push(if inline_macro(m) { mdoc_tag("$m $args", name) } else { roff_font(m, args) }) } }
+        }
+        if section == "NAME" && p.s.help.is_empty() && !p.about.is_empty() {
+            let all = std.text.join(p.about, " ")
+            if (try all.find(" - ")) is .Ok(k) { p.s.help = std.text.trim(all[k + 3..].clone()) }
+        }
+    }
+    p.flush()
+    p.s
+}
+
+fn next_macro(lines: Vec<str>, from: u64) -> str {
+    for k in from..lines.len() {
+        let t = std.text.trim(lines[k])
+        if !t.is_empty() && !roff_comment(t) { return roff_macro(lines[k]).0.clone() }
+    }
+    ""
+}
+
+fn leading_command(line: str) -> str {
+    let out: Vec<str> = []
+    for w in std.text.split_whitespace(line) {
+        let k: u64 = 0
+        let fine = true
+        for c in std.bytes.of_str(w) {
+            let plain = c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+            if !plain && (k == 0 || !kame.syntax.one_of("_.+-", c)) { fine = false }
+            k += 1
+        }
+        if !fine { break }
+        out.push(w.clone())
+    }
+    std.text.join(out, " ")
+}
+
+fn option_byte(c: u8, first: bool) -> bool { c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '?' || c == '@' || c == '#' || !first && kame.syntax.one_of("_.+-", c) }
+
+/// One option with every spelling of a tag such as "-w, --width=COLS".
+fn option_tag(raw: str) -> Option<Opt> {
+    let tag = std.text.trim(raw)
+    while tag.ends_with(":") { tag = tag[..tag.len() - 1].clone() }
+    if !tag.starts_with("-") { return .None }
+    let f = Opt {}
+    for part in split_spellings(std.text.replace(tag, " / ", ", ")) {
+        let b = std.bytes.of_str(std.text.trim(part))
+        let k: u64 = 0
+        while k < b.len() && k < 2 && b[k] == '-' { k += 1 }
+        if k == 0 || k >= b.len() || !option_byte(b[k], true) { break }
+        while k < b.len() && option_byte(b[k], false) { k += 1 }
+        f.names.push(piece(b, 0, k))
+        let rest = std.text.trim(piece(b, k, b.len()))
+        if rest.is_empty() { continue }
+        if rest.starts_with("[=") {
+            f.value = placeholder(rest[2..].clone())
+            f.optional = true
+        } else if rest.starts_with("[") {
+            if f.value.is_empty() {
+                f.value = placeholder(rest[1..].clone())
+                f.optional = true
+            }
+        } else {
+            f.value = placeholder(if rest.starts_with("=") { rest[1..].clone() } else { rest })
+            f.optional = false
+        }
+    }
+    if f.names.is_empty() { .None } else { .Some(f) }
+}
+
+/// Splits at commas and bars outside brackets.
+fn split_spellings(tag: str) -> Vec<str> {
+    let b = std.bytes.of_str(tag)
+    let out: Vec<str> = []
+    let depth: i64 = 0
+    let from: u64 = 0
+    for k in 0..b.len() {
+        match b[k] {
+            '[' | '<' | '{' => { depth += 1 }
+            ']' | '>' | '}' => { depth -= 1 }
+            ',' | '|' => { if depth == 0 {
+                out.push(piece(b, from, k))
+                from = k + 1
+            } }
+            _ => {}
+        }
+    }
+    out.push(piece(b, from, b.len()))
+    out
+}
+
+/// The name of a value in text such as "<name>=<value>" or "FILE".
+fn placeholder(text: str) -> str {
+    let words = std.text.trim(text).split(" ")
+    let b = std.bytes.of_str(words[0])
+    let k: u64 = 0
+    while k < b.len() && !(letter(b[k]) || b[k] >= '0' && b[k] <= '9') { k += 1 }
+    let from = k
+    while k < b.len() && (letter(b[k]) || b[k] >= '0' && b[k] <= '9' || k > from && b[k] == '-') { k += 1 }
+    if k == from { "value" } else { piece(b, from, k) }
+}
+
+/// The first sentence of a description, bounded. A line that ends in a
+/// period ends a sentence too.
+fn first_sentence(lines: Vec<str>) -> str {
+    let words: Vec<str> = []
+    for line in lines {
+        for w in std.text.split_whitespace(line) { words.push(w.clone()) }
+        let t = std.text.trim(line)
+        if t.len() > 1 && t.ends_with(".") && !t.ends_with("..") { break }
+    }
+    let text = std.text.join(words, " ")
+    let b = std.bytes.of_str(text)
+    let k: u64 = 0
+    while k + 3 < b.len() {
+        let before = b[k] >= '0' && b[k] <= '9' || letter(b[k]) && b[k] != '_' || b[k] == ')' || b[k] == '"' || b[k] == '\''
+        if before && (b[k + 1] == '.' || b[k + 1] == ';' || b[k + 1] == ':') && b[k + 2] == ' ' && (b[k + 3] >= 'A' && b[k + 3] <= 'Z' || b[k + 3] == '(') {
+            b.truncate(k + 1)
+            break
+        }
+        k += 1
+    }
+    let n = b.len()
+    if n > 1 && b[n - 1] == '.' && b[n - 2] != ' ' && b[n - 2] != '.' { b.truncate(n - 1) }
+    if b.len() <= 120 { return std.text.from_utf8_lossy(b) }
+    let cut: u64 = 119
+    while cut > 0 && b[cut] != ' ' { cut -= 1 }
+    if cut < 60 { cut = 120 }
+    "${piece(b, 0, cut)}…"
+}
+
+// ---------------------------------------------------------------------------
+// bzip2
+
+struct Bits { b: Vec<u8>, at: u64, have: u64, bag: u64, short: bool }
+
+fn Bits.take(mut r: Bits, n: u64) -> u64 {
+    while r.have < n {
+        let next: u8 = 0
+        if r.at < r.b.len() { next = r.b[r.at] } else { r.short = true }
+        r.at += 1
+        r.bag = ((r.bag & 0xffffffff) << 8) | next.to_u64()
+        r.have += 8
+    }
+    r.have -= n
+    (r.bag >> r.have) & ((1 << n) - 1)
+}
+
+/// Canonical Huffman codes by length.
+struct Codes { limit: Vec<i64>, base: Vec<i64>, perm: Vec<u64> }
+
+fn Codes.of(lengths: Vec<u64>) -> Codes {
+    let c = Codes { limit: [], base: [], perm: [] }
+    let code: i64 = 0
+    let seen: i64 = 0
+    for n in 0..22 {
+        let count: i64 = 0
+        if n > 0 { for k in 0..lengths.len() { if lengths[k] == n {
+            c.perm.push(k)
+            count += 1
+        } } }
+        c.base.push(seen - code)
+        code += count
+        seen += count
+        c.limit.push(code - 1)
+        code *= 2
+    }
+    c
+}
+
+fn Codes.next(c: Codes, mut r: Bits) -> u64 {
+    let code: i64 = 0
+    for n in 1..21 {
+        code = code * 2 + r.take(1).to_i64()
+        if code <= c.limit[n] {
+            let k = code + c.base[n]
+            if k >= 0 && k < c.perm.len().to_i64() { return c.perm[k.to_u64()] }
+            break
+        }
+    }
+    r.short = true
+    0
+}
+
+/// Decompresses bzip2 data; `.None` for a damaged or too large stream. The
+/// checksums are not compared.
+fn bunzip(data: [u8], most: u64) -> Option<Vec<u8>> {
+    let r = Bits { b: data.to_vec(), at: 0, have: 0, bag: 0, short: false }
+    let out: Vec<u8> = []
+    loop {
+        if r.take(16) != 0x425a || r.take(8) != 104 { return .None }
+        let level = r.take(8)
+        if level < 49 || level > 57 { return .None }
+        let most_block = (level - 48) * 100000
+        loop {
+            let high = r.take(24)
+            let low = r.take(24)
+            let _ = r.take(32)
+            if r.short { return .None }
+            if high == 0x177245 && low == 0x385090 { break }
+            if high != 0x314159 || low != 0x265359 { return .None }
+            if !bunzip_block(mut r, mut out, most_block) || out.len() > most { return .None }
+        }
+        // Another stream may follow at the next byte.
+        r.have -= r.have % 8
+        let left = r.b.len() - std.num.min(r.b.len(), r.at) + r.have / 8
+        if left < 14 { return .Some(out) }
+    }
+}
+
+fn bunzip_block(mut r: Bits, mut out: Vec<u8>, most: u64) -> bool {
+    if r.take(1) != 0 { return false }
+    let origin = r.take(24)
+    let ranges = r.take(16)
+    let symbols: Vec<u8> = []
+    for i in 0..16 { if ranges & (32768 >> i) != 0 {
+        let bits = r.take(16)
+        for j in 0..16 { if bits & (32768 >> j) != 0 { symbols.push((i * 16 + j).to_u8()) } }
+    } }
+    let groups = r.take(3)
+    let selectors = r.take(15)
+    if symbols.is_empty() || groups < 2 || groups > 6 || selectors == 0 { return false }
+    let order: Vec<u64> = [k for k in 0..groups]
+    let chosen: Vec<u64> = []
+    for k in 0..selectors {
+        let j: u64 = 0
+        while r.take(1) == 1 {
+            j += 1
+            if j >= groups { return false }
+        }
+        let g = order[j]
+        while j > 0 {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[0] = g
+        chosen.push(g)
+    }
+    let tables: Vec<Codes> = []
+    for g in 0..groups {
+        let lengths: Vec<u64> = []
+        let n = r.take(5)
+        for k in 0..symbols.len() + 2 {
+            while r.take(1) == 1 {
+                if r.take(1) == 0 { n += 1 } else if n > 0 { n -= 1 }
+                if n < 1 || n > 20 || r.short { return false }
+            }
+            if n < 1 || n > 20 { return false }
+            lengths.push(n)
+        }
+        tables.push(Codes.of(lengths))
+    }
+    let block: Vec<u32> = []
+    let counts: Vec<u32> = [0u32 for _ in 0..256]
+    let end = symbols.len() + 1
+    let run: u64 = 0
+    let weight: u64 = 1
+    let done: u64 = 0
+    let g: u64 = 0
+    loop {
+        if done % 50 == 0 {
+            if done / 50 >= chosen.len() { return false }
+            g = chosen[done / 50]
+        }
+        done += 1
+        let s = tables[g].next(mut r)
+        if r.short { return false }
+        if s < 2 {
+            run += weight << s
+            weight *= 2
+            if run > most { return false }
+            continue
+        }
+        if run > 0 {
+            if block.len() + run > most { return false }
+            let c = symbols[0]
+            for k in 0..run { block.push(c.to_u32()) }
+            counts[c.to_u64()] += run.to_u32()
+            run = 0
+            weight = 1
+        }
+        if s == end { break }
+        let j = s - 1
+        let c = symbols[j]
+        while j > 0 {
+            symbols[j] = symbols[j - 1]
+            j -= 1
+        }
+        symbols[0] = c
+        if block.len() >= most { return false }
+        block.push(c.to_u32())
+        counts[c.to_u64()] += 1
+    }
+    if origin >= block.len() { return false }
+    // Undoes the block sorting: the high bits link each byte to its follower.
+    let total: u32 = 0
+    for k in 0..256 {
+        let n = counts[k]
+        counts[k] = total
+        total += n
+    }
+    for k in 0..block.len() {
+        let c = (block[k] & 255).to_u64()
+        let to = counts[c].to_u64()
+        block[to] = block[to] | (k.to_u32() << 8)
+        counts[c] += 1
+    }
+    let at = (block[origin] >> 8).to_u64()
+    let last: u32 = 256
+    let same: u64 = 0
+    for k in 0..block.len() {
+        let x = block[at]
+        let c = x & 255
+        at = (x >> 8).to_u64()
+        if same == 4 {
+            for j in 0..c.to_u64() { out.push(last.to_u8()) }
+            same = 0
+            last = 256
+            continue
+        }
+        if c == last { same += 1 } else { same = 1 }
+        last = c
+        out.push(c.to_u8())
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Completion
+
+struct Offer { text: str, help: str, kind: str }
+
+const NO_FILES: u8 = 0
+const ANY_FILES: u8 = 1
+const FOLDERS: u8 = 2
+
+/// Where a word stands after the words before it.
+struct Stand { cmd: Spec, globals: Vec<Opt>, pending: Option<Opt>, count: u64, plain: bool }
+
+fn Stand.find(p: Stand, name: str) -> Option<Opt> {
+    let k = p.cmd.at(name)
+    if k < p.cmd.flags.len() { return .Some(p.cmd.flags[k].clone()) }
+    for f in p.globals { if f.names.contains(name) { return .Some(f.clone()) } }
+    .None
+}
+
+/// The option that a typed word uses, and whether its value is attached.
+fn Stand.used(p: Stand, word: str) -> (Option<Opt>, bool) {
+    if word.starts_with("--") {
+        let cut = word.find("=") ?? word.len()
+        return (p.find(word[..cut].clone()), cut < word.len())
+    }
+    if p.find(word) is .Some(f) { return (.Some(f), false) }
+    let b = std.bytes.of_str(word)
+    let last: Option<Opt> = .None
+    for k in 1..b.len() {
+        let .Some(f) = p.find("-${piece(b, k, k + 1)}") else { return (.None, false) }
+        if !f.value.is_empty() { return (.Some(f), k + 1 < b.len()) }
+        last = .Some(f)
+    }
+    (last, false)
+}
+
+fn Spec.stand(s: Spec, words: Vec<str>) -> Stand {
+    let p = Stand { cmd: s.clone(), globals: [], pending: .None, count: 0, plain: false }
+    for w in words {
+        if p.pending.is_some() {
+            p.pending = .None
+        } else if !p.plain && w == "--" {
+            p.plain = true
+        } else if !p.plain && w.len() > 1 && w.starts_with("-") {
+            let (f, attached) = p.used(w)
+            if !attached { if f is .Some(g) { if !g.value.is_empty() && !g.optional { p.pending = .Some(g.clone()) } } }
+        } else if p.count == 0 && !p.plain {
+            let sub: Option<Spec> = .None
+            for c in p.cmd.commands { if sub.is_none() && (c.name == w || c.aliases.contains(w)) { sub = .Some(c.clone()) } }
+            if sub is .Some(c) {
+                for f in p.cmd.flags { if f.global { p.globals.push(f.clone()) } }
+                p.cmd = c
+            } else { p.count += 1 }
+        } else { p.count += 1 }
+    }
+    p
+}
+
+fn Stand.options(p: Stand, word: str) -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    for f in p.cmd.flags { for n in f.names { if n.starts_with(word) { out.push(Offer { text: n.clone(), help: f.help.clone(), kind: "flag" }) } } }
+    for f in p.globals { for n in f.names { if n.starts_with(word) { out.push(Offer { text: n.clone(), help: f.help.clone(), kind: "flag" }) } } }
+    out
+}
+
+/// The option at the cursor or whose value is typed; the spellings that
+/// match when there are several.
+fn Spec.hint(s: Spec, words: Vec<str>, word: str) -> (Option<Opt>, Vec<Offer>) {
+    let p = s.stand(words)
+    if p.pending.is_some() { return (p.pending.clone(), []) }
+    if p.plain || !word.starts_with("-") { return (.None, []) }
+    if p.find(word) is .Some(f) { return (.Some(f), []) }
+    let all = p.options(word)
+    if all.is_empty() {
+        let (f, attached) = p.used(word)
+        if f is .Some(g) { if !word.starts_with("--") || attached && !g.value.is_empty() { return (.Some(g.clone()), []) } }
+        return (.None, [])
+    }
+    if all.all({ c => c.text == all[0].text }) { return (p.find(all[0].text), []) }
+    (.None, all)
+}
+
+fn values_for(choices: Vec<str>, complete: str, word: str, prefix: str) -> (Vec<Offer>, u8) {
+    let out: Vec<Offer> = []
+    for c in choices { if c.starts_with(word) { out.push(Offer { text: "$prefix$c", help: "", kind: "value" }) } }
+    (out, if !choices.is_empty() || complete == "none" { NO_FILES } else if complete == "dir" { FOLDERS } else { ANY_FILES })
+}
+
+/// What `word` could become after the arguments `words`, and whether paths
+/// may follow.
+fn Spec.complete(s: Spec, words: Vec<str>, word: str) -> (Vec<Offer>, u8) {
+    let p = s.stand(words)
+    if p.pending is .Some(f) { return values_for(f.choices, f.complete, word, "") }
+    if !p.plain && word.starts_with("--") && word.contains("=") {
+        let cut = word.find("=") ?? 0
+        let name = word[..cut].clone()
+        if p.find(name) is .Some(f) { if !f.value.is_empty() { return values_for(f.choices, f.complete, word[cut + 1..].clone(), "$name=") } }
+        return ([], NO_FILES)
+    }
+    if !p.plain && word.starts_with("-") { return (p.options(word), NO_FILES) }
+    let out: Vec<Offer> = []
+    if p.count == 0 && !p.plain { for c in p.cmd.commands { if c.name.starts_with(word) { out.push(Offer { text: c.name.clone(), help: c.help.clone(), kind: "command" }) } } }
+    let n = p.cmd.args.len()
+    if n > 0 && (p.count < n || p.cmd.args[n - 1].variadic) {
+        let a = p.cmd.args[std.num.min(p.count, n - 1)].clone()
+        let (more, files) = values_for(a.choices, a.complete, word, "")
+        for c in more { out.push(c.clone()) }
+        return (out, files)
+    }
+    (out, if !p.cmd.commands.is_empty() && p.count == 0 { NO_FILES } else { ANY_FILES })
+}
+
+// ---------------------------------------------------------------------------
+// Records
+
+fn Heap.put_text(mut h: Heap, mut r: Rec, key: str, s: str, always: bool) {
+    if s.is_empty() && !always { return }
+    r.keys.push(h.name(key))
+    r.vals.push(h.str(s.clone()))
+}
+
+fn Heap.put_flag(mut h: Heap, mut r: Rec, key: str, on: bool) {
+    if !on { return }
+    r.keys.push(h.name(key))
+    r.vals.push(Val.Bool(true))
+}
+
+fn Heap.put_texts(mut h: Heap, mut r: Rec, key: str, all: Vec<str>, always: bool) {
+    if all.is_empty() && !always { return }
+    let xs: Vec<Val> = []
+    for s in all { xs.push(h.str(s.clone())) }
+    r.keys.push(h.name(key))
+    r.vals.push(h.list(move xs))
+}
+
+fn Heap.put_list(mut h: Heap, mut r: Rec, key: str, move xs: Vec<Val>) {
+    if xs.is_empty() { return }
+    r.keys.push(h.name(key))
+    r.vals.push(h.list(move xs))
+}
+
+/// A record with the fields of a spec that are not empty.
+fn Heap.spec(mut h: Heap, s: Spec) -> Val {
+    let r = Rec.new()
+    h.put_text(mut r, "name", s.name, false)
+    h.put_text(mut r, "help", s.help, false)
+    h.put_texts(mut r, "aliases", s.aliases, false)
+    let flags: Vec<Val> = []
+    for f in s.flags {
+        let q = Rec.new()
+        h.put_texts(mut q, "names", f.names, true)
+        h.put_text(mut q, "help", f.help, false)
+        h.put_text(mut q, "value", f.value, false)
+        h.put_flag(mut q, "optional", f.optional)
+        h.put_flag(mut q, "global", f.global)
+        h.put_texts(mut q, "choices", f.choices, false)
+        h.put_text(mut q, "complete", f.complete, false)
+        flags.push(h.rec(move q))
+    }
+    h.put_list(mut r, "flags", move flags)
+    let args: Vec<Val> = []
+    for a in s.args {
+        let q = Rec.new()
+        h.put_text(mut q, "name", a.name, true)
+        h.put_text(mut q, "help", a.help, false)
+        h.put_flag(mut q, "optional", a.optional)
+        h.put_flag(mut q, "variadic", a.variadic)
+        h.put_texts(mut q, "choices", a.choices, false)
+        h.put_text(mut q, "complete", a.complete, false)
+        args.push(h.rec(move q))
+    }
+    h.put_list(mut r, "args", move args)
+    let commands: Vec<Val> = []
+    for c in s.commands { commands.push(h.spec(c)) }
+    h.put_list(mut r, "commands", move commands)
+    h.rec(move r)
+}
+
+/// Reads fields of spec records; `ok` turns false on a mistyped one.
+struct Reads { ok: bool }
+
+fn Reads.text(mut q: Reads, h: Heap, r: Val, key: str) -> str {
+    match h.field(r, key) ?? Val.Nil {
+        .Str(s) => { return h.strs[s.to_u64()].clone() }
+        .Nil => {}
+        _ => { q.ok = false }
+    }
+    ""
+}
+
+fn Reads.flag(mut q: Reads, h: Heap, r: Val, key: str) -> bool {
+    match h.field(r, key) ?? Val.Nil {
+        .Bool(on) => { return on }
+        .Nil => {}
+        _ => { q.ok = false }
+    }
+    false
+}
+
+fn Reads.texts(mut q: Reads, h: Heap, r: Val, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    match h.field(r, key) ?? Val.Nil {
+        .List(id) => { for v in h.lists[id.to_u64()] { if v is .Str(s) { out.push(h.strs[s.to_u64()].clone()) } else { q.ok = false } } }
+        .Nil => {}
+        _ => { q.ok = false }
+    }
+    out
+}
+
+fn Reads.records(mut q: Reads, h: Heap, r: Val, key: str) -> Vec<Val> {
+    let out: Vec<Val> = []
+    match h.field(r, key) ?? Val.Nil {
+        .List(id) => { for v in h.lists[id.to_u64()] { if v is .Rec(_) { out.push(v) } else { q.ok = false } } }
+        .Nil => {}
+        _ => { q.ok = false }
+    }
+    out
+}
+
+fn Reads.spec(mut q: Reads, h: Heap, v: Val) -> Spec {
+    let s = Spec { name: q.text(h, v, "name"), help: q.text(h, v, "help"), aliases: q.texts(h, v, "aliases") }
+    for f in q.records(h, v, "flags") { s.flags.push(Opt { names: q.texts(h, f, "names"), help: q.text(h, f, "help"), value: q.text(h, f, "value"), optional: q.flag(h, f, "optional"), global: q.flag(h, f, "global"), choices: q.texts(h, f, "choices"), complete: q.text(h, f, "complete") }) }
+    for a in q.records(h, v, "args") { s.args.push(Operand { name: q.text(h, a, "name"), help: q.text(h, a, "help"), optional: q.flag(h, a, "optional"), variadic: q.flag(h, a, "variadic"), choices: q.texts(h, a, "choices"), complete: q.text(h, a, "complete") }) }
+    for c in q.records(h, v, "commands") { s.commands.push(q.spec(h, c)) }
+    s
+}
+
+fn Heap.spec_of(h: Heap, v: Val) -> Option<Spec> {
+    let .Rec(_) = v else { return .None }
+    let q = Reads { ok: true }
+    let s = q.spec(h, v)
+    if q.ok { .Some(s) } else { .None }
+}
+
+/// The operations on specs.
+fn Vm.usage_op(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val fails { Err } {
+    vm.want(op, mark, if op == Lib.ParseFish { 2 } else { 1 }, pos)?
+    let v = vm.stack[mark]
+    match op {
+        .RenderUsage => {
+            let .Some(s) = vm.h.spec_of(v) else { fail vm.expects(op.name(), 1, "command spec record", v, pos) }
+            return vm.h.str(render_usage(s))
+        }
+        .MergeUsage => {
+            let .List(id) = v else { fail vm.expects(op.name(), 1, "list", v, pos) }
+            let out: Option<Spec> = .None
+            for k in 0..vm.h.lists[id.to_u64()].len() {
+                let x = vm.h.lists[id.to_u64()][k]
+                if x is .Nil { continue }
+                let .Some(s) = vm.h.spec_of(x) else { fail vm.expects(op.name(), 1, "list of command spec records", v, pos) }
+                if out is .Some(m) {
+                    merge_spec(mut m, s)
+                    out = .Some(m)
+                } else { out = .Some(s) }
+            }
+            return vm.h.spec(out ?? Spec {})
+        }
+        _ => {}
+    }
+    let at: u64 = if op == Lib.ParseFish { 1 } else { 0 }
+    if at == 1 { let _ = vm.arg_text(op, mark, 0, pos)? }
+    let data: Vec<u8> = []
+    match vm.stack[mark + at] {
+        .Str(s) => { data = std.bytes.of_str(vm.h.strs[s.to_u64()]) }
+        .Bytes(b) => { data = vm.h.blobs[b.to_u64()].clone() }
+        x => { fail vm.expects(op.name(), at + 1, if op == Lib.ParseMan || op == Lib.ManRedirect { "string or bytes" } else { "string" }, x, pos) }
+    }
+    match op {
+        .ParseUsage => {
+            let read = try read_usage(std.text.from_utf8_lossy(data))
+            match read {
+                .Ok(s) => vm.h.spec(s),
+                .Err(e) => { fail vm.err("PARSE_ERR", "invalid Usage spec: ${e.why}", pos) }
+            }
+        }
+        .ParseFish => {
+            let name = vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()].clone()
+            vm.h.spec(read_fish(name, std.text.from_utf8_lossy(data)))
+        }
+        .ManRedirect => {
+            let to = man_target(man_text(data) ?? "")
+            if to.is_empty() { Val.Nil } else { vm.h.str(to) }
+        }
+        // A page that cannot be read adds nothing.
+        _ => vm.h.spec(read_man(man_text(data) ?? "")),
+    }
+}

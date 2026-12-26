@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
-native = Path(os.environ.get('CLI_BIN', root / 'build/kame.debug'))
+native = Path(os.environ.get('CLI_BIN', root / 'dist/kame'))
 wasm = Path(os.environ.get('KAME_TEST_WASM_WRAPPER', root / 'dist/kame.js'))
 expressions = [
     '(parse-json " {\\\"name\\\":\\\"Texto\\\",\\\"items\\\":[true,false,null,-42,1.5]} \\n")',

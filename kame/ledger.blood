@@ -1,0 +1,729 @@
+// Ownership of outputs: which files kame made, and their removal.
+//
+// `.kame/outputs/ledger` is appended to and never edited in place. A file is
+// only removed when it is, byte for byte and inode for inode, the one that an
+// accepted recipe left, and when the build is still the one that made it.
+namespace kame
+
+const OUTPUTS: str = ".kame/outputs"
+const LOCK_SH: i32 = 1
+const LOCK_EX: i32 = 2
+const LOCK_NB: i32 = 4
+
+/// What the ledger knows about one output.
+struct Owned { path: str, producer: str, context: str, accepted: bool, mark: str, digest: str, root: str = "" }
+
+struct Verdict { path: str, producer: str, state: str, reason: str, recovery: str = "", owner: Option<Owner> = .None }
+
+/// The declaration that keeps the build context from being compared.
+struct Obstacle { reason: str, source: str = "", start: u64 = 0, end: u64 = 0, line: u64 = 0, column: u64 = 0 }
+
+struct Ledger { owned: Map<str, Owned>, kept: Map<str, bool>, bad: bool, lines: u64 }
+
+/// Identity of a directory entry. A rename changes only the last field.
+fn mark_of(m: Meta) -> str { "${m.dev}:${m.ino}:${m.mode}:${m.size}:${m.mtime}:${m.ctime}" }
+
+fn without_ctime(mark: str) -> str {
+    let k = mark.len()
+    while k > 0 && mark.byte(k - 1) != ':' { k -= 1 }
+    mark[..k].clone()
+}
+
+/// A path inside the project that cleaning may touch.
+fn safe_member(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path == ".kame" || path.starts_with(".kame/") || path.contains("\\") || path.contains("\0") || path.contains("://") { return false }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+/// How the ledger names an absolute path.
+fn Vm.member(vm: Vm, full: str) -> str {
+    let s = relative_to(vm.dir, full)
+    if safe_member(s) { s } else { full.clone() }
+}
+
+fn ledger_line(parts: Vec<str>) -> str {
+    let body = std.text.join([escape(p) for p in parts], "\t")
+    "$body\t${text_digest(body)[..16]}\n"
+}
+
+/// Identity of a project directory; a copy of its ledger proves nothing.
+fn root_mark(m: Meta) -> str { "${m.dev}:${m.ino}" }
+
+/// What `text` records for the project directory `root`.
+fn read_ledger(text: std.bytes.Bytes, root: str) -> Ledger {
+    let out = Ledger { owned: Map.new(), kept: Map.new(), bad: false, lines: 0 }
+    let v = text.view_of()
+    let k: u64 = 0
+    let doubt = false
+    let of = ""
+    while k < v.len {
+        let e = std.bytes.find_byte(v, k, v.len, '\n')
+        // The end of an interrupted write was never relied upon.
+        if e >= v.len { break }
+        let line = std.text.from_utf8_lossy(v[k..e])
+        k = e + 1
+        out.lines += 1
+        if line == "T" {
+            // The writer after an interruption vouches for the line before.
+            doubt = false
+            continue
+        }
+        if doubt { out.bad = true }
+        doubt = false
+        let at = line.len()
+        while at > 0 && line.byte(at - 1) != '\t' { at -= 1 }
+        if at == 0 || text_digest(line[..at - 1])[..16] != line[at..] {
+            doubt = true
+            continue
+        }
+        let f = fields(std.bytes.of_str(line[..at - 1]))
+        match f[0] {
+            "R" if f.len() == 2 => { of = f[1].clone() }
+            "B" if f.len() == 3 => { let _ = out.owned.insert(f[1].clone(), Owned { path: f[1].clone(), producer: f[2].clone(), context: "", accepted: false, mark: "", digest: "", root: of.clone() }) }
+            "A" if f.len() == 6 => { let _ = out.owned.insert(f[1].clone(), Owned { path: f[1].clone(), producer: f[2].clone(), context: f[3].clone(), accepted: true, mark: f[4].clone(), digest: f[5].clone(), root: of.clone() }) }
+            "D" if f.len() == 2 => { let _ = out.owned.remove(f[1]) }
+            "K" if f.len() == 2 => { let _ = out.kept.insert(f[1].clone(), true) }
+            _ => { out.bad = true }
+        }
+    }
+    if doubt { out.bad = true }
+    let strange = false
+    out.owned.for_each { _, r => if r.root != root { strange = true } }
+    if strange { out.bad = true }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Recording
+
+/// Joins the producers of this project, which a removal must not overlap.
+fn Build.join_producers(mut b: Build) -> bool needs { std.sys.Clock, std.os.Libc, Posix } {
+    if b.ledger >= 0 { return true }
+    if b.unowned { return false }
+    // Without a ledger nothing is claimed, so nothing is ever removed.
+    b.unowned = true
+    if (try std.os.mkdir_all(OUTPUTS)) is .Err(_) { return false }
+    if b.lease < 0 {
+        let .Ok(fd) = (try std.os.Libc.open("$OUTPUTS/lock", O_RDWR | O_CREAT | O_CLOEXEC, 384)) else { return false }
+        let good = is_private(fd) && hold(fd, LOCK_SH)
+        while good && yielded(fd, "$OUTPUTS/lock", true) {
+            pause(20000000)
+            good = hold(fd, LOCK_SH)
+        }
+        if !good {
+            let _ = Posix.close(fd)
+            return false
+        }
+        sign_lock(fd, b.opt.who)
+        b.lease = fd
+    }
+    let .Ok(fd) = (try std.os.Libc.open("$OUTPUTS/ledger", O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 384)) else { return false }
+    b.ledger = fd
+    b.unowned = false
+    let size = Posix.lseek(fd, 0, 2)
+    if size > 0 {
+        let last: Vec<u8> = [0]
+        if Posix.pread_bytes(fd, mut last, 1, size - 1) == 1 && last[0] != '\n' { let _ = write_fd(fd, "\nT\n") }
+    }
+    if link_meta(".") is .Some(m) { let _ = write_fd(fd, ledger_line(["R", root_mark(m)])) }
+    true
+}
+
+/// Lets removals go ahead again once nothing of this build runs.
+fn Build.leave_producers(mut b: Build) needs { std.os.Libc, Posix } {
+    if b.ledger >= 0 { let _ = Posix.close(b.ledger) }
+    if b.lease >= 0 { drop_lock(b.lease, false) }
+    b.ledger = -1
+    b.lease = -1
+}
+
+fn hold(fd: i32, how: i32) -> bool needs { std.os.Libc } {
+    while true {
+        match (try std.os.Libc.flock(fd, how)) {
+            .Ok(_) => { return true }
+            .Err(e) => { if e.code != 4 { return false } }
+        }
+    }
+    false
+}
+
+/// Everything besides declared inputs that decides what the recipes make.
+fn Build.build_context(mut b: Build, vm: Vm) -> str {
+    if !b.context.is_empty() { return b.context.clone() }
+    let h = std.crypto.Sha256.new()
+    let n = if b.authored == 0 { vm.code.sources.len() } else { b.authored }
+    for k in 0..n {
+        let name = vm.code.sources[k].name.clone()
+        h.update(std.bytes.of_str(if name.starts_with("<") { name } else { normalize(absolute(vm.dir, name)) }))
+        h.update([0])
+        h.update(vm.code.sources[k].text)
+        h.update([0])
+    }
+    let more: Vec<str> = []
+    vm.env.for_each { k, v => more.push("e $k=$v") }
+    vm.tools.for_each { k, v => more.push("t $k=$v") }
+    let set: Vec<(str, Val)> = []
+    vm.overrides.for_each { k, v => set.push((k.clone(), v)) }
+    for e in set {
+        let out = std.bytes.Bytes.new()
+        let _ = vm.h.push_source(mut out, e.1)
+        more.push("d ${e.0}=${std.text.from_utf8_lossy(out.view_of())}")
+    }
+    more.sort()
+    for s in b.opt.shell { more.push("s $s") }
+    for v in vm.args { if v is .Str(id) { more.push("a ${vm.h.strs[id.to_u64()]}") } }
+    for s in more {
+        h.update(std.bytes.of_str(s))
+        h.update([0])
+    }
+    b.context = std.text.to_hex(h.finish().to_vec())
+    b.context.clone()
+}
+
+/// Notes that a recipe may leave its outputs in any state from now on.
+fn Build.doubt_outputs(mut b: Build, mut vm: Vm, i: u64, paths: Vec<str>) needs { std.sys.Clock, std.os.Libc, Posix } {
+    // A task holds off removals too, as it may use what they would take.
+    if b.opt.dry || !b.join_producers() || paths.is_empty() { return }
+    let _ = b.build_context(vm)
+    let out = ""
+    for p in paths { out.push(ledger_line(["B", vm.member(p), b.insts[i].name.clone()])) }
+    let _ = write_fd(b.ledger, out)
+}
+
+/// Claims the outputs of an accepted recipe.
+fn Build.claim_outputs(mut b: Build, mut vm: Vm, i: u64, paths: Vec<str>) needs { std.sys.Env, std.os.Libc, Posix, std.sys.Clock } {
+    if b.opt.dry || paths.is_empty() || !b.join_producers() { return }
+    let context = b.build_context(vm)
+    let out = ""
+    let unsure = false
+    for p in paths {
+        let name = vm.member(p)
+        if !safe_member(name) {
+            out.push(ledger_line(["B", name, b.insts[i].name.clone()]))
+            continue
+        }
+        let m = link_meta(p)
+        if m is .Some(x) && (x.is_file() || x.is_link()) { out.push(ledger_line(["A", name, b.insts[i].name.clone(), context.clone(), mark_of(x), b.identity(p)])) } else { unsure = true }
+    }
+    if unsure {
+        // A partly understood group stays uncertain as a whole.
+        let text = "output ownership is uncertain; automatic cleanup will preserve this production"
+        if vm.json { vm.event("input-warning", ",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0,\"diagnostic\":{\"code\":\"CLEAN_STATE\",\"severity\":\"warning\",\"message\":${json_text(text)}}") } else { let _ = write_fd(2, "warning[CLEAN_STATE]: $text\n") }
+        return
+    }
+    let _ = write_fd(b.ledger, out)
+}
+
+/// Keeps other invocations from producing the same outputs at the same time;
+/// called in the process of the recipe, whose end releases it.
+fn hold_outputs(names: Vec<str>) needs { std.os.Libc, Posix } {
+    if names.is_empty() { return }
+    let .Ok(fd) = (try std.os.Libc.open("$OUTPUTS/targets", O_RDWR | O_CREAT | O_CLOEXEC, 384)) else { return }
+    for n in lock_spots(names) { lock_byte(fd, n) }
+}
+
+/// Where in the file of locks the names are, in the order to take them.
+fn lock_spots(names: Vec<str>) -> Vec<u64> {
+    let spots: Vec<u64> = []
+    for s in names {
+        let h = std.crypto.sha256(std.bytes.of_str(s))
+        let n: u64 = 0
+        for k in 0..7 { n = n * 256 + h[k].to_u64() }
+        spots.push(n)
+    }
+    spots.sort()
+    spots
+}
+
+// ---------------------------------------------------------------------------
+// Removal
+
+const ENOENT: i32 = std.os.ENOENT
+const EINVAL: i32 = std.os.EINVAL
+const CHANGED: str = "?"
+
+/// Opens the directory of `path` below `root` without following links; the
+/// caller closes it.
+fn parent_below(root: i32, path: str) -> Result<(i32, str), i32> needs { std.os.Libc, Posix } {
+    let parts: Vec<str> = [p.clone() for p in path.split("/")]
+    let dir = match open_inside(root, ".", O_RDONLY | directory_flag()) {
+        .Ok(d) => d,
+        .Err(e) => { return .Err(e) }
+    }
+    for k in 0..parts.len() - 1 {
+        let next = open_inside(dir, parts[k], O_RDONLY | directory_flag())
+        let _ = Posix.close(dir)
+        dir = match next {
+            .Ok(d) => d,
+            .Err(e) => { return .Err(e) }
+        }
+    }
+    .Ok((dir, parts[parts.len() - 1].clone()))
+}
+
+/// Mark and digest of an entry, or an error number; the digest is `CHANGED`
+/// when the entry moved under the reader.
+fn observe_entry(dir: i32, name: str) -> Result<(str, str), i32> needs { std.os.Libc, Posix } {
+    let m = match stat_inside(dir, name) {
+        .Ok(m) => m,
+        .Err(e) => { return .Err(e) }
+    }
+    if m.is_link() { return .Ok((mark_of(m), "link ${text_digest(link_inside(dir, name))}")) }
+    if !m.is_file() { return .Err(EINVAL) }
+    let fd = match open_inside(dir, name, O_RDONLY | O_NONBLOCK) {
+        .Ok(f) => f,
+        .Err(e) => { return .Err(e) }
+    }
+    let h = std.crypto.Sha256.new()
+    let buf: Vec<u8> = std.Vec.zeroed_u8(262144)
+    let code: i32 = 0
+    while true {
+        match (try read_part(fd, mut buf)) {
+            .Ok(n) => {
+                if n == 0 { break }
+                h.update(buf[0..n.to_u64()])
+            }
+            .Err(e) => { if e.code != 4 {
+                code = e.code
+                break
+            } }
+        }
+    }
+    let _ = Posix.close(fd)
+    if code != 0 { return .Err(code) }
+    let now = match stat_inside(dir, name) {
+        .Ok(m) => mark_of(m),
+        .Err(e) => { return .Err(e) }
+    }
+    if now != mark_of(m) { return .Ok((now, CHANGED)) }
+    .Ok((now, std.text.to_hex(h.finish().to_vec())))
+}
+
+fn entry_exists(dir: i32, name: str) -> bool needs { Posix, std.os.Libc } { !(stat_inside(dir, name) is .Err(e) && e == ENOENT) }
+
+/// Decides about one output, without changing anything.
+fn judge(root: i32, store: i32, r: Owned, l: Ledger, context: Option<str>, guarded: Set<str>) -> Verdict needs { std.os.Libc, Posix } {
+    let v = Verdict { path: r.path.clone(), producer: r.producer.clone(), state: "preserved", reason: "uncertain-production" }
+    let spare = "${text_digest(r.path)}.artifact"
+    if !safe_member(r.path) {
+        v.reason = "outside-cleanup-scope"
+        return v
+    }
+    if entry_exists(store, spare) {
+        v.state = "error"
+        v.reason = "recovery-required"
+        v.recovery = "$OUTPUTS/$spare"
+        return v
+    }
+    if !r.accepted { return v }
+    if l.kept.contains(r.path) {
+        v.reason = "explicitly-protected"
+        return v
+    }
+    if guarded.contains(r.path) {
+        v.reason = "current-source-or-external-input"
+        return v
+    }
+    let seen: Result<(str, str), i32> = match parent_below(root, r.path) {
+        .Ok(p) => {
+            let x = observe_entry(p.0, p.1)
+            let _ = Posix.close(p.0)
+            x
+        }
+        .Err(e) => .Err(e),
+    }
+    match seen {
+        .Err(e) => {
+            if e == ENOENT {
+                v.state = "missing"
+                v.reason = "already-missing"
+            } else if e == EINVAL { v.reason = "artifact-changed" } else {
+                v.state = "error"
+                v.reason = "unsafe-or-unsupported-host-operation"
+            }
+        }
+        .Ok(now) => {
+            if now.0 != r.mark || now.1 != r.digest { v.reason = "artifact-changed" } else if context is .Some(c) {
+                if c != r.context { v.reason = "build-context-changed" } else {
+                    v.state = "would-remove"
+                    v.reason = "unchanged-owned-artifact"
+                }
+            } else { v.reason = "context-unverifiable" }
+        }
+    }
+    v
+}
+
+/// Removes an output judged removable. It is first moved aside, so that what
+/// is deleted is exactly what was checked.
+fn take_away(root: i32, store: i32, r: Owned, mut v: Verdict) needs { std.os.Libc, Posix } {
+    v.state = "preserved"
+    v.reason = "artifact-changed"
+    let .Ok(p) = parent_below(root, r.path) else { return }
+    move_away(p.0, p.1, store, r, mut v)
+    let _ = Posix.close(p.0)
+}
+
+fn move_away(dir: i32, name: str, store: i32, r: Owned, mut v: Verdict) needs { std.os.Libc, Posix } {
+    let spare = "${text_digest(r.path)}.artifact"
+    let .Ok(m) = stat_inside(dir, name) else { return }
+    if mark_of(m) != r.mark || entry_exists(store, spare) { return }
+    if !rename_inside(dir, name, store, spare) {
+        v.state = "error"
+        v.reason = "filesystem-error"
+        return
+    }
+    let same = match observe_entry(store, spare) {
+        .Ok(now) => without_ctime(now.0) == without_ctime(r.mark) && now.1 == r.digest,
+        .Err(_) => false,
+    }
+    // Restoring never replaces a file that appeared meanwhile.
+    if (!same && !hard_link_inside(store, spare, dir, name)) || !unlink_inside(store, spare) {
+        v.state = "error"
+        v.reason = "recovery-required"
+        v.recovery = "$OUTPUTS/$spare"
+        return
+    }
+    if same {
+        v.state = "removed"
+        v.reason = "unchanged-owned-artifact"
+    }
+}
+
+fn trouble(reason: str) -> Vec<Verdict> { [Verdict { path: "", producer: "", state: "error", reason: reason.clone() }] }
+
+/// Contents of a file of the store; empty when there is none.
+fn read_inside(dir: i32, name: str) -> Option<std.bytes.Bytes> needs { std.os.Libc, Posix } {
+    let out = std.bytes.Bytes.new()
+    let fd = match open_inside(dir, name, O_RDONLY) {
+        .Ok(f) => f,
+        .Err(e) => { return if e == ENOENT { .Some(out) } else { .None } }
+    }
+    while read_fd(fd, mut out, 65536) > 0 {}
+    let _ = Posix.close(fd)
+    // A short read must not pass for a shorter ledger.
+    if stat_inside(dir, name) is .Ok(m) && m.size == out.len() { .Some(out) } else { .None }
+}
+
+/// Replaces the ledger by what is still known.
+fn rewrite_ledger(store: i32, l: Ledger, gone: Set<str>, root: str) -> bool needs { std.os.Libc, Posix } {
+    let out = ledger_line(["R", root.clone()])
+    let all: Vec<Owned> = []
+    l.owned.for_each { _, r => all.push(r.clone()) }
+    for r in all {
+        if gone.contains(r.path) { continue }
+        out.push(if r.accepted { ledger_line(["A", r.path.clone(), r.producer.clone(), r.context.clone(), r.mark.clone(), r.digest.clone()]) } else { ledger_line(["B", r.path.clone(), r.producer.clone()]) })
+    }
+    let kept: Vec<str> = []
+    l.kept.for_each { k, _ => kept.push(k.clone()) }
+    for k in kept { out.push(ledger_line(["K", k.clone()])) }
+    let _ = unlink_inside(store, "ledger.new")
+    let .Ok(fd) = open_inside(store, "ledger.new", O_WRONLY | O_CREAT | O_EXCL) else { return false }
+    let good = write_fd(fd, out) && (try std.os.Libc.fsync(fd)) is .Ok(_)
+    let _ = Posix.close(fd)
+    if !good || !rename_inside(store, "ledger.new", store, "ledger") { return false }
+    let _ = try std.os.Libc.fsync(store)
+    true
+}
+
+struct Store { root: i32, outputs: i32 }
+
+fn Store.close(s: Store) needs { Posix } {
+    let _ = Posix.close(s.root)
+    let _ = Posix.close(s.outputs)
+}
+
+/// Opens the ledger directory; `.Ok(.None)` when there is none.
+fn open_store(dir: str, create: bool) -> Result<Option<Store>, str> needs { std.os.Libc, Posix } {
+    let .Ok(root) = (try std.os.Libc.open(dir, O_RDONLY | directory_flag() | O_CLOEXEC, 0)) else { return .Err("filesystem-error") }
+    // Every later step goes through this door, so it must be there.
+    if !(stat_inside(root, ".") is .Ok(_)) {
+        let _ = Posix.close(root)
+        return .Err("unsafe-or-unsupported-host-operation")
+    }
+    if create {
+        mkdir_inside(root, ".kame")
+        mkdir_inside(root, OUTPUTS)
+    }
+    let at = open_inside(root, ".kame", O_RDONLY | directory_flag())
+    let code: i32 = 0
+    match at {
+        .Ok(d) => {
+            let sub = open_inside(d, "outputs", O_RDONLY | directory_flag())
+            let _ = Posix.close(d)
+            match sub {
+                .Ok(o) => { return .Ok(.Some(Store { root, outputs: o })) }
+                .Err(e) => { code = e }
+            }
+        }
+        .Err(e) => { code = e }
+    }
+    let _ = Posix.close(root)
+    if code == ENOENT { .Ok(.None) } else { .Err("unsafe-or-unsupported-host-operation") }
+}
+
+/// Judges every recorded output, and removes what may go unless `dry`.
+/// `held` is the lease of this process when it already produces.
+fn clean_outputs(dir: str, context: Option<str>, guarded: Set<str>, dry: bool, held: i32) -> Vec<Verdict> needs { std.os.Libc, Posix, std.sys.Clock } {
+    let opened = open_store(dir, false)
+    if opened is .Err(why) { return trouble(why) }
+    let .Some(store) = (opened.ok() ?? .None) else { return [] }
+    let lease = held
+    if lease < 0 {
+        lease = match open_inside(store.outputs, "lock", O_RDWR | O_CREAT) {
+            .Ok(f) => f,
+            .Err(_) => {
+                store.close()
+                return trouble("unsafe-or-unsupported-host-operation")
+            }
+        }
+    }
+    // A lock file with a second name belongs to somebody else.
+    let out: Vec<Verdict> = if !is_private(lease) { trouble("unsafe-or-unsupported-host-operation") } else if hold(lease, LOCK_EX | LOCK_NB) && !yielded(lease, "$dir/$OUTPUTS/lock", false) { clean_held(store, context, guarded, dry) } else { [Verdict { path: "", producer: "", state: "error", reason: "project-busy", owner: .Some(owner_of(lease)) }] }
+    if held >= 0 { let _ = hold(held, LOCK_SH) } else { let _ = Posix.close(lease) }
+    store.close()
+    out
+}
+
+fn clean_held(store: Store, context: Option<str>, guarded: Set<str>, dry: bool) -> Vec<Verdict> needs { std.os.Libc, Posix } {
+    let .Some(text) = read_inside(store.outputs, "ledger") else { return trouble("ledger-unreadable") }
+    let .Ok(home) = stat_inside(store.root, ".") else { return trouble("filesystem-error") }
+    let l = read_ledger(text, root_mark(home))
+    // A damaged line may have been a protection, so nothing is trusted.
+    if l.bad { return trouble("ledger-invalid") }
+    let names: Vec<str> = []
+    l.owned.for_each { k, _ => names.push(k.clone()) }
+    names.sort()
+    let out: Vec<Verdict> = []
+    let gone: Set<str> = Set.new()
+    for name in names {
+        let .Some(r) = l.owned.lookup_str(name) else { continue }
+        let v = judge(store.root, store.outputs, r, l, context, guarded)
+        if !dry {
+            if v.state == "would-remove" { take_away(store.root, store.outputs, r, mut v) }
+            if v.state == "removed" || v.state == "missing" { gone.insert(name.clone()) }
+        }
+        out.push(move v)
+    }
+    if dry || (gone.is_empty() && l.lines <= 2 * (l.owned.len() + l.kept.len())) { return out }
+    if !rewrite_ledger(store.outputs, l, gone, root_mark(home)) { out.push(Verdict { path: "", producer: "", state: "error", reason: "ledger-update-failed" }) }
+    out
+}
+
+/// `do clean --keep` and `--release`: protects outputs or forgets them.
+fn protect_outputs(dir: str, names: Vec<str>, release: bool, json: bool) -> u8 needs { std.sys.Env, std.sys.Clock, std.os.Libc, Posix } {
+    let good = false
+    let busy: Option<Owner> = .None
+    if open_store(dir, true) is .Ok(x) && x is .Some(store) {
+        if open_inside(store.outputs, "lock", O_RDWR | O_CREAT) is .Ok(lock) {
+            if !is_private(lock) {} else if hold(lock, LOCK_EX | LOCK_NB) && !yielded(lock, "$dir/$OUTPUTS/lock", false) { good = protect_held(store, dir, names, release) } else { busy = .Some(owner_of(lock)) }
+            let _ = Posix.close(lock)
+        }
+        store.close()
+    }
+    if good { return 0 }
+    if busy is .Some(o) {
+        let path = normalize(absolute(cwd(), "$dir/$OUTPUTS/lock"))
+        if !json { let _ = write_fd(2, busy_text(report_colors([]), path, o)) }
+        let _ = usage_error(json, "CLEAN_BUSY", "project busy; lock: $path; owner: ${owner_text(o)}")
+    } else { let _ = usage_error(json, "CLEAN_STATE", "cannot safely update output protection or release ownership") }
+    1
+}
+
+fn protect_held(store: Store, dir: str, names: Vec<str>, release: bool) -> bool needs { std.os.Libc, Posix } {
+    let .Some(text) = read_inside(store.outputs, "ledger") else { return false }
+    let .Ok(home) = stat_inside(store.root, ".") else { return false }
+    let l = read_ledger(text, root_mark(home))
+    if l.bad { return false }
+    let gone: Set<str> = Set.new()
+    for s in names {
+        let full = normalize(absolute(dir, if s.starts_with("file://") { s[7..].clone() } else { s }))
+        let name = relative_to(dir, full)
+        if !safe_member(name) { name = full }
+        if name.contains("\0") || name.contains("\\") { return false }
+        if release {
+            if entry_exists(store.outputs, "${text_digest(name)}.artifact") { return false }
+            gone.insert(name)
+        } else { let _ = l.kept.insert(name, true) }
+    }
+    rewrite_ledger(store.outputs, l, gone, root_mark(home))
+}
+
+// ---------------------------------------------------------------------------
+// The command
+
+struct Cleaning { dry: bool, release: bool, keep: bool, names: Vec<str>, dir: str }
+
+/// Options of `do clean`; the error is the exit status.
+fn clean_options(args: Vec<str>, json: bool) -> Result<Cleaning, u8> needs { Posix, std.os.Libc } {
+    let c = Cleaning { dry: false, release: false, keep: false, names: [], dir: "" }
+    let after = false
+    let k: u64 = 0
+    while k < args.len() {
+        let a = args[k].clone()
+        k += 1
+        if a.is_empty() { return .Err(usage_error(json, "OPT_VALUE_INVALID", "clean requires a nonempty resource path").0) }
+        if !after && a == "--" {
+            after = true
+            continue
+        }
+        if after || !a.starts_with("-") {
+            c.names.push(a)
+            continue
+        }
+        if a == "-C" || a == "--directory" {
+            if k == args.len() { return .Err(usage_error(json, "OPT_NO_VALUE", "missing directory").0) }
+            c.dir = args[k].clone()
+            k += 1
+            if c.dir.is_empty() { return .Err(usage_error(json, "OPT_VALUE_INVALID", "empty value for $a").0) }
+        } else if a.starts_with("--directory=") {
+            c.dir = a[12..].clone()
+            if c.dir.is_empty() { return .Err(usage_error(json, "OPT_VALUE_INVALID", "empty value for --directory").0) }
+        } else if a == "-n" || a == "--dry-run" { c.dry = true } else if a == "--keep" || a == "--release" {
+            if c.keep || c.release { return .Err(usage_error(json, "OPT_CONFLICT", "clean protection modes are mutually exclusive").0) }
+            if a == "--keep" { c.keep = true } else { c.release = true }
+        } else { return .Err(usage_error(json, "OPT_UNKNOWN", "unknown clean option: $a").0) }
+    }
+    if !c.keep && !c.release {
+        if !c.names.is_empty() { return .Err(usage_error(json, "OPT_VALUE_INVALID", "clean takes no target operands").0) }
+    } else if c.names.is_empty() || c.dry { return .Err(usage_error(json, "OPT_VALUE_INVALID", "keep/release require paths and cannot be combined with dry-run").0) }
+    .Ok(c)
+}
+
+/// The first declaration whose meaning cannot be told by reading alone.
+fn Look.obstacle(g: Look, vm: Vm) -> Option<Obstacle> {
+    let first: Option<Obstacle> = .None
+    for id in vm.declared {
+        let at = g.authored(vm, id)
+        let reason = ""
+        let span: (u64, u64) = (0, 0)
+        if at.1 == NONE || at.0 >= g.trees.len() { continue }
+        let .Some(t) = g.trees[at.0] else { continue }
+        let r = t.px.rules[at.1.to_u64()].clone()
+        if !r.args.is_empty() {
+            reason = "target-arguments"
+            span = (r.args[0].span.start, r.args[0].span.end)
+        } else {
+            for x in r.inputs {
+                reason = match x.kind {
+                    .Name | .Path => "",
+                    .Template => "capture-prerequisite",
+                    .Expression => "computed-prerequisite",
+                    .Wildcard => "wildcard-prerequisite",
+                    .String => if x.text.contains("$") { "interpolated-prerequisite" } else { "" },
+                }
+                span = (x.span.start, x.span.end)
+                if !reason.is_empty() { break }
+            }
+        }
+        if reason.is_empty() { continue }
+        return .Some(g.obstacle_at(vm, reason, at.0, span))
+    }
+    for s in 0..g.trees.len() {
+        let .Some(t) = g.trees[s] else { continue }
+        for x in t.script.items { if x.kind == kame.syntax.SK.Generate { return .Some(g.obstacle_at(vm, "generated-declarations", s, (x.span.start, x.span.end))) } }
+    }
+    first
+}
+
+fn Look.obstacle_at(g: Look, vm: Vm, reason: str, source: u64, span: (u64, u64)) -> Obstacle {
+    let _ = g.depth
+    let text = vm.code.sources[source].text.view_of()
+    let line: u64 = 1
+    let column: u64 = 1
+    for k in 0..std.num.min(span.0, text.len) {
+        if text[k] == '\n' {
+            line += 1
+            column = 1
+        } else if text[k] & 192 != 128 { column += 1 }
+    }
+    Obstacle { reason: reason.clone(), source: vm.shown_source(source), start: span.0, end: span.1, line, column }
+}
+
+/// Cleans with the build that was loaded into `vm`, or without one when it is
+/// missing or invalid; both only ever withhold removals.
+fn Vm.clean(mut vm: Vm, mut b: Build, loaded: bool, invalid: bool, dry: bool, json: bool) -> bool needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let context: Option<str> = .None
+    let blocker: Option<Obstacle> = .None
+    let guarded: Set<str> = Set.new()
+    if loaded {
+        let g = Look.new(b, vm, "list", 0)
+        blocker = g.obstacle(vm)
+        if blocker.is_none() { context = .Some(b.build_context(vm)) }
+        for s in vm.code.sources { if !s.name.starts_with("<") { guarded.insert(vm.member(normalize(absolute(vm.dir, s.name)))) } }
+        for id in vm.declared {
+            let at = g.authored(vm, id)
+            if at.1 == NONE || at.0 >= g.trees.len() { continue }
+            let .Some(t) = g.trees[at.0] else { continue }
+            for x in t.px.rules[at.1.to_u64()].inputs {
+                if !pathlike(x.text) || !(x.kind == kame.syntax.OK.Path || x.kind == kame.syntax.OK.Name || x.kind == kame.syntax.OK.String) { continue }
+                let full = normalize(absolute(vm.dir, if x.text.starts_with("\"") && x.text.len() > 1 { x.text[1..x.text.len() - 1].clone() } else { x.text }))
+                if (try vm.choose(full, true)) is .Ok(c) && c.is_none() { guarded.insert(vm.member(full)) }
+            }
+        }
+    }
+    // The ledger is replaced, so this process must open it again afterwards.
+    if b.ledger >= 0 { let _ = Posix.close(b.ledger) }
+    b.ledger = -1
+    let items = clean_outputs(vm.dir, context, guarded, dry, b.lease)
+    if invalid { items.push(Verdict { path: "", producer: "", state: "error", reason: "build-context-invalid" }) }
+    let withheld = false
+    let status = "0"
+    let lock = ""
+    let count: [u64; 4] = [0, 0, 0, 0]
+    let good = true
+    for v in items {
+        if v.reason == "context-unverifiable" { withheld = true }
+        match v.state {
+            "removed" => { count[0] += 1 }
+            "preserved" => { count[1] += 1 }
+            "missing" => { count[2] += 1 }
+            "would-remove" => { count[3] += 1 }
+            _ => {
+                good = false
+                status = "1"
+                if v.owner is .Some(o) {
+                    let path = normalize(absolute(vm.dir, "$OUTPUTS/lock"))
+                    if json { lock = ",\"lock\":{${lock_fields("project", path, 0, o)}}" } else { let _ = write_fd(2, busy_text(vm.color, path, o)) }
+                }
+            }
+        }
+    }
+    if !withheld { blocker = .None }
+    vm.flush()
+    if json {
+        let rows: Vec<str> = []
+        for v in items { rows.push("{\"path\":${json_text(v.path)},\"producer\":${json_text(v.producer)},\"state\":\"${v.state}\",\"reason\":\"${v.reason}\"${if v.recovery.is_empty() { "" } else { ",\"recovery\":${json_text(v.recovery)}" }}}") }
+        let why = if blocker is .Some(o) { ",\"contextBlocker\":{\"reason\":\"${o.reason}\",\"source\":${json_text(o.source)},\"span\":{\"start\":${o.start},\"end\":${o.end}},\"line\":${o.line},\"column\":${o.column}}" } else { "" }
+        let _ = write_fd(1, "{\"schema\":1,\"type\":\"clean-result\",\"entries\":[${std.text.join(rows, ",")}]$why$lock,\"removed\":${count[0]},\"preserved\":${count[1]},\"missing\":${count[2]},\"wouldRemove\":${count[3]},\"status\":$status}\n")
+        return good
+    }
+    let out = ""
+    for v in items {
+        out.push("${v.state} ${v.path} · ${v.reason}\n")
+        if !v.recovery.is_empty() { out.push("recovery: ${v.recovery}\n") }
+    }
+    if blocker is .Some(o) { out.push("clean: context-unverifiable · ${o.reason} · ${o.source}:${o.line}:${o.column}\n") }
+    if count[1] != 0 { out.push("clean: preserved historical outputs require review\n") }
+    out.push("clean: ${count[0]} removed · ${count[1]} preserved · ${count[2]} missing · ${count[3]} eligible in dry-run\n")
+    let _ = write_fd(2, out)
+    good
+}
+
+/// The `clean` target every build has unless it declares its own.
+fn Vm.offer_clean(mut vm: Vm) {
+    if vm.targets.tasks.contains_str("clean") || vm.defined("clean").is_some() || vm.declared.is_empty() { return }
+    let id = vm.rules.len().to_u32()
+    vm.rules.push(RuleDef { flags: RULE_TASK | RULE_ALWAYS, outputs: ["clean"], inputs: Val.Nil, body: Val.Nil, meta: Val.Nil, kind: CLEANING, args: [], defaults: [], captures: [], pos: vm.code.sources[0].base, body_text: "" })
+    vm.targets.tasks.insert("clean", id)
+}
+
+fn Build.clean_now(mut b: Build, mut vm: Vm, i: u64) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let pos = vm.rules[b.insts[i].rule.to_u64()].pos
+    if !vm.granted(vm.caps.read, vm.dir) || (!b.opt.dry && !vm.granted(vm.caps.write, vm.dir)) { fail vm.err("CAP_DENIED", "automatic clean requires project read and write authority", 0) }
+    if !b.running.is_empty() { fail vm.err("CLEAN_BUSY", "cannot clean while project recipes or services are active", 0) }
+    let _ = pos
+    if !vm.clean(mut b, true, false, b.opt.dry, vm.json) { fail vm.err("CLEAN_STATE", "automatic cleanup withheld unsafe removal; inspect clean results", 0) }
+    b.known.clear()
+}

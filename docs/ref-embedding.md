@@ -1,60 +1,25 @@
 # Embedding Kame
 
-Embed Kame to evaluate values, build targets, or consume watch events without
-parsing human CLI output. A **client** owns reusable **programs** compiled from
-source; a **watch** keeps a build session alive until explicitly closed.
+Use Kame from another program to evaluate values, build targets, or consume watch
+events without parsing human CLI output. Python has an asynchronous client that
+starts the CLI. JavaScript has the formatter and parser as a module; to build or
+evaluate from JavaScript, start `kame --json` or `node dist/kame.js --json`.
 
-JavaScript runs the Go WASI reactor with Node host services. Python is
-an asynchronous subprocess client for the CLI, not a Python WASM binding.
-Each JavaScript client owns its `mem://` resources, shared by that client's
-programs and operations but not by other clients.
-Compilation validates source; it does not build targets. Definitions are lazy.
+## JavaScript: formatter and parser
 
-## JavaScript: source checkout
-
-Requires Node 18+. From the repository root, run `make dist-wasm` if the artifacts
-are absent. Save this as `example.mjs` in that root, then run `node example.mjs`:
+`kame ./dist/kame-language.wasm` builds the module. From the repository root:
 
 ```js
-import { Kame } from './dist/kame.js';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { load } from './wasm/kame.mjs';
 
-const cwd = await mkdtemp(join(tmpdir(), 'kame-example-'));
-const kame = await Kame.create({ wasmPath: './dist/kame.wasm' });
-try {
-  const values = await kame.compile('answer = 42\n');
-  console.log(await values.evaluate('count [1, 2, 3]')); // 3
-  console.log((await values.build('answer')).results[0].value); // 42
-  const program = await kame.compile('rule ./hello.txt = "hello"\n',
-    { name: 'example.km' });
-  await program.build('./hello.txt', {
-    cwd,
-    grants: [
-      { capability: 'read', names: [cwd] },
-      { capability: 'write', names: [cwd] },
-    ],
-  });
-  console.log(await readFile(join(cwd, 'hello.txt'), 'utf8')); // hello
-} finally {
-  await kame.dispose(); // also disposes both programs
-  await rm(cwd, { recursive: true, force: true });
-}
+const kame = await load(await readFile('./dist/kame-language.wasm'));
+console.log(kame.format('task   a\n', { language: 'km' }).text);
+console.log(kame.parse('echo hi', { language: 'kash' }).tree);
 ```
 
-Importing does not dispatch the CLI. `src/js/kame.js` also works with an explicit
-`wasmPath` or `KAME_WASM`; otherwise it needs adjacent `kame.wasm`. No bare-package
-embedding export is configured.
-
-`compile(source, { name, language })` defaults to `input.km` and the Kame program grammar;
-the filename alone does not select a parser. `kame.parse(language, source)` returns
-an AST document, `kame.format(language, source)` formatted text, and `program.ast`
-a copied AST document. `format` also accepts `indentStyle` and `indentWidth`.
-For relative `include`, `import` and `from` paths, pass the absolute source
-filename as `name`. Read grants in the `compile` options authorize authored
-source loads, including modules first reached during a later operation. Each
-`evaluate`, `build`, or `watch` call takes its own execution grants.
+`language` is `km`, `kash`, `expr` or `template`. A result with `ok: false` has
+`diagnostics`. The module needs no host functions and works in a browser.
 
 ## Python: source checkout
 
@@ -97,18 +62,13 @@ Each operation launches a CLI process; compiled sources live in temporary files.
   or a quoted string. Byte results can be raw UTF-8 text.
   Python returns captured stdout with trailing newlines removed, so `out!` output
   is mixed with the displayed result; stderr is not part of that value.
-- Both build APIs return `{ results, events }` in target/event order; `targets`
-  accepts one string or multiple names.
-  For `answer = 42`, JS has `results: [{ target: 'answer', kind: 1, value: '42' }]`;
-  Python has `results: [{'target': 'answer', 'value': {'kind': 'int', 'data': 42}}]`.
-  Python uses `None` when no matching value event exists. Events are JSON records.
+- `build` returns `{'results': …, 'events': …}` in target/event order; `targets`
+  accepts one string or multiple names. For `answer = 42`, `results` is
+  `[{'target': 'answer', 'value': {'kind': 'int', 'data': 42}}]`, with `None`
+  when no matching value event exists. Events are JSON records.
 
 ## Authority
 
-- JS grants are arrays, e.g. `[{ capability: 'read', names: ['./data'] }]`.
-  Capabilities are `read`, `write`, `run`, `env`; omitted grants deny all four.
-  An included grant with `names: []` (or omitted `names`) is **unrestricted** for
-  that capability, not a denial. Filesystem roots resolve relative to call `cwd`.
 - Python uses `{'read': ['./data'], 'run': True, 'env': ['HOME']}`. `True` emits an
   unrestricted grant; `False` or `[]` emits no option. Empty mappings do **not**
   disable CLI defaults. Standalone value evaluation denies capabilities by default.
@@ -117,67 +77,17 @@ Each operation launches a CLI process; compiled sources live in temporary files.
 - Scoped run grants require explicit executable paths; legacy shell-text execution
   needs unrestricted run authority. Grants do not sandbox a child's internal I/O.
 
-## JavaScript host requests
-
-Omit `hostRequest` for built-in Node services. Otherwise the async callback handles
-intercepted requests; there is no automatic fallback for an unhandled completion.
-Its frozen request descriptor contains `id` (opaque BigInt handle), numeric `kind`,
-string `payload`, copied `data` bytes, optional `key`/`record` bytes (or `null`),
-`capability` (`read`/`write`/`run`/`env` or `null`), and cancellation `signal`.
-Declaration discovery requests (kind 45) carry the scan pattern as `payload`
-and a `kindMask` using the filesystem kind bits defined by the WASM ABI.
-The Node wrapper presents Kash command-glob requests as kind 6 with the extra
-field `commandGlob: true`. Hosts can use it to prune implicit dot paths before
-walking. Existing callbacks can still return ordinary wildcard candidates; the
-module filters their results, but cannot prevent traversal inside the callback.
-For example, pass these options to `program.evaluate('(read "data.txt")', ...)`:
-
-```js
-{
-  grants: [{ capability: 'read', names: ['data.txt'] }],
-  hostRequest: async (request) => request.kind === 1 && request.payload === 'data.txt'
-    ? { type: 'text', value: 'virtual data' }
-    : { type: 'failure', code: 'HOST_FAIL', message: 'unsupported request' },
-}
-```
-
-Return exactly one completion: `{ type: 'bytes', value: Uint8Array }`,
-`{ type: 'text', value: string }`, `{ type: 'json', value: JSONValue }`,
-`{ type: 'nil' }`, or `{ type: 'failure', code: string, message: string }`.
-The expected completion depends on request kind; see the [WASM ABI](spec/010-wasm.md).
-Publication uses kind 39 with a JSON `{staged,destination}` payload. It requires
-read/write on staging and write on the destination, before invoking a callback.
-Return JSON `{code,published,stagedRemoved}`; an empty code means full success.
-Use `FS_EXISTS` for conflicts, `FS_UNSUPPORTED` when no safe primitive exists,
-and `FS_PUBLISHED` when publication committed but subsequent work failed. Never
-substitute a replacing rename or copy. Publication callbacks must settle the
-commit outcome even when cancelled; the driver does not race them against abort.
-Denied requests do not reach the callback. Throws reject the request; late results
-after cancellation are ignored. Without an active finalizer, cancellation can
-abandon an unresolved callback. With an armed `finally!`, cleanup and disposal wait
-for callback settlement so cleanup cannot race ongoing host work. Callbacks must
-observe `request.signal`, stop their work, and settle on cancellation.
-Python has no host-request callback API.
-
 ## Lifecycle
 
 ### Cancellation and disposal
 
-- JS operations accept `signal: controller.signal`; `controller.abort()` cancels
-  work (`EXEC_CANCELLED`). Await `program.dispose()` or `kame.dispose()` in
-  `finally`; both are idempotent and await owned cleanup. Later calls fail `DISPOSED`.
 - Cancel Python request tasks with `task.cancel()` and await them; cancellation
   terminates/reaps owned processes (process groups on POSIX). `await program.close()`
   also removes temporary source files; `async with Kame(...)` closes all owned work.
-  Failures raise `KameError` with `returncode`/`stderr`; JS errors expose `code`.
+  Failures raise `KameError` with `returncode`/`stderr`.
 
 ### Watches
 
-- JS `await program.watch(targets, options)` yields `{ snapshot, events }` batches.
-  `watch.snapshot()` copies current state; after detecting changes, pass resource
-  records from `snapshot.resources` to `watch.invalidate(resources)`. Keep consuming
-  the iterator to drive work. Close the active watch before other program operations
-  (`BUSY`). Always `await watch.close()` in `finally`, even after breaking iteration.
 - Python watches require a Kame program and yield individual CLI JSON events
   from the CLI's filesystem watcher. `program.watch(targets,
   debounce_ms=200, cancel_on_change=True)` configures the quiet period and
@@ -190,8 +100,3 @@ Kash `defer` actions run during invocation completion/finalization with the
 original grants. Cancellation reaps user processes before cleanup; this is not
 remote rollback or a guarantee under SIGKILL/crash. See the
 [operational cookbook](kash-cookbook.md).
-
-Low-level WASM embedders must call the shared `kame_wasm_finalization_tick`
-driver and pump ordinary step/completion requests before freeing an interrupted
-instance (`kame_wasm_finalize_begin` is also available to Kash-only hosts).
-Freeing memory alone cannot execute cleanup.

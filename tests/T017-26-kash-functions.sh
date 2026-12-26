@@ -5,7 +5,7 @@ source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
 test-start "T017-26 native Kash functions and explicit value construction"
 cli_build
 if [ -n "${KAME_WASM:-}" ]; then
-	wasm_wrapper="$CLI_ROOT/src/js/kame.js"
+	wasm_wrapper="$CLI_ROOT/dist/kame.js"
 else
 	make -C "$CLI_ROOT" dist-wasm >/dev/null
 	wasm_wrapper="$CLI_ROOT/dist/kame.js"

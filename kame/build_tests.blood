@@ -1,0 +1,492 @@
+namespace kame
+
+/// Builds `target` of the Kamefile `src` in `dir`; returns the recipe log.
+fn build(dir: str, src: str, target: str) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock, std.sys.Env } {
+    let _ = write_atomic("$dir/Kamefile", std.bytes.of_str(src))
+    let (code, _) = kame_main(["kame", "-C", dir.clone(), target.clone()], 1, mut Watch.new())
+    let log = if slurp("$dir/log") is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+    let _ = write_atomic("$dir/log", [])
+    "$code $log"
+}
+
+const PAIRS: str = "rule ./out/{name:*}.o : ./src/{name:*}.c\n\tcp src/$${name}.c out/$${name}.o\n\tprintf $${name} >> log\n\ntask all : ./out/a.o ./out/b.o\n\ttrue\n"
+
+// `{name:*}` in a prerequisite once meant every matching source.
+test "pattern rules pair targets with sources" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = try std.os.mkdir_all("$dir/src")
+        let _ = write_atomic("$dir/src/a.c", std.bytes.of_str("a"))
+        let _ = write_atomic("$dir/src/b.c", std.bytes.of_str("b"))
+        assert build(dir, PAIRS, "all") == "0 ab"
+        assert build(dir, PAIRS, "all") == "0 "
+        let _ = write_atomic("$dir/src/b.c", std.bytes.of_str("changed"))
+        assert build(dir, PAIRS, "all") == "0 b"
+        t.close()?
+    }
+}
+
+/// Runs one target in a fresh directory and returns `status artifact side`.
+fn attempt(src: str) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    let dir = t.path().clone()
+    let _ = write_atomic("$dir/out", std.bytes.of_str("old"))
+    let log = build(dir, src, "./out")
+    let text = if slurp("$dir/out") is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+    let side = if exists("$dir/side") { "side" } else { "none" }
+    t.close()?
+    "${log.trim()} $text $side"
+}
+
+test "failed recipes keep their artifact" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert attempt("rule ./out\n\t(write! ./out \"new\")\n\t(fail! \"no\")\n")? == "1 old none"
+        assert attempt("rule ./out\n\t(write! ./out \"new\")\n")? == "0 new none"
+    }
+}
+
+test "content expressions have no effects" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert attempt("rule ./out = str \"new\"\n")? == "0 new none"
+        assert attempt("rule ./out = $$(touch side)\n")? == "1 old none"
+        assert attempt("LAZY = $$(touch side)\nrule ./out = LAZY\n")? == "1 old none"
+    }
+}
+
+/// Runs `kame -C dir ARG...` and returns its status.
+fn kame_in(dir: str, args: Vec<str>) -> u8 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock, std.sys.Env } {
+    let argv: Vec<str> = ["kame"]
+    for a in args { argv.push(a.clone()) }
+    argv.push("-C")
+    argv.push(dir.clone())
+    let (code, _) = kame_main(argv, 1, mut Watch.new())
+    code
+}
+
+fn text_at(path: str) -> str needs { Posix, std.os.Libc } { if slurp(path) is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "-" } }
+
+const MADE: str = "rule ./a.txt : ./in\n\tcp in a.txt\nrule ./b.txt : ./in\n\tcp in b.txt\ntask all : ./a.txt ./b.txt\n"
+
+// Only what a build made, and nobody changed since, is its to delete.
+test "clean keeps edited outputs and other files" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/in", std.bytes.of_str("in"))
+        let _ = write_atomic("$dir/other.txt", std.bytes.of_str("mine"))
+        assert build(dir, MADE, "all") == "0 "
+        let _ = write_atomic("$dir/b.txt", std.bytes.of_str("edited"))
+        assert kame_in(dir, ["do", "clean", "-n"]) == 0
+        assert exists("$dir/a.txt")
+        let _ = kame_in(dir, ["do", "clean"])
+        assert !exists("$dir/a.txt")
+        assert text_at("$dir/b.txt") == "edited"
+        assert text_at("$dir/other.txt") == "mine"
+        assert text_at("$dir/in") == "in"
+        t.close()?
+    }
+}
+
+test "clean tells which declaration keeps outputs, with -C too" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/in", std.bytes.of_str("in"))
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("task unused {variant} :\n$MADE"))
+        assert kame_in(dir, ["all"]) == 0
+        assert said(dir, ["do", "clean"]).contains(" · $dir/Kamefile:1:")
+        assert exists("$dir/a.txt")
+        t.close()?
+    }
+}
+
+test "a damaged state file only costs a rebuild" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "rule ./out : ./in\n\tprintf x >> log\n\tcp in out\n"
+        let _ = write_atomic("$dir/in", std.bytes.of_str("in"))
+        assert build(dir, src, "./out") == "0 x"
+        assert build(dir, src, "./out") == "0 "
+        let _ = write_atomic("$dir/.kame/cache/file-context/state.log", std.bytes.of_str("R\tout\tf\n\u{0}\tbroken"))
+        assert build(dir, src, "./out") == "0 x"
+        assert build(dir, src, "./out") == "0 "
+        t.close()?
+    }
+}
+
+// Without any input there is nothing to tell that the output is still right.
+test "file rules without inputs run every time" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "rule ./out\n\tprintf x >> log\n\tprintf a > out\n"
+        assert build(dir, src, "./out") == "0 x"
+        assert build(dir, src, "./out") == "0 x"
+        t.close()?
+    }
+}
+
+test "cached tasks follow the variables their rule sets" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "task debug : one ; {env: {MODE: \"debug\"}}\ntask release : one ; {env: {MODE: \"release\"}}\ntask cached one\n\tprintenv MODE >> log\n"
+        assert build(dir, src, "debug") == "0 debug\n"
+        assert build(dir, src, "debug") == "0 "
+        assert build(dir, src, "release") == "0 release\n"
+        t.close()?
+    }
+}
+
+test "target arguments are checked before anything runs" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "task deploy {region}\n\tprintf %s $$region >> log\n"
+        assert build(dir, src, "deploy region=a") == "0 a"
+        assert build(dir, src, "deploy region=a region=b") == "1 "
+        assert build(dir, src, "deploy region") == "1 "
+        assert build(dir, src, "deploy zone=a") == "1 "
+        t.close()?
+    }
+}
+
+test "a task and the file of the same name are two outputs" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let one = "task default : ./default\nrule ./default : ./in\n\tprintf x >> log\n\tcp in default\n"
+        let _ = write_atomic("$dir/in", std.bytes.of_str("in"))
+        assert build(dir, one, "default") == "0 x"
+        // Two spellings of one file still collide.
+        let two = "rule ./out : ./in\n\tprintf x >> log\nrule ./a/../out : ./in\n\tprintf x >> log\n"
+        assert build(dir, two, "./out") == "1 "
+        t.close()?
+    }
+}
+
+test "a function in a recipe sees the captures of the rule" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert attempt("def named () = captures.0\nrule ./{*}\n\tout! x > side\n\t(write! ./out (named ()))\n")? == "0 out side"
+    }
+}
+
+test "a file outside of the project keeps its spelling" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = "${t.path()}/work"
+        let _ = try std.os.mkdir_all(dir)
+        let rule = "rule ../{name}.made\n\tprintf $${name} > ../$${name}.made\n\tprintf $${name} >> log\n"
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str(rule))
+        assert kame_main(["kame", "-C", dir.clone(), "--allow-write", "../one.made"], 1, mut Watch.new()).0 == 0
+        assert exists("${t.path()}/one.made")
+        t.close()?
+    }
+}
+
+/// A ledger speaks for the directory it was written in.
+test "clean does not trust a copied ledger" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path()
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("rule ./a.txt :\n\tprintf hi > a.txt\n"))
+        assert kame_in(dir, ["./a.txt"]) == 0
+        let _ = try std.os.mkdir_all("$dir/copy/.kame/outputs")
+        let text = slurp("$dir/.kame/outputs/ledger") ?? std.bytes.Bytes.new()
+        let _ = write_atomic("$dir/copy/.kame/outputs/ledger", text.view_of())
+        let _ = write_atomic("$dir/copy/Kamefile", std.bytes.of_str("rule ./a.txt :\n\tprintf hi > a.txt\n"))
+        assert kame_in("$dir/copy", ["do", "clean"]) == 1
+        assert kame_in(dir, ["do", "clean"]) == 0
+        assert !exists("$dir/a.txt")
+        t.close()?
+    }
+}
+
+/// The log of a recipe that has the lines of `body`.
+fn recipe(body: str) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    let dir = t.path().clone()
+    let _ = write_atomic("$dir/file", std.bytes.of_str("one\ntwo\n"))
+    let log = build(dir, "task t\n\t${body.replace("\n", "\n\t")}\n", "t")
+    t.close()?
+    log
+}
+
+test "a line that starts with a pipe continues the pipeline" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert recipe("cat ./file\n| head -1 > ./log")? == "0 one\n"
+        assert recipe("cat ./file\n\n\t| sort -r\n\t| head -1 > ./log\nprintf z >> ./log")? == "0 two\nz"
+        assert recipe("cat ./file |(frame :lines)\n\t|(filter (includes? \"one\" item) | cat > ./log)\n\t| cat > ./rest")? == "0 one\n"
+        assert recipe("cat ./file |(frame :lines) |(each) | cat > ./log")? == "0 one\ntwo\n"
+    }
+}
+
+test "framing inside a group reads its pipe in large parts" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let start = now_ns()
+        assert recipe("seq 700000 > ./big; cat < ./big |(frame :lines) | tail -n 1 > ./log")? == "0 700000\n"
+        let alone = now_ns() - start
+        start = now_ns()
+        assert recipe("seq 700000 > ./big; (cat < ./big |(frame :lines), cat < ./file |(frame :lines)) |(merge) grep 700000 > ./log")? == "0 700000\n"
+        assert now_ns() - start < alone * 5 + 300000000
+    }
+}
+
+test "records and bytes do not merge" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        for c in ["(cat < ./file |(frame :lines), cat ./file) |(merge) cat > ./log", "(cat < ./file |(frame :lines) |(each) cat, cat < ./file |(frame :lines)) |(merge) cat > ./log", "cat < ./file |(frame :lines) |(broadcast) (cat |(frame :lines), cat) |(merge) cat > ./log", "stream r\n(cat < ./file |(frame :lines) >&r, (&r, cat ./file) |(merge) cat > ./log)", "stream r\n(cat ./file >&r, (&r, cat < ./file |(frame :lines)) |(merge) cat > ./log)"] { assert recipe(c)?.starts_with("1") }
+        assert recipe("stream r\n(cat ./file >&r, &r |(frame :lines) |(filter (eq? item \"two\") | cat > ./log) | cat > ./rest)")? == "0 two\n"
+        assert recipe("(cat < ./file |(frame :lines), cat < ./file |(frame :lines)) |(merge) |(filter (eq? item \"one\") | cat > ./log) | cat > ./rest")? == "0 one\none\n"
+    }
+}
+
+test "members of a group keep to the streams of the graph" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert recipe("(cat ./file > ./log, cat ./file) |(merge) cat > ./rest")?.starts_with("1")
+        assert recipe("(readlink /proc/self/fd/0, true) |(merge) cat > ./log")? == "0 /dev/null\n"
+        assert recipe("stream r\n(cat ./file >&r, &r | sort -r > ./log)")? == "0 two\none\n"
+        assert recipe("for x in nil\n\tprintf a > ./log")?.starts_with("1")
+    }
+}
+
+test "a failed target stops the work that only it needs" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "task all : ./a ./b ./c\nrule ./a\n\tsh -c \"echo a >> log; exit 3\"\nrule ./b\n\tsh -c \"sleep 5; echo b >> log\"\nrule ./c\n\tsh -c \"echo c >> log; echo c > c\"\n"
+        let start = now_ns()
+        assert !build(dir, src, "all").contains("b")
+        assert now_ns() - start < 4000000000
+        // Another requested target is still made.
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str(src))
+        let _ = kame_main(["kame", "-C", dir.clone(), "all", "./c"], 1, mut Watch.new())
+        assert exists("$dir/c")
+        t.close()?
+    }
+}
+
+test "a recipe of one program runs it once and keeps its failure" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        // The last recipe is the same work, but needs the interpreter.
+        let src = "WORD = \"a b\"\ntask good :\n\tsh -c 'echo \"$$1\" >> good' x $$WORD\ntask bad :\n\tsh -c 'echo x >> bad; exit 3'\ntask both :\n\tsh -c 'echo x >> both; exit 3'\n\ttrue\n"
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str(src))
+        assert kame_main(["kame", "-C", dir.clone(), "good"], 1, mut Watch.new()).0 == 0
+        assert ((slurp("$dir/good") ?? std.bytes.Bytes.new()).to_str() ?? "") == "a b\n"
+        let direct = kame_main(["kame", "-C", dir.clone(), "bad"], 1, mut Watch.new()).0
+        assert direct != 0
+        assert direct == kame_main(["kame", "-C", dir.clone(), "both"], 1, mut Watch.new()).0
+        assert ((slurp("$dir/bad") ?? std.bytes.Bytes.new()).to_str() ?? "") == "x\n"
+        t.close()?
+    }
+}
+
+test "a recipe of several programs runs each once and in order" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        // The tool of the second line is made by the first. The third line of
+        // `late` needs a fork, which must not run the others again.
+        let src = "WORD = \"w\"\ntask good :\n\tcp /bin/sh ./tool\n\t./tool -c 'echo $$1' x $$WORD > ./log\n\tcat < ./log > ./copy\ntask bad :\n\tsh -c 'echo a >> bad'\n\tsh -c 'echo b; exit 3' >> ./bad\n\tsh -c 'echo c >> bad'\ntask late :\n\tsh -c 'echo a; mkfifo pipe; cat pipe > got &' >> ./late\n\tsh -c 'echo b' >> ./late\n\tsh -c 'echo c' > ./pipe\n\tsh -c 'echo d' >> ./late\n"
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str(src))
+        assert kame_main(["kame", "-C", dir.clone(), "good"], 1, mut Watch.new()).0 == 0
+        assert ((slurp("$dir/copy") ?? std.bytes.Bytes.new()).to_str() ?? "") == "w\n"
+        assert kame_main(["kame", "-C", dir.clone(), "bad"], 1, mut Watch.new()).0 != 0
+        assert ((slurp("$dir/bad") ?? std.bytes.Bytes.new()).to_str() ?? "") == "a\nb\n"
+        assert kame_main(["kame", "-C", dir.clone(), "late"], 1, mut Watch.new()).0 == 0
+        assert ((slurp("$dir/late") ?? std.bytes.Bytes.new()).to_str() ?? "") == "a\nb\nd\n"
+        t.close()?
+    }
+}
+
+test "a limit applies to each recipe and not to the build" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "task a :\n\tsleep 0.3\ntask b : a\n\tsleep 0.3\ntask c :\n\tsleep 0.3\n\tsleep 0.3\n"
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str(src))
+        assert kame_main(["kame", "-C", dir.clone(), "--timeout", "500", "b"], 1, mut Watch.new()).0 == 0
+        assert kame_main(["kame", "-C", dir.clone(), "--timeout", "500", "c"], 1, mut Watch.new()).0 != 0
+        t.close()?
+    }
+}
+
+test "a redirected program that failed keeps what it wrote" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "task a :\n\tsh -c 'cat; echo y; exit 3' < ./in >> ./out\n"
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str(src))
+        let _ = write_atomic("$dir/in", std.bytes.of_str("x\n"))
+        for _ in 0..2 { assert kame_main(["kame", "-C", dir.clone(), "a"], 1, mut Watch.new()).0 != 0 }
+        assert ((slurp("$dir/out") ?? std.bytes.Bytes.new()).to_str() ?? "") == "x\ny\nx\ny\n"
+        t.close()?
+    }
+}
+
+test "a shell recipe runs once with its values and keeps its failure" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "SHELL = \"/bin/sh\"\nLIST = [\"a\", \"b\"]\ntask good :\n\techo '@{join \"-\" LIST}' >> good\ntask bad :\n\techo x >> bad\n\texit 3\n"
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str(src))
+        assert kame_main(["kame", "-C", dir.clone(), "good"], 1, mut Watch.new()).0 == 0
+        assert ((slurp("$dir/good") ?? std.bytes.Bytes.new()).to_str() ?? "") == "a-b\n"
+        assert kame_main(["kame", "-C", dir.clone(), "bad"], 1, mut Watch.new()).0 != 0
+        assert ((slurp("$dir/bad") ?? std.bytes.Bytes.new()).to_str() ?? "") == "x\n"
+        t.close()?
+    }
+}
+
+/// Runs `kame -C dir ARG...` and returns its status and what it said.
+fn said(dir: str, args: Vec<str>) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock, std.sys.Env } {
+    let kept = (try Posix.dup(2)).ok() ?? -1
+    let file = memory_file()
+    let _ = try Posix.dup2(file, 2)
+    let code = kame_in(dir, args)
+    let _ = try Posix.dup2(kept, 2)
+    let text = text_at("/proc/self/fd/$file")
+    let _ = Posix.close(kept)
+    let _ = Posix.close(file)
+    "$code $text"
+}
+
+test "an unknown target stops the build before any recipe" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("rule ./good\n\tprintf x > ./good\ntask default : ./good\n"))
+        for x in ["plan default", "default plan", "./good missing"] {
+            let args: Vec<str> = x.split(" ")
+            let text = said(dir, args)
+            assert text.starts_with("1 error[TGT_NO_RULE]")
+            assert text.contains("use `kame do plan`") == x.contains("plan")
+            assert !exists("$dir/good")
+        }
+        t.close()?
+    }
+}
+
+test "a recipe reads the inputs of its rule and no other file" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let top = t.path().clone()
+        let dir = "$top/project"
+        let _ = try std.os.mkdir_all(dir)
+        let _ = write_atomic("$top/in", std.bytes.of_str("data"))
+        let _ = write_atomic("$top/other", std.bytes.of_str("other"))
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("rule ./own : ../in\n\treturn (text (read (first inputs)))\nrule ./else : ../in\n\treturn (text (read ../other))\nrule ./order : | ../in\n\treturn (text (read ../in))\nrule ./copy : ../in\n\tcat < ../in > ./copy\n"))
+        assert kame_in(dir, ["./own"]) == 0
+        assert text_at("$dir/own") == "data"
+        assert said(dir, ["./else"]).contains("CAP_DENIED")
+        assert said(dir, ["./order"]).contains("CAP_DENIED")
+        assert said(dir, ["--force", "--allow-run=/usr/bin", "./own"]).contains("CAP_DENIED")
+        // A redirection needs no grant for reading at all.
+        assert kame_in(dir, ["--no-default-grants", "--allow-run", "--allow-write", "./copy"]) == 0
+        assert said(dir, ["--force", "--no-default-grants", "--allow-run", "./own"]).contains("CAP_DENIED")
+        t.close()?
+    }
+}
+
+test "an input that changes after its recipe is reported" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/in", std.bytes.of_str("a"))
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("task own :\n\tlet old = text (read ./in)\n\tprintf %s \"x$${old}\" > ./in\ntask reader :\n\tprintf %s (text (read ./in)) > ./copy\ntask later : reader\n\tprintf new > ./in\nrule ./out : ./in\n\tcp ./in ./out\ntask after : ./out\n\tsh -c 'echo z >> ./in'\n"))
+        // What a task replaces itself is not unstable for that task.
+        assert !said(dir, ["own"]).contains("INPUT_UNSTABLE")
+        assert text_at("$dir/in") == "xa"
+        assert said(dir, ["later"]).contains("INPUT_UNSTABLE")
+        assert !said(dir, ["./out"]).contains("INPUT_UNSTABLE")
+        assert said(dir, ["--force", "after"]).contains("INPUT_UNSTABLE")
+        t.close()?
+    }
+}
+
+test "a loop that includes sources explains a name they miss" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/a.km", std.bytes.of_str("rule $${B_DIST}/a.txt :\n\treturn \"a\"\n"))
+        let _ = write_atomic("$dir/b.km", std.bytes.of_str("B_DIST = ./dist\n"))
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("for name in [\"a\", \"b\"]\n\tinclude ./$${name}.km\ntask default : ./dist/a.txt\n"))
+        let text = said(dir, ["default"])
+        assert text.contains("no definition of B_DIST is in scope")
+        assert text.contains("include ...LIST")
+        assert said(dir, ["--allow-env", "default"]).contains("include ...LIST")
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("include ...(map (name => ./$${name}.km) [\"a\", \"b\"])\ntask default : ./dist/a.txt\n"))
+        assert kame_in(dir, ["default"]) == 0
+        assert text_at("$dir/dist/a.txt") == "a"
+        t.close()?
+    }
+}
+
+test "only some inherited variables count" {
+    let usual = words_of(MONITORED)
+    for x in ["PATH", "LC_ALL", "LD_PRELOAD", "CFLAGS", "TZ"] { assert env_counts([], usual, x) }
+    // What shells, terminals and sessions set anew.
+    for x in ["_", "SHLVL", "PWD", "OLDPWD", "TERM", "COLUMNS", "SSH_TTY", "WINDOWID", "MAKEFLAGS", "LCX", "XPATH", "PATHX"] { assert !env_counts([], usual, x) }
+    assert env_counts(["APP_*"], usual, "APP_MODE")
+    assert env_counts(["APP_*"], usual, "PATH")
+    assert !env_counts(["-LC_*"], usual, "LC_ALL")
+    assert env_counts(["*"], usual, "SHLVL")
+    // The last entry that matches decides.
+    assert !env_counts(["*", "-SHLVL"], usual, "SHLVL")
+    assert !env_counts(["-*", "APP"], usual, "PATH")
+    assert env_counts(["-*", "APP"], usual, "APP")
+    assert env_matches("A*B*C", "AxBBxC")
+    assert !env_matches("A*B*C", "AxBBx")
+    assert env_matches("*", "")
+}
+
+test "the variables a shell script names are found" {
+    assert joined(env_names("echo $$MODE $${APP:-x} \"$$MODE\" $${#LEN} > $$PWD/$$1 $$$$ $$? $$"), " ") == "APP LEN MODE"
+    assert env_names("cp a b").is_empty()
+}
+
+test "variables from the command line and read by name count" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/in", std.bytes.of_str("a"))
+        let src = "rule ./out : ./in\n\tprintf x >> log\n\tcp in out\n"
+        for own in ["", "ENV_INPUTS = [\"-ZED\"]\n", "ENV_INPUTS = \"-* APP_*\"\n"] {
+            let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("$own$src"))
+            assert kame_in(dir, ["--force", "--env", "ZED=1", "./out"]) == 0
+            let _ = write_atomic("$dir/log", [])
+            assert kame_in(dir, ["--env", "ZED=1", "./out"]) == 0
+            assert text_at("$dir/log") == ""
+            assert kame_in(dir, ["--env", "ZED=2", "./out"]) == 0
+            assert text_at("$dir/log") == "x"
+        }
+        for wrong in ["[1]", "[\"A=1\"]", "[\"A B\"]", "[\"-\"]", "{a: 1}"] {
+            let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("ENV_INPUTS = $wrong\n$src"))
+            let _ = write_atomic("$dir/log", [])
+            let text = said(dir, ["--force", "./out"])
+            assert text.starts_with("1 error[EXPR_INVALID]: ENV_INPUTS")
+            assert text.contains("Kamefile:1:")
+            assert text_at("$dir/log") == ""
+        }
+        t.close()?
+    }
+}
+
+// The link changes after the recipe read it and before the recipe ends.
+test "a link changed after it was read is a change" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "rule ./out : ./in ; {shell: kash}\n\tlet to = (readlink ./link)\n\tln -sfn second ./link\n\tprintf %s $$to > out\n"
+        let _ = write_atomic("$dir/in", std.bytes.of_str("in"))
+        assert kash_apart("ln -s first $dir/link\n") == ""
+        assert build(dir, src, "./out").starts_with("0 ")
+        assert text_at("$dir/out") == "first"
+        assert build(dir, src, "./out").starts_with("0 ")
+        assert text_at("$dir/out") == "second"
+        t.close()?
+    }
+}

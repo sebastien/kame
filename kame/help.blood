@@ -1,0 +1,195 @@
+// Command help, shared by human and JSON output.
+namespace kame
+
+struct CommandInfo { name: str, usage: str, summary: str }
+
+fn commands() -> Vec<CommandInfo> {
+    let out: Vec<CommandInfo> = []
+    out.push(CommandInfo { name: "run", usage: "kame do run [OPTIONS] INPUT... [-- ARG...]", summary: "execute ordered source fragments in one session" })
+    out.push(CommandInfo { name: "kash", usage: "kame do kash [OPTIONS] INPUT... [-- ARG...]", summary: "execute Kash source (alias for do run --lang kash)" })
+    out.push(CommandInfo { name: "shell", usage: "kame do shell [OPTIONS] [FILE.kash [ARG...]]", summary: "run a Kash source or start the interactive shell" })
+    out.push(CommandInfo { name: "list", usage: "kame do list [OPTIONS] [QUERY]", summary: "list declared targets and artifacts, with exact, partial, or typo matching" })
+    out.push(CommandInfo { name: "pick", usage: "kame do pick [--picker NAME] [OPTIONS]", summary: "interactively choose a target or command" })
+    out.push(CommandInfo { name: "plan", usage: "kame do plan [--affected] [--depth N] [--verbose] [OPTIONS] [RESOURCE...]", summary: "inspect prerequisites, or affected consumers, and dependency stages without execution" })
+    out.push(CommandInfo { name: "inputs", usage: "kame do inputs [--depth N] [OPTIONS] [TARGET]", summary: "list all reachable input files and logical prerequisites" })
+    out.push(CommandInfo { name: "outputs", usage: "kame do outputs [--depth N] [OPTIONS] [RESOURCE]", summary: "list downstream outputs potentially affected by a resource change" })
+    out.push(CommandInfo { name: "span", usage: "kame do span [--expand] [--depth N] [OPTIONS] [TARGET]", summary: "separate static and evaluation-dependent resources" })
+    out.push(CommandInfo { name: "tools", usage: "kame do tools [OPTIONS]\nkame do tools check [OPTIONS] TARGETS...", summary: "list referenced tools or check tools required by selected targets" })
+    out.push(CommandInfo { name: "parse", usage: "kame do parse --lang LANG [OPTIONS] [-c TEXT | -f FILE | FILE | -]", summary: "inspect a language AST or check syntax; omitted source reads stdin" })
+    out.push(CommandInfo { name: "fmt", usage: "kame do fmt [--lang LANG] [--indent tabs|spaces] [--indent-width N] [-i | -n] [FILE...]", summary: "format exact source, replace files atomically, or check differences" })
+    out.push(CommandInfo { name: "render", usage: "kame do render [-c TEXT | FILE] [--define NAME=VALUE]... [--comment STYLE] [--check]", summary: "render exact document bytes or check template syntax" })
+    out.push(CommandInfo { name: "cat", usage: "kame do cat [OPTIONS] [TARGET]", summary: "materialize one target and print file bytes or a definition value (text raw, other values as JSON) without an added newline" })
+    out.push(CommandInfo { name: "cache", usage: "kame do cache list|clean [-C DIR] [--dry-run]", summary: "inspect or remove managed cache records; clean supports dry-run" })
+    out.push(CommandInfo { name: "clean", usage: "kame do clean [-C DIR] [--dry-run]\nkame do clean [-C DIR] --keep|--release PATH...", summary: "clean unchanged historical outputs; protect paths or release ownership without deletion" })
+    out.push(CommandInfo { name: "help", usage: "kame do help [COMMAND]", summary: "show the overview or command-specific help" })
+    out
+}
+
+const GLOBAL_HELP: str = "  -o, --output MODE       ansi (default), text, or json\n      --json              alias for --output json\n      --color MODE        auto, always, or never\n      --diagnostic-format human|plain\n  -h, --help              show help\n  -V, --version           show version\n"
+const BUILD_HELP: str = "  -f, --file FILE         select/append source (repeatable in execution)\n  -c, --command TEXT      append inline source (repeatable in execution)\n  -C, --directory DIR     set working directory\n  -j, --jobs N            maximum concurrent nodes (default 1)\n  -n, --dry-run           plan/render without effects or processes\n      --watch[=MS]        rebuild after MS milliseconds without changes (default 100)\n      --cancel            cancel active work on the first detected change\n      --force             bypass freshness and cached-task hits\n      --verbose           detailed process and dependency events\n      --define NAME=VALUE override a declared value with literal text\n      --set NAME=LITERAL override with typed Kame data (no evaluation)\n      --tool NAME=PATH    select a declared executable\n      --shell SHELL       recipe shell executable/arguments (repeatable)\n      --env NAME=VALUE    replace a process environment entry\n      env/NAME=VALUE     shorthand for --env NAME=VALUE\n      NAME=VALUE         override a declared value or bind a target argument\n      --timeout MS        timeout in milliseconds\n      --retry N           retry failed commands\n      --log-limit N       retained recipe bytes per stream\n      --capture-limit N   captured substitution stdout byte limit\n"
+
+pub fn help_text(topic: str) -> str {
+    let b = ""
+    if topic == "" {
+        b.push("kame - a modern build system in the spirit of GNU Make.\n\nUsage:\n  kame [OPTIONS] [TARGET...]\n  kame [OPTIONS] INPUT... [-- ARG...]\n  kame do COMMAND [OPTIONS] [ARG...]\n\nSource discovery: ")
+        b.push("Kamefile, Makefile.km, make.km, src/km/main.km")
+        b.push(".\nWithout targets, select default; without a source or arguments, show help.\n\nBuild options:\n")
+        b.push(BUILD_HELP)
+        b.push("\nExplicit execution: -l, --lang km|kash|expr; --entry NAME; --print-result.\nCapability grants: --allow-read[=ROOTS], --allow-write[=ROOTS], --allow-run[=ROOTS], --allow-env[=NAMES]. Use --no-default-grants for explicit grants only.\n")
+    } else if topic != "do" {
+        for c in commands() {
+            if c.name == topic {
+                b.push("Usage: ")
+                b.push(c.usage)
+                b.push("\n\n")
+                b.push(c.summary)
+                b.push("\n\n")
+                break
+            }
+        }
+        if topic == "run" {
+            b.push("Source: -f, --file FILE; -c, --command TEXT; - selects stdin.\n-C, --directory DIR; -n, --dry-run suppresses effects in every language.\n--timeout MS; --capture-limit N; --verbose; --define NAME=VALUE; --set NAME=LITERAL; --tool NAME=PATH.\nRule work also accepts -j/--jobs N, --force, --retry N, --shell SHELL, --log-limit N.\nRule/Kash process environments accept --env NAME=VALUE or env/NAME=VALUE.\n")
+            b.push("-l, --lang km|kash|expr; --entry NAME selects the preceding source entry.\nFiles/-f and -c compose ordered fragments; inline input defaults to km.\n-i, --interactive reads Kash entries from stdin after any sources; on a terminal this is the REPL, also started by bare kash,\nwhere foreground commands get the terminal and cd/export/unset change the session directory and child environment.\n--login loads the Kash login profile before sources; standalone kash also accepts -l (not a language option).\nInteractive alias NAME = [\"command\" \"arg\"] defines an argv prefix invoked by bare NAME; unalias NAME removes it.\n")
+            b.push("Interactive option [-l|--local|-g|--global] [NAME [VALUE]] inspects or changes shell settings;\nlocal (default) affects this shell, global saves user defaults in the XDG kash/options file.\n")
+            b.push("km scripts emit explicit out/err effects; --print-result also displays their final value (requires km work).\nexpr and explicitly selected value entries retain result display.\nArguments after -- bind the args list; each operand remains one literal string.\nNAME=VALUE is literal configuration, even when VALUE ends in a source suffix.\n")
+        }
+        if topic == "run" || topic == "render" || topic == "shell" {
+            b.push("Capabilities: --allow-read[=ROOTS], --allow-write[=ROOTS], --allow-run[=ROOTS], --allow-env[=NAMES], --no-default-grants.\n")
+        }
+        if topic == "shell" {
+            b.push("Uses standalone kash options: -l/--login, -c/--command TEXT, -f/--file FILE, -i/--interactive.\nWith no source, open the REPL on a terminal or read piped stdin as source.\nPut -i before the source to enter the REPL afterward. Every word after the source, including --, is a literal argument.\n")
+        }
+        if topic == "parse" || topic == "fmt" {
+            b.push("-l, --lang expr|template|km|kash\n")
+        }
+        if topic == "parse" || topic == "fmt" || topic == "render" {
+            b.push("Source: -f, --file FILE; -c, --command TEXT; FILE or - (stdin).\n-C, --directory DIR resolves files/resources beneath DIR, independent of option order.\nOmitted source reads stdin; -- ends option parsing. Inline sources may be empty.\n")
+        }
+        if topic == "parse" {
+            b.push("--lang is required; --check validates without emitting an AST. Accepts exactly one source.\n")
+        }
+        if topic == "fmt" {
+            b.push("-i, --in-place replaces files atomically; -n, --check lists differences (exit 1).\n--indent-width N accepts 1..16; --comment STYLE selects template comment syntax.\n")
+            b.push("Default language: km. Multiple sources must all be files; --in-place requires files.\n--indent tabs|spaces (default tabs) requires km/kash/rule/script; width defaults to 4 and accepts 1..16, requiring spaces.\n--comment requires template language.\n")
+        }
+        if topic == "render" {
+            b.push("--define NAME=VALUE supplies literal payload; template reads need an explicit grant.\n--comment STYLE selects template comment syntax; --check emits no document.\n")
+        }
+        if topic == "plan" || topic == "inputs" || topic == "outputs" || topic == "span" {
+            b.push("--depth 0: no edges; 1: direct edges; -1: unlimited. --expand is span-only.\n")
+            if topic != "span" {
+                b.push("Default depth: unlimited. Read-only computed inputs resolve automatically. JSON: one schema-2 inspection document.\n")
+            }
+            if topic == "plan" {
+                b.push("--affected follows consumers downstream; otherwise plan follows prerequisites upstream. --verbose shows empty and unknown producer details.\n")
+            }
+            if topic == "outputs" {
+                b.push("Depth counts consumer hops. Outputs excludes the selected resource itself and unrelated prerequisites.\n")
+            }
+            if topic != "span" {
+                b.push("Source files need no producing rule. CLI path operands may omit ./; exact logical names take precedence.\n")
+            }
+        }
+        if topic == "list" {
+            b.push("No query lists all declared rule outputs, including missing artifacts and unexpanded patterns.\nA query ranks exact names, prefixes, substrings, then close spellings (including swapped letters).\nMatching is case-sensitive; ties and unfiltered results are alphabetical. No matches is an empty successful result.\nJSON: one string array. Ordinary value definitions and implicit clean are not listed.\n")
+            b.push("Human output groups Rules, Services, Tasks (cached), and Artifacts in distinct colors.\nTask/artifact status: green ok, amber out of date, red missing; muted unknown when proof is unavailable.\nA missing task has no successful cache record; required task arguments remain unknown.\n")
+        }
+        if topic == "pick" {
+            b.push("Opens fzf, otherwise sk, or --picker NAME. --picker is an executable name, not a shell command.\nTargets come first, then do commands except pick. Esc cancels (exit 130) and runs nothing.\nA target builds. plan, inputs, outputs, span, and cat ask for a target, then run; cat materializes.\nlist, tools, and help run immediately. run, kash, shell, parse, fmt, render, clean, and cache print usage.\n")
+            b.push("Source: one -f FILE or -c TEXT; -C DIR, --define NAME=VALUE, --set NAME=LITERAL, --tool NAME=PATH.\nExecution flags (-n, -j, --force, and the rest of the build set) apply to the chosen build or cat.\nRequires a terminal. Node, WASM, and Windows report FEATURE_UNSUP. Missing fzf/sk is PICK_UNAVAILABLE.\n")
+        }
+        if topic == "list" || topic == "plan" || topic == "cat" || topic == "tools" || topic == "inputs" || topic == "outputs" || topic == "span" {
+            b.push("Source: one -f FILE or -c TEXT; -C DIR, --define NAME=VALUE, --set NAME=LITERAL, --tool NAME=PATH.\n")
+            if topic != "list" {
+                b.push("NAME=VALUE overrides a declared value or binds a target argument.\n")
+            }
+            b.push("Capabilities: --allow-read[=ROOTS], --allow-write[=ROOTS], --allow-run[=ROOTS], --allow-env[=NAMES], --no-default-grants.\n")
+            if topic != "cat" {
+                b.push("Inspection never executes recipes or applies deferred writes; execution-only flags are rejected.\n")
+            }
+        }
+        if topic == "cat" {
+            b.push("One target (default when omitted); builds prerequisites before printing exact bytes.\nSupports -j/--jobs, --force, --verbose, --shell, --env, --timeout, --retry, --log-limit, --capture-limit. No --watch or dry-run.\n")
+        }
+        if topic == "tools" {
+            b.push("Listing takes no targets; check requires at least one. Options may precede the action.\n")
+        }
+        if topic == "cache" {
+            b.push("-C, --directory DIR; options may precede list/clean. -n, --dry-run previews clean without deleting records.\n")
+        }
+        if topic == "clean" {
+            b.push("-C, --directory DIR; -n, --dry-run previews removal.\n--keep PATH... protects outputs; --release PATH... retires ownership without deletion.\nProtection modes are mutually exclusive and cannot use dry-run. -- protects literal path operands.\nUnsupported hosts preserve all artifacts and fail safely.\n")
+        }
+        if topic == "render" || topic == "fmt" {
+            b.push("Comment styles (case-insensitive): auto, plain, none, html, c, hash, dash, semi, percent, powershell, batch.\n")
+        }
+    }
+    if topic == "" || topic == "do" || topic == "help" {
+        b.push("\nCommands:\n")
+        for c in commands() {
+            b.push("  ")
+            b.push(c.name)
+            b.push("  ")
+            b.push(c.summary)
+            b.push("\n")
+        }
+    }
+    b.push("\nPresentation options (all commands):\n")
+    b.push(GLOBAL_HELP)
+    b.push("\nHuman output is the default. Exact artifact/source/document bytes are never decorated.\nUse --output json for machine data: execution is JSON Lines; AST/graph/tool/cache lists are JSON documents.\n\nExamples:\n  kame\n  kame -f Build.km dist\n  kame do plan --json dist\n  kame do fmt -i Makefile.km\n  kame do run --lang expr -c '42'\n\nRun 'kame do COMMAND --help' for command-specific help.\n")
+    b
+}
+
+/// The help of a command; "" is the overview and "do" lists commands.
+pub fn write_help(topic: str, json: bool, color: bool) needs { Posix, std.os.Libc } {
+    let text = help_text(topic)
+    if !json {
+        let _ = write_fd(1, if color { with_headings(text) } else { text })
+        return
+    }
+    let usage: Vec<str> = []
+    if topic.is_empty() || topic == "do" { usage = ["kame [OPTIONS] [TARGET...]", "kame [OPTIONS] INPUT... [-- ARG...]", "kame do COMMAND [OPTIONS] [ARG...]"] }
+    let list = ""
+    for c in commands() {
+        if c.name == topic { usage.push(c.usage.clone()) }
+        list.push("${if list.is_empty() { "" } else { "," }}{\"name\":${json_text(c.name)},\"usage\":${json_text(c.usage)},\"description\":${json_text(c.summary)}}")
+    }
+    let examples: Vec<str> = ["kame do plan --json default", "kame do run --lang expr -c '42'"]
+    let _ = write_fd(1, "{\"schema\":1,\"type\":\"help\",\"topic\":${json_text(topic)},\"usage\":${json_list(usage)},\"commands\":[$list],\"options\":${json_text(GLOBAL_HELP)},\"examples\":${json_list(examples)},\"text\":${json_text(text)}}\n")
+}
+
+/// Emphasizes the first line and the headings of a help text.
+fn with_headings(text: str) -> str {
+    let out = ""
+    let first = true
+    for line in text.split("\n") {
+        if !first { out.push("\n") }
+        out.push(if first || (line.ends_with(":") && !line.starts_with(" ")) { paint("1", line) } else { line.clone() })
+        first = false
+    }
+    out
+}
+
+/// Whether a report on stdout has colours, by the last `--color` in `argv`.
+fn report_colors(argv: Vec<str>) -> bool needs { std.sys.Env, Posix } {
+    let mode = "auto"
+    for k in 0..argv.len() {
+        if argv[k] == "--" { break }
+        if argv[k].starts_with("--color=") { mode = argv[k][8..].clone() }
+        if argv[k] == "--color" && k + 1 < argv.len() { mode = argv[k + 1].clone() }
+        if argv[k] == "--output=text" || (argv[k] == "text" && k > 0 && (argv[k - 1] == "-o" || argv[k - 1] == "--output")) { return false }
+    }
+    if mode != "auto" { return mode == "always" }
+    colors_wanted(1, env_value("NO_COLOR") ?? "", env_value("CLICOLOR") ?? "", env_value("CLICOLOR_FORCE") ?? "", env_value("TERM") ?? "")
+}
+
+/// The usual environment settings, before asking whether `fd` is a terminal.
+fn colors_wanted(fd: i32, none: str, basic: str, force: str, term: str) -> bool needs { Posix } {
+    if !none.is_empty() || basic == "0" || term == "dumb" { return false }
+    (!force.is_empty() && force != "0") || Posix.isatty(fd) == 1
+}
+
+fn known_command(name: str) -> bool {
+    for c in commands() { if c.name == name { return true } }
+    false
+}

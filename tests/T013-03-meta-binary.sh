@@ -11,23 +11,23 @@ test-start "T013-03 binary contract and determinism"
 test-step "host tools are available"
 cli_require_tools
 
-test-step "the CLI under test is an executable debug build"
+test-step "the CLI under test is the build of this checkout"
 if [ -x "$KAME" ]; then
 	test-ok "CLI is executable: $(test-relpath "$KAME")"
 else
 	test-fail "CLI is not executable: $KAME"
 fi
-if printf '%s' "$KAME" | grep -q 'build/kame.debug$'; then
-	test-ok "tests run the debug build"
+if printf '%s' "$KAME" | grep -q 'dist/kame$'; then
+	test-ok "tests run the release build"
 else
 	test-fail "unexpected binary path: $KAME"
 fi
 cli_run -- --version
 cli_expect_status 0
 # Spec 009: `kame VERSION (BUILD_ID; BUILD_TIME; BUILD_MODE; RUNTIME)`.
-version_pattern="^kame $(<"$CLI_ROOT/VERSION") \([^;]*; [^;]*; [^;]*; Go\)$"
+version_pattern="^kame $(<"$CLI_ROOT/VERSION") \([^;]*; [^;]*; [^;]*; Blood\)$"
 if grep -Eq "$version_pattern" "$CLI_OUT"; then
-	test-ok "version matches kame VERSION, build metadata, and Go runtime"
+	test-ok "version matches kame VERSION, build metadata, and Blood runtime"
 else
 	test-fail "version output: $(cat -A "$CLI_OUT")"
 fi

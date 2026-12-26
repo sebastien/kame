@@ -7,7 +7,7 @@ revision: 2
 ## Purpose
 
 The POSIX host runs complete recipe scripts while streaming output and managing
-the entire process group. The Go host uses `os/exec` and platform system calls
+the entire process group. The host uses `posix_spawn` or `fork` and platform system calls
 for process creation, waiting, and signals.
 
 This specification defines the hosted POSIX adapter. Native Windows process

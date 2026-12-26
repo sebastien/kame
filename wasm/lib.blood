@@ -1,0 +1,22 @@
+// The Kame and Kash languages as a WebAssembly module without imports.
+// `kame.mjs` is its JavaScript side.
+namespace kame_wasm
+
+const LANGUAGES: [str; 4] = ["km", "kash", "expr", "template"]
+
+/// Formats (`op` 0) or parses (`op` 1) `source`. The first byte written to
+/// `out` tells whether it succeeded; the document or the diagnostics follow.
+/// Returns the size of the answer, which is cut when `out` is smaller.
+@export("kame_language")
+pub fn kame_language(op: u32, language: u32, file: u32, name: [u8], source: [u8], mut out: [u8]) -> u64 {
+    let lang = if language < 4 { LANGUAGES[language.to_u64()].clone() } else { "km" }
+    let text: Vec<u8> = []
+    text.reserve(source.len)
+    for c in source { text.push(c) }
+    let r = kame.language_of(if op == 0 { "fmt" } else { "parse" }, lang, std.text.from_utf8_lossy(name), text, file != 0)
+    let all: Vec<u8> = [if r.0 { 1 } else { 0 }]
+    all.append_copy(std.bytes.of_str(r.1))
+    let n = std.num.min(all.len(), out.len)
+    for k in 0..n { out[k] = all[k] }
+    all.len()
+}

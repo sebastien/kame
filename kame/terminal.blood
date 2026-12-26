@@ -1,0 +1,194 @@
+// Lending the controlling terminal to the commands of a recipe that its
+// metadata authorizes.
+namespace kame
+
+/// What the metadata of a recipe grants, and the terminal while it is lent.
+struct Loan {
+    tty: bool = false
+    front: bool = false
+    /// Some stage asks for it, so that others do not get it by default.
+    named_tty: bool = false
+    named_front: bool = false
+    /// Other recipes may run at the same time.
+    shared: bool = false
+    fd: i32 = -1
+    group: i32 = 0
+    modes: Vec<u64> = []
+    /// A command holds the foreground.
+    taken: bool = false
+    /// The next program that gets the terminal also gets the foreground.
+    apart: bool = false
+}
+
+fn no_loan() -> Loan { Loan {} }
+
+const UNSAID: u8 = 0
+const REFUSED: u8 = 1
+const WANTED: u8 = 2
+
+/// Whether a recipe sets `key:` on any of its stages.
+fn Vm.names_setting(vm: Vm, from: u32, to: u32, key: str) -> bool {
+    let .Some(name) = vm.h.name_ids_find(key) else { return false }
+    for n in vm.code.nodes {
+        if n.op != Op.Cmd || n.pos < from || n.pos >= to { continue }
+        let k: u64 = 0
+        while k < vm.code.count(n.a) {
+            if vm.code.item(n.a, k) == ITEM_SET && vm.code.item(n.a, k + 2) == name { return true }
+            k += 3
+        }
+    }
+    false
+}
+
+/// Reads `tty:` or `foreground:` of a stage.
+fn Vm.terminal_setting(mut vm: Vm, key: str, v: Val, node: u32) -> u8 fails { Err } {
+    let written = vm.code.nodes[node.to_u64()].op == Op.Const
+    let on: Option<bool> = match v {
+        .Bool(b) => .Some(b),
+        .Str(s) if written && vm.h.strs[s.to_u64()] == "true" => .Some(true),
+        .Str(s) if written && vm.h.strs[s.to_u64()] == "false" => .Some(false),
+        _ => .None,
+    }
+    let .Some(on) = on else { fail vm.at_setting(vm.err("EXPR_INVALID", "$key setup requires true or false", 0), key, node) }
+    if !on { return REFUSED }
+    if vm.desk.terminal || (if key == "tty" { vm.loan.tty } else { vm.loan.front }) { return WANTED }
+    let e = vm.at_setting(vm.err("CAP_DENIED", "terminal $key is not authorized for this execution", 0), key, node)
+    vm.errs.all[e.id.to_u64()].tips.push("authorize it in the rule metadata, e.g. {$key: true}; direct sessions cannot grant it")
+    fail e
+}
+
+/// Reads `timeout:` of a stage: a number, or one written as a word.
+fn Vm.seconds_of(mut vm: Vm, v: Val, node: u32) -> f64 fails { Err } {
+    let n = number(v) ?? 0.0
+    if v is .Str(s) && vm.code.nodes[node.to_u64()].op == Op.Const {
+        let text = vm.h.strs[s.to_u64()].clone()
+        n = if text.starts_with("0x") || text.starts_with("0X") { (std.num.parse_u64_radix(text[2..], 16) ?? 0).to_f64() } else { std.num.parse_f64(text) ?? 0.0 }
+    }
+    if !(n > 0.0) || !n.is_finite() { fail vm.at_setting(vm.err("EXPR_INVALID", "stage timeout requires positive finite seconds", 0), "timeout", node) }
+    n
+}
+
+/// Points `e` at the whole setting `key:` whose value is `node`.
+fn Vm.at_setting(mut vm: Vm, e: Err, key: str, node: u32) -> Err {
+    let at = vm.code.nodes[node.to_u64()].pos
+    let s = vm.source_of(at)
+    let base = vm.code.sources[s].base
+    let raw = vm.code.sources[s].text.view_of()
+    let from = (at - base).to_u64()
+    while from > 0 && (raw[from - 1] == ' ' || raw[from - 1] == '\t') { from -= 1 }
+    if from > key.len() { from -= key.len() + 1 }
+    vm.errs.all[e.id.to_u64()].pos = base + from.to_u32()
+    vm.errs.all[e.id.to_u64()].past = vm.end_of(at)
+    e
+}
+
+fn Vm.graph_err(mut vm: Vm, code: str, message: str, from: u32, to: u32) -> Err {
+    let e = vm.err(code.clone(), message.clone(), from)
+    if to > 0 { vm.errs.all[e.id.to_u64()].past = to }
+    e
+}
+
+/// Whether what runs now is a statement in the foreground.
+fn Vm.in_front(vm: Vm) -> bool { !vm.forked && !vm.cleaning && !vm.inert && vm.out_fd != MEMORY }
+
+/// Decides which stages of a graph get the terminal, and gives them its
+/// descriptor. The answer is the stage for the foreground, or -1.
+fn Vm.borrow(mut vm: Vm, mut stages: Vec<Option<Prepared>>, io: Io, from: u32, to: u32) -> i64 needs { std.os.Libc, Posix } fails { Err } {
+    let explicit = false
+    let front: i64 = -1
+    let attach: Vec<bool> = [false for _ in 0..stages.len()]
+    let any = false
+    for k in 0..stages.len() {
+        if stages[k] is .Some(p) {
+            let tty = p.setup.tty
+            if tty == WANTED || p.setup.front == WANTED { explicit = true }
+            attach[k] = tty == WANTED || tty == UNSAID && vm.loan.tty && !vm.loan.named_tty
+            if attach[k] { any = true }
+            if p.setup.front != WANTED { continue }
+            if !attach[k] && !vm.desk.terminal { fail vm.graph_err("EXPR_INVALID", "a foreground stage must also use the terminal", from, to) }
+            if front >= 0 { fail vm.graph_err("EXPR_INVALID", "only one stage can hold the terminal foreground", from, to) }
+            front = k.to_i64()
+        }
+    }
+    if !vm.in_front() {
+        if explicit { fail vm.graph_err("EXPR_INVALID", "only foreground statements can use the terminal; captures, background work and cleanup keep their pipes", from, to) }
+        return -1
+    }
+    // A session lends its terminal to every command anyway.
+    if !any || vm.desk.on { return -1 }
+    if std.os.target() is .Wasm { fail vm.graph_err("FEATURE_UNSUP", "terminal handoff is not supported on Node", from, to) }
+    let fd = (try std.os.Libc.open("/dev/tty", O_RDWR | O_CLOEXEC, 0)).ok() ?? -1
+    let modes: Vec<u64> = [0 for _ in 0..MODES]
+    if fd < 0 || Posix.tcgetattr(fd, mut modes) != 0 {
+        if fd >= 0 { let _ = Posix.close(fd) }
+        let e = vm.graph_err("HOST_FAIL", "no controlling terminal is available", from, to)
+        vm.errs.all[e.id.to_u64()].cause = "no controlling terminal is available"
+        fail e
+    }
+    vm.loan.group = Posix.tcgetpgrp(fd)
+    if vm.loan.shared && vm.loan.group != Posix.getpgid(0) {
+        let _ = Posix.close(fd)
+        fail vm.graph_err("EXPR_INVALID", "the terminal is already lent to another process graph", from, to)
+    }
+    vm.loan.fd = fd
+    vm.loan.modes = modes
+    // By default the last stage that writes there, or the first that reads.
+    if front < 0 && vm.loan.front && !vm.loan.named_front {
+        for k in 0..stages.len() { if stages[k] is .Some(p) { if attach[k] && p.io.output == io.output { front = k.to_i64() } } }
+        if front < 0 && attach[0] { if stages[0] is .Some(p) { if p.io.input == io.input { front = 0 } } }
+    }
+    for k in 0..stages.len() {
+        if !attach[k] { continue }
+        if std.mem.take(mut stages[k]) is .Some(p) {
+            if p.io.output == io.output { p.io.output = fd }
+            if p.io.error == io.error || p.io.error == io.output { p.io.error = fd }
+            if k == 0 && p.io.input == io.input && (front <= 0) { p.io.input = fd }
+            p.setup.lent = true
+            stages[k] = .Some(move p)
+        }
+    }
+    front
+}
+
+/// Gives the foreground to the program that has just started.
+fn Vm.hand_over(mut vm: Vm, pid: i32) needs { std.sys.ProcSys, Posix } {
+    vm.loan.taken = true
+    let _ = on_signal(22, 1)
+    let _ = Posix.setpgid(pid, pid)
+    let _ = Posix.tcsetpgrp(vm.loan.fd, pid)
+    let _ = on_signal(22, 0)
+    // It may have asked for the terminal a moment too early.
+    let _ = send_signal(-pid, std.os.SIGCONT)
+}
+
+/// Takes the terminal back as it was, once the graph has ended.
+fn Vm.give_back(mut vm: Vm) needs { std.sys.ProcSys, Posix } {
+    if vm.loan.fd < 0 { return }
+    // Changing it from another group stops a process that does not ignore this.
+    let _ = on_signal(22, 1)
+    let _ = Posix.tcsetattr(vm.loan.fd, 1, vm.loan.modes)
+    if vm.loan.taken { let _ = Posix.tcsetpgrp(vm.loan.fd, vm.loan.group) }
+    let _ = on_signal(22, 0)
+    let _ = Posix.close(vm.loan.fd)
+    vm.loan.fd = -1
+    vm.loan.taken = false
+}
+
+/// Whether a program or graph has anything to do with the terminal.
+fn Vm.may_borrow(vm: Vm, s: Setup) -> bool { vm.loan.tty || s.tty == WANTED || s.front == WANTED }
+
+/// Whether a stage that is no program asks for the terminal.
+fn Vm.asks_terminal(vm: Vm, id: u32) -> bool {
+    let n = vm.code.nodes[id.to_u64()]
+    if n.op != Op.Cmd || vm.external(id) || n.b == NONE { return false }
+    let k: u64 = 0
+    while k < vm.code.count(n.a) {
+        if vm.code.item(n.a, k) == ITEM_SET {
+            let key = vm.h.names[vm.code.item(n.a, k + 2).to_u64()]
+            let x = vm.code.nodes[vm.code.item(n.a, k + 1).to_u64()]
+            if (key == "tty" || key == "foreground") && x.op == Op.Const { if vm.code.consts[x.a.to_u64()] is .Str(s) { if vm.h.strs[s.to_u64()] == "true" { return true } } }
+        }
+        k += 3
+    }
+    false
+}

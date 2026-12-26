@@ -55,6 +55,6 @@ test-step "scripts"
 parse_matrix "$(lang_fixture script)" km
 
 test-step "target templates are excluded from the CLI parse matrix"
-test_log_message "tests/data/lang/template/target has no do parse language; Go fixture tests cover target parsing"
+test_log_message "tests/data/lang/template/target has no do parse language; the language tests cover target parsing"
 
 test-end

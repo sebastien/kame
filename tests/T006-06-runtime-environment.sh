@@ -12,8 +12,6 @@ wasm_wrapper=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 for backend in native wasm; do
  project="$TMPDIR/$backend"
  mkdir -p "$project"
-  # Bash supplies different '_' and SHLVL values for foreground/background commands.
-  # Keep the child environment equal when comparing a warm build with a watch.
   if [ "$backend" = native ]; then runner=(env _=kame-environment-test SHLVL=1 "$CLI_BIN"); else runner=(env _=kame-environment-test SHLVL=1 node "$wasm_wrapper"); fi
   # Explicit grants select the unified runner. Give those cache checks a
   # terminal on stdin so they do not supply an opaque build input.
@@ -196,7 +194,7 @@ KM
  MODE=ambient "${runner[@]}" -C "$project" ./output > "$project/out" 2> "$project/err"
  if [ "$(cat "$project/file-runs")" = xxxx ] && [ "$(cat "$project/output")" = ambient ]; then test-ok "$backend replaced output invalidates context stamp"; else test-fail "$backend replacement context freshness"; fi
  test-step "$backend rebuilds with a corrupt context record"
- if [ "$backend" = native ]; then record_dir="$project/.kame/cache/file-context"; else record_dir="$project/.kame/cache/host"; fi
+ record_dir="$project/.kame/cache/file-context"
   for record in "$record_dir"/*; do if [ -f "$record" ]; then printf corrupt > "$record"; fi; done
  MODE=ambient "${runner[@]}" -C "$project" ./output > "$project/out" 2> "$project/err"
   if [ "$(cat "$project/file-runs")" = xxxxx ]; then test-ok "$backend corrupt context stamp rebuilds"; else test-fail "$backend corrupt context accepted"; fi
@@ -314,6 +312,7 @@ KM
   mkdir -p "$child_env"
   cat > "$child_env/Makefile.km" <<'KM'
 SHELL = "sh"
+ENV_INPUTS = ["ENV_SIGNATURE_BINARY"]
 rule ./shell-file : ./input
 	printf %s "$ENV_SIGNATURE_BINARY" > @{outputs.0}; printf x >> shell-file-runs
 task cached shell-task : ./input
@@ -345,6 +344,13 @@ SH
     output="${target#./}"
     if [ "$(cat "$child_env/$output")" = second ] && [ "$(cat "$child_env/$output-runs")" = xx ]; then test-ok "$backend $target tracks binary getenv without a Kame read"; else test-fail "$backend $target ignored or failed to reuse its child snapshot"; fi
   done
+  test-step "$backend ignores inherited variables that nobody monitors"
+  for value in first second; do
+    ENV_SIGNATURE_BINARY=second ENV_UNMONITORED="$value" SHLVL="$RANDOM" "${runner[@]}" -C "$child_env" ./kash-file > "$project/out" 2> "$project/err"
+  done
+  if [ "$(cat "$child_env/kash-file-runs")" = xx ]; then test-ok "$backend an unmonitored variable causes no rebuild"; else test-fail "$backend rebuilt for an unmonitored variable"; fi
+  ENV_SIGNATURE_BINARY=second ENV_UNMONITORED=third KAME_ENV_INPUTS=ENV_UNMONITORED "${runner[@]}" -C "$child_env" ./kash-file > "$project/out" 2> "$project/err"
+  if [ "$(cat "$child_env/kash-file-runs")" = xxx ]; then test-ok "$backend KAME_ENV_INPUTS adds to the monitored set"; else test-fail "$backend ignored KAME_ENV_INPUTS"; fi
   test-step "$backend tracks loader, PATH and locale inputs"
   for assignment in "PATH=$PATH:/unused-signature-path" "LD_LIBRARY_PATH=/unused-signature-library" "LC_ALL=C" "LANG=C"; do
     for repeat in 1 2; do

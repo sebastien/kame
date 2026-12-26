@@ -46,7 +46,7 @@ modules and templates. The other specifications refine their own areas, and
 | [007 Library](007-library.md) | Standard operations and effects, data-last signatures |
 | [008 Cache](008-cache.md) | Identity, signatures, records, publication, locking and eviction |
 | [009 CLI](009-cli.md) | Invocation, inspection, execution, output and exit status |
-| [010 WebAssembly](010-wasm.md) | Freestanding ABI, host requests, buffers and wrapper behavior |
+| [010 WebAssembly](010-wasm.md) | The runner on Node: artifacts, host and CLI contract |
 | [011 Diagnostics](011-diagnostics.md) | Codes, severity, source locations and rendering |
 | [012 Streams](012-streams.md) | Sources, batches, subscriptions, backpressure, generators and ownership |
 | [013 Conformance tests](013-tests.md) | Harness, fixtures, determinism and memory-safety requirements |
@@ -56,14 +56,14 @@ modules and templates. The other specifications refine their own areas, and
 | [017 Kash](017-kash.md) | Action context: words, typed argv, process graphs, functions, control flow and lifetime |
 | [018 Source style](018-source-style.md) | Canonical formatting and author conventions |
 | [020 Watch](020-watch.md) | Retained roots and services, resource invalidation and source reload |
-| [021 Compiler provisioning](021-cosmocc-provisioning.md) | Pinned Cosmocc archives and verified installation |
+| [021 Compiler provisioning](021-cosmocc-provisioning.md) | Retired |
 | [022 Target arguments](022-target-arguments.md) | Required/defaulted named arguments and identity |
 | [023 Wildcard sources](023-wildcard-sources.md) | Shared lazy glob dependencies and membership updates |
 | [024 Managed services](024-managed-services.md) | Provisioning, readiness, health, restart and shutdown |
 | [025 Generated declarations](025-generated-declarations.md) | Rule values, `generate`, declaration-time control flow, tracked discovery and provenance |
 | [026 Performance](026-runtime-performance.md) | Borrowing, lookup allocation and traversal requirements |
 | [027 Presentation](027-job-presentation.md) | Bounded job/process display and lifecycle output |
-| [028 Embedding APIs](028-embedding-apis.md) | JavaScript/WASM and asynchronous Python/CLI interfaces |
+| [028 Embedding APIs](028-embedding-apis.md) | Asynchronous Python/CLI client; formatting and parsing from JavaScript |
 | [029 Pattern extensions](029-pattern-extensions.md) | Anonymous, positional and regex captures |
 | [030 Template extensions](030-template-extensions.md) | Labels, matching, trimming, inference and loop bindings |
 | [031 Resource protocols](031-resource-protocols.md) | Canonical file/memory URIs, grants and host mappings |

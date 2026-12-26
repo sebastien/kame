@@ -1,0 +1,117 @@
+// Capability grants: which files, programs and variables a session may use.
+namespace kame
+
+/// `here` grants the current directory, following `cd`.
+pub struct Grant { pub all: bool, pub here: bool, pub roots: Vec<str> }
+
+pub fn Grant.none() -> Grant { Grant { all: false, here: false, roots: [] } }
+pub fn Grant.any() -> Grant { Grant { all: true, here: false, roots: [] } }
+pub fn Grant.local() -> Grant { Grant { all: false, here: true, roots: [] } }
+
+pub struct Grants { pub read: Grant, pub write: Grant, pub run: Grant, pub env: Grant, pub start: str }
+
+pub fn Grants.open() -> Grants { Grants { read: Grant.any(), write: Grant.any(), run: Grant.any(), env: Grant.any(), start: "" } }
+
+fn within(root: str, path: str) -> bool { root == "/" || path == root || path.starts_with("$root/") }
+
+/// Resolves symbolic links in the longest existing prefix of `path`, so a link
+/// inside a granted directory cannot lead outside it.
+fn real_path(path: str) -> str needs { std.os.Libc, Posix } {
+    let head = path.clone()
+    let tail = ""
+    while true {
+        let p = resolve_links(head)
+        if !p.is_empty() { return if tail.is_empty() { p } else if p == "/" { "/$tail" } else { "$p/$tail" } }
+        if head == "/" || !head.contains("/") { return path.clone() }
+        let base = basename(head)
+        tail = if tail.is_empty() { base } else { "$base/$tail" }
+        head = dirname(head)
+    }
+    path.clone()
+}
+
+fn Vm.granted(vm: Vm, g: Grant, path: str) -> bool needs { std.os.Libc, Posix } {
+    if g.all { return true }
+    let full = normalize(absolute(vm.dir, path))
+    let real = real_path(full)
+    if g.here && (within(real_path(vm.dir), real) || within(real_path(vm.caps.start), real)) { return true }
+    for r in g.roots { if within(real_path(r), real) { return true } }
+    false
+}
+
+/// `op` is an operation name, or "" for a redirection.
+fn Vm.may_read(vm: Vm, path: str) -> bool needs { std.os.Libc, Posix } { vm.caps.read.all || vm.granted(vm.caps.read, path) }
+
+pub fn Vm.need_read(mut vm: Vm, path: str, op: str, pos: u32) needs { std.os.Libc, Posix } fails { Err } {
+    if vm.caps.read.all || vm.granted(vm.caps.read, path) { return }
+    // The programs of the recipe can open what its rule consumes. An operation
+    // that nothing was granted for stays refused.
+    let some = op.is_empty() || vm.caps.read.here || !vm.caps.read.roots.is_empty()
+    if some && vm.caps.run.all && vm.lent.contains(normalize(absolute(vm.dir, path))) { return }
+    if op.is_empty() { fail vm.err("CAP_DENIED", "redirection access denied", pos) }
+    if op == "publish!" { fail vm.err("CAP_DENIED", "publication access denied", pos) }
+    fail vm.err("CAP_DENIED", if vm.caps.read.here || !vm.caps.read.roots.is_empty() { "read access denied; grant the required path with --allow-read=ROOT" } else { "`$op` requires a capability that was not granted; grant read access with --allow-read=ROOT" }, pos)
+}
+
+/// The refusal of an operation that nothing at all was granted for. It comes
+/// before any complaint about the operands.
+fn Vm.ungranted(mut vm: Vm, op: Lib, pos: u32) -> Option<Err> {
+    let grant = match op {
+        .Read | .Exists | .Files | .Dirs | .Wildcard | .Readlink | .Stat | .Lstat | .Publish => vm.caps.read.clone(),
+        .WriteFile => vm.caps.write.clone(),
+        .Run | .RunCapture | .Sh | .PipeRun => vm.caps.run.clone(),
+        .Env => vm.caps.env.clone(),
+        _ => { return .None }
+    }
+    if grant.all || grant.here || !grant.roots.is_empty() { return .None }
+    if op == Lib.Env { return (try vm.need_env("", false, pos)).err() }
+    let what = if op == Lib.Run || op == Lib.RunCapture || op == Lib.PipeRun { "command substitution requires run capability" } else { "`${op.name()}` requires a capability that was not granted" }
+    if op != Lib.Sh && op != Lib.WriteFile && what.starts_with("`") { what.push("; grant read access with --allow-read=ROOT") }
+    .Some(vm.err("CAP_DENIED", what, pos))
+}
+
+pub fn Vm.need_write(mut vm: Vm, path: str, op: str, pos: u32) needs { std.os.Libc, Posix } fails { Err } {
+    if vm.caps.write.all || vm.granted(vm.caps.write, path) { return }
+    if op.is_empty() { fail vm.err("CAP_DENIED", "redirection access denied", pos) }
+    if op != "publish!" && !vm.caps.write.here && vm.caps.write.roots.is_empty() { fail vm.err("CAP_DENIED", "`$op` requires a capability that was not granted", pos) }
+    fail vm.err("CAP_DENIED", if op == "publish!" { "publication access denied" } else { "write access denied" }, pos)
+}
+
+/// Whatever runs may look at its whole environment, save what the recipe set
+/// itself and the `vars` of the command.
+pub fn Vm.note_env(mut vm: Vm, vars: Vec<(str, Option<str>)>) needs { Posix, std.os.Libc } {
+    if !vm.trace.on { return }
+    let own: Vec<str> = []
+    for v in vars { if !own.contains(v.0) { own.push(v.0.clone()) } }
+    for k in vm.trace.env_mark..vm.env_log.len() { if vm.env_log[k].0 != "\0" && !own.contains(vm.env_log[k].0) { own.push(vm.env_log[k].0.clone()) } }
+    own.sort()
+    vm.note('E', joined(own, " "))
+}
+
+/// The same for a script of another shell. The variables that its text names
+/// count too, marked with `+`.
+fn Vm.note_script_env(mut vm: Vm, text: str) needs { Posix, std.os.Libc } {
+    if vm.trace.on { vm.note('E', joined(["+$x" for x in env_names(text)], " ")) }
+}
+
+/// Whether the running recipe gave the variable its present value.
+fn Vm.set_here(vm: Vm, name: str) -> bool {
+    let end = vm.env_log.len()
+    for h in vm.hidden { if h.0 == name { end = std.num.min(end, h.2) } }
+    for k in vm.trace.env_mark..end { if vm.env_log[k].0 == name { return true } }
+    false
+}
+
+pub fn Vm.need_run(mut vm: Vm, name: str, pos: u32) needs { std.os.Libc, Posix } fails { Err } {
+    if vm.caps.run.all { return }
+    if vm.caps.run.roots.is_empty() { fail vm.err("CAP_DENIED", "command substitution requires run capability", pos) }
+    if !name.contains("/") { fail vm.err("CAP_DENIED", "executable access denied; PATH lookup requires unrestricted run capability", pos) }
+    if !vm.granted(vm.caps.run, name) { fail vm.err("CAP_DENIED", "executable access denied", pos) }
+}
+
+pub fn Vm.need_env(mut vm: Vm, name: str, bare: bool, pos: u32) fails { Err } {
+    if vm.caps.env.all || vm.caps.env.roots.contains(name) { return }
+    let e = vm.err("CAP_DENIED", if !bare && vm.caps.env.roots.is_empty() { "environment-read access denied" } else if bare { "environment-read access denied for $name; no definition of $name is in scope" } else { "environment-read access denied for $name" }, pos)
+    vm.errs.all[e.id.to_u64()].tips.push("Use --allow-env=NAME to grant reads for that name. Definition configuration and child environment settings do not authorize environment reads.")
+    fail e
+}

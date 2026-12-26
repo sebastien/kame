@@ -134,11 +134,9 @@ the authored output location.
 
 ## Recursion limit
 
-Nested evaluation is limited to 256 expression frames and exceeding it fails
-with `EVAL_DEPTH`. Frames count nested expressions, not calls: one recursive
-call through `if` uses two, and each enclosing operation or callback adds more.
-The limit is the same on native and WASM hosts, and is chosen to stay well
-inside a WASM engine's 1 MiB call stack.
+Nested evaluation is limited to 1000 open calls and operations, and to 250 on
+Node, whose stack is smaller. Exceeding it fails with `EVAL_DEPTH`. Definitions
+that must work on both should not recurse more than about 120 times.
 
 ## Truth and emptiness
 

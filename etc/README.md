@@ -1,9 +1,10 @@
 # Package definitions
 
-- `kame.rb`: Homebrew formula. Installs the version-pinned native binary as `kame`.
+- `kame.rb`: Homebrew formula. Installs the version-pinned native binary as `kame`, on
+  Linux from the next release on.
   Copy it to a Homebrew tap's `Formula/kame.rb` and install from that tap.
 - `kame.json`: Scoop manifest. Extracts the Windows bundle, installs its Node
-  dependency, and exposes `kame.exe` as `kame`. Install with `scoop install ./etc/kame.json`
+  dependency, and exposes its launcher as `kame`. Install with `scoop install ./etc/kame.json`
   from a checkout, or publish it in a Scoop bucket.
 
 These definitions are checked into the repository, not attached to releases.

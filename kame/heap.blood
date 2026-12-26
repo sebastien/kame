@@ -1,0 +1,751 @@
+// Typed value heap. A `Val` is a 16-byte `Copy` handle, so passing, storing
+// and capturing values never copies their contents. Objects live in per-kind
+// slot tables recycled by a mark-sweep collector that runs only at statement
+// boundaries, with roots enumerated by the VM.
+namespace kame
+
+@derive(Copy)
+pub enum Val {
+    Nil
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(u32)
+    Path(u32)
+    Pat(u32)
+    Sym(u32)
+    Bytes(u32)
+    List(u32)
+    Rec(u32)
+    Func(u32)
+    Op(Lib)
+    /// A pending generator call: a list of the function and its arguments.
+    Stream(u32)
+    Rule(u32)
+    Job(u32)
+    Cell(u32)
+    /// A reserved binding that has not been initialized.
+    Unset
+}
+
+/// Names that a record key must quote.
+fn guarded(s: str) -> bool {
+    match s {
+        "from" | "if" | "else" | "for" | "in" | "let" | "def" | "set" | "true" | "false" | "nil" | "return" | "with" | "yield" | "match" | "and" | "or" | "include" | "import" | "export" | "rule" | "task" | "service" | "as" | "while" | "break" | "continue" | "exit" | "defer" | "generate" | "then" | "elif" | "stream" => true,
+        _ => false,
+    }
+}
+
+/// Ordered record; keys are interned names.
+pub struct Rec { pub keys: Vec<u32>, pub vals: Vec<Val> }
+
+/// A closure: a compiled prototype plus captured cells.
+pub struct Func { pub proto: u32, pub caps: Vec<Val> }
+
+pub struct Heap {
+    /// JSON records keep their insertion order instead of sorting keys.
+    pub keep_order: bool
+    /// JSON text writes nil as `nil`.
+    pub nils: bool = false
+    pub strs: Vec<str>
+    pub lists: Vec<Vec<Val>>
+    pub recs: Vec<Rec>
+    pub blobs: Vec<Vec<u8>>
+    pub funcs: Vec<Func>
+    pub cells: Vec<Val>
+    pub names: Vec<str>
+    name_ids: Map<str, u32>
+    free: [Vec<u32>; 6]
+    marks: [Vec<u8>; 6]
+    work: Vec<Val>
+    /// Approximate allocation since the last collection, in bytes.
+    pub debt: u64
+    pub threshold: u64
+}
+
+const K_STR: u64 = 0
+const K_LIST: u64 = 1
+const K_REC: u64 = 2
+const K_BLOB: u64 = 3
+const K_FUNC: u64 = 4
+const K_CELL: u64 = 5
+const GC_FLOOR: u64 = 4194304
+
+pub fn Heap.new() -> Heap {
+    Heap {
+        keep_order: false,
+        strs: [], lists: [], recs: [], blobs: [], funcs: [], cells: [], names: [], name_ids: Map.new(),
+        free: [[], [], [], [], [], []], marks: [[], [], [], [], [], []], work: [], debt: 0, threshold: GC_FLOOR,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Allocation
+
+pub fn Heap.text(mut h: Heap, move s: str) -> u32 {
+    h.debt += 24
+    if s.len() > 23 { h.debt += s.len() }
+    if h.free[K_STR].try_pop() is .Some(id) {
+        h.strs[id.to_u64()] = s
+        return id
+    }
+    h.strs.push(s)
+    (h.strs.len() - 1).to_u32()
+}
+
+pub fn Heap.str(mut h: Heap, move s: str) -> Val { Val.Str(h.text(move s)) }
+
+pub fn Heap.list(mut h: Heap, move xs: Vec<Val>) -> Val {
+    h.debt += 24 + xs.len() * 16
+    if h.free[K_LIST].try_pop() is .Some(id) {
+        h.lists[id.to_u64()] = xs
+        return Val.List(id)
+    }
+    h.lists.push(xs)
+    Val.List((h.lists.len() - 1).to_u32())
+}
+
+pub fn Heap.rec(mut h: Heap, move r: Rec) -> Val {
+    h.debt += 48 + r.keys.len() * 20
+    if h.free[K_REC].try_pop() is .Some(id) {
+        h.recs[id.to_u64()] = r
+        return Val.Rec(id)
+    }
+    h.recs.push(r)
+    Val.Rec((h.recs.len() - 1).to_u32())
+}
+
+pub fn Heap.blob(mut h: Heap, move b: Vec<u8>) -> Val {
+    h.debt += 24 + b.len()
+    if h.free[K_BLOB].try_pop() is .Some(id) {
+        h.blobs[id.to_u64()] = b
+        return Val.Bytes(id)
+    }
+    h.blobs.push(b)
+    Val.Bytes((h.blobs.len() - 1).to_u32())
+}
+
+pub fn Heap.func(mut h: Heap, proto: u32, move caps: Vec<Val>) -> Val {
+    h.debt += 32 + caps.len() * 16
+    if h.free[K_FUNC].try_pop() is .Some(id) {
+        h.funcs[id.to_u64()] = Func { proto, caps }
+        return Val.Func(id)
+    }
+    h.funcs.push(Func { proto, caps })
+    Val.Func((h.funcs.len() - 1).to_u32())
+}
+
+pub fn Heap.cell(mut h: Heap, v: Val) -> Val {
+    h.debt += 16
+    if h.free[K_CELL].try_pop() is .Some(id) {
+        h.cells[id.to_u64()] = v
+        return Val.Cell(id)
+    }
+    h.cells.push(v)
+    Val.Cell((h.cells.len() - 1).to_u32())
+}
+
+/// Interns a permanent name (record keys, symbols, bindings).
+pub fn Heap.name(mut h: Heap, s: str) -> u32 {
+    if h.name_ids.lookup_str(s) is .Some(id) { return id }
+    let id = h.names.len().to_u32()
+    h.names.push(s.clone())
+    h.name_ids.insert(s.clone(), id)
+    id
+}
+
+/// The id of an already interned name.
+pub fn Heap.name_ids_find(h: Heap, s: str) -> Option<u32> { h.name_ids.lookup_str(s) }
+
+// ---------------------------------------------------------------------------
+// Access
+
+pub fn Heap.s(h: Heap, id: u32) -> view str from { h } { h.strs[id.to_u64()] }
+pub fn Heap.xs(h: Heap, id: u32) -> view Vec<Val> from { h } { h.lists[id.to_u64()] }
+
+pub fn Rec.new() -> Rec { Rec { keys: [], vals: [] } }
+
+pub fn Rec.find(r: Rec, key: u32) -> Option<Val> {
+    let k: u64 = 0
+    while k < r.keys.len() {
+        if r.keys[k] == key { return .Some(r.vals[k]) }
+        k += 1
+    }
+    .None
+}
+
+/// Replaces at the existing position or appends.
+pub fn Rec.put(mut r: Rec, key: u32, v: Val) {
+    let k: u64 = 0
+    while k < r.keys.len() {
+        if r.keys[k] == key {
+            r.vals[k] = v
+            return
+        }
+        k += 1
+    }
+    r.keys.push(key)
+    r.vals.push(v)
+}
+
+pub fn Heap.field(h: Heap, v: Val, key: str) -> Option<Val> {
+    let .Rec(id) = v else { return .None }
+    if h.name_ids.lookup_str(key) is .Some(k) { h.recs[id.to_u64()].find(k) } else { .None }
+}
+
+pub fn Val.truthy(v: Val) -> bool {
+    match v {
+        .Nil => false,
+        .Bool(b) => b,
+        _ => true,
+    }
+}
+
+pub fn Val.kind(v: Val) -> str {
+    match v {
+        .Nil => "nil",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Float(_) => "float",
+        .Str(_) => "string",
+        .Path(_) => "path",
+        .Pat(_) => "pattern",
+        .Sym(_) => "symbol",
+        .Bytes(_) => "bytes",
+        .List(_) => "list",
+        .Rec(_) => "record",
+        .Func(_) | .Op(_) => "callable",
+        .Stream(_) => "stream",
+        .Rule(_) => "rule",
+        .Job(_) => "process",
+        .Cell(_) | .Unset => "uninitialized",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Text
+
+/// Shortest round-trip decimal, with an exponent outside 1e-4..1e6.
+pub fn push_float(mut out: std.bytes.Bytes, x: f64) {
+    if x == 0.0 {
+        out.push_str(if 1.0 / x < 0.0 { "-0" } else { "0" })
+        return
+    }
+    if x == x.trunc() && x < 1e6 && x > -1e6 {
+        out.push_i64(x.to_i64())
+        return
+    }
+    let raw = "$x"
+    let b: [u8] = raw
+    // Split into digits and decimal exponent, then lay out again.
+    let digits: Vec<u8> = []
+    let exp: i64 = 0
+    let point: Option<u64> = .None
+    let k: u64 = 0
+    if b.len() > 0 && b[0] == '-' {
+        out.push_byte('-')
+        k = 1
+    }
+    while k < b.len() {
+        let c = b[k]
+        if c == '.' { point = .Some(digits.len()) } else if c == 'e' || c == 'E' {
+            let at = k + 1
+            if at < b.len() && b[at] == '+' { at += 1 }
+            exp = std.num.parse_i64(raw[at..]) ?? 0
+            break
+        } else if std.text.is_ascii_digit(c) { digits.push(c) } else {
+            out.push_str(raw)
+            return
+        }
+        k += 1
+    }
+    let int_len = (point ?? digits.len()).to_i64() + exp
+    let lead: u64 = 0
+    while lead + 1 < digits.len() && digits[lead] == '0' { lead += 1 }
+    digits.drop_front(lead)
+    int_len -= lead.to_i64()
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    let n = digits.len().to_i64()
+    let e10 = int_len - 1
+    if e10 < -4 || e10 >= 6 {
+        out.push_byte(digits[0])
+        if n > 1 {
+            out.push_byte('.')
+            out.push_bytes(digits[1..])
+        }
+        out.push_byte('e')
+        out.push_byte(if e10 < 0 { '-' } else { '+' })
+        let m = (if e10 < 0 { -e10 } else { e10 })
+        if m < 10 { out.push_byte('0') }
+        out.push_i64(m)
+    } else if int_len <= 0 {
+        out.push_str("0.")
+        for _ in 0..(-int_len).to_u64() { out.push_byte('0') }
+        out.push_bytes(digits)
+    } else if n <= int_len {
+        out.push_bytes(digits)
+        for _ in 0..(int_len - n).to_u64() { out.push_byte('0') }
+    } else {
+        out.push_bytes(digits[..int_len.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(digits[int_len.to_u64()..])
+    }
+}
+
+/// Appends a textual scalar; false when the value has no scalar text.
+pub fn Heap.push_scalar(h: Heap, mut out: std.bytes.Bytes, v: Val) -> bool {
+    match v {
+        .Path(id) => {
+            if is_uri(h.strs[id.to_u64()]) { return false }
+            out.push_str(h.strs[id.to_u64()])
+        }
+        .Str(id) | .Pat(id) => out.push_str(h.strs[id.to_u64()]),
+        .Int(n) => out.push_i64(n),
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Float(x) => push_float(mut out, x),
+        .Sym(n) => out.push_str(h.names[n.to_u64()]),
+        .Nil => {}
+        _ => { return false }
+    }
+    true
+}
+
+/// Interpolation text: atoms as text, lists joined with spaces and records in
+/// the standard display format.
+pub fn Heap.push_interp(h: Heap, mut out: std.bytes.Bytes, v: Val) -> bool {
+    if h.push_scalar(mut out, v) { return true }
+    match v {
+        .List(id) => {
+            let first = true
+            for x in h.lists[id.to_u64()] {
+                if !first { out.push_byte(' ') }
+                first = false
+                if !h.push_interp(mut out, x) { return false }
+            }
+            true
+        }
+        .Bytes(id) => {
+            out.push_bytes(h.blobs[id.to_u64()])
+            true
+        }
+        .Rec(_) => h.push_source(mut out, v),
+        .Op(op) => {
+            out.push_str("<operation:")
+            out.push_str(op.name())
+            out.push_str(">")
+            true
+        }
+        .Func(_) => {
+            out.push_str("<callable>")
+            true
+        }
+        _ => false,
+    }
+}
+
+fn is_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || !(std.text.is_ascii_alpha(b[0]) || b[0] == '_') { return false }
+    let k: u64 = 1
+    while k < b.len() {
+        if !name_byte(b[k]) { return false }
+        k += 1
+    }
+    true
+}
+
+@inline
+fn name_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' }
+
+fn push_quoted(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    for k in 0..b.len {
+        let c = b[k]
+        if c == '$' && k + 1 < b.len && b[k + 1] == '{' { out.push_byte('\\') }
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push_byte(c),
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Canonical expression source; false for runtime-only values.
+pub fn Heap.push_source(h: Heap, mut out: std.bytes.Bytes, v: Val) -> bool {
+    match v {
+        .Nil => out.push_str("nil"),
+        .Str(id) => push_quoted(mut out, h.strs[id.to_u64()]),
+        .Path(id) if is_uri(h.strs[id.to_u64()]) => out.push_str(h.strs[id.to_u64()]),
+        .Sym(n) => {
+            out.push_byte(':')
+            out.push_str(h.names[n.to_u64()])
+        }
+        .List(id) => {
+            out.push_byte('[')
+            let first = true
+            for x in h.lists[id.to_u64()] {
+                if !first { out.push_str(", ") }
+                first = false
+                if !h.push_source(mut out, x) { return false }
+            }
+            out.push_byte(']')
+        }
+        .Rec(id) => {
+            out.push_byte('{')
+            let r = h.recs[id.to_u64()]
+            for k in 0..r.keys.len() {
+                if k > 0 { out.push_str(", ") }
+                let name = h.names[r.keys[k].to_u64()]
+                if is_name(name) && !guarded(name) { out.push_str(name) } else { push_quoted(mut out, name) }
+                out.push_str(": ")
+                if !h.push_source(mut out, r.vals[k]) { return false }
+            }
+            out.push_byte('}')
+        }
+        .Float(x) => {
+            let at = out.len()
+            push_float(mut out, x)
+            let whole = x.is_finite()
+            for k in at..out.len() { if out.byte(k) == '.' || out.byte(k) == 'e' { whole = false } }
+            if whole { out.push_str(".0") }
+        }
+        .Pat(id) => {
+            let s = h.strs[id.to_u64()]
+            if s.starts_with("./") || s.starts_with("../") || s.starts_with("/") || s.contains("://") { out.push_str(s) } else {
+                out.push_str("(std/pattern ")
+                push_quoted(mut out, s)
+                out.push_byte(')')
+            }
+        }
+        .Path(id) => {
+            let s = h.strs[id.to_u64()]
+            if !(s.starts_with("/") || s.starts_with("./") || s.starts_with("../") || s.starts_with("~/")) {
+                // No literal spells a path without a root, but joining gives it.
+                if s.is_empty() || normalize(s) != s { return false }
+                out.push_str("(std/joinpath \"fmt-root\" ../$${")
+                push_quoted(mut out, s)
+                out.push_str("})")
+                return true
+            }
+            for c in std.bytes.of_str(s) {
+                match c {
+                    ' ' | '*' | '?' | '[' | ']' | '{' | '}' | '(' | ')' | ';' | ',' | '#' | '\t' | '\\' => out.push_byte('\\'),
+                    _ => {}
+                }
+                out.push_byte(c)
+            }
+        }
+        .Bytes(_) => { return false }
+        _ => { return h.push_scalar(mut out, v) }
+    }
+    true
+}
+
+pub fn push_json_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let b: [u8] = s
+    let from: u64 = 0
+    let k: u64 = 0
+    while k < b.len() {
+        let c = b[k]
+        if c >= 32 && c != '"' && c != '\\' && c != 127 {
+            k += 1
+            continue
+        }
+        out.push_bytes(b[from..k])
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            127 => out.push_byte(c),
+            _ => {
+                out.push_str("\\u")
+                out.push_hex(c.to_u64(), 4, std.enc.Case.Lower)
+            }
+        }
+        k += 1
+        from = k
+    }
+    out.push_bytes(b[from..])
+    out.push_byte('"')
+}
+
+/// Whether `v` is or holds a path, which plain JSON cannot tell from text.
+fn Heap.holds_path(h: Heap, v: Val) -> bool {
+    match v {
+        .Path(_) => { return true }
+        .List(id) => { for x in h.lists[id.to_u64()] { if h.holds_path(x) { return true } } }
+        .Rec(id) => { for x in h.recs[id.to_u64()].vals { if h.holds_path(x) { return true } } }
+        _ => {}
+    }
+    false
+}
+
+/// JSON with stable lexical key order; false for incompatible values.
+pub fn Heap.push_json(h: Heap, mut out: std.bytes.Bytes, v: Val) -> bool {
+    match v {
+        .Nil => out.push_str(if h.nils { "nil" } else { "null" }),
+        .Sym(id) if h.nils => {
+            out.push_byte(':')
+            out.push_str(h.names[id.to_u64()])
+        }
+        .Path(id) => {
+            if is_uri(h.strs[id.to_u64()]) { return false }
+            push_json_text(mut out, h.strs[id.to_u64()])
+        }
+        .Str(id) => push_json_text(mut out, h.strs[id.to_u64()]),
+        .Bool(_) | .Int(_) => { h.push_scalar(mut out, v) }
+        .Float(x) => {
+            if !x.is_finite() { return false }
+            push_float(mut out, if x == 0.0 { 0.0 } else { x })
+        }
+        .List(id) => {
+            out.push_byte('[')
+            let first = true
+            for x in h.lists[id.to_u64()] {
+                if !first { out.push_byte(',') }
+                first = false
+                if !h.push_json(mut out, x) { return false }
+            }
+            out.push_byte(']')
+        }
+        .Rec(id) => {
+            let r = h.recs[id.to_u64()]
+            let order: Vec<u64> = [k for k in 0..r.keys.len()]
+            if !h.keep_order { order.sort_by { a, b => std.text.cmp(h.names[r.keys[a].to_u64()], h.names[r.keys[b].to_u64()]) } }
+            out.push_byte('{')
+            let first = true
+            for k in order {
+                if !first { out.push_byte(',') }
+                first = false
+                push_json_text(mut out, h.names[r.keys[k].to_u64()])
+                out.push_byte(':')
+                if !h.push_json(mut out, r.vals[k]) { return false }
+            }
+            out.push_byte('}')
+        }
+        _ => { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Equality and order
+
+/// Exact comparison: large integers have no equal double at 2^63.
+fn same_number(n: i64, x: f64) -> bool { n.to_f64() == x && x < 9223372036854775808.0 && x.to_i64() == n }
+
+/// Whether equality is defined for a value and everything it contains.
+pub fn Heap.comparable(h: Heap, v: Val) -> bool {
+    match v {
+        .Func(_) | .Op(_) | .Pat(_) | .Stream(_) | .Rule(_) | .Job(_) | .Cell(_) | .Unset => false,
+        .Path(id) => !is_uri(h.strs[id.to_u64()]),
+        .List(id) => {
+            for x in h.lists[id.to_u64()] { if !h.comparable(x) { return false } }
+            true
+        }
+        .Rec(id) => {
+            for x in h.recs[id.to_u64()].vals { if !h.comparable(x) { return false } }
+            true
+        }
+        _ => true,
+    }
+}
+
+/// A literal as JSON that keeps symbols and paths apart from strings.
+pub fn Heap.push_literal(h: Heap, mut out: std.bytes.Bytes, v: Val) {
+    match v {
+        .Sym(id) => {
+            out.push_str("{\"kind\":\"symbol\",\"data\":")
+            push_json_text(mut out, h.names[id.to_u64()])
+            out.push_byte('}')
+        }
+        .Path(id) => {
+            out.push_str("{\"kind\":\"path\",\"data\":")
+            push_json_text(mut out, h.strs[id.to_u64()])
+            out.push_byte('}')
+        }
+        .List(id) => {
+            out.push_byte('[')
+            for k in 0..h.lists[id.to_u64()].len() {
+                if k > 0 { out.push_byte(',') }
+                h.push_literal(mut out, h.lists[id.to_u64()][k])
+            }
+            out.push_byte(']')
+        }
+        .Rec(id) => {
+            let r = h.recs[id.to_u64()]
+            let order: Vec<u64> = [k for k in 0..r.keys.len()]
+            order.sort_by { a, b => std.text.cmp(h.names[r.keys[a].to_u64()], h.names[r.keys[b].to_u64()]) }
+            for k in 0..order.len() {
+                out.push_byte(if k > 0 { ',' } else { '{' })
+                push_json_text(mut out, h.names[r.keys[order[k]].to_u64()])
+                out.push_byte(':')
+                h.push_literal(mut out, r.vals[order[k]])
+            }
+            out.push_str(if order.is_empty() { "{}" } else { "}" })
+        }
+        _ => { let _ = h.push_json(mut out, v) }
+    }
+}
+
+/// The kind name used by diagnostics.
+pub fn Heap.kind(h: Heap, v: Val) -> str {
+    if v is .Pat(id) { return if is_template(h.strs[id.to_u64()]) { "path-template" } else { "path-pattern" } }
+    if is_resource(h, v) { return "resource" }
+    v.kind()
+}
+
+/// Structural equality; `.None` when either side is not comparable.
+pub fn Heap.equal(h: Heap, a: Val, b: Val) -> Option<bool> {
+    if is_resource(h, a) || is_resource(h, b) { return .None }
+    match a {
+        .Func(_) | .Op(_) | .Pat(_) | .Stream(_) | .Rule(_) | .Job(_) | .Cell(_) | .Unset => { return .None }
+        _ => {}
+    }
+    match b {
+        .Func(_) | .Op(_) | .Pat(_) | .Stream(_) | .Rule(_) | .Job(_) | .Cell(_) | .Unset => { return .None }
+        _ => {}
+    }
+    .Some(match a {
+        .Nil => b is .Nil,
+        .Bool(x) => if b is .Bool(y) { x == y } else { false },
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            .Float(y) => same_number(x, y),
+            _ => false,
+        },
+        .Float(x) => match b {
+            .Float(y) => x == y,
+            .Int(y) => same_number(y, x),
+            _ => false,
+        },
+        .Str(x) => if b is .Str(y) { x == y || h.strs[x.to_u64()] == h.strs[y.to_u64()] } else { false },
+        .Path(x) => if b is .Path(y) { x == y || h.strs[x.to_u64()] == h.strs[y.to_u64()] } else { false },
+        .Sym(x) => if b is .Sym(y) { x == y } else { false },
+        .Bytes(x) => if b is .Bytes(y) { std.bytes.eq(h.blobs[x.to_u64()], h.blobs[y.to_u64()]) } else { false },
+        .List(x) => {
+            let .List(y) = b else { return .Some(false) }
+            if h.lists[x.to_u64()].len() != h.lists[y.to_u64()].len() { return .Some(false) }
+            for k in 0..h.lists[x.to_u64()].len() {
+                let .Some(same) = h.equal(h.lists[x.to_u64()][k], h.lists[y.to_u64()][k]) else { return .None }
+                if !same { return .Some(false) }
+            }
+            true
+        }
+        .Rec(x) => {
+            let .Rec(y) = b else { return .Some(false) }
+            let r = h.recs[x.to_u64()]
+            if r.keys.len() != h.recs[y.to_u64()].keys.len() { return .Some(false) }
+            for k in 0..r.keys.len() {
+                let .Some(other) = h.recs[y.to_u64()].find(r.keys[k]) else { return .Some(false) }
+                let .Some(same) = h.equal(r.vals[k], other) else { return .None }
+                if !same { return .Some(false) }
+            }
+            true
+        }
+        _ => false,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Collection
+
+pub fn Heap.should_collect(h: Heap) -> bool { h.debt > h.threshold }
+
+/// Starts a collection: clears marks. Follow with `mark` per root, `sweep`.
+pub fn Heap.begin(mut h: Heap) {
+    let sizes: [u64; 6] = [h.strs.len(), h.lists.len(), h.recs.len(), h.blobs.len(), h.funcs.len(), h.cells.len()]
+    for k in 0..6 {
+        h.marks[k].clear()
+        h.marks[k].resize_u8(sizes[k], 0)
+        // Free slots are treated as marked so that sweep skips them.
+        for id in h.free[k] { h.marks[k][id.to_u64()] = 2 }
+    }
+}
+
+pub fn Heap.mark(mut h: Heap, root: Val) {
+    h.work.push(root)
+    while h.work.try_pop() is .Some(v) {
+        match v {
+            .Str(id) | .Path(id) | .Pat(id) => { h.marks[K_STR][id.to_u64()] = 1 }
+            .Bytes(id) => { h.marks[K_BLOB][id.to_u64()] = 1 }
+            .List(id) | .Stream(id) => {
+                let i = id.to_u64()
+                if h.marks[K_LIST][i] == 0 {
+                    h.marks[K_LIST][i] = 1
+                    for x in h.lists[i] {
+                        // Strings are marked in place so that huge lists of
+                        // text never grow the worklist.
+                        match x {
+                            .Str(s) | .Path(s) | .Pat(s) => { h.marks[K_STR][s.to_u64()] = 1 }
+                            .Nil | .Bool(_) | .Int(_) | .Float(_) | .Sym(_) => {}
+                            _ => h.work.push(x),
+                        }
+                    }
+                }
+            }
+            .Rec(id) => {
+                let i = id.to_u64()
+                if h.marks[K_REC][i] == 0 {
+                    h.marks[K_REC][i] = 1
+                    for x in h.recs[i].vals { h.work.push(x) }
+                }
+            }
+            .Func(id) => {
+                let i = id.to_u64()
+                if h.marks[K_FUNC][i] == 0 {
+                    h.marks[K_FUNC][i] = 1
+                    for x in h.funcs[i].caps { h.work.push(x) }
+                }
+            }
+            .Cell(id) => {
+                let i = id.to_u64()
+                if h.marks[K_CELL][i] == 0 {
+                    h.marks[K_CELL][i] = 1
+                    h.work.push(h.cells[i])
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn Heap.sweep(mut h: Heap) {
+    let live: u64 = 0
+    for k in 0..6 {
+        let i: u64 = 0
+        let n = h.marks[k].len()
+        while i < n {
+            let m = h.marks[k][i]
+            if m == 0 {
+                match k {
+                    0 => { h.strs[i] = "" }
+                    1 => { h.lists[i] = [] }
+                    2 => { h.recs[i] = Rec { keys: [], vals: [] } }
+                    3 => { h.blobs[i] = [] }
+                    4 => { h.funcs[i] = Func { proto: 0, caps: [] } }
+                    _ => { h.cells[i] = Val.Nil }
+                }
+                h.free[k].push(i.to_u32())
+            } else if m == 1 {
+                live += match k {
+                    0 => 24 + h.strs[i].len(),
+                    1 => 24 + h.lists[i].len() * 16,
+                    3 => 24 + h.blobs[i].len(),
+                    _ => 64,
+                }
+            }
+            i += 1
+        }
+    }
+    h.debt = 0
+    h.threshold = std.num.max(GC_FLOOR, live)
+}

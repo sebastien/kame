@@ -271,5 +271,5 @@ allocated so that it outlives every wait.
 
 CLI stream publication must remain observable while the process is running.
 Native output is published after event drains, including JSON records.
-WASM host callbacks drain copied ABI stream events during awaited host requests;
+The Node runner does the same;
 waiting for terminal completion before publishing chunks violates this contract.

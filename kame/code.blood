@@ -1,0 +1,170 @@
+// Program representation: a flat arena of small `Copy` nodes. Lists live in
+// `extra` as `[count, items...]`. Node ids are stable, so sources can be
+// appended while the program runs.
+namespace kame
+
+@derive(Copy, Eq)
+pub enum Op {
+    // Expressions
+    Const, Name, Local, Boxed, Captured, Global, Qual, ListE, RecE, Spread, Call, Field, If, And, Or, Fallback
+    Bin, Interp, Lambda, Capture, Outcome, Async, MatchE, Section, Eval, PathE, PatE, Tilde, Group
+    // Statements
+    Block, Let, Set, SetEnv, Def, Lazy, Default, Append, For, ForFrom, While, Return, Yield, Exit, Break, Continue
+    Defer, With, Drop, Stream, Nop
+    // Commands
+    Cmd, Pipe, Conn, CmdAnd, CmdOr, Accept, Background
+    // Declarations
+    RuleE, Declare, Generate, Include, Import, FromImport, Export
+    // Templates
+    Text, Emit, Seq, WithFields, WithName, PipeE, Force, Unit, Unitary
+    /// A recipe whose syntax error, `a`, is raised only when it runs.
+    Broken
+    /// A mistake known before evaluation: its text is constant `a`.
+    Refuse
+    /// Fresh cells and empty slots for the names a block sets aside.
+    Enter
+}
+
+pub const NONE: u32 = 4294967295
+
+@derive(Copy)
+pub struct Node { pub op: Op, pub flag: u8, pub a: u32, pub b: u32, pub c: u32, pub pos: u32 }
+
+/// A compiled function body. Parameters occupy the first slots.
+pub struct Proto {
+    pub name: u32
+    pub params: Vec<u32>
+    pub rest: bool
+    /// The body of a value definition, which has no arguments of its own.
+    value: bool = false
+    pub block: bool
+    pub generator: bool
+    pub body: u32
+    pub slots: u32
+    /// Parameter slots that captured closures share through cells.
+    pub boxed: Vec<u32>
+    /// Capture sources: enclosing frame slot (even) or capture (odd), times 2.
+    pub caps: Vec<u32>
+    pub source: u32
+}
+
+/// `from` is one past the position of the `include` that read it, or 0.
+pub struct Source { pub name: str, pub text: Vec<u8>, pub base: u32, pub module: u32, pub from: u32 = 0, pub kame: bool = false }
+
+/// A mistake found while resolving names.
+pub struct Fault { pub code: str, pub message: str, pub pos: u32 }
+
+pub struct Code {
+    pub nodes: Vec<Node>
+    pub extra: Vec<u32>
+    pub consts: Vec<Val>
+    pub protos: Vec<Proto>
+    pub sources: Vec<Source>
+    pub faults: Vec<Fault>
+}
+
+pub fn Code.new() -> Code { Code { nodes: [], extra: [], consts: [], protos: [], sources: [], faults: [] } }
+
+pub fn Code.count(c: Code, at: u32) -> u64 { c.extra[at.to_u64()].to_u64() }
+
+/// Item `k` of the extra list at `at`.
+@inline
+pub fn Code.item(c: Code, at: u32, k: u64) -> u32 { c.extra[at.to_u64() + 1 + k] }
+
+/// A failure handle; details live in `Heap.errs`-style side storage so that
+/// the evaluator's result type stays register-sized.
+@derive(Copy)
+pub struct Err { pub id: u32 }
+
+pub struct Frame { pub kind: str, pub label: str, pub pos: u32, pub past: u32 = 0, pub whole: bool = false }
+
+pub struct ErrInfo {
+    pub code: str
+    pub message: str
+    pub pos: u32
+    /// Process status for failures caused by an exit, else 0.
+    pub status: i64
+    pub signal: i64
+    /// Call that raised it: the argument at fault (one-based), or the whole.
+    pub arg: u64 = 0
+    pub whole: bool = false
+    /// The includes that led to its source are among its frames.
+    pub included: bool = false
+    /// A mistake in the program itself: it ends the build, not one target.
+    pub fatal: bool = false
+    /// The recipe ended itself with `exit`.
+    pub exited: bool = false
+    /// What the host reported, or "".
+    pub cause: str = ""
+    /// The program that failed, when it is not evident from the span.
+    pub program: str = ""
+    /// Bytes of output kept, or -1, and which streams printed more.
+    pub kept: i64 = -1
+    pub cut: i64 = 0
+    /// Enclosing calls, innermost first; `sealed` once a definition ended them.
+    pub frames: Vec<Frame> = []
+    pub sealed: bool = false
+    pub notes: Vec<str> = []
+    /// Other places involved: a message and a span.
+    pub related: Vec<(str, u32, u32)> = []
+    /// Requested target the failure is about, or "".
+    pub target: str = ""
+    /// Known end of the span, or 0, and failures found with this one.
+    pub past: u32 = 0
+    pub more: Vec<Err> = []
+    pub tips: Vec<str> = []
+    /// Whether a cleanup that failed after this error was refused.
+    pub refused: bool = false
+}
+
+pub struct Errs { pub all: Vec<ErrInfo> }
+
+pub fn Errs.make(mut e: Errs, code: str, move message: str, pos: u32) -> Err {
+    e.all.push(ErrInfo { code: code.clone(), message, pos, status: 0, signal: 0 })
+    Err { id: (e.all.len() - 1).to_u32() }
+}
+
+/// Command item kinds stored as `(kind, node, name)` triples.
+pub const ITEM_TEXT: u32 = 0
+pub const ITEM_SUB: u32 = 1
+pub const ITEM_SPREAD: u32 = 2
+pub const ITEM_GLOB: u32 = 3
+pub const ITEM_SET: u32 = 4
+pub const ITEM_IN: u32 = 5
+pub const ITEM_OUT: u32 = 6
+pub const ITEM_APPEND: u32 = 7
+pub const ITEM_ERR: u32 = 8
+pub const ITEM_ERR_APPEND: u32 = 9
+pub const ITEM_ERR_TO_OUT: u32 = 10
+pub const ITEM_TO_OUT: u32 = 11
+pub const ITEM_TO_ERR: u32 = 12
+pub const ITEM_ENV: u32 = 13
+
+/// Binary operators, in `Bin.flag`.
+pub const ADD: u8 = 0
+pub const SUB: u8 = 1
+pub const MUL: u8 = 2
+pub const DIV: u8 = 3
+pub const MOD: u8 = 4
+pub const EQ: u8 = 5
+pub const NE: u8 = 6
+pub const LT: u8 = 7
+pub const GT: u8 = 8
+pub const LE: u8 = 9
+pub const GE: u8 = 10
+
+/// Rule flags.
+pub const RULE_FILE: u32 = 0
+pub const RULE_TASK: u32 = 1
+pub const RULE_SERVICE: u32 = 2
+pub const RULE_ALWAYS: u32 = 4
+pub const RULE_CACHED: u32 = 8
+/// `>&NAME`: write to a named stream.
+pub const ITEM_CHANNEL: u32 = 14
+/// `<(PIPELINE)`: an argument naming a pipe.
+pub const ITEM_PROC: u32 = 15
+/// `<&` or `<&NAME`: an argument naming a live input; `extra` is the channel.
+pub const ITEM_LIVE: u32 = 16
+pub fn is_word_item(kind: u32) -> bool { kind <= ITEM_GLOB || kind == ITEM_PROC || kind == ITEM_LIVE }
+/// Whether the item's second word is an expression node.
+pub fn has_node(kind: u32) -> bool { kind <= ITEM_ERR_APPEND || kind == ITEM_ENV || kind == ITEM_PROC }

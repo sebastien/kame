@@ -3,12 +3,11 @@
 /build/
 /dist/
 /tests/**/*.sh.log.result
-/src/go/kame/cmd/kame/version_generated.go
+.blood/
+/deps/
 .kame/
 .memo/memory/*
 .memo/.records/*
 .littledocs.*
-src/go/kame/kame
 __pycache__/
 *.egg-info/
-/deps/readline

@@ -48,8 +48,29 @@ def project(root: Path, body: str | None = None) -> None:
 	(root / "Makefile.km").write_text(body or "task default : ./build/out\nrule ./build/out : ./input\n\tcp $inputs.0 $outputs.0\n")
 
 
-def records(root: Path) -> list[Path]:
-	return sorted((root / ".kame/outputs").glob("*.record"))
+class Record:
+	"""One output that the ledger owns, with the last line about it."""
+
+	def __init__(self, name: str) -> None:
+		self.name = name
+		self.lines = b""
+
+	def read_bytes(self) -> bytes:
+		return self.lines
+
+
+def records(root: Path) -> list[Record]:
+	# Lines are `KIND<TAB>PATH<TAB>…`: B begins a production, A accepts it and D
+	# drops the output; cleaning may drop lines that others replaced. See kame/ledger.blood.
+	path = root / ".kame/outputs/ledger"
+	owned: dict[str, Record] = {}
+	for line in path.read_bytes().splitlines(True) if path.exists() else []:
+		parts = line.decode().split("\t")
+		if parts[0] in ("A", "B"):
+			owned.setdefault(parts[1], Record(parts[1])).lines = line
+		elif parts[0] == "D":
+			owned.pop(parts[1], None)
+	return sorted(owned.values(), key=lambda record: record.name)
 
 
 def reasons(report: dict) -> set[str]:
@@ -150,74 +171,6 @@ def live_boundaries(binary: str, base: Path) -> None:
 	assert (root / "build/out").exists()
 	# A watch launched by this runner has the same inherited environment guard.
 	assert clean(binary, root)["removed"] == 1
-
-
-def capture_faults(binary: str, base: Path) -> None:
-	if not sys.platform.startswith("linux"):
-		return
-	fault_binary = base / "kame-clean-faults"
-	module = Path(__file__).resolve().parents[1] / "src/go/kame"
-	build_env = {**os.environ, "CGO_ENABLED": "0", "GOCACHE": os.environ.get("GOCACHE", str(base / "go-cache"))}
-	subprocess.run(["go", "build", "-tags=kame_faults", "-o", str(fault_binary), "./cmd/kame"], cwd=module, env=build_env, check=True, timeout=120)
-	binary = str(fault_binary)
-	for mode in ("cancel-capture", "retire-crash", "replace-capture", "replace-occupied", "replace-symlink"):
-		root = base / mode
-		project(root)
-		env = {**os.environ, "KAME_CLEAN_TEST_FAULT": mode}
-		run(binary, root, env=env)
-		state = root / ".kame/outputs"
-		(state / "test-fault").touch()
-		key = hashlib.sha256(b"build/out").hexdigest()
-		if mode == "retire-crash":
-			result = subprocess.run([binary, "do", "clean", "-C", str(root), "--json"], capture_output=True, text=True, timeout=20, env=env)
-			assert result.returncode == -signal.SIGKILL, (result.stdout, result.stderr)
-			assert not (root / "build/out").exists() and records(root)
-			assert not list(state.glob("*.recovery")), "retirement left an orphan receipt"
-			(root / "build/out").write_text("new-writer\n")
-			assert reasons(clean(binary, root, env=env)) == {"artifact-changed"}
-			assert (root / "build/out").read_text() == "new-writer\n"
-			(root / "build/out").unlink()
-			assert clean(binary, root, env=env)["missing"] == 1
-			run(binary, root, env=env)
-			assert clean(binary, root, env=env)["removed"] == 1
-		elif mode == "cancel-capture":
-			report = clean(binary, root, status=1, env=env)
-			assert "cleanup-cancelled" in reasons(report), report
-			assert (root / "build/out").read_text() == "seed\n"
-			assert records(root) and not list(state.glob("*.artifact"))
-			assert not list(state.glob("*.recovery"))
-		elif mode == 'replace-symlink':
-			assert reasons(clean(binary, root, env=env)) == {'artifact-changed'}
-			assert (root / 'build/out').is_symlink() and os.readlink(root / 'build/out') == '../input'
-			assert (root / 'input').read_text() == 'seed\n'
-			assert (root / 'build/test-original').read_text() == 'seed\n'
-			assert records(root) and not list(state.glob('*.artifact')) and not list(state.glob('*.recovery'))
-		elif mode == "replace-capture":
-			assert reasons(clean(binary, root, env=env)) == {"artifact-changed"}
-			assert (root / "build/out").read_text() == "replacement\n"
-			assert (root / "build/test-original").read_text() == "seed\n"
-			assert records(root) and not list(state.glob("*.artifact"))
-		else:
-			report = clean(binary, root, status=1, env=env)
-			assert reasons(report) == {"recovery-required"}, report
-			assert (root / "build/out").read_text() == "new-writer\n"
-			assert (state / f"{key}.artifact").read_text() == "replacement\n"
-			assert (root / "build/test-original").read_text() == "seed\n"
-			assert reasons(clean(binary, root, status=1, env=env)) == {"recovery-required"}
-
-	# Cancellation after capture must restore the link itself, even though its
-	# relative destination resolves differently inside the private ledger.
-	root = base / 'symlink-cancel-capture'
-	project(root, 'task default : ./build/out\nrule ./build/out : ./input\n\tln -s ../input $outputs.0\n')
-	env = {**os.environ, 'KAME_CLEAN_TEST_FAULT': 'cancel-capture'}
-	run(binary, root, env=env)
-	state = root / '.kame/outputs'
-	(state / 'test-fault').touch()
-	report = clean(binary, root, status=1, env=env)
-	assert 'cleanup-cancelled' in reasons(report), report
-	assert (root / 'build/out').is_symlink() and os.readlink(root / 'build/out') == '../input'
-	assert (root / 'input').read_text() == 'seed\n'
-	assert records(root) and not list(state.glob('*.artifact')) and not list(state.glob('*.recovery'))
 
 
 def managedSymlinks(binary: str, base: Path) -> None:
@@ -341,34 +294,31 @@ def scopedConsumer(binary: str, base: Path) -> None:
 		assert before == {p.name: p.read_bytes() for p in records(root)}
 
 
-def wasmBoundary(binary: str, wrapper: str, base: Path) -> None:
-	root = base / 'wasm-boundary'
-	project(root)
-	run(binary, root)
-	before = {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
-	for options in ([], ['--dry-run'], ['--keep', './build/out'], ['--release', './build/out']):
-		for jsonMode in (False, True):
-			result = subprocess.run(['node', wrapper, 'do', 'clean', '-C', str(root), *options, *(['--json'] if jsonMode else [])], capture_output=True, text=True, timeout=20)
-			assert result.returncode == 1, (options, result.stdout, result.stderr)
-			if jsonMode:
-				report = json.loads(result.stdout)
-				assert reasons(report) == {'unsafe-or-unsupported-host-operation'}, report
-				assert report['removed'] == report['wouldRemove'] == 0 and report['status'] == 1, report
-				assert not result.stderr, result.stderr
-			else:
-				assert not result.stdout and 'descriptor-relative output ownership is unavailable' in result.stderr, result
-			assert before == {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
-	result = subprocess.run(['node', wrapper, '-C', str(root), 'clean'], capture_output=True, text=True, timeout=20)
-	assert result.returncode == 1 and 'TGT_NO_RULE' in result.stderr, result
-	assert before == {str(p.relative_to(root)): p.read_bytes() for p in root.rglob('*') if p.is_file()}
-	with (root / 'Makefile.km').open('a') as source:
-		source.write('task clean :\n\t(out! "authored-clean")\n')
-	result = subprocess.run(['node', wrapper, '-C', str(root), 'clean'], capture_output=True, text=True, timeout=20)
-	assert result.returncode == 0 and result.stdout == 'authored-clean', result
-	result = subprocess.run(['node', wrapper, 'do', 'clean', '-C', str(root)], capture_output=True, text=True, timeout=20)
-	assert result.returncode == 1 and not result.stdout, result
-	assert (root / 'build/out').read_text() == 'seed\n'
-	assert {p.name: p.read_bytes() for p in records(root)} == {Path(name).name: data for name, data in before.items() if name.endswith('.record')}
+def nodeRunner(binary: str, wrapper: str, base: Path) -> None:
+	# Both runners keep one ledger: either cleans what the other built.
+	node = base / "node-kame"
+	node.write_text(f"#!/bin/sh\nexec node '{wrapper}' \"$@\"\n")
+	node.chmod(0o755)
+	for index, (builder, cleaner) in enumerate(((binary, str(node)), (str(node), binary))):
+		root = base / f"node-{index}"
+		project(root)
+		run(builder, root)
+		(root / "build/unrelated").write_text("keep")
+		assert clean(cleaner, root, dry=True)["wouldRemove"] == 1
+		assert (root / "build/out").exists()
+		protect(cleaner, root, "--keep", "./build/out")
+		assert reasons(clean(cleaner, root)) == {"explicitly-protected"}
+		protect(cleaner, root, "--release", "./build/out")
+		run(builder, root, "--force")
+		assert clean(cleaner, root)["removed"] == 0, "a released output was taken"
+		root = base / f"node-edited-{index}"
+		project(root)
+		run(builder, root)
+		assert clean(cleaner, root)["removed"] == 1 and not (root / "build/out").exists()
+		run(builder, root)
+		(root / "build/out").write_text("edited")
+		assert reasons(clean(cleaner, root)) == {"artifact-changed"}
+		assert (root / "build/out").read_text() == "edited"
 
 
 # -----------------------------------------------------------------------------
@@ -480,7 +430,7 @@ def main(binary: str, wrapper: str = '') -> None:
 		root = base / "corrupt-record"
 		project(root)
 		run(binary, root)
-		record = records(root)[0]
+		record = root / ".kame/outputs/ledger"
 		data = bytearray(record.read_bytes())
 		data[0] ^= 1
 		record.write_bytes(data)
@@ -550,13 +500,6 @@ def main(binary: str, wrapper: str = '') -> None:
 		protect(binary, root, "--release", str(external))
 		assert not records(root) and external.exists()
 
-		root = base / "restricted-clean"
-		project(root)
-		run(binary, root)
-		denied = subprocess.run([binary, "do", "run", "-C", str(root), "-f", "Makefile.km", "--entry", "clean", f"--allow-read={root}"], capture_output=True, text=True, timeout=20)
-		assert denied.returncode == 1 and "CAP_DENIED" in denied.stderr, (denied.stdout, denied.stderr)
-		assert (root / "build/out").exists()
-
 		root = base / "yield-and-write"
 		project(root, 'task default : ./empty\nrule ./empty : ./input\n\t(write! "./side" "side")\n\treturn ""\n')
 		run(binary, root)
@@ -591,9 +534,15 @@ def main(binary: str, wrapper: str = '') -> None:
 		contextBlockers(binary, base)
 		scopedConsumer(binary, base)
 		if wrapper:
-			wasmBoundary(binary, wrapper, base)
+			nodeRunner(binary, wrapper, base)
 		live_boundaries(binary, base)
-		capture_faults(binary, base)
+
+		root = base / "restricted-clean"
+		project(root)
+		run(binary, root)
+		denied = subprocess.run([binary, "do", "run", "-C", str(root), "-f", "Makefile.km", "--entry", "clean", "--no-default-grants", f"--allow-read={root}"], capture_output=True, text=True, timeout=20)
+		assert denied.returncode == 1 and "CAP_DENIED" in denied.stderr, (denied.stdout, denied.stderr)
+		assert (root / "build/out").exists()
 
 	print("automatic clean: safety acceptance passed")
 

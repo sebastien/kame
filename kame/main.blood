@@ -1,0 +1,197 @@
+// Command-line entry: `kash` runs scripts, `kame` builds targets.
+namespace kame
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let argv = arguments()
+        let _ = on_signal(13, 0)
+        let relays = calm_streams()
+        let w = Watch.new()
+        let code = invoke(argv, mut w)
+        relays.finish(w.until)
+        code
+    }
+}
+
+/// Runs one invocation, by the name of the program: kash or kame.
+fn invoke(argv: Vec<str>, mut w: Watch) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+        if argv.len() > 2 && argv[1] == "__complete" && env_value("KAME_COMPLETE") == .Some("1") {
+            answer_completion(argv[2..].to_vec())
+            return 0
+        }
+        if basename(argv[0]) == "kash" || argv[0] == "-kash" {
+            let code = shell_main(argv, 1, mut w)
+            drop_memory()
+            return code
+        }
+        let first = if argv.len() > 1 { argv[1].clone() } else { "" }
+        if first == "do" && argv.len() > 2 && argv[2] == "shell" {
+            let after = plain_arguments(argv, 3)
+            if !after.is_empty() && (after[0] == "-h" || after[0] == "--help") {
+                write_help("shell", argv.contains("--json"), report_colors(argv))
+                return 0
+            }
+            let code = shell_main(argv, 3, mut w)
+            drop_memory()
+            return code
+        }
+        if !first.starts_with("-") && !source_suffix(first) && script_file(first) {
+            let code = kash_main(argv, 1)
+            drop_memory()
+            return code
+        }
+        while true {
+            // A watching build returns here when its own sources change.
+            let (code, again) = kame_main(argv, 1, mut w)
+            if !again {
+                drop_memory()
+                return code
+            }
+        }
+        0
+}
+
+/// The interpreter: plain sources run at once, and anything else is the same
+/// as some `kame do run`.
+fn shell_main(argv: Vec<str>, at: u64, mut w: Watch) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let login = argv[0].starts_with("-")
+    if !login {
+        if at >= argv.len() && Posix.isatty(0) != 1 { return kash_main(argv, at) }
+        if at < argv.len() && (argv[at] == "-c" && at + 1 < argv.len() || argv[at] == "-" || argv[at] == "-V" || argv[at] == "--version" || !argv[at].starts_with("-") && !argv[at].contains("=")) { return kash_main(argv, at) }
+    }
+    let words: Vec<str> = ["kame", "do", "run"]
+    if login { words.push("--login") }
+    let interactive = false
+    let sourced = false
+    let k = at
+    while k < argv.len() && !sourced {
+        let a = argv[k].clone()
+        k += 1
+        match a {
+            "-l" | "--login" => {
+                words.push("--login")
+                continue
+            }
+            "-lc" => {
+                words.push("--login")
+                a = "-c"
+            }
+            "-ic" => {
+                words.push("--interactive")
+                interactive = true
+                a = "-c"
+            }
+            "-il" | "-li" => {
+                words.push("--login")
+                words.push("--interactive")
+                interactive = true
+                continue
+            }
+            "-i" | "--interactive" => { interactive = true }
+            "--lang" => {
+                k += 1
+                continue
+            }
+            _ => {}
+        }
+        if a.starts_with("--lang=") { continue }
+        let named = a == "-c" || a == "--command" || a == "-f" || a == "--file"
+        if named || a == "-" || a.starts_with("--file=") || a.starts_with("--command=") || !a.starts_with("-") && !a.contains("=") {
+            words.push("--lang=kash")
+            words.push(a)
+            if named && k < argv.len() {
+                words.push(argv[k].clone())
+                k += 1
+            }
+            words.push("--")
+            while k < argv.len() {
+                words.push(argv[k].clone())
+                k += 1
+            }
+            sourced = true
+            continue
+        }
+        let takes = wants_value(a) && !a.contains("=")
+        words.push(a)
+        if takes && k < argv.len() {
+            words.push(argv[k].clone())
+            k += 1
+        }
+    }
+    if !sourced {
+        words.push("--lang=kash")
+        if !interactive { words.push(if Posix.isatty(0) == 1 { "--interactive" } else { "-" }) }
+    }
+    kame_main(words, 1, mut w).0
+}
+
+/// Whether a file starts with an interpreter line naming kash or kame.
+fn script_file(path: str) -> bool needs { Posix, std.os.Libc } {
+    if path.is_empty() || is_dir(path) || !exists(path) { return false }
+    let .Ok(fd) = (try std.os.Libc.open(path, O_RDONLY | O_CLOEXEC, 0)) else { return false }
+    let b = std.bytes.Bytes.new()
+    let _ = read_fd(fd, mut b, 128)
+    let file = std.os.from_raw(fd)
+    std.os.close_quiet(move file)
+    let v = b.view_of()
+    let end = std.bytes.find_byte(v, 0, v.len, '\n')
+    let line = std.text.from_utf8_lossy(v[..end])
+    line.starts_with("#!") && line.contains("kash")
+}
+
+fn kash_main(argv: Vec<str>, at: u64) -> u8 needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let vm = Vm.new()
+    vm.caps = Grants { read: Grant.local(), write: Grant.local(), run: Grant.any(), env: Grant.any(), start: vm.dir.clone() }
+    let name = "<command:1>"
+    let text: Vec<u8> = []
+    let from = at
+    if from < argv.len() && (argv[from] == "-V" || argv[from] == "--version") {
+        write_version(argv.contains("--json"))
+        return 0
+    }
+    if from + 1 < argv.len() && argv[from] == "-c" {
+        text = std.bytes.of_str(argv[from + 1])
+        from += 2
+    } else if from < argv.len() && argv[from] != "-" {
+        name = argv[from].clone()
+        let .Some(b) = slurp(name) else {
+            let _ = write_fd(2, "error[FS_ERR]: cannot read source: $name\n")
+            return 1
+        }
+        text = b.into_vec()
+        from += 1
+    } else {
+        name = "<stdin>"
+        let b = std.bytes.Bytes.new()
+        while read_fd(0, mut b, 65536) > 0 {}
+        text = b.into_vec()
+        from += 1
+    }
+    if from < argv.len() && argv[from] == "--" { from += 1 }
+    for k in from..argv.len() { vm.args.push(vm.h.str(argv[k].clone())) }
+    let r = try vm.script(name, move text)
+    vm.close_shells()
+    vm.finish(r)
+}
+
+fn Vm.script(mut vm: Vm, name: str, move text: Vec<u8>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let proto = vm.compile(name, move text, false, 0)?
+    vm.run_proto(proto)?
+}
+
+/// Reports a failure and maps the result to a process status.
+fn Vm.finish(mut vm: Vm, r: Result<(), Err>) -> u8 needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    vm.flush()
+    match r {
+        .Ok(_) => if vm.io_error { 1 } else { 0 },
+        .Err(e) => {
+            if e.id == EXITING {
+                if vm.exit_cause is .Some(c) { vm.report(c) }
+                vm.exit_cause = .None
+            }
+            if e.id == EXITING { return vm.exit_code.to_u8() }
+            vm.report(e)
+            vm.status_of(e).status.to_u8()
+        }
+    }
+}

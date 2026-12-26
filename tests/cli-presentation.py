@@ -273,10 +273,11 @@ def check_lifecycle(host: list[str], project: Path) -> None:
 			assert b"error[RECIPE_FAIL]: [broken] command substitution exited unsuccessfully" in capture.stderr, capture.stderr
 			assert b"caused by: process exited (status 123)" in capture.stderr, capture.stderr
 	(project / "Makefile.km").write_text("task default :\n\tsleep 0.4\n")
-	# A child can own cursor state; once it does, the presenter must stop rewriting.
-	(project / "Makefile.km").write_text("task default :\n\tsleep 0.15; printf '\\033[31mraw-control' >&err; sleep 0.15\n")
+	# A child can own cursor state; once that reaches the terminal, the presenter
+	# must stop rewriting. The row of its worker shows the line without controls.
+	(project / "Makefile.km").write_text("task default :\n\tsleep 0.15; printf '\\033[2Jraw-control' >&err; sleep 0.15\n")
 	raw = terminal(host, project, "ansi")
-	assert b"raw-control" in raw and b"\x1b[1A" not in raw.split(b"raw-control", 1)[1], raw
+	assert b"\x1b[2Jraw-control" in raw and b"\x1b[1A" not in raw.split(b"\x1b[2Jraw-control", 1)[1], raw
 	(project / "Makefile.km").write_text("task default :\n\tsleep 0.4\n")
 	watch = subprocess.Popen(host + ["--json", "--watch"], cwd=project, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENVIRONMENT, bufsize=0)
 	try:

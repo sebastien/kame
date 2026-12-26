@@ -4,34 +4,28 @@
 result we maintain?
 
 The publication lessons expose incremental behavior between CLI invocations.
-To experience a persistent reactive engine **today**, run the existing engine
-demo from the repository root:
+To see the engine on its own, run its tests from the repository root:
 
 ```sh
-cd examples/engine
-so run ./demo
+blood test --release --package reactive
 ```
 
-This requires the `so` toolchain. It executes the same scenarios as the engine
-tests, not a simulated terminal transcript. Read
-[`engine_build.go`](../engine/engine_build.go), especially `Build.Run`, alongside
-its output.
+[`engine_tests.blood`](../../reactive/engine_tests.blood) has a small `Driver`, the
+interface between the engine and a host, and one test for each behavior below.
 
 ## What actually happens
 
 1. The graph exists, but runs no producers before a result is requested.
 2. Requesting the root propagates demand backward to its dependencies.
-3. Values flow forward; the root publishes a record for three source files.
+3. Values flow forward; the root publishes its value.
 4. A subscriber observes its current value and completion.
-5. The same engine invalidates the source node; its next production contains
-   four files.
+5. The same engine invalidates a source node, which then produces another value.
 6. Dependent computations run again, and the subscriber observes invalidation
    followed by revision `2` of the result.
 
-The source producer deliberately models a changed input; this is **not a
+The driver deliberately models a changed input; this is **not a
 filesystem watcher**. It proves persistent demand, invalidation, and replacement
-values without requiring a watch-mode CLI. The second demo also demonstrates
-streamed values and host-driven resumption.
+values without requiring a watch-mode CLI. Other tests show streamed values and host-driven resumption.
 
 **Understand:** The program describes a computation graph. An invocation can
 materialize a result once; a persistent host can maintain requested results as
@@ -61,7 +55,7 @@ Leave it running and try these changes from another terminal. Inspect
 
 Input changes invalidate resources in the retained engine, rather than launching
 a new CLI invocation. For build-cycle events, use
-`kame --json --watch ./public/index.txt`; the engine demo above exposes
+`kame --json --watch ./public/index.txt`; the engine tests above show
 subscriptions and result revisions more directly.
 
 Changing definitions or rule files reloads the source graph into a new program
