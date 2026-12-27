@@ -86,3 +86,45 @@ fn Build.bound_target(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>
     if flags & 3 == RULE_TASK && flags & RULE_CACHED == 0 { b.restless.insert(node) }
     node
 }
+
+/// Collects the targets that a value lists; false when it holds other data.
+fn Vm.list_targets(vm: Vm, v: Val, mut out: Vec<u32>) -> bool {
+    match v {
+        .Nil => true,
+        .Target(id) => {
+            if !out.contains(id) { out.push(id) }
+            true
+        }
+        .List(id) => {
+            let only = true
+            for k in 0..vm.h.lists[id.to_u64()].len() { if !vm.list_targets(vm.h.lists[id.to_u64()][k], mut out) { only = false } }
+            only
+        }
+        _ => false,
+    }
+}
+
+/// The targets that the definition `name` stands for when it is requested:
+/// one reference, or a list of nothing else. Plain data has none.
+fn Vm.named_targets(mut vm: Vm, name: str, v: Val) -> Vec<u32> fails { Err } {
+    let out: Vec<u32> = []
+    if vm.list_targets(v, mut out) || out.is_empty() { return out }
+    let e = vm.err("EXPR_INVALID", "`$name` mixes target references with other values, so it can be neither built nor printed", 0)
+    vm.errs.all[e.id.to_u64()].target = name.clone()
+    fail e
+}
+
+/// The nodes of a requested definition that holds target references.
+fn Build.requested(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, name: str, args: Vec<(str, str)>) -> Vec<u32> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    if pathlike(name) { return [] }
+    let .Some(k) = vm.defined(name) else { return [] }
+    if vm.choose(name, false)?.is_some() || vm.choose(normalize(absolute(vm.dir, name)), true)?.is_some() { return [] }
+    let v = vm.global(k, 0)?
+    let ids = vm.named_targets(name, v)?
+    if !ids.is_empty() && !args.is_empty() {
+        let x = vm.err("TGT_ARGUMENT", "`$name` is already bound to its arguments; pass ${args[0].0}= to the target itself", 0)
+        vm.errs.all[x.id.to_u64()].target = name.clone()
+        fail x
+    }
+    [b.bound_target(mut vm, mut e, id, NONE) for id in ids]
+}

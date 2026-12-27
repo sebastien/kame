@@ -517,3 +517,19 @@ test "a link changed after it was read is a change" {
         t.close()?
     }
 }
+
+test "a definition of target references builds them" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "deploy[env] :\n\t$$ printf $${env} >> log\n\nping :\n\t$$ printf ping >> log\n\nproduction = deploy[\"production\"]\nsame = production\nboth = [deploy[\"a\"], [ping, nil]]\nmixed = [ping, 1]\ntext = \"plain\"\ndefault = deploy[\"default\"]\n"
+        assert build(dir, src, "production") == "0 production"
+        assert build(dir, src, "same") == "0 production"
+        let both = build(dir, src, "both")
+        assert both == "0 aping" || both == "0 pinga"
+        assert build(dir, src, "default") == "0 default"
+        assert build(dir, src, "mixed") == "1 "
+        assert build(dir, src, "text") == "0 "
+        t.close()?
+    }
+}

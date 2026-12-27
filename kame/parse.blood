@@ -12,6 +12,8 @@ pub struct Parser {
     /// Newlines are plain whitespace (inside parentheses).
     free: bool
     interactive: bool = false
+    /// A `$ ` command came earlier on the line, so commands may follow its `;`.
+    listed: bool = false
     /// Indentation of the current statement line.
     indent: u64
     /// Inside `$( )` or a process group.

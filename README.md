@@ -13,14 +13,16 @@
 
 # Kame
 
-`kame` (*kah-meh*) is a spiritual successor to `make`: a general-purpose tool
-for builds, tests, provisioning, and deployment, with familiar dependency rules
-and fewer shell/expression clashes. It combines file artifacts, always-run and
-cached tasks, and managed services on one incremental engine.
+`kame` (*kah-meh*) is a dynamic language and shell (`kash`) designed as a
+spiritual successor to `make`: a general-purpose tool for builds, tests,
+provisioning, and deployment, with familiar dependency rules and fewer
+shell/expression clashes. It combines file artifacts, always-run and cached
+tasks, and managed services on one incremental engine.
 
-Kame expressions compute typed values. Kash uses those values to pass arguments
-directly to functions and executables and to compose process pipelines. Build
-recipes use Kash by default. Standalone `.kash` scripts use the same action syntax.
+At its core sits a reactive streaming engine that supports granular, incremental
+computation. On top of it the `kame` syntax supports defining a build/derivation
+graph, and process orchestration primitives make it simple to build and control
+multiple processes.
 
 ## Quick start
 

@@ -38,6 +38,38 @@ def stop(process):
         process.wait()
         raise
 
+with tempfile.TemporaryDirectory(prefix='kame-watch-chain-') as directory:
+    project = Path(directory)
+    (project / 'Kamefile').write_text(
+        'default : ./out2\n'
+        './out0 : ./input = text[read[./input]]\n'
+        './out1 : ./out0 = text[read[./out0]]\n'
+        './out2 : ./out1 ./suffix = "${text[read[./out1]]}${text[read[./suffix]]}"\n')
+    source = project / 'input'
+    source.write_text('first')
+    (project / 'suffix').write_text('')
+    subprocess.run([*runner, '-C', directory, 'default'], check=True, capture_output=True, timeout=15)
+    error = project / 'stderr'
+    with (project / 'stdout').open('w') as stdout, error.open('w') as stderr:
+        process = subprocess.Popen([*runner, '-C', directory, '--json', '--watch=0', 'default'],
+                                   stdout=stdout, stderr=stderr)
+        try:
+            def idleCount():
+                return sum(e['type'] == 'watch-idle' for e in read_live_events(project / 'stdout'))
+            wait_for(process, lambda: idleCount() == 1, error, 'warm chain ready')
+            for cycle, value in enumerate(('second', 'third', 'fourth'), 2):
+                (project / 'next').write_text(value)
+                os.replace(project / 'next', source)
+                wait_for(process, lambda: idleCount() == cycle and read(project / 'out2') == value,
+                         error, 'chain update ' + value)
+            # The retained producer of out1 will not emit a new completion.
+            (project / 'suffix').write_text('!')
+            wait_for(process, lambda: idleCount() == 5 and read(project / 'out2') == 'fourth!',
+                     error, 'chain with retained producer')
+            cases += 1
+        finally:
+            stop(process)
+
 for nested in (False, True):
     for malformed in (False, True):
         with tempfile.TemporaryDirectory(prefix='kame-watch-module-repair-') as directory:

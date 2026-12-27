@@ -739,16 +739,18 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
 /// The status of a failed build; a run passes on that of the failed process.
 const BUILD_FILES: [str; 4] = ["Kamefile", "Makefile.km", "make.km", "src/km/main.km"]
 
-/// Evaluates a definition named on the command line, or the default one.
-fn Vm.entry(mut vm: Vm, name: str, g: u32, print: bool) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+/// Evaluates a definition named on the command line, or the default one. True
+/// when it stands for targets, which are still to be built.
+fn Vm.entry(mut vm: Vm, name: str, g: u32, print: bool) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     if !vm.json {
         let v = vm.global(g, 0)?
+        if !vm.named_targets(name, v)?.is_empty() { return true }
         if print && !vm.dry { vm.show(v)? }
-        return
+        return false
     }
     let who = target_fields(name, 1, "definition", name)
     let relay = vm.start_relay(",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0", -1, 0)?
-    let r = try vm.entry_value(g, print)
+    let r = try vm.entry_value(name, g, print)
     vm.flush()
     let _ = vm.stop_relay(relay)
     if r is .Err(e) {
@@ -756,15 +758,18 @@ fn Vm.entry(mut vm: Vm, name: str, g: u32, print: bool) needs { std.sys.Env, std
         vm.event("target-failed", "$who,\"diagnostic\":${vm.failure_json(e, "")}")
         fail e
     }
+    let v = r?
+    if !vm.named_targets(name, v)?.is_empty() { return true }
     who = who.replace("\"attempt\":1", "\"attempt\":2")
-    if print { vm.event("target-value", "$who,\"value\":${vm.typed(r?)}") }
+    if print { vm.event("target-value", "$who,\"value\":${vm.typed(v)}") }
     vm.completed += 1
     vm.event("target-completed", who)
+    false
 }
 
-fn Vm.entry_value(mut vm: Vm, g: u32, print: bool) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+fn Vm.entry_value(mut vm: Vm, name: str, g: u32, print: bool) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let v = vm.global(g, 0)?
-    if print { vm.force_data(v, 0, 0)? }
+    if print && vm.named_targets(name, v)?.is_empty() { vm.force_data(v, 0, 0)? }
     v
 }
 
@@ -829,6 +834,7 @@ fn Vm.display(mut vm: Vm, mut out: std.bytes.Bytes, v: Val) fails { Err } {
             fail vm.err("EXPR_INVALID", "callable is invocation-scoped; apply it immediately instead of publishing it", vm.code.nodes[vm.code.protos[p].body.to_u64()].pos)
         }
         .Op(op) => out.push_str("<operation:${op.name()}>"),
+        .Target(id) => out.push_str("<target:${vm.rules[vm.h.targets[id.to_u64()].rule.to_u64()].outputs[0]}>"),
         _ => { let _ = vm.h.push_source(mut out, v) }
     }
 }
@@ -1079,7 +1085,9 @@ fn Vm.session(mut vm: Vm, mut q: Request) -> bool needs { std.sys.Env, std.os.Li
                 fail vm.no_rule(s)
             }
             if !roots.is_empty() && q.command == "run" { good = vm.build(q, std.mem.take(mut roots), false)? && good }
-            if vm.watch.on() { good = vm.entry_apart(s, g, true)? && good } else { vm.entry(s, g, true)? }
+            let asks = false
+            if vm.watch.on() { good = vm.entry_apart(s, g, true, mut asks)? && good } else { asks = vm.entry(s, g, true)? }
+            if asks { roots.push((s, [])) }
         }
         if q.sources[k].done { continue }
         if !roots.is_empty() { good = vm.build(q, std.mem.take(mut roots), false)? && good }
@@ -1101,8 +1109,9 @@ fn Vm.session(mut vm: Vm, mut q: Request) -> bool needs { std.sys.Env, std.os.Li
                 }
                 fail vm.err("TGT_NO_DEFAULT", "unknown value entry: default", 0)
             }
-            if vm.watch.on() { good = vm.entry_apart("default", g, q.print)? && good } else { vm.entry("default", g, q.print)? }
-            return good
+            let asks = false
+            if vm.watch.on() { good = vm.entry_apart("default", g, q.print, mut asks)? && good } else { asks = vm.entry("default", g, q.print)? }
+            return if asks { vm.build(q, [("default", [])], good)? && good } else { good }
         }
         if q.command != "run" && vm.choose("default", false)?.is_none() && vm.defined("default").is_none() {
             if q.command == "build" && vm.declared.is_empty() { fail vm.err("TGT_NO_DEFAULT", "unknown value entry: default", 0) }
@@ -1216,7 +1225,8 @@ fn Vm.cat(mut vm: Vm, q: Request, roots: Vec<(str, Vec<(str, str)>)>) -> bool ne
     let name = roots[0].0.clone()
     let rule = vm.choose(name, false)?
     if rule.is_none() && !pathlike(name) && vm.defined(name) is .Some(k) {
-        let v = vm.entry_value(k, true)?
+        let v = vm.entry_value(name, k, true)?
+        if !vm.named_targets(name, v)?.is_empty() { fail vm.err("NO_ARTIFACT", "target has no readable artifact", 0) }
         if vm.json {
             let who = target_fields(name, k.to_u64() + 1, "definition", name).replace("\"attempt\":1", "\"attempt\":2")
             vm.event("target-value", "$who,\"value\":${vm.typed(v)}")

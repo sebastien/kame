@@ -11,3 +11,4 @@
 .littledocs.*
 __pycache__/
 *.egg-info/
+.tear-failures/

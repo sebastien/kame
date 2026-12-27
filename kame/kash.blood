@@ -148,6 +148,7 @@ fn Parser.loop_block(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { 
 /// One line of `;`-separated statements, through its line break.
 fn Parser.statements(mut p: Parser, mut h: Heap, mut errs: Errs, width: u64, mut out: Vec<u32>) fails { Err } {
     p.indent = width
+    p.listed = false
     while true {
         p.ws()
         if p.at(0) == ';' {
@@ -156,7 +157,9 @@ fn Parser.statements(mut p: Parser, mut h: Heap, mut errs: Errs, width: u64, mut
         }
         if p.eof() || p.newline_at(0) || p.at(0) == '#' { break }
         let line = p.line_start(p.i)
+        let listed = p.listed || (p.at(0) == '$' && is_blank(p.at(1)))
         out.push(p.statement(mut h, mut errs)?)
+        p.listed = listed
         p.indent = width
         // Block statements consume their own lines.
         if p.i == p.line_start(p.i) && p.i != line { return }
@@ -311,6 +314,7 @@ fn Parser.statement(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { E
         if p.word_is("break") || p.word_is("continue") { fail p.fail(mut errs, p.i, "cannot defer a loop transfer") }
         if p.word_is("return") { fail p.fail(mut errs, p.i, "cleanup cannot return") }
         let loops = std.mem.replace(mut p.loops, 0)
+        p.listed = false
         let s = p.statement(mut h, mut errs)?
         p.loops = loops
         let op = p.code.nodes[s.to_u64()].op
@@ -358,7 +362,7 @@ fn Parser.statement(mut p: Parser, mut h: Heap, mut errs: Errs) -> u32 fails { E
         if !p.at_end() { fail p.fail(mut errs, p.i, "expected statement separator") }
         return p.add(Op.Eval, 0, e, 0, 0, at)
     }
-    if !p.interactive || p.indent != 0 { fail p.fail(mut errs, at, "source commands require a leading `$$ `") }
+    if !p.listed && (!p.interactive || p.indent != 0) { fail p.fail(mut errs, at, "source commands require a leading `$$ `") }
     p.command_list(mut h, mut errs)?
 }
 

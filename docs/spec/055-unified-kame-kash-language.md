@@ -274,7 +274,9 @@ result := $?(test -e ./VERSION)
 handle := $&(./server --port 8080)
 ```
 
-`$ ` introduces a command list; `$(…)` captures stdout, `$?(…)` inspects an
+`$ ` introduces a command list, which goes on after `;` to the end of its line:
+`$ make; make install`. Statements between them keep their own syntax. `$(…)`
+holds one graph or `&&`/`||` list, without `;`. `$(…)` captures stdout, `$?(…)` inspects an
 outcome, `$&(…)` starts asynchronously. `$.name` resolves an external
 executable as a tracked value with the external tool resolver. Bare command
 heads use command builtins and executable resolution, independent of lexical
@@ -303,7 +305,8 @@ separately**: its first element must be a valid executable. An empty command
 list cannot promote an argument to executable. An empty argument list adds
 nothing. Preserve spaces and empty argument strings. Reject nested lists,
 unsupported values and NUL before launch. Quoted/mixed words remain one word
-under text rendering rules. No shell splitting, syntax injection or `$...` form.
+under text rendering rules (017): `${expr}` renders any value as text, while a
+short `$name` there takes a scalar or `nil`. No shell splitting, syntax injection or `$...` form.
 
 Only at an interactive prompt, an ordinary command line has an implicit `$ `.
 Recognize bindings, declarations, control statements, applications and explicit

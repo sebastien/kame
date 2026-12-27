@@ -1120,7 +1120,9 @@ fn Vm.interp_into(mut vm: Vm, n: Node, mut buf: std.bytes.Bytes) needs { std.sys
             vm.force_data(v, part.pos, 0)?
             if !vm.h.push_interp(mut buf, v) { fail vm.err("EXPR_INVALID", "cannot convert ${vm.h.kind(v)} to text", part.pos) }
         } else if !vm.h.push_scalar(mut buf, v) {
-            fail vm.err("EXPR_INVALID", "argument word requires a scalar fragment; got ${vm.h.kind(v)}; list splicing is only valid in standalone unquoted argv substitutions", part.pos)
+            let e = vm.err("EXPR_INVALID", "argument word requires a scalar fragment; got ${vm.h.kind(v)}; list splicing is only valid in standalone unquoted argv substitutions", part.pos)
+            vm.errs.all[e.id.to_u64()].tips.push("write the reference as `$${…}` to render its value as text inside this word")
+            fail e
         }
     }
 }

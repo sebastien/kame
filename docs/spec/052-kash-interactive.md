@@ -74,6 +74,9 @@ An entry is one or more lines submitted together:
 - Text ending with a control header whose body is still empty (`def`, `if`,
   `for`, `match`, ...) continues until a blank line, since the body extent is
   not known earlier.
+- A rule header continues until a blank line as well, so that its recipe is
+  refused with it and never runs on its own. A header has its `:` followed by
+  a blank or the end of the line; `$ ` runs a command of that shape.
 - A line consisting only of `&` ends the entry and runs it in the background
   (see Job control). It applies to an entry still being read: an open block
   or expression, or on a terminal any edited entry. A lone `&` line after a

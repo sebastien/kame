@@ -3,7 +3,7 @@
 namespace kame
 
 /// The release, from the file VERSION.
-pub const VERSION: str = "0.7.6"
+pub const VERSION: str = "0.8.0"
 const REVISION: str = "unknown"
 const BUILD_TIME: str = "development"
 const BUILD_MODE: str = "development"

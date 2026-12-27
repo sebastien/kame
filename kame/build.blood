@@ -172,6 +172,8 @@ pub struct Build {
     opt: Options
     insts: Vec<Inst>
     index: Map<str, u32>
+    /// Generated paths are watched against each reader's observed digest.
+    generated: Map<str, bool> = Map.new()
     queue: Vec<Task>
     starts: Vec<Task>
     running: Vec<Child>
@@ -566,6 +568,7 @@ impl reactive.Driver<Val, u32> for Build {
             for k in 0..d.insts[i].items.len() {
                 if d.insts[i].items[k].kind != 'r' { continue }
                 let path = d.insts[i].items[k].name.clone()
+                if d.generated.contains_str(path) { continue }
                 let node = d.source_node(mut e, path)
                 if e.depend(job, node, false) == reactive.Dep.Pending { pending = true }
             }
@@ -1697,6 +1700,8 @@ fn Build.need(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, i: u64
     let node = b.resolve(mut vm, mut e, full, i.to_u32(), [], 0)?
     if node == NONE { return }
     b.claim(mut vm, e, node, i)?
+    // A retained producer won't emit another Done note. Still register the dependency below.
+    if e.state(node) == reactive.State.Complete && !e.is_suspect(node) { vm.trace.built.insert(full.clone(), true) }
     let key = e.key(node)
     if !b.insts[i].needs.contains(key) { b.insts[i].needs.push(key) }
 }
@@ -2502,7 +2507,12 @@ fn Build.report_notes(mut b: Build, mut vm: Vm) needs { std.os.Libc, std.sys.Pro
             b.worked.insert(b.insts[i].node)
             b.took.push((b.insts[i].name.clone(), std.num.max((took / 1000000).to_i64(), 1)))
         }
-        if good { for p in b.owned(vm, i) { vm.trace.built.insert(p.clone(), true) } }
+        if good {
+            for p in b.owned(vm, i) {
+                if vm.watch.on() { b.generated.insert(p.clone(), true) }
+                vm.trace.built.insert(p.clone(), true)
+            }
+        }
         if vm.hushed { continue }
         if good && !b.insts[i].ran { b.replay(mut vm, i) }
         if vm.json {
@@ -2679,6 +2689,9 @@ pub fn Build.run(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, roo
     let first: Option<Err> = .None
     if b.opt.dry && !b.opt.quiet && !vm.dry { let _ = write_fd(2, "info build: dry-run · no effects or processes\n") }
     for r in roots {
+        let named = b.requested(mut vm, mut e, r.0, r.1)?
+        for n in named { if !nodes.contains(n) { nodes.push(n) } }
+        if !named.is_empty() { continue }
         let found = try b.resolve(mut vm, mut e, r.0, NONE, r.1, 0)
         if found is .Err(x) && x.id < STOPPING && !vm.entries && vm.errs.all[x.id.to_u64()].code == "TGT_ARGUMENT" && vm.errs.all[x.id.to_u64()].target.is_empty() { vm.errs.all[x.id.to_u64()].target = r.0.clone() }
         let node = found?

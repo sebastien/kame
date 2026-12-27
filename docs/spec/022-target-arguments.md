@@ -61,6 +61,12 @@ kame deploy environment=production region=eu-west
 kame deploy environment=production
 ```
 
+A requested definition whose value is a target reference, or a list of target
+references, builds those targets: `kame production` runs
+`deploy["production"]`. `default`, watch and plan do the same. A list that
+mixes references with other values is `EXPR_INVALID`, and `name=value` operands
+after such a definition are `TGT_ARGUMENT`, since its arguments are bound.
+
 Keep the CLI's single-target `name=value` operands and assignment-only
 selection of `default`. CLI operands supply text, including empty text and
 digits; never evaluate an operand as source. Preserve the existing explicit

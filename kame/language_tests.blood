@@ -419,3 +419,30 @@ test "an entry updates what an earlier entry bound" {
         assert p.diags.is_empty() == c.1
     }
 }
+
+test "a command list goes on after a semicolon" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("$$ printf a; printf b\n") == "ab"
+        assert kash("$$ printf a; x := 2; printf $$x; $$ printf c\n") == "a2c"
+        assert kash("f[] =\n\t$$ printf a; printf b\n\treturn 1\nout![f[]]\n") == "ab1"
+        // The next line, and a line that no `$ ` opened, are source again.
+        assert kash("$$ printf a; printf b\nprintf c\n") == "error PARSE_ERR"
+        assert kash("x := 1; printf b\n") == "error PARSE_ERR"
+        assert kash("$$ printf a; defer printf b\n") == "error PARSE_ERR"
+    }
+}
+
+fn declares_rule(s: str) -> bool {
+    let p = kame.syntax.Px.new(std.bytes.of_str(s))
+    let items = p.kash_script(true).items
+    items.len() > 0 && items[0].kind == kame.syntax.SK.Rule
+}
+
+test "entries that declare rules are told from commands" {
+    for s in ["clean :\n", "clean : a b\n", "clean: a\n", "test[os] :\n", "service web :\n", "cached x :\n", "./a.o ./b.o : ./a.c\n", "./a.o: ./a.c\n", "./v = version[]\n", "build-{os} :\n"] { assert declares_rule(s) }
+    for s in ["echo a : b\n", "ssh host:80\n", "./run a=b\n", "./run a : b\n", "service web restart\n", "x := 1\n", "x = 1\n", "f[1]\n", "$$ clean :\n"] { assert !declares_rule(s) }
+    // The recipe below waits for its rule, instead of running alone.
+    assert entry_state("clean :") == BLOCK
+    assert entry_state("clean :\n\t$$ echo x") == BLOCK
+    assert entry_state("echo a") == 0
+}

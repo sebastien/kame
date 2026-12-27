@@ -49,6 +49,8 @@ pub struct Kp {
     recipe: bool
     kash: bool
     interactive: bool
+    /// A `$ ` command came earlier on the line, so commands may follow its `;`.
+    listed: bool = false
 }
 
 pub fn Kp.new(kash: bool, recipe: bool, interactive: bool) -> Kp {
@@ -395,6 +397,11 @@ fn Px.statement(mut p: Px, mut k: Kp, mut items: Vec<Item>, level: u64) -> bool 
     let word = p.slice(start, end)
     let header = p.header_end(start, false)
     let top = !k.recipe && level == 0 && leading
+    if leading { k.listed = false }
+    if k.interactive && top && p.prompt_rule(start) {
+        items.push(p.rule_item(start))
+        return true
+    }
     match word {
         "export" => {
             if !top {
@@ -522,12 +529,14 @@ fn Px.statement(mut p: Px, mut k: Kp, mut items: Vec<Item>, level: u64) -> bool 
                 p.statement_end(p.pos, "expression statement requires a statement separator")
                 return true
             }
-            let explicit = word == "$"
+            // A command after `;` belongs to the list that `$$ ` opened.
+            let explicit = word == "$" || k.listed
             if !explicit && !(k.interactive && level == 0) {
                 p.error(start, end, "source commands require a leading `$$ `")
                 return false
             }
-            let got = p.command_prefix(if explicit { p.past(end, p.n) } else { start })
+            let got = p.command_prefix(if word == "$" { p.past(end, p.n) } else { start })
+            if explicit { k.listed = true }
             p.pos = got.end
             e = p.take(move got)
             if explicit && e != NO {
@@ -1482,6 +1491,29 @@ fn Px.rule_item(mut p: Px, start: u64) -> Item {
     let r = p.rule_value(start, false)
     let span = p.rules[r.to_u64()].span
     Item { kind: SK.Rule, span, rule: r }
+}
+
+/// Whether an entry of the prompt declares a rule rather than runs a command.
+/// Its `:` stands apart, which leaves `host:port` and `./run a=b` to commands.
+fn Px.prompt_rule(p: Px, start: u64) -> bool {
+    let end = p.logical_end(start)
+    let at = start
+    for w in ["service", "cached", "always"] { if p.word_at(at, w) { at = p.past(at + w.len(), end) } }
+    let paths = false
+    while at < end && (p.has(at, "$${") || explicit_path(p.slice(at, end))) {
+        paths = true
+        let from = at
+        while at < end && !sp(p.s[at]) { at += 1 }
+        if p.s[at - 1] == ':' && at - 1 > from { return true }
+        at = p.past(at, end)
+    }
+    if !paths {
+        let name = p.plain_name(at, end)
+        if capture_subject(p.s, name, end) { return true }
+        if name == at { return false }
+        at = if p.at(name) == '[' { p.after_signature(name) } else { p.past(name, end) }
+    }
+    (p.at(at) == ':' || paths && p.at(at) == '=') && (at + 1 >= end || sp(p.s[at + 1]))
 }
 
 /// Parses a Kash script or session entry.

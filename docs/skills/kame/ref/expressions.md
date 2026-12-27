@@ -43,12 +43,12 @@ value. `{name = name}` creates a cycle when demanded.
 ## Application, arithmetic, and pipes
 
 ```kame
-join["," ["a", "b"]]
-map[([name] => uppercase[name]) ["Ada", "Lin"]]
-["Ada", "Lin"] |> map[uppercase] |> join[", "]
-["./main.c", "./site.html"] |> filter[(ends?[".c" _])]
-7 |> gt?[_ 3]
-1 + 2 * 3
+csv = join["," ["a", "b"]]
+shouted = map[([name] => uppercase[name]) ["Ada", "Lin"]]
+names = ["Ada", "Lin"] |> map[uppercase] |> join[", "]
+sources = ["./main.c", "./site.html"] |> filter[(ends?[".c" _])]
+large = 7 |> gt?[_ 3]
+total = 1 + 2 * 3
 ```
 
 Write `f[a b]` or `f[g[a] b]`. The opening bracket touches the receiver.

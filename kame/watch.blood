@@ -324,10 +324,14 @@ fn Watch.place(mut w: Watch, dir: str) needs { std.os.Libc, Posix } {
     if !listen_to(w.notify, raw) { w.polling = true }
 }
 
-fn Watch.place_file(mut w: Watch, path: str) needs { std.os.Libc, Posix } {
+fn Watch.place_file(mut w: Watch, path: str, mut dirs: Map<str, bool>) needs { std.os.Libc, Posix } {
     let at = path.clone()
     for _ in 0..8 {
-        w.place(dirname(at))
+        let dir = dirname(at)
+        if !dirs.contains_str(dir) {
+            w.place(dir)
+            dirs.insert(dir, true)
+        }
         // What a link leads to matters as much as the link.
         if !(link_meta(at) is .Some(m) && m.is_link()) { return }
         at = normalize(absolute(dirname(at), read_link(at)))
@@ -384,7 +388,8 @@ fn Vm.sources_changed(mut vm: Vm) -> bool needs { std.sys.Clock, Posix, std.os.L
 fn Watch.queued(mut w: Watch, name: str) needs { Posix, std.os.Libc, std.sys.Clock } { if !w.json { w.screen.say("info watch: change queued: $name\n") } }
 
 fn Vm.place_seen(mut vm: Vm) needs { std.os.Libc, Posix } {
-    for s in vm.watch.seen.clone() { if s.kind == 'g' || s.kind == 'G' { vm.watch.place_glob(vm.dir, s.path) } else { vm.watch.place_file(s.path) } }
+    let dirs: Map<str, bool> = Map.new()
+    for s in vm.watch.seen.clone() { if s.kind == 'g' || s.kind == 'G' { vm.watch.place_glob(vm.dir, s.path) } else { vm.watch.place_file(s.path, mut dirs) } }
 }
 
 // ---------------------------------------------------------------------------
@@ -491,7 +496,7 @@ fn Watch.release(mut w: Watch) needs { std.sys.Env, std.sys.Clock, std.os.Libc, 
 
 /// Evaluates a definition in a process of its own, so a change or a signal can
 /// end it. False when it failed or was given up.
-fn Vm.entry_apart(mut vm: Vm, name: str, g: u32, print: bool) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+fn Vm.entry_apart(mut vm: Vm, name: str, g: u32, print: bool, mut asks: bool) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let link = vm.pipe(0)?
     vm.watch.guard()
     let pid = vm.fork(0)?
@@ -502,7 +507,14 @@ fn Vm.entry_apart(mut vm: Vm, name: str, g: u32, print: bool) -> bool needs { st
         vm.watch.seen = []
         let r = try vm.entry(name, g, print)
         if r is .Err(_) && vm.json { quit(1) }
-        quit(vm.finish(r).to_i32())
+        let done: Result<(), Err> = match r {
+            .Ok(targets) => {
+                if targets { let _ = write_fd(link.write, "targets\n") }
+                .Ok(())
+            }
+            .Err(x) => .Err(x),
+        }
+        quit(vm.finish(done).to_i32())
     }
     let _ = Posix.close(link.write)
     let buf = std.bytes.Bytes.new()
@@ -516,6 +528,10 @@ fn Vm.entry_apart(mut vm: Vm, name: str, g: u32, print: bool) -> bool needs { st
                 if end >= buf.len() { break }
                 let f = fields(buf.view_range(0, end))
                 buf.consume(end + 1)
+                if f.len() == 1 {
+                    asks = true
+                    continue
+                }
                 vm.watch.seen.push(SeenSource { kind: (parse_int(f[0]) ?? 0).to_u8(), path: f[1].clone(), shown: f[2].clone(), stamp: f[3].clone(), id: f[4].clone() })
             }
             vm.place_seen()
@@ -544,6 +560,7 @@ fn Vm.entry_apart(mut vm: Vm, name: str, g: u32, print: bool) -> bool needs { st
     let x = reap(pid, true) ?? Exit { status: 1, signal: 0, raw: 0 }
     vm.watch.unguard()
     if vm.watch.stop != 0 || vm.watch.cancelled { fail Err { id: STOPPING } }
+    if asks && x.status == 0 { return true }
     if x.status == 0 { vm.completed += 1 } else { vm.failed += 1 }
     x.status == 0
 }
@@ -677,13 +694,15 @@ fn Build.abandon(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std
 /// Listens to what the instances use.
 fn Build.place(mut b: Build, mut vm: Vm) needs { std.os.Libc, Posix } {
     vm.place_seen()
+    // Recheck directory identity on each pass, including after replacement.
+    let dirs: Map<str, bool> = Map.new()
     for i in 0..b.insts.len() {
         if b.insts[i].rule == NONE {
-            vm.watch.place_file(b.insts[i].name)
+            vm.watch.place_file(b.insts[i].name, mut dirs)
             continue
         }
         for x in b.insts[i].items {
-            if x.kind == 'g' || x.kind == 'G' { vm.watch.place_glob(vm.dir, x.name) } else if x.kind == 'r' || x.kind == 't' || x.kind == 'm' { vm.watch.place_file(x.name) }
+            if x.kind == 'g' || x.kind == 'G' { vm.watch.place_glob(vm.dir, x.name) } else if x.kind == 'r' || x.kind == 't' || x.kind == 'm' { vm.watch.place_file(x.name, mut dirs) }
         }
     }
 }
@@ -709,8 +728,8 @@ fn Build.changed_nodes(mut b: Build, mut vm: Vm, mut names: Vec<str>) -> Vec<u32
         }
         for k in 0..b.insts[i].items.len() {
             let kind = b.insts[i].items[k].kind
-            // A read that succeeded is an edge to its file.
-            if !(kind == 'g' || kind == 'G' || kind == 't' || kind == 'm' || (kind == 'r' && b.insts[i].failed)) { continue }
+            // A generated input may already have been consumed in this cycle.
+            if !(kind == 'g' || kind == 'G' || kind == 't' || kind == 'm' || (kind == 'r' && (b.insts[i].failed || b.generated.contains_str(b.insts[i].items[k].name)))) { continue }
             let path = b.insts[i].items[k].name.clone()
             let id = if kind == 'r' { b.measure(path) } else if kind != 't' { vm.entry_id(kind, path) } else { (try b.identify(mut vm, kind, path)).ok() ?? "?" }
             if id == b.insts[i].items[k].id { continue }

@@ -467,7 +467,11 @@ fn Look.resolve_inputs(mut g: Look, mut vm: Vm, inst: u32, name: str, mut seen: 
             if e.id != NEEDING { fail e }
             seen.push(Seen { kind: 'r', name: vm.trace.need.clone(), level: vm.trace.need_level })
         }
-        return LPlan { inputs: [], computed: true }
+        let plan = LPlan { inputs: [], computed: true }
+        if r is .Ok(v) {
+            for id in vm.named_targets(name, v)? { plan.inputs.push(LIn { kind: "target", text: "", order: false, computed: true, group: 1, target: id }) }
+        }
+        return plan
     }
     g.so_far = []
     let r = try g.inputs(mut vm, inst, true)

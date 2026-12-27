@@ -14,5 +14,11 @@
 		"VERSION",
 		"dist/kame.js",
 		"dist/kame.wasm"
-	]
+	],
+	"devDependencies": {
+		"@anomaly/tear": "^0.4.0"
+	},
+	"scripts": {
+		"test:tear": "for f in tests/*.tear.ts; do tear test \"$f\" --runs 100 || exit 1; done"
+	}
 }

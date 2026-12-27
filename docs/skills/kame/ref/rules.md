@@ -94,7 +94,9 @@ preview : deploy["staging"] deploy[region="us-east" environment="staging"]
 ```
 
 Both requests share one instance after binding defaults. A number and its
-text spelling remain distinct. CLI assignments such as
+text spelling remain distinct. A definition can name a bound reference or a
+list of them: with `production = deploy["production"]`, `kame production`
+builds it. CLI assignments such as
 `kame deploy environment=production` supply strings. [Target identity](../../../spec/022-target-arguments.md)
 
 To generate declarations, put a header on a definition's right side and

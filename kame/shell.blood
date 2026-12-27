@@ -862,7 +862,9 @@ fn entry_state(given: str) -> u8 {
     let end = raw.len()
     while end > 0 && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\n' || raw[end - 1] == '\r') { end -= 1 }
     let p = kame.syntax.Px.new(move raw)
-    let _ = p.kash_script(true)
+    let s = p.kash_script(true)
+    // The body of a rule is refused with it, and never run on its own.
+    if s.items.len() > 0 && s.items[s.items.len() - 1].kind == kame.syntax.SK.Rule { return BLOCK }
     let state: u8 = 0
     for d in p.diags {
         if d.warning { continue }
