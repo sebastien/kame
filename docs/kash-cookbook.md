@@ -18,7 +18,7 @@ alias ll = ["ls", "-lah"]
 alias gs = ["git", "status", "--short"]
 ```
 
-Then type `ll` or `gs`, without `$...`. Use `alias` to list shortcuts and
+Then type `ll` or `gs`, without `$ `. Use `alias` to list shortcuts and
 `unalias ll` to remove one. Declarations are typed argv prefixes, not shell text.
 Format initialization safely with
 `kame do fmt --lang kash -i ~/.config/kash/init.kash`. Only these two files are
@@ -27,14 +27,14 @@ read; nothing else in `~/.config/kash/` is loaded.
 For login-only environment setup, use `~/.config/kash/profile.kash`:
 
 ```kash
-set env/PATH = "${HOME}/.local/bin:${PATH}"
+env.PATH <- "${HOME}/.local/bin:${PATH}"
 ```
 
 `kash --login -i` loads the profile before interactive initialization.
 This example needs separate grants to read `HOME` and `PATH`.
 
 ```sh
-kash --login --allow-env=HOME --allow-env=PATH --allow-run -c 'printenv PATH'
+kash --login --allow-env=HOME --allow-env=PATH --allow-run -c '$ printenv PATH'
 ```
 
 The session PATH affects later tool lookup. Ordinary `kash -c COMMAND`
@@ -45,9 +45,9 @@ before changing your account shell.
 ## Typed command prefixes
 
 ```kash
-let prefix = []
-let command = [...prefix, "printf", "<%s>", "two words", ""]
-$...command tail
+prefix := []
+command := [...prefix, "printf", "<%s>", "two words", ""]
+$ $command tail
 ```
 
 The optional prefix may be empty or contain a wrapper and its arguments; the
@@ -56,22 +56,22 @@ Spreading preserves empty arguments, quotes, newlines and spaces, rejects nested
 lists and never interprets argument bytes as source. CLI callers can supply
 closed list data with `--set`, not joined shell strings.
 
-Raw `*.c` is literal. Bind `let sources = ./src/*.c` and use `$...sources`
-to pass each match as an argument. Quoted/mixed substitutions must
-be scalar. `${name}.suffix` appends text; `$name.suffix` performs field lookup.
-Double quotes group words and allow reference and capture substitutions.
-Single quotes group literal text. Parenthesized expressions compute Kame values.
+Quote `"*.c"` for a literal wildcard. For tracked discovery bind
+`sources = files[./src/*.c]` and pass `$sources` as a standalone word.
+`${name}.suffix` appends text; `$name.suffix` selects a field. Mixed short
+references require scalars. `"${sources}"` renders one space-separated
+argument. Single quotes preserve literal text.
 
 ## Accept selected exit statuses
 
 ```kash
-let result = $?(accept-exit: [1] tidy -o ./staged.html ./input.html)
-if result.state != :completed
-	(fail! "Tidy failed; do not publish its output")
+result := $?(accept-exit=[1] tidy -o ./staged.html ./input.html)
+if result.state != "completed"
+	fail!["Tidy failed; do not publish its output"]
 ```
 
 This policy accepts status 1 and keeps its raw value in `result.status`.
-`result.state` is `:completed` for an accepted exit. `result.ok` still tests
+`result.state` is `"completed"` for an accepted exit. `result.ok` still tests
 raw status zero. Other exits, signals, launch failures, and timeouts fail
 this check. Capability denial propagates from the capture.
 
@@ -86,11 +86,11 @@ the aggregate outcome or its stage records before publishing an output.
 ## Sequence commands and route output deliberately
 
 ```kash
-compile && verify && publish
-probe || use-cache
+$ compile && verify && publish
+$ probe || use-cache
 
-let message = $(printf "payload" >&out && printf "progress\n" >&err)
-printf "captured=%s\n" $message
+message := $(printf "payload" >&out && printf "progress\n" >&err)
+$ printf "captured=%s\n" $message
 ```
 
 Lists run left to right at equal precedence. `&&` selects the next command after
@@ -107,7 +107,7 @@ stdout and `progress` to stderr.
 
 An unhandled executable exit from explicit `do run` preserves its process status;
 signals use `128 + signal`. Successful acceptance or recovery exits zero. For
-example, `kame do run --allow-run --lang kash -c 'sh -c "exit 42"'` exits 42.
+example, `kame do run --allow-run --lang kash -c '$ sh -c "exit 42"'` exits 42.
 Build-target failure aggregation remains separate.
 
 ## Finite work and bounded retry
@@ -116,8 +116,8 @@ For a multi-command body, iterate directly over a typed list:
 
 ```kash
 for file in files
-	checker $file
-	verifier $file
+	$ checker $file
+	$ verifier $file
 ```
 
 Items run in order, stop on failure, and have fresh lexical scopes. `defer`
@@ -125,7 +125,7 @@ remains invocation-owned, not per-iteration cleanup. For a single callback or
 value-producing transformation the existing expression pattern remains useful:
 
 ```kash
-(map (file => run! "checker" file) files)
+map[([file] => run!["checker" file]) files]
 ```
 
 Callbacks run in order and stop on failure. To collect failures, map an authored
@@ -133,15 +133,18 @@ callable that returns `$?(COMMAND)`, then inspect its results. Use `reduce` with
 small accumulator when retaining all callback results is unnecessary.
 
 ```kash
-def probe command...
-	return $?($...command)
-let result = reduce (previous number =>
-	if previous.ok then previous
-	elif previous.signal == 0 and previous.status == 75 then probe "safe-idempotent-probe" number
-	else fail! "non-retryable failure"
-) {ok: false, status: 75, signal: 0} [1, 2, 3]
-if not result.ok
-	(fail! "retry budget exhausted")
+probe[command...] =
+	return $?($command)
+retry[previous number] =
+	if previous.ok
+		return previous
+	if previous.signal == 0 and previous.status == 75
+		return probe["safe-idempotent-probe" number]
+	fail!["non-retryable failure"]
+initial = {ok = false, status = 75, signal = 0}
+result := reduce[retry initial [1, 2, 3]]
+if not[result.ok]
+	fail!["retry budget exhausted"]
 ```
 
 Only the explicitly chosen transient status is eligible; success stops new
@@ -150,14 +153,15 @@ retry; an unused definition has no effects. Suspension resumes without replay.
 CLI recipe retry is a different policy. Never apply either policy to deployments
 without explicitly establishing that repeating the operation is safe.
 
-`while $?(probe --pending).ok` checks a fresh command on each visit. Do not put the probe
-in a lazy outer definition and expect repeated lookup to refresh it.
+`while $?(probe --pending).ok` runs a fresh external probe on each visit.
+Reactive definitions reject process execution. An eager binding outside
+the loop would retain only the first result.
 
 ## Temporary workspaces and `defer`
 
 ```kash
-let workspace = line $(mktemp -d ./workspace.XXXXXX)
-defer rm -rf $workspace
+workspace := line[$(mktemp -d ./workspace.XXXXXX)]
+defer $ rm -rf $workspace
 ```
 
 `mktemp` promises one framing LF here: remove only that LF, not arbitrary path
@@ -169,7 +173,7 @@ Within Kame expressions, append an authored filename with
 `${workspace}/config.json`; bare `{workspace}/config.json` is a pattern, not a
 lookup. `joinpath` remains useful when joining computed parts or normalizing.
 
-`defer (cleanup workspace)` evaluates the whole expression at cleanup, retaining
+`defer cleanup[workspace]` evaluates the whole expression at cleanup, retaining
 its lexical scope. An undemanded definition stays lazy until then. Branches share
 their invocation's stack; nested Kash callables have independent stacks. Actions
 run LIFO after user work joins, or after failing/cancelled work is reaped.
@@ -190,8 +194,8 @@ external artifacts. `do clean` is not a finalizer.
 ## Environments, captures and tool lookup
 
 ```kash
-let exports = {TOKEN: $(credential-reader), MODE: "preview"}
-env: $exports application
+exports := {TOKEN := $(credential-reader), MODE = "preview"}
+$ env=$exports application
 ```
 
 Capture is exact UTF-8: empty output, spaces, CRLF and every terminal newline
@@ -209,7 +213,7 @@ credentials by default.
 Three separate boundaries:
 
 1. `$NAME` reads a binding or a permitted uppercase environment variable.
-   `${env/NAME}` selects the environment explicitly. Stage assignments grant no reads.
+   `${env.NAME}` selects the environment explicitly. Stage assignments grant no reads.
 2. Bare tools use the current unit PATH and `--tool NAME=PATH`. Explicit executable paths
    use stage cwd. A stage PATH override changes the child, not Kame's resolver.
    `TOOL_MISSING` differs from `CAP_DENIED`.
@@ -222,12 +226,12 @@ authored external shell. Do not interpret its stdout as Kash source.
 ## Documents are data
 
 ```kash
-(write! ./literal.txt """Literal $HOME and ${literal-name}.""")
-let template = """Hello, @{name}.
+write![./literal.txt """Literal $HOME and ${literal-name}."""]
+template := """Hello, @{name}.
 """
-(write! ./message.txt (render {name: "Ada"} template))
-(write! ./config.json (json {name: "a\"b", lines: ["one", "two\nthree"]}))
-consumer < ./config.json
+write![./message.txt render[{name = "Ada"} template]]
+write![./config.json json[{name = "a\"b", lines = ["one", "two\nthree"]}]]
+$ consumer < ./config.json
 ```
 
 Verbatim text remains literal until explicitly rendered. JSON escaping belongs
@@ -238,10 +242,10 @@ reads; arbitrary filename arguments do not automatically declare dependencies.
 ## Publish a staged file without clobbering
 
 ```kash
-let workspace = line $(mktemp -d ./staging.XXXXXX)
-defer rm -rf $workspace
-generator > ${workspace}/output
-(publish! ${workspace}/output ./final.txt)
+workspace := line[$(mktemp -d ./staging.XXXXXX)]
+defer $ rm -rf $workspace
+$ generator > ${workspace}/output
+publish![${workspace}/output ./final.txt]
 ```
 
 Choose private staging on the destination filesystem and finish every writer

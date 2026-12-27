@@ -206,6 +206,8 @@ fn Language.report(o: Language, d: kame.syntax.Dg, name: str, text: Vec<u8>) nee
     let b = std.bytes.Bytes.new()
     b.push_str("error[${d.code}]: ${d.message}\n")
     push_excerpt(mut b, name, text, d.span.start, d.span.end, o.plain)
+    let hint = retired_hint(text, d.span.start, d.message)
+    if !hint.is_empty() { b.push_str("help: $hint\n") }
     let _ = write_fd(2, b.view_of())
 }
 

@@ -6,10 +6,10 @@ for a complete build.
 
 | Header | Target | Freshness |
 | --- | --- | --- |
-| `rule ./output : ./input` | File rule | Reuses success when recorded input and output contents and discovered dependencies match. |
-| `rule always ./output : ./input` | File rule | Runs whenever reached. |
-| `task name : dependency` | Task | Runs whenever reached. |
-| `task cached name : dependency` | Cached task | Reuses success while its fingerprint matches. |
+| `./output : ./input` | File rule | Reuses success when recorded input and output contents and discovered dependencies match. |
+| `always ./output : ./input` | File rule | Runs whenever reached. |
+| `name : dependency` | Task | Runs whenever reached. |
+| `cached name : dependency` | Cached task | Reuses success while its fingerprint matches. |
 | `service name : dependency` | Managed service | Runs while required. Readiness, health, restart, and cleanup follow [spec 024](../../../spec/024-managed-services.md). Watch sessions retain reachable services across asset invalidation, cancel-on-change, and source reload. |
 
 File rules declare one or more explicit paths, such as `./out.o` or
@@ -31,25 +31,25 @@ managed outputs and leaves the symlink referents intact.
 ```kame
 build-dir = "./build"
 
-rule ${build-dir}/{name}.o : ./src/{name}.c
-	cc -c $inputs.0 -o $outputs.0
+${build-dir}/{name}.o : ./src/{name}.c
+	$ cc -c $inputs[0] -o $outputs[0]
 ```
 
-A complete file output can be computed with `(EXPR)` or `${EXPR}`, in a
-declaration or a rule constructor. Both forms can produce a list of paths.
-Nested lists flatten, and `nil` and empty lists contribute no items. Output
-resolution runs in a pure phase before target selection, using the surrounding
-scope. Quoted literal paths preserve spaces and wildcard bytes.
+Use `${EXPR}` for a computed subject. Text names a task. An explicit path
+or pattern names a file producer. Multiple computed outputs must form a
+nonempty flat list of file outputs. Nested lists, `nil` and mixed task/file
+subjects fail registration. Use `${joinpath[./build "out file"]}` for spaces.
+Registration cannot run processes or read arbitrary file contents.
 
 ```kame
-sources = ./src/*.c
+sources = files[./src/*.c]
 
-rule ./build/sources.txt : ${sources}
-	printf '%s\n' $...inputs > $outputs.0
+./build/sources.txt : ${sources}
+	$ printf '%s\n' $inputs > $outputs[0]
 ```
 
 Inputs can name files or logical targets, use capture references, or expand
-lists from expressions. For example, `task scan : ${(dirs REPOS)}` adds the
+lists from expressions. For example, `scan : ${dirs[REPOS]}` adds the
 directories matched by `REPOS` as prerequisites. Use whitespace within a parallel group and a comma
 between sequenced groups. Later groups are requested after earlier groups
 complete. Put order-only prerequisites after `|` to schedule them separately
@@ -59,7 +59,7 @@ Declare actual file inputs to establish content freshness. For computed
 membership, test additions and removals as well as changes to existing files.
 
 Declare sibling file artifacts together, such as
-`rule ./out/{name}.js ./out/{name}.map : ./src/{name}.ts`. The rule owns
+`./out/{name}.js ./out/{name}.map : ./src/{name}.ts`. The rule owns
 the declared paths, and reuse validates all sibling outputs. Downstream
 freshness observes each consumed artifact independently.
 [Output ownership](../../../spec/039-output-ownership.md)
@@ -67,8 +67,8 @@ freshness observes each consumed artifact independently.
 ## Captures and target arguments
 
 ```kame
-rule ./build/{path:**}/{name:*}.o : ./src/{path}/{name}.c
-	cc -c $inputs.0 -o $outputs.0
+./build/{path:**}/{name:*}.o : ./src/{path}/{name}.c
+	$ cc -c $inputs[0] -o $outputs[0]
 ```
 
 `{name}` and `{name:*}` capture a nonempty segment excluding `/`. A
@@ -84,43 +84,61 @@ pattern, a narrower matching pattern can win. Equal or incomparable matches
 can report `TGT_AMBIG`. Grouped outputs must select the same producer
 instance. [Rule precedence](../../../spec/045-rule-precedence.md)
 
-Tasks and services can declare required and defaulted string arguments, as
-in `task deploy {environment} {region=us-east}`. Invoke this task with
-`kame deploy environment=production`. Defaults are text. A default or
-assignment of `~` or `~/…` is resolved against the invocation's `HOME`
-before binding. The resolved arguments participate in rule-instance identity
-and are available as recipe bindings.
+A task or service signature binds typed arguments. Constructing a reference
+does not schedule work. Use it in a dependency group or request it at the CLI.
+
+```kame
+deploy[environment region?="us-east"] :
+	$ printf "%s %s\n" $environment $region
+preview : deploy["staging"] deploy[region="us-east" environment="staging"]
+```
+
+Both requests share one instance after binding defaults. A number and its
+text spelling remain distinct. CLI assignments such as
+`kame deploy environment=production` supply strings. [Target identity](../../../spec/022-target-arguments.md)
+
+To generate declarations, put a header on a definition's right side and
+register the resulting value or flat list with `generate`:
+
+```kame
+make[name] = ${name} :
+generate map[make ["lint", "test"]]
+default : lint test
+```
+
+Inspection stops at an unresolved comma and reports `dependency-barrier`.
+See [generation limits](../../../spec/025-generated-declarations.md).
 
 ## Metadata and recipes
 
 ```kame
-service cloudflare-dev ; {summary: "Run wrangler dev"}
-	wrangler dev
+service cloudflare-dev : ; {summary = "Run wrangler dev"}
+	$ wrangler dev
 
-task cloudflare-login ; {summary: "Log in to wrangler"}
-	wrangler login
+cloudflare-login : ; {summary = "Log in to wrangler"}
+	$ wrangler login
 ```
 
 Metadata is a record. Built-in fields include `shell`, `env`, `authority`,
 `tty`, `foreground`, `executor`, and service lifecycle settings. Use a
 literal `summary` string for the target description shown by `kame do list`.
 
-An indented body runs as Kash by default. Use `$inputs.0` or
-`$outputs.0` for one path and `$...inputs` to spread normal inputs into
+An indented body runs as Kash by default. Use `$inputs[0]` or
+`$outputs[0]` for one path and `$inputs` to spread normal inputs into
 arguments. `changed-inputs` contains unique normal file inputs that changed
 since the last success. Missing outputs or a missing success record select
 all normal file inputs. `captures` contains output capture text in source
 order. Named captures and declared target arguments are also in scope.
 
-`; {shell: "sh"}` or a build-wide `SHELL = "sh"` selects a foreign shell.
+`; {shell = "sh"}` or a build-wide `SHELL = "sh"` selects a foreign shell.
 Kame renders the body as a document template and passes one script to the
-interpreter. Use `@{inputs.0}` to render Kame values and use the shell's
+interpreter. Use `@{inputs[0]}` to render Kame values and use the shell's
 quoting rules at the interpolation site. `$` expressions pass through to
 the shell. [Templates](./templates.md)
 
 ```kame
-rule ./greeting.txt : ./name.txt =
-	"Hello, ${(strip (text (read inputs.0)))}!\n"
+./greeting.txt : ./name.txt =
+	"Hello, ${strip[text[read[inputs[0]]]]}!\n"
 ```
 
 An expression body publishes the returned text or bytes to one file output.

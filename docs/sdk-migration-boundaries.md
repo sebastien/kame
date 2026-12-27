@@ -15,17 +15,17 @@ separate Kash command-condition contract; it does not make numeric zero false.
 Use a predicate that matches the value the workflow needs to distinguish.
 
 ```kame
-def nonempty value = (count value) > 0
-if nonempty FILES then "build" else "nothing to build"
-if LIMIT != 0 then "nonzero" else "zero"
-if OPTIONAL != nil then "present" else "missing"
+nonempty[value] = count[value] > 0
+action = if nonempty[FILES] then "build" else "nothing to build"
+limit-label = if LIMIT != 0 then "nonzero" else "zero"
+presence = if OPTIONAL != nil then "present" else "missing"
 ```
 
 `count` accepts strings, bytes, lists, and records, not numbers, booleans, or nil.
-For an optional collection, `OPTIONAL != nil and (nonempty OPTIONAL)` checks
+For an optional collection, `OPTIONAL != nil and nonempty[OPTIONAL]` checks
 that the collection exists before counting its elements. A list containing nil
 and a record with a nil-valued field are nonempty. Whitespace-only text is
-nonempty. Use `count (strip TEXT)` to count characters after trimming whitespace.
+nonempty. Use `count[strip[TEXT]]` to count characters after trimming whitespace.
 Source-composition `if` uses the same truthiness as runtime `if`; use `nonempty`
 when selection depends on collection membership.
 
@@ -37,13 +37,13 @@ Stderr stays separate, and captured data is never reparsed or shell-split.
 Invalid UTF-8, capture overflow, and unaccepted process failure remain errors;
 streaming/redirection, not textual substitution, is the path for arbitrary bytes.
 
-Convert only at the consumer boundary. `(strip $(git rev-parse HEAD))` is an
+Convert only at the consumer boundary. `strip[$(git rev-parse HEAD)]` is an
 explicit broad-whitespace policy suitable for an identifier whose format excludes
 whitespace; it is not a default for paths, templates, JSON, or other captured data.
 When a producer promises one terminal LF, remove exactly that framing byte:
 
 ```kame
-(line TEXT)
+line[TEXT]
 ```
 
 This preserves leading whitespace, trailing spaces/tabs, embedded newlines, and
@@ -75,7 +75,7 @@ external programs' files or reverse earlier effects. Choose the right cleanup sc
 - [`finally!`](spec/043-kame-finalization.md) scopes body and cleanup callables in
   native/WASM execution contexts, with bounded cancellation, async ownership and
   primary-error preservation. It does not bracket deferred shell recipes.
-- Kash [`defer COMMAND` / `defer (EXPRESSION)`](skills/kame/ref/kash.md#deferred-cleanup)
+- Kash [`defer $ COMMAND` / `defer f[args]`](skills/kame/ref/kash.md#deferred-cleanup)
   registers invocation-scoped actions. They run LIFO after user work joins, or
   after cancellation/reaping on failure, preserving primary errors and grants.
 - Kash `if` and command fallback handle recoverable failures, not cleanup on

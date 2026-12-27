@@ -196,12 +196,15 @@ project = {
 	debug ?= false
 	flags = if debug then ["-g"] else ["-O2"]
 	output = ${self.root}/bin
-	compile![source] =
-		$ cc $flags -c $source -o $output
+	command[source] = ["cc", ...flags, "-c", source, "-o", output]
 }
 
 debug = project[debug=true]
+args-for-build = debug.command[./main.c]
 ```
+
+`args-for-build` contains `"-g"` and the path `./workspace/app/bin`.
+An action can run that argument list with `$ $args-for-build`.
 
 Only `?=` fields are specialization parameters. Specializing creates a fresh
 instance, retaining prior supplied values unless explicitly replaced. Derived

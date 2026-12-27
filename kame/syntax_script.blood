@@ -1017,6 +1017,63 @@ fn Px.function_block(mut p: Px, mut k: Kp, level: u64, start: u64) -> Def {
     d
 }
 
+/// Whether the record method at `start` has an indented statement block.
+fn Px.opens_method_block(mut p: Px, start: u64) -> bool {
+    let header = p.header_end(start, false)
+    if header == 0 { return false }
+    let end = p.line_end(header)
+    let rest = p.past(header, end)
+    if rest != end && p.s[rest] != '#' { return false }
+    let first = p.next_line(end)
+    while first < p.n {
+        let to = p.line_end(first)
+        let at = p.past(first, to)
+        if at == to || p.s[at] == '#' {
+            first = p.next_line(to)
+            if first == to { return false }
+            continue
+        }
+        if p.opens_value_block(at, to) { return true }
+        if !p.call_ahead(at) { return false }
+        // Several calls in a row are statements, one is the result.
+        let size = p.x.len()
+        let got = p.value_prefix(at, p.kash)
+        p.x.truncate(size)
+        let next = p.line_end(got.end)
+        if !got.diags.is_empty() || !p.closed(p.past(got.end, next)) { return false }
+        while next < p.n {
+            let line = p.next_line(next)
+            next = p.line_end(line)
+            let own = p.past(line, next)
+            if own == next || p.s[own] == '#' { if next == p.n { return false }; continue }
+            return columns(p.s[line..own], 0) == columns(p.s[first..at], 0)
+        }
+        return false
+    }
+    false
+}
+
+/// Reads the statement block of the record method at `start`.
+fn Px.method_block(mut p: Px, start: u64) -> u32 {
+    let k = Kp.new(p.kash, false, false)
+    let line = p.line_start(start)
+    let prefix = p.slice(line, p.past(line, start))
+    if !p.structural.is_empty() && prefix.starts_with(p.structural) { prefix = prefix[p.structural.len()..].clone() }
+    // A dedent may return to any enclosing column.
+    for n in 1..=prefix.len() { k.prefixes.push(prefix[..n].clone()) }
+    let d = p.function_block(mut k, prefix.len(), start)
+    if d.value != NO { for s in p.x[d.value.to_u64()].body.clone() { p.settle_comments(s) } }
+    d.value
+}
+
+// Comments inside a method follow the block that holds them, since a record
+// may be written at another depth.
+fn Px.settle_comments(mut p: Px, e: u32) {
+    if e == NO { return }
+    if p.kind(e) == K.Comment { p.x[e.to_u64()].flag = true }
+    for k in p.below(e, false) { p.settle_comments(k) }
+}
+
 // Finds the yields and valued returns of one invocation.
 fn Px.generator_parts(p: Px, e: u32, mut returns: Vec<Sp>, mut yields: bool) {
     if e == NO || p.kind(e) == K.Defn { return }
@@ -1739,9 +1796,9 @@ fn Px.put_declarations(p: Px, mut b: std.bytes.Bytes, items: Vec<Item>, indent: 
 }
 
 // ---------------------------------------------------------------------------
-// Assignments: `set` needs a `let` of the same invocation that no closure captured.
+// Assignments: `<-` needs a `:=` binding of the same invocation.
 
-struct Bound { previous: u32, declared: u64, invocation: u64, mutable: bool, captured: bool }
+struct Bound { previous: u32, declared: u64, invocation: u64, mutable: bool }
 struct Scope { parent: u32, invocation: u64, names: Map<str, u32> }
 struct Asg { scopes: Vec<Scope>, bounds: Vec<Bound>, sets: Vec<(Sp, u32)>, commands: Vec<Sp> }
 
@@ -1757,7 +1814,7 @@ fn Asg.bind(mut a: Asg, scope: u32, name: str, declared: u64, is_let: bool) {
     let i = scope.to_u64()
     let previous = if is_let { a.named(i, name) } else { NO }
     if previous != NO && !a.bounds[previous.to_u64()].mutable { previous = NO }
-    a.bounds.push(Bound { previous, declared, invocation: a.scopes[i].invocation, mutable: is_let, captured: false })
+    a.bounds.push(Bound { previous, declared, invocation: a.scopes[i].invocation, mutable: is_let })
     a.scopes[i].names.insert(name.clone(), (a.bounds.len() - 1).to_u32())
 }
 fn Asg.find(a: Asg, scope: u32, name: str, at: u64) -> u32 {
@@ -1773,13 +1830,9 @@ fn Asg.find(a: Asg, scope: u32, name: str, at: u64) -> u32 {
     }
     NO
 }
-fn Asg.refer(mut a: Asg, scope: u32, name: str, at: u64) {
-    let b = a.find(scope, name, at)
-    if b != NO && a.bounds[b.to_u64()].invocation < a.scopes[scope.to_u64()].invocation { a.bounds[b.to_u64()].captured = true }
-}
 
 /// Forgets the statements read since `from` when nothing later depends on
-/// them, so that vetting a long script takes little memory. Only `set` relates
+/// them, so that vetting a long script takes little memory. Only `<-` relates
 /// statements to each other, and a script without it is read this way.
 fn Px.release(mut p: Px, mut items: Vec<Item>, nodes: u64, from: u64) {
     let a = Asg { scopes: [], bounds: [], sets: [], commands: [] }
@@ -1821,17 +1874,12 @@ pub fn Px.check_assignments(mut p: Px, s: Script) {
     if !p.session { for c in a.commands { p.error(c.start, c.end, "command requires an interactive session") } }
     for r in a.sets {
         if r.1 == NO && p.lets.any({ s => p.assigns(r.0, s) }) { continue }
-        if r.1 == NO { p.error(r.0.start, r.0.end, "assignment requires an eager binding in the same invocation") } else if a.bounds[r.1.to_u64()].captured && p.has(r.0.start, "set ") {
-            p.error(r.0.start, r.0.end, "set cannot assign a captured let")
-        }
+        if r.1 == NO { p.error(r.0.start, r.0.end, "assignment requires an eager binding in the same invocation") }
     }
 }
 
-/// Whether the `set` at `span` names `name`.
-fn Px.assigns(p: Px, span: Sp, name: str) -> bool {
-    let w = std.text.split_whitespace(p.slice(span.start, span.end))
-    w.len() > 1 && (w[1] == name || w[1] == "$name=")
-}
+/// Whether the update at `span` is of `name`.
+fn Px.assigns(p: Px, span: Sp, name: str) -> bool { p.has(span.start, name) && p.has(p.past(span.start + name.len(), span.end), "<-") }
 
 fn Px.walk_block(p: Px, mut a: Asg, body: Vec<u32>, scope: u32) {
     for s in body {
@@ -1866,8 +1914,6 @@ fn Px.walk(p: Px, mut a: Asg, e: u32, outer: u32) {
     let at = p.x[i].span
     let scope = outer
     match p.x[i].kind {
-        .Name => { a.refer(scope, p.x[i].text, at.start) }
-        .Ref => { if p.x[i].items.is_empty() && !p.x[i].refs.is_empty() { a.refer(scope, p.x[i].refs[0].text, at.start) } }
         .Stage => {
             for w in p.x[i].items {
                 if p.kind(w) != K.Word { continue }
@@ -1875,7 +1921,6 @@ fn Px.walk(p: Px, mut a: Asg, e: u32, outer: u32) {
                 if p.x[h].parts.len() == 1 && p.x[h].parts[0].node == NO {
                     let name = p.x[h].parts[0].text.clone()
                     if session_only(name) && a.find(scope, name, p.x[h].span.start) == NO { a.commands.push(p.x[h].span) }
-                    a.refer(scope, name, p.x[h].span.start)
                 }
                 break
             }

@@ -14,8 +14,8 @@ import { readFile } from 'node:fs/promises';
 import { load } from './wasm/kame.mjs';
 
 const kame = await load(await readFile('./dist/kame-language.wasm'));
-console.log(kame.format('task   a\n', { language: 'km' }).text);
-console.log(kame.parse('echo hi', { language: 'kash' }).tree);
+console.log(kame.format('a   :\n', { language: 'km' }).text);
+console.log(kame.parse('$ echo hi', { language: 'kash' }).tree);
 ```
 
 `language` is `km`, `kash`, `expr` or `template`. A result with `ok: false` has
@@ -37,11 +37,11 @@ async def main():
     executable = str(Path('dist/kame').resolve())
     with tempfile.TemporaryDirectory() as cwd:
         async with Kame(executable, cwd=cwd) as kame:
-            print(await kame.evaluate('count [1, 2, 3]'))  # 3
+            print(await kame.evaluate('count[[1, 2, 3]]'))  # 3
             values = await kame.compile('answer = 42\n')
             print((await values.build('answer'))['results'][0]['value']['data'])  # 42
             program = await kame.compile(
-                'rule ./hello.txt = "hello"\n', name='example.km')
+                './hello.txt = "hello"\n', name='example.km')
             await program.build('./hello.txt', grants={'read': ['.'], 'write': ['.']})
             print(Path(cwd, 'hello.txt').read_text())  # hello
 
@@ -58,7 +58,7 @@ Each operation launches a CLI process; compiled sources live in temporary files.
 
 ## Results
 
-- Pure evaluation returns Kame text such as `42`, `true`, `{value: 1}`,
+- Pure evaluation returns Kame text such as `42`, `true`, `{value = 1}`,
   or a quoted string. Byte results can be raw UTF-8 text.
   Python returns captured stdout with trailing newlines removed, so `out!` output
   is mixed with the displayed result; stderr is not part of that value.

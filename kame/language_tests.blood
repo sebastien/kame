@@ -348,3 +348,74 @@ test "source syntax rejects retired forms" {
         assert kash("r = [{v=3}]\n$$ printf %s $$r[0].v\n") == "3"
     }
 }
+
+/// Canonical text of a source, or the message of its first mistake.
+fn canonical(lang: str, src: str) -> str {
+    let o = Language { fmt: true, lang: lang.clone(), indent: "tabs", width: 4, comment: "", in_place: false, check: false, json: false, plain: true, dir: "", inputs: [], color: false }
+    match o.format("<test>", std.bytes.of_str(src), true) {
+        .Ok(s) => s,
+        .Err(d) => "error ${d.message}",
+    }
+}
+
+test "record methods take statement blocks" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let src = "r = {\n\tname = 2,\n\tbump[x] =\n\t\t# note\n\t\ty := x + name\n\t\tif y > 4\n\t\t\t# deep\n\t\t\treturn y * 10\n\t\treturn y\n\ttwice[x] = x * 2,\n}\nout![r.bump[1] \" \" r.bump[3] \" \" r.twice[4]]\n"
+        assert kash(src) == "3 50 8"
+        let once = canonical("kash", src)
+        assert canonical("kash", once) == once
+        assert kash(once) == "3 50 8"
+        assert once.contains("# note") && once.contains("# deep")
+        assert kash("f[] =\n\tr = {\n\t\ta[x] =\n\t\t\ty := x\n\t\t\treturn y + 1\n\t\tb = 3\n\t}\n\treturn r.a[r.b]\nout![f[]]\n") == "4"
+        assert kash("r = {\n\ta[x] =\n\t\treturn x\n\ta = 1\n}\n") == "error PARSE_ERR"
+        assert kash("r = {\n\tgo[] =\n\t\t$$ echo one\n\t\t$$ echo two\n}\nr.go[]\n") == "one\ntwo\n"
+    }
+}
+
+test "dependency groups keep their comments" {
+    let src = "release : (\n\tsetup, # first\n\t# alone\n\tcheck\n\t| staging\n)\n\t$$ echo done\n"
+    assert canonical("km", src) == src
+    assert canonical("km", "all : (a,\n\tb | c)\n") == "all : (a, b | c)\n"
+    assert canonical("km", "all : (a, b\n").starts_with("error ")
+}
+
+test "updates reach every reader, also after many" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("x := 0\nk := 1\nd = x + k\ne = d * 2\nfor i in [1, 2, 3, 4]\n\tx <- d\nk <- 10\nout![x \" \" d \" \" e]\n") == "4 14 28"
+        let vm = Vm.new()
+        vm.script("<test>", std.bytes.of_str("x := 0\nk := 1\nd = x + k\n"))?
+        let d = Binding.Global(vm.defined("d") ?? NONE)
+        let x = Binding.Global(vm.defined("x") ?? NONE)
+        let k = Binding.Global(vm.defined("k") ?? NONE)
+        for _ in 0..5000 {
+            vm.reads.add(Read { source: x, owner: d })
+            vm.reads.add(Read { source: k, owner: d })
+            vm.invalidate_binding(x)
+        }
+        // Dropped edges are forgotten, not kept forever.
+        assert vm.reads.edges.len() < 4096
+        assert vm.reads.edges.len() - vm.reads.dropped == vm.reads.known.len()
+        assert vm.reads.known.is_empty()
+    }
+}
+
+test "older spellings say what replaced them" {
+    for c in [("task clean", "name : deps"), ("let x = 1", "x := v"), ("def f x = x", "f[x]"), ("x = :debug", "\"debug\""), ("x = {a: 1}", "name = value")] {
+        let text = std.bytes.of_str(c.0)
+        let at = if c.0.starts_with("x = ") { 4u64 } else { 0u64 }
+        assert retired_hint(text, at, "").contains(c.1)
+    }
+    assert retired_hint(std.bytes.of_str("x = (a and b"), 4, "") == ""
+    assert retired_hint(std.bytes.of_str("printf x"), 0, "") == ""
+}
+
+test "an entry updates what an earlier entry bound" {
+    for c in [("x <- 7\n", true), ("x<-7\n", true), ("xs <- 7\n", false), ("y <- 7\n", false)] {
+        let p = kame.syntax.Px.new(std.bytes.of_str(c.0))
+        p.session = true
+        p.lets.push("x")
+        let s = p.kash_script(true)
+        p.check_assignments(s)
+        assert p.diags.is_empty() == c.1
+    }
+}

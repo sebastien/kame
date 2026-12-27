@@ -30,8 +30,7 @@ disjunction = conjunction { "or" conjunction }
 conjunction = comparison { "and" comparison }
 comparison = sum [ ("==" | "!=" | "<" | "<=" | ">" | ">=") sum ]
 sum        = product { ("+" | "-") product }
-product    = unary { ("*" | "/" | "%") unary }
-unary      = "not" unary | postfix
+product    = postfix { ("*" | "/" | "%") postfix }
 postfix    = atom { ADJ ("." member | arguments) }
 member     = NAME | STRING | SIGNED_INTEGER
 atom       = NAME | LITERAL | PATH | list | record | "(" expr ")"
@@ -51,7 +50,8 @@ bind-op    = "=" | ":=" | "?=" | "+="
 capture    = ("$(" | "$?(" | "$&(") command-list ")"
 ```
 
-`LITERAL` includes numbers, strings, booleans and `nil`. There is no symbol
+Negation is a library call, `not[condition]`. `LITERAL` includes numbers,
+strings, booleans and `nil`. There is no symbol
 token. `PATH` includes path templates starting with `${expr}/` and explicit
 relative, home and absolute paths. Balanced capture or character-class syntax
 inside a path belongs to the path lexer; group a path before applying it.

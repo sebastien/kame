@@ -13,9 +13,9 @@ and `name = ""` for empty text. Function application passes each value as one
 argument.
 
 ```sh
-kame do run --lang expr -c 'join "-" ["a", "b"]'
+kame do run --lang expr -c 'join["-" ["a", "b"]]'
 # "a-b"
-kame do run --lang expr -c 'count [1, 2, 3]'
+kame do run --lang expr -c 'count[[1, 2, 3]]'
 # 3
 ```
 
@@ -24,7 +24,7 @@ quoted strings. Bytes print directly.
 
 `do run --lang expr` displays the result. Use a definition name to request a
 value from a `.km` source or `--print-result` to display a program result.
-Program operands after `--` populate the `args` list. Use `args.0` for the
+Program operands after `--` populate the `args` list. Use `args[0]` for the
 first operand.
 
 `NAME=TEXT`, `--define NAME=TEXT`, and environment overrides configure
@@ -35,7 +35,7 @@ closed literal values.
 ## Truth, emptiness, and captured identifiers
 
 Only nil and false are false; zero and empty text, bytes, lists, and records are
-true. Use `(not (empty? FILES))` for known collection data, `(nil? VALUE)` for
+true. Use `not[empty?[FILES]]` for known collection data, `nil?[VALUE]` for
 absence (including opaque values), and `NUMBER == 0` for zero. `empty?` returns
 false for nil and non-container kinds. `count` is not valid on nil or numbers.
 `"" or "fallback"` returns the empty string because empty text is truthy.
@@ -46,22 +46,22 @@ filter, not a change to splitting semantics:
 
 ```kame
 # [""]
-(split " " "")
+split[" " ""]
 # []
-(filter-out "" (split " " ""))
+filter-out["" split[" " ""]]
 # ["py", "js"]
-(filter-out "" (split " " " py  js "))
+filter-out["" split[" " " py  js "]]
 # false
-in? "py" ["pypy", "js"]
+in?["py" ["pypy", "js"]]
 ```
 
 This tokenizer handles ASCII spaces, not tabs/newlines or shell quoting. Prefer
 typed lists (`--set 'MODULES=["py", "js"]'`) when the setting is structured data.
 
 Command capture preserves stdout, including every trailing newline.
-`(strip $(git rev-parse HEAD))` is an explicit identifier conversion, not a capture
+`strip[$(git rev-parse HEAD)]` is an explicit identifier conversion, not a capture
 default. For a path tool promising one terminal LF, remove exactly that byte
-with `(line TEXT)`, preserving whitespace/newlines belonging to the path and any
+with `line[TEXT]`, preserving whitespace/newlines belonging to the path and any
 preceding CR. Do not use broad whitespace trimming for a path producer.
 See [SDK migration boundaries](sdk-migration-boundaries.md) for workflow and
 failure-cleanup examples.
@@ -69,11 +69,11 @@ failure-cleanup examples.
 ## Paths, sources, and authority
 
 `./output.txt` names a file artifact. Write an explicit path for file rules. Declare a phony task with
-`task NAME` or a cacheable task with `task cached NAME`. Use `--force` to bypass freshness/cache decisions for an invocation.
+`NAME :` or a cacheable task with `cached NAME :`. Use `--force` to bypass freshness/cache decisions for an invocation.
 File reuse compares recorded input/output content digests, not timestamps:
 touching unchanged bytes preserves reuse; changing bytes invalidates even with
 preserved metadata. A first successful run establishes the record.
-For a persistent file-rule override, write `rule always ./output : ./input`. It keeps
+For a persistent file-rule override, write `always ./output : ./input`. It keeps
 file artifacts and output checks, and reruns whenever a new root reaches it.
 Shared prerequisites still run once within a diamond or concurrent root batch.
 
@@ -87,13 +87,13 @@ the following unchanged invocation should reuse them.
 option order. Absolute source paths stay absolute. Includes are relative to
 the containing source, while evaluation paths use the selected working directory.
 `joinpath` preserves a leading `./` while cleaning components. The expression
-`joinpath ./deps/sdk ./etc/file` returns the path `./deps/sdk/etc/file`.
+`joinpath[./deps/sdk ./etc/file]` returns the path `./deps/sdk/etc/file`.
 
 Value/expression invocations deny host operations by default; grant only what is
 needed:
 
 ```sh
-kame do run --lang expr --allow-read=. -c 'files ./docs/*.md'
+kame do run --lang expr --allow-read=. -c 'files[./docs/*.md]'
 ```
 
 Read, write, run, and environment authority are separate. Filesystem roots are lexical
@@ -101,8 +101,8 @@ checks, with the symlink boundary described in
 [the capability contract](spec/005-evaluation.md#capabilities). Grants do not
 contain a child process's filesystem, network or environment access.
 
-`env/NO_COLOR` reads the current unit's environment and yields `nil` when
-the variable is unset. Use `${env/NO_COLOR}` in a string or `@{env/NO_COLOR}` in a template.
+`env.NO_COLOR` reads the current unit's environment and yields `nil` when
+the variable is unset. Use `${env.NO_COLOR}` in a string or `@{env.NO_COLOR}` in a template.
 Environment reads require the matching grant, such as `--allow-env=NO_COLOR`.
 An explicit grant overrides that capability's default. Use
 `--no-default-grants` when only the listed grants should be enabled.
@@ -110,7 +110,7 @@ An explicit grant overrides that capability's default. Use
 For an authored opt-in color setting:
 
 ```kame
-COLOR_DISABLED ?= (not (blank? env/NO_COLOR))
+COLOR_DISABLED ?= not[blank?[env.NO_COLOR]]
 ```
 
 ```sh
@@ -124,18 +124,18 @@ not make a program adopt this setting.
 
 ## Build expressions and recipes
 
-Kash is the default recipe language. Use `$inputs.0` and `$outputs.0` for the
-first input and output, and `$...inputs` to pass all inputs as separate
+Kash is the default recipe language. Use `$inputs[0]` and `$outputs[0]` for the
+first input and output, and `$inputs` to pass all inputs as separate
 arguments. `changed-inputs` contains unique normal file inputs whose content
 has changed since the last successful run. It contains all normal file inputs
 when the output or reuse record is missing and excludes order-only inputs.
 
-Use `${EXPR}` in a rule header to expand a path or a list of paths. Each expansion
-is flattened in authored order. Use captures such as `{stem}` in output patterns
-and `(dirname outputs.0)` in a Kash recipe to compute an output directory.
+Use `${EXPR}` in a rule header to expand a path or a list of paths. Computed outputs require a nonempty flat list when supplying multiple files.
+Dependency lists flatten in authored order. Use captures such as `{stem}` in output patterns
+and `$dirname[outputs[0]]` in a Kash recipe to compute an output directory.
 
 Select a foreign shell with rule metadata, for example
-`task show ; {shell: "/bin/sh"}`. The recipe is one shell script. Kame
+`show : ; {shell = "/bin/sh"}`. The recipe is one shell script. Kame
 renders `@{EXPR}` before execution, and the shell interprets its own variables
 and command substitutions. A literal tar argument such as `--mtime=@0` needs no interpolation escape.
 
@@ -143,16 +143,15 @@ A backslash followed by a newline continues a declaration header or
 expression. Expressions also continue inside a delimiter or after an
 unfinished operator.
 
-Use `files ./src/**/*.c` to discover files with a tracked pattern.
-`**` matches zero or more directory levels. A wildcard in a command
-argument stays literal. See the [library reference](skills/kame/ref/library.md)
+Use `files[./src/**/*.c]` to discover files with a tracked pattern.
+`**` matches zero or more directory levels. Quote wildcards in commands to pass them literally. See the [library reference](skills/kame/ref/library.md)
 for directory and symlink selection.
 
-Kash can compose a scalar argument with `biome --config-path=(js-biome-config)`.
-The same fragments work in `cwd: ./build/(variant)` and redirections such as
-`> ./out/(name).txt`. Whitespace stays within the argument or path that
-contains it. Use `$...list` when a list supplies separate arguments. Quoted parentheses
-remain literal. `echo name=(name)` interpolates `name` into one command argument.
+Kash can compose a scalar argument with `$ biome --config-path=${js-biome-config}`.
+The same fragments work in `cwd=./build/${variant}` and redirections such as
+`> ./out/${name}.txt`. Whitespace stays within the argument or path that
+contains it. Use `$list` when a list supplies separate arguments. Quoted parentheses
+remain literal. `$ echo name=${name}` interpolates `name` into one command argument.
 
 ## Patterns and expansions
 
@@ -160,12 +159,12 @@ A replacement expansion may be a string, a number, a boolean, or an expansion
 pattern. Scalar expansions convert to text:
 
 ```sh
-kame do run --lang expr -c 'subst ./src/{name:*}.c "1" "./src/demo.c"'
+kame do run --lang expr -c 'subst[./src/{name:*}.c "1" "./src/demo.c"]'
 # "1"
 ```
 
-`subst` leaves an unmatched subject unchanged. Use `match? PATTERN TEXT`
-to test for a match, or `(match? PATTERN)` as a predicate for `filter` or
+`subst` leaves an unmatched subject unchanged. Use `match?[PATTERN TEXT]`
+to test for a match, or `match?[PATTERN]` as a predicate for `filter` or
 `filter-out`. Use captures in the matching pattern and reference those
 captures in the replacement pattern.
 Patterns can start with a capture, and bare targets can capture: `{name:*}`
@@ -180,8 +179,8 @@ including a filtered wildcard result. `**` captures can backtrack across path
 segments. Anchor the source prefix to avoid copying it into the destination:
 
 ```kame
-sources = files ./src/**/*.txt |> filter-out (source => includes? "draft" (str source))
-outputs = subst ./src/{path:**}.txt ./build/{path}.json sources
+sources = files[./src/**/*.txt] |> filter-out[([source] => includes?["draft" str[source]])]
+outputs = subst[./src/{path:**}.txt ./build/{path}.json sources]
 ```
 
 With two arguments, `subst` returns a callable that accepts the subject.

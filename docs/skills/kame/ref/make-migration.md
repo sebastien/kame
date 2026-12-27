@@ -8,10 +8,10 @@ Move one target and its prerequisites at a time. Keep the GNU Make
 
 | GNU Make | Kame |
 | --- | --- |
-| File target | `rule ./out : ./in` with explicit filesystem paths |
-| `.PHONY` target | `task NAME`, which runs whenever reached |
-| Reusable successful work | `task cached NAME`, keyed by inputs, dynamic dependencies, and execution configuration |
-| First target or `.DEFAULT_GOAL` | `task default` for targetless invocations |
+| File target | `./out : ./in` with explicit filesystem paths |
+| `.PHONY` target | `NAME :`, which runs whenever reached |
+| Reusable successful work | `cached NAME :`, keyed by inputs, dynamic dependencies, and execution configuration |
+| First target or `.DEFAULT_GOAL` | `default :` for targetless invocations |
 | Normal prerequisite | Input after `:` |
 | Order-only prerequisite | Input after `\|`, which is scheduled without contributing to content freshness |
 | Pattern rule | Named captures in the output, such as `./build/{name}.o` |
@@ -20,25 +20,25 @@ Move one target and its prerequisites at a time. Keep the GNU Make
 | Optional included makefile | `include? ./local.km` |
 
 Prepend `./` or `../` to relative filesystem paths in rule headers. Keep
-logical task names bare after the `task` keyword. Use a comma between
+logical task names bare before the colon. Use a comma between
 prerequisite groups when the first group must finish before the next starts.
 
 ## Translate variables and recipes
 
 | GNU Make | Kash recipe or Kame expression |
 | --- | --- |
-| `VAR = value` or `VAR := value` | `VAR = "value"` for text. Definitions are lazy expressions and can also hold typed values. |
-| `$(VAR)` in a recipe | `$VAR` for a typed argument, or `$...VAR` to spread a list |
-| `$@` | `$outputs.0` |
-| `$<` | `$inputs.0` |
-| `$^` | `$...inputs` |
-| `$?` | `$...changed-inputs`, computed from file content |
+| `VAR = value` or `VAR := value` | `VAR = "value"` for a reactive definition or `VAR := "value"` for an eager snapshot. |
+| `$(VAR)` in a recipe | `$VAR` for one scalar or one argument per list element |
+| `$@` | `$outputs[0]` |
+| `$<` | `$inputs[0]` |
+| `$^` | `$inputs` |
+| `$?` | `$changed-inputs`, computed from file content |
 | `$*` | `$stem`, given an output capture named `{stem}` |
-| `$(@D)` or `$(<D)` | `(dirname outputs.0)` or `(dirname inputs.0)` |
+| `$(@D)` or `$(<D)` | `$dirname[outputs[0]]` or `$dirname[inputs[0]]` |
 
-For a recipe that needs POSIX shell syntax, attach `; {shell: "sh"}` to the
+For a recipe that needs POSIX shell syntax, attach `; {shell = "sh"}` to the
 declaration. Kame renders that recipe as a document template and runs the
-resulting shell script. Use `@{VAR}`, `@{inputs.0}`, or `@{outputs.0}` to
+resulting shell script. Use `@{VAR}`, `@{inputs[0]}`, or `@{outputs[0]}` to
 interpolate Kame values. Use shell quoting and expansions for shell variables.
 
 ## Convert a small C build
@@ -64,16 +64,16 @@ clean:
 Kame:
 
 ```kame
-task default : ./build/app
+default : ./build/app
 
-rule ./build/{name}.o : ./src/{name}.c
-	cc -c $inputs.0 -o $outputs.0
+./build/{name}.o : ./src/{name}.c
+	$ cc -c $inputs[0] -o $outputs[0]
 
-rule ./build/app : ./build/main.o ./build/util.o
-	cc $...inputs -o $outputs.0
+./build/app : ./build/main.o ./build/util.o
+	$ cc $inputs -o $outputs[0]
 
-task clean
-	rm -rf ./build
+clean :
+	$ rm -rf ./build
 ```
 
 Kame creates parent directories for declared file outputs before running the
@@ -125,10 +125,10 @@ is preserved. Use `--force` to bypass freshness and cached-task hits.
 For dynamic source discovery, use a tracked glob to declare dependencies:
 
 ```kame
-sources = ./src/*.c
+sources = files[./src/*.c]
 
-rule ./build/sources.txt : ${sources}
-	printf '%s\n' $...inputs > $outputs.0
+./build/sources.txt : ${sources}
+	$ printf '%s\n' $inputs > $outputs[0]
 ```
 
 A membership change can invalidate the consuming rule. Check that

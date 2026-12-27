@@ -17,21 +17,27 @@ revision it conforms to:
 
 ```yaml
 ---
-revision: 2
+revision: 3
 ---
 ```
 
-A major revision is a clean break in source syntax or core semantics. All
-specifications in this directory belong to the same revision. Earlier
-revisions are not supported or described: there are no compatibility modes,
-legacy parsers or migration notes. Within a revision, specifications are
-edited in place.
+A major revision is a clean break in source syntax or core semantics. Earlier
+revisions are not supported: there are no compatibility modes or legacy
+parsers. Within a revision, specifications are edited in place.
 
-Revision 2 is the unified Kame/Kash language. Start with
-[055](055-unified-kame-kash-language.md): it is the normative overview of the
-grammar, contexts, name resolution, bindings, invocations, paths, rules,
+The current language is **revision 3**, the unified Kame/Kash language. Start
+with [055](055-unified-kame-kash-language.md): it is the normative overview of
+the grammar, contexts, name resolution, bindings, invocations, paths, rules,
 modules and templates. The other specifications refine their own areas, and
 055 governs any conflict.
+
+Many specifications have not been re-dated to revision 3 yet. A document's
+revision number alone does not say whether its language text is current: 055
+supersedes earlier language rules, examples and acceptance criteria everywhere
+in this directory. Where a document carries a notice that it is superseded or
+partially superseded, the notice gives the boundary. Its requirements for the
+runtime, the host, safety and lifecycle stay in force. A few documents count
+their own revisions, so their numbers are not language revisions.
 
 ## Index
 
@@ -84,11 +90,11 @@ modules and templates. The other specifications refine their own areas, and
 | [047 Kash output ports and command lists](047-kash-output-ports-and-command-lists.md) | Output ports, command lists and exit fidelity |
 | [048 Practical Kash](048-kash-practical-scripting.md) | Non-interactive scripting: standard streams, `with` scopes and record iteration |
 | [049 Process inspection](049-process-inspection.md) | Typed process capture, invocation outcomes and optional executable lookup |
-| [050 Modules](050-kash-libraries.md) | `import`, `from`, `export` and `include`, source identity and freshness |
+| [050 Modules](050-kash-libraries.md) | `import`, `export` and `include`, source identity and freshness |
 | [051 Kash session authority](051-kash-session-authority.md) | Environment authority, the unit environment store, and foreground terminal handoff |
 | [052 Interactive Kash](052-kash-interactive.md) | Interactive sessions, builtins, completion and highlighting |
 | [053 Kash history](053-kash-history.md) | History scopes, storage and secret filtering |
 | [054 Kash options](054-kash-options.md) | Shell option registry, defaults and validation |
-| [055 Unified Kame/Kash language](055-unified-kame-kash-language.md) | Revision 2 language overview: contexts, grammar, resolution, bindings, outcomes, paths, rules, modules and templates |
+| [055 Unified Kame/Kash language](055-unified-kame-kash-language.md) | Revision 3 language overview: contexts, grammar, resolution, bindings, outcomes, paths, rules, modules and templates |
 | [057 Kash UI](057-kash-ui.md) | Pickers, choices, confirmations and text entry across terminal and client-native backends |
 | [058 Kash command completion](058-kash-completion.md) | Usage-shaped command specs from man pages and completion files, cached by a Kame build |

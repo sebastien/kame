@@ -18,14 +18,14 @@ On a terminal, running `kash` opens the interactive shell.
 
 ```sh
 kash ./publish.kash preview
-kash -c 'printf "%s\n" $...args' one two
+kash -c '$ printf "%s\n" $args' one two
 kash -i ./lib.kash
 kash --login
-kash -lc 'echo hello'
+kash -lc '$ echo hello'
 kame do run ./publish.kash -- preview
-kame do run --lang kash -c 'echo hello'
-kame do kash -c 'echo hello'
-kame do shell -c 'echo hello'
+kame do run --lang kash -c '$ echo hello'
+kame do kash -c '$ echo hello'
+kame do shell -c '$ echo hello'
 kame do parse --lang kash ./publish.kash
 kame do fmt --lang kash -n ./publish.kash
 ```
@@ -47,30 +47,30 @@ the session. [CLI reference](skills/kame/ref/cli.md)
 ### Bindings and functions
 
 ```kash
-def name = "Ada Lovelace"
-def greet who = "Hello, ${who}"
-let workspace = line $(mktemp -d)
-defer rm -rf $workspace
+name = "Ada Lovelace"
+greet[who] = "Hello, ${who}"
+workspace := line[$(mktemp -d)]
+defer $ rm -rf $workspace
 
-def ready dir
+ready[dir] =
 	if $?(test -f "${dir}/ready").ok
 		return true
 	return false
 
-echo (greet name)
-echo (ready workspace)
+$ echo $greet[name]
+$ echo $ready[workspace]
 ```
 
-`def NAME = EXPRESSION` defines a lazy value. `let NAME = EXPRESSION`
-evaluates when execution reaches it. `set NAME = EXPRESSION` updates an
-existing eligible `let` binding in the same invocation. A read before its
+`NAME = EXPRESSION` defines a lazy value. `NAME := EXPRESSION`
+evaluates when execution reaches it. `NAME <- EXPRESSION` updates an
+existing eligible `:=` binding in the same invocation. A read before its
 initializer reports `BINDING_UNINITIALIZED`.
 
 Functions can have an expression body or an indented action block. Write
-`def NAME ()` for a zero-parameter header and `rest...` for a final rest
-parameter. A bare command head can call a function, and a value call keeps
-its return value. In value position, use `NAME ()` to call with no arguments.
-Function stdout and stderr can participate in pipes and redirections.
+`name[] = …` for a zero-parameter function and `rest...` for a final rest
+parameter. A bare command head invokes a builtin or executable. Use
+`$ greet[name] | cat` for a callable stage (its stdout flows into the pipe)
+or `$ echo $greet[name]` to pass its return value as an argument.
 
 `return VALUE` exits the function with a value. A generator uses `yield VALUE`
 to produce a lazy stream element and a bare `return` to end the stream.
@@ -78,57 +78,58 @@ Yielded values go to a value consumer such as `for` or `collect!`. Stdout
 travels through the process output channel. Early closure runs the generator's
 pending defers. [Generator specification](spec/012-streams.md#generator-streams)
 
-A statement beginning with `(EXPRESSION)` evaluates it for effects. A
+Use `out![value]` for an application statement. Prefix commands with `$ `
+in source. Only the interactive prompt permits an implicit command. A
 word-start `#` begins a comment. `//` is literal.
 
 ### Words and argv
 
 | Form | Behavior |
 | --- | --- |
-| `$name`, `$files.0` | Read a value. |
-| `${EXPR}`, `(EXPR)` | Compute a value for an argument or a fragment of a mixed word. `${name}.c` appends a suffix. |
-| `$...files`, `$...{project.command}` | Spread a flat list into separate argv entries. |
+| `$name`, `$files[0]` | Read a value. |
+| `${EXPR}`, `$f[x]` | Compute a value for an argument or a fragment of a mixed word. `${name}.c` appends a suffix. |
+| `$files`, `${project.command}` | Spread a flat list into separate argv entries. |
 | `$(COMMAND)` | Capture stdout from a graph or command list. |
-| `${env/HOME}` | Read one environment variable under an environment grant. |
+| `${env.HOME}` | Read one environment variable under an environment grant. |
 | `"…"` | Group one word with `$` substitutions. |
 | `'…'` | Group a literal word. |
 
 A scalar contributes one argument, including any whitespace. A standalone
 `nil` contributes no argument. In quotes or a mixed word it contributes empty
 text. A `${EXPR}` fragment in quotes or a mixed word renders like a Kame
-string. For example, `echo "Repos ${(dirs REPOS)}"` passes one argument
-containing the paths separated by spaces. Use `$...files` to pass each path in
+string. For example, `$ echo "Repos ${dirs[REPOS]}"` passes one argument
+containing the paths separated by spaces. Use `$files` to pass each path in
 its own argument. Authored unquoted `*`, `**` and character classes in arguments
 expand to separate paths in the command's working directory. No matches is an
 error. Quote or escape a wildcard to pass it literally; substitutions are never
 globbed. Unquoted leading `~` or `~/` uses `HOME` in command words,
-redirection paths, and `cwd:`. A word starting with an unquoted substitution
+redirection paths, and `cwd=`. A word starting with an unquoted substitution
 can supply that prefix: `$dest` expands a string containing `~/skills`,
 while `"$dest"` passes the string as-is.
 
 An unbraced reference stops at `/`. In `$dir/file.txt`, only `dir` is
-substituted. `${EXPR}` accepts qualified names such as `${lib/name}` and calls
-such as `${(dirs REPOS)}`. An unbound
-uppercase name can read the environment when permitted. Use `x/NAME` in
+substituted. `${EXPR}` accepts qualified names such as `${lib.name}` and calls
+such as `${dirs[REPOS]}`. An unbound
+uppercase name can read the environment when permitted. Use `$.NAME` in
 command position to select an external executable directly.
 
 ### Processes and outcomes
 
 ```kash
-cat < ./input.txt | sort > ./output.txt
-build >> ./build.log 2>&1
-let environment = {MODE: "release"}
-cwd: ./build timeout: 30 env: $environment npm test
-let result = $?(accept-exit: [1, 7] checker --report)
-let job = $&(worker --once)
-let finished = $?(wait $job)
+$ cat < ./input.txt | sort > ./output.txt
+$ build >> ./build.log 2>&1
+environment := {MODE = "release"}
+$ cwd=./build timeout=30 env=$environment npm test
+result := $?(accept-exit=[1, 7] checker --report)
+job := $&(worker --once)
+finished := $?(wait $job)
 ```
 
 `|` streams stdout to stdin with backpressure. Use `>` or `>>` for stdout and
 `2>` or `2>>` for stderr. `2>&1` copies stdout's destination at that point.
 `>&out` and `>&err` route output to the current invocation's sinks.
-Stage settings precede the executable. `timeout:` is in seconds.
-Ordinary `NAME: VALUE` settings add child environment assignments.
+Stage settings precede the executable. `timeout=` is in seconds.
+Ordinary `NAME=VALUE` settings add child environment assignments.
 
 Reached external command heads resolve through the current unit's `PATH`
 and tool overrides. Resolved
@@ -139,7 +140,7 @@ executables become build dependencies. Missing executables report
 `$?(COMMAND)` retains invocation status and captured output under `value`.
 Its `state` describes how the invocation ended. A generator waiting for its
 next pull keeps its suspension state internally.
-Use `capture! POLICY …` to capture selected stdout and stderr as bytes.
+Use `capture![program stdout=true stderr=true]` to capture selected stdout and stderr as bytes.
 A terminal `&` starts a graph asynchronously. `$&(COMMAND)` also returns a
 handle. The owning scope joins or cancels its work. [Process inspection](spec/049-process-inspection.md)
 
@@ -151,51 +152,51 @@ handle. The owning scope joins or cancels its work. [Process inspection](spec/04
 | `A \|\| B` | Run `B` after an eligible process exit failure. |
 | `CMD ?` | Accept an ordinary nonzero exit while retaining its raw status. |
 | `CMD ? FALLBACK` | Run the fallback after a recoverable command failure. |
-| `accept-exit: [1, 7]` | Accept the specified ordinary nonzero exits for one stage. |
+| `accept-exit=[1, 7]` | Accept the specified ordinary nonzero exits for one stage. |
 | `A ?? B` | Use `B` when the value `A` is nil or a lookup is missing. |
 
-An accepted exit has `state == :completed` and `effectiveStatus == 0`.
+An accepted exit has `state == "completed"` and `effectiveStatus == 0`.
 Its raw nonzero status leaves `ok` false. Capability denial and cancellation
 of the owning invocation propagate. [Selected exits](spec/048-kash-practical-scripting.md)
 
 ```kash
 if $?(test -f ./out.txt).ok
-	echo exists
+	$ echo exists
 elif options.release
-	echo release
+	$ echo release
 else
-	echo missing
+	$ echo missing
 
 match target
 	./src/{name:*}.c =>
-		echo $name
+		$ echo $name
 
 for file in files
-	convert $file
+	$ convert $file
 while $?(probe --pending).ok
-	worker --one
-for line from ./events.jsonl :lines
-	handle $line
+	$ worker --one
+for line from ./events.jsonl "lines"
+	$ handle $line
 ```
 
 Conditions use Kame truthiness. Test a command with `$?(COMMAND).ok`
-or use `.state == :completed` to count accepted exits. List and stream loops receive typed values. Record
-loops read `:lines` or `:nul` records from a file or `:stdin`. `break` and
+or use `.state == "completed"` to count accepted exits. List and stream loops receive typed values. Record
+loops read `"lines"` or `"nul"` records from a file or `stdin`. `break` and
 `continue` target the nearest loop in the same invocation. Each iteration
 has fresh bindings.
 
 ### Scopes, cleanup, and exit
 
 ```kash
-let environment = {MODE: "release"}
-with cwd: ./project env: $environment
-	defer rm -f ./scratch
-	configure && compile
+environment := {MODE = "release"}
+with cwd=./project env=$environment
+	defer $ rm -f ./scratch
+	$ configure && compile
 ```
 
 `with` owns its cwd, child environment, work, and defers. It leaves the
-host's cwd and environment intact. `defer COMMAND` snapshots command
-operands at registration. `defer (EXPRESSION)` evaluates at cleanup. Pending
+host's cwd and environment intact. `defer $ COMMAND` snapshots command
+operands at registration. `defer f[args]` evaluates at cleanup. Pending
 defers run in reverse order under the cleanup budget.
 
 `exit STATUS` ends the innermost process-like boundary, including the
@@ -203,35 +204,35 @@ script, recipe, capture, or interactive entry. It runs cleanup while unwinding.
 `return` exits a function or value-producing body.
 
 Recipe metadata can grant scoped environment reads and removals through
-`{authority: {read: […], unset: […]}}`. Use `{tty: true, foreground: true}`
+`{authority = {read = […], unset = […]}}`. Use `{tty = true, foreground = true}`
 to hand the terminal to foreground recipe commands when supported.
-`set env/NAME = VALUE` updates the unit's child environment. Use
-`set env/NAME = nil` to remove a variable under the applicable authority.
-Use `set env/${name} = VALUE` when a string expression supplies the name,
-and `env name` to read a variable by its computed name.
+`env.NAME <- VALUE` updates the unit's child environment. Use
+`env.NAME <- nil` to remove a variable under the applicable authority.
+Use `env[name] <- VALUE` when a string expression supplies the name,
+and `env[name]` to read a variable by its computed name.
 Direct sessions can remove names added during the session, but cannot use
-`set env/NAME = nil` to remove inherited names.
+`env.NAME <- nil` to remove inherited names.
 
 ### Modules and recipes
 
 ```kash
 include ./lib/checks.kash
-import ./lib/archive.km as archive
-def config = joinpath module/dir "defaults.json"
-check-config $config
-archive/create ./dist/app.tgz
+archive = import[./lib/archive.km]
+config = joinpath[module.dir "defaults.json"]
+$ check-config $config
+archive.create[./dist/app.tgz]
 ```
 
 `include` binds definitions in the caller's scope. Use `include?` to
 tolerate a missing file. Kash sources include other Kash sources. Import
-exports from either language with `import` or `from … import …`.
+exports from either language with `archive = import[./lib/archive]` and `archive.create`.
 Relative source paths use the directory of the containing source.
-`module/dir` and `module/file` identify a definition's authoring source.
+`module.dir` and `module.file` identify a definition's authoring source.
 
-In a direct script or session, `source $profile` runs a Kash file selected at
-runtime. Use `source $profile -- ARG …` to pass typed `args`. On success,
-the file's top-level `def` bindings become available to the caller, and its
-environment and directory changes persist. `source bash $profile as tools`
+In a direct script or session, `$ source $profile` runs a Kash file selected at
+runtime. Use `$ source $profile -- ARG …` to pass typed `args`. On success,
+the file's top-level functions become available to the caller, and its
+environment and directory changes persist. `$ source bash $profile as tools`
 loads a Bash file into a separate worker namespace.
 Default Kash-first CLI sessions can source files outside the current
 directory. Explicit `--allow-read` and `--no-default-grants` constrain
@@ -239,9 +240,9 @@ directory. Explicit `--allow-read` and `--no-default-grants` constrain
 [Modules](spec/050-kash-libraries.md)
 
 Recipes bind `inputs`, `outputs`, `changed-inputs`, `captures`, and named
-captures or arguments. Use `$inputs.0` for the first input and `$...inputs`
+captures or arguments. Use `$inputs[0]` for the first input and `$inputs`
 to pass each input as a separate argv entry. `args` holds the current script
-or function arguments. Use a rule's `; {shell: "sh"}` metadata for a
+or function arguments. Use a rule's `; {shell = "sh"}` metadata for a
 foreign-shell recipe whose text is rendered using `@{EXPRESSION}`.
 [Advanced process topology](skills/kame/ref/kash.md#explicit-process-topology-posix)
 
@@ -282,20 +283,20 @@ a new line while the entry is incomplete and submits it once complete. With
 piped input, lines are read without prompts.
 
 ```text
-kash ~/src> let n = 3
+kash ~/src> n := 3
 kash ~/src> ("n=${n}")
 "n=3"
-kash ~/src> def hi who
-	echo hi $who
+kash ~/src> hi[who] =
+	$ echo hi $who
 
-kash ~/src> (hi "you")
+kash ~/src> hi["you"]
 hi you
 ```
 
 ### Entries
 
 - An entry with an unclosed parenthesis or quote continues on the next line.
-- An entry opening a block (`def`, `if`, `for`, `match`, …) continues until a
+- An entry opening a block (`f[x] =`, `if`, `for`, `match`, …) continues until a
   blank line.
 - A final line holding only `&` ends the entry and runs it in the background
   (on a terminal, Ctrl-X Enter adds that line after a one-line entry).
@@ -310,10 +311,10 @@ All entries share one engine, top-level scope, capability policy and cleanup sco
 
 | Entry | Behavior |
 | --- | --- |
-| `let NAME = …` | Evaluated now; a later `let` rebinds it. |
-| `def NAME …` | A later `def` replaces it. |
-| `set NAME = …` | Updates an existing eligible `let` binding. |
-| `import PATH`, `from PATH import …` | Binds exports for later entries. |
+| `NAME := …` | Evaluated now; a later `:=` rebinds it. |
+| `f[x] = …` | Defines a function for later entries. |
+| `NAME <- …` | Updates an existing eligible `:=` binding. |
+| `lib = import[./lib]` | Binds exports for later entries. |
 | Rules, includes | `FEATURE_UNSUP` in entries; preload them as files instead. |
 
 ### Session commands
@@ -323,8 +324,8 @@ These statements update state for subsequent work in the interactive session.
 | Statement | Effect |
 | --- | --- |
 | `cd [DIR]` | Change the session directory. No operand selects `$HOME`. A single dash selects the previous directory. |
-| `set env/NAME = VALUE` | Set a scalar in the child environment. |
-| `set env/NAME = nil` | Remove a variable from the child environment. |
+| `env.NAME <- VALUE` | Set a scalar in the child environment. |
+| `env.NAME <- nil` | Remove a variable from the child environment. |
 
 With default grants, read and write grants follow `cd`. Explicit grants stay
 scoped as supplied. `cd` and environment writes from a function stay visible
@@ -341,7 +342,7 @@ A stage-local environment override changes only that child.
 Put shortcuts in `~/.config/kash/init.kash`, then invoke their bare names:
 
 ```kash-repl
-alias ls = x/eza ?? nil           # use eza when available, otherwise no alias
+alias ls = $.eza ?? nil           # use eza when available, otherwise no alias
 alias ll = ["ls", "-lah"]
 ll ./src | head -n 10
 alias ll                         # show one
@@ -375,7 +376,7 @@ An interactive-only alias declaration in an ordinary script reports
 
 - Foreground statements get the terminal on every stream they would otherwise
   share with the session. Eligible `&` graphs attach without taking the
-  foreground. Captures, defers and record loops keep pipes; `tty: false` opts
+  foreground. Captures, defers and record loops keep pipes; `tty=false` opts
   a stage out.
 - Ctrl-C reaches the running command only; the entry ends with status 130 and
   the session continues. Ctrl-C at the prompt clears the pending input. A
@@ -437,7 +438,7 @@ an `if` test, plain evaluation) and `fg` resumes it exactly there.
 | `fg [%N]` | Resume in the foreground with the job's terminal modes; waits for its `&` commands too. |
 | `bg [%N]` | Resume a stopped job in the background. |
 | `kill [-SIG] %N…` | Cancel the job, or send `SIG` to its processes. |
-| `kill [-SIG] PID…` | At the terminal prompt, a whole line with literal positive PIDs runs `x/kill`. Use `x/kill` explicitly in scripts or with variables such as `$pid`. |
+| `kill [-SIG] PID…` | At the terminal prompt, a whole line with literal positive PIDs runs `$.kill`. Use `$.kill` explicitly in scripts or with variables such as `$pid`. |
 | `wait [%N…]` | Wait for the jobs to finish or stop (all running jobs without operands); status of the last one. |
 
 `%N` names job `N`, `%+` or `%%` the current job, `%-` the previous one.
@@ -480,8 +481,8 @@ receives the same record and returns a right prompt, drawn at the right edge
 of the entry's last line:
 
 ```kash
-def kash-prompt info = "${info.name}${(if info.status == 0 then "" else " !")} $ "
-def kash-rprompt info = if info.jobs == 0 then "" else "[${info.jobs} jobs]"
+kash-prompt[info] = "${info.name}${(if info.status == 0 then "" else " !")} $ "
+kash-rprompt[info] = if info.jobs == 0 then "" else "[${info.jobs} jobs]"
 ```
 
 ### Editing, completion and highlighting

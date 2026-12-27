@@ -1,0 +1,66 @@
+// Advice for sources written before language revision 3.
+namespace kame
+
+fn word_from(s: str, at: u64) -> str {
+    let k = at
+    while k < s.len() && (name_char(s.byte(k)) || s.byte(k) == '?' || s.byte(k) == '!') { k += 1 }
+    s[at..k].clone()
+}
+
+fn after_blank(s: str, at: u64) -> u64 {
+    let k = at
+    while k < s.len() && is_blank(s.byte(k)) { k += 1 }
+    k
+}
+
+fn retired_statement(word: str) -> str {
+    match word {
+        "def" => "`def f x = …` is now `f[x] = …`",
+        "let" => "`let x = v` is now `x := v`",
+        "set" => "`set x = v` is now `x <- v`, and `set env/NAME = v` is `env.NAME <- v`",
+        "task" => "`task name : deps` is now `name : deps`; keep the `:` without dependencies",
+        "rule" => "`rule ./out : ./in` is now `./out : ./in`",
+        "import" => "`import ./lib as lib` is now `lib = import[./lib]`",
+        "from" => "`from ./lib import f` is now `lib = import[./lib]`, used as `lib.f`",
+        _ => "",
+    }
+}
+
+/// How to write the older form that the mistake at `at` seems to be, or "".
+fn retired_hint(text: Vec<u8>, at: u64, message: str) -> str {
+    let from = std.num.min(at, text.len())
+    let start = from
+    while start > 0 && text[start - 1] != '\n' { start -= 1 }
+    let line = std.text.from_utf8_lossy(text[start..std.bytes.find_byte(text, from, text.len(), '\n')])
+    let column = from - start
+    let own = after_blank(line, 0)
+    let word = word_from(line, own)
+    let next = after_blank(line, own + word.len())
+    if next > own + word.len() && next < line.len() && line.byte(next) != '=' && line.byte(next) != ':' {
+        let hint = retired_statement(word)
+        if !hint.is_empty() { return hint }
+    }
+    if column >= line.len() { return "" }
+    let c = line.byte(column)
+    if c == ':' && column + 1 < line.len() && name_start(line.byte(column + 1)) { return "symbols were removed; use a string such as \"${word_from(line, column + 1)}\"" }
+    if c == '{' {
+        let key = after_blank(line, column + 1)
+        let end = after_blank(line, key + word_from(line, key).len())
+        if end > key && end < line.len() && line.byte(end) == ':' { return "record fields use `=`: `{name = value}`" }
+    }
+    if c == '(' {
+        let head = after_blank(line, column + 1)
+        let name = word_from(line, head)
+        let end = after_blank(line, head + name.len())
+        if !name.is_empty() && end > head + name.len() && end < line.len() && (name_start(line.byte(end)) || kame.syntax.one_of("\"([{.0123456789", line.byte(end))) && !one_of_words(word_from(line, end)) {
+            return "functions take brackets: `(f x)` is now `f[x]`"
+        }
+    }
+    if message.starts_with("source commands require") && next > own + word.len() && next < line.len() && (line.byte(next) == '(' || word.ends_with("!") || word.ends_with("?")) {
+        return "call a function as `$word[…]`; `$$ ` runs a program"
+    }
+    if message.starts_with("use a dotted member") { return "`std/name` is now `std.name`; division needs spaces, as in `a / b`" }
+    ""
+}
+
+fn one_of_words(s: str) -> bool { s == "and" || s == "or" || s == "then" || s == "else" || s == "elif" }

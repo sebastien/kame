@@ -1,35 +1,142 @@
 namespace kame
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 enum Binding { Global(u32), Cell(u32), Local(u32), Field(u32, u32), Environment(u32) }
+
+@derive(Copy, Eq, Hash)
+struct Read { source: Binding, owner: Binding }
+
+/// Edge numbers by one of their ends, newest first, chained through `next`.
+struct Links { heads: Map<Binding, u32> = Map.new(), next: Vec<u32> = [] }
+
+fn Links.push(mut l: Links, key: Binding) {
+    l.next.push(l.heads.lookup(key) ?? NONE)
+    l.heads.insert(key, (l.next.len() - 1).to_u32())
+}
+
+fn Links.first(l: Links, key: Binding) -> u32 { l.heads.lookup(key) ?? NONE }
+
+/// What each computed binding read, without repetition. The links last
+/// between updates, so an update costs what it reaches, not all that is known.
+/// A dropped edge stays in its chains, unused, until enough of them are.
+struct ReadGraph {
+    edges: Vec<Read> = []
+    live: Vec<bool> = []
+    dropped: u64 = 0
+    known: Set<Read> = Set.new()
+    readers: Links = Links {}
+    supplies: Links = Links {}
+}
+
+fn ReadGraph.add(mut r: ReadGraph, e: Read) {
+    if !r.known.insert(e) { return }
+    r.edges.push(e)
+    r.live.push(true)
+    r.readers.push(e.source)
+    r.supplies.push(e.owner)
+}
+
+fn ReadGraph.drop_edge(mut r: ReadGraph, k: u32) {
+    if !r.live[k.to_u64()] { return }
+    r.live[k.to_u64()] = false
+    r.dropped += 1
+    let _ = r.known.remove(r.edges[k.to_u64()])
+}
+
+/// Forgets the dropped edges.
+fn ReadGraph.compact(mut r: ReadGraph) {
+    if r.dropped == 0 { return }
+    let old = std.mem.replace(mut r, ReadGraph {})
+    for k in 0..old.edges.len() { if old.live[k] { r.add(old.edges[k]) } }
+}
+
+// A result can outlive a temporary that supplied it, when the temporary's cell
+// changes mid-call or its frame is collected. These are the bindings upstream
+// of `from` that remain, reached through those in `gone`.
+fn ReadGraph.upstream(r: ReadGraph, from: Binding, gone: Set<Binding>) -> Vec<Binding> {
+    let found: Vec<Binding> = []
+    let through: Vec<Binding> = [from]
+    let seen: Set<Binding> = Set.new()
+    let _ = seen.insert(from)
+    let i: u64 = 0
+    while i < through.len() {
+        let j = r.supplies.first(through[i])
+        while j != NONE {
+            let k = j.to_u64()
+            let source = r.edges[k].source
+            if r.live[k] && seen.insert(source) { if gone.contains(source) { through.push(source) } else { found.push(source) } }
+            j = r.supplies.next[k]
+        }
+        i += 1
+    }
+    found
+}
+
+/// Removes every edge of the bindings in `gone`, which `all` lists.
+fn ReadGraph.forget(mut r: ReadGraph, all: Vec<Binding>, gone: Set<Binding>) {
+    let kept: Vec<Read> = []
+    for b in all {
+        let through: Option<Vec<Binding>> = .None
+        let k = r.readers.first(b)
+        while k != NONE {
+            let e = r.edges[k.to_u64()]
+            if r.live[k.to_u64()] && !gone.contains(e.owner) {
+                if through.is_none() { through = .Some(r.upstream(b, gone)) }
+                for source in through ?? [] { kept.push(Read { source, owner: e.owner }) }
+            }
+            k = r.readers.next[k.to_u64()]
+        }
+    }
+    for b in all {
+        let k = r.readers.first(b)
+        while k != NONE {
+            r.drop_edge(k)
+            k = r.readers.next[k.to_u64()]
+        }
+        k = r.supplies.first(b)
+        while k != NONE {
+            r.drop_edge(k)
+            k = r.supplies.next[k.to_u64()]
+        }
+        let _ = r.readers.heads.remove(b)
+        let _ = r.supplies.heads.remove(b)
+    }
+    for e in kept { r.add(e) }
+    if r.dropped > 1024 && r.dropped * 2 > r.edges.len() { r.compact() }
+}
 
 fn Vm.observe_binding(mut vm: Vm, source: Binding) {
     if vm.computing.is_empty() { return }
-    let owner = vm.computing[vm.computing.len() - 1]
-    if !vm.reads.any({ edge => edge.0 == source && edge.1 == owner }) {
-        vm.reads.push((source, owner))
-    }
+    vm.reads.add(Read { source, owner: vm.computing[vm.computing.len() - 1] })
 }
 
 // Remove incoming edges too: a new demand may take a different branch.
 fn Vm.invalidate_binding(mut vm: Vm, source: Binding) {
-    if vm.reads.is_empty() { return }
+    if vm.reads.readers.first(source) == NONE { return }
+    let running: Set<Binding> = Set.new()
+    for b in vm.computing { let _ = running.insert(b) }
+    let gone: Set<Binding> = Set.new()
+    let _ = gone.insert(source)
     let dirty: Vec<Binding> = [source]
     let i: u64 = 0
     while i < dirty.len() {
-        for edge in vm.reads {
-            if edge.0 != dirty[i] || dirty.contains(edge.1) || vm.computing.contains(edge.1) { continue }
-            dirty.push(edge.1)
-            match edge.1 {
-                .Global(k) => { vm.g.vals[k.to_u64()] = Val.Unset }
-                .Local(k) => { vm.h.lists[k.to_u64()][0] = Val.Unset }
+        let k = vm.reads.readers.first(dirty[i])
+        while k != NONE {
+            let at = k.to_u64()
+            let owner = vm.reads.edges[at].owner
+            k = vm.reads.readers.next[at]
+            if !vm.reads.live[at] || running.contains(owner) || !gone.insert(owner) { continue }
+            dirty.push(owner)
+            match owner {
+                .Global(slot) => { vm.g.vals[slot.to_u64()] = Val.Unset }
+                .Local(id) => { vm.h.lists[id.to_u64()][0] = Val.Unset }
                 .Field(id, key) => { vm.h.recs[id.to_u64()].put(key, Val.Unset) }
                 .Cell(_) | .Environment(_) => {}
             }
         }
         i += 1
     }
-    vm.prune_reads(dirty)
+    vm.reads.forget(dirty, gone)
 }
 
 // Edges are weak: discard dead frame and instance IDs before heap reuse.
@@ -42,31 +149,17 @@ fn Heap.live_binding(h: Heap, b: Binding) -> bool {
     }
 }
 
-fn Vm.keep_binding(vm: Vm, b: Binding, dirty: Vec<Binding>) -> bool {
-    if dirty.is_empty() { vm.h.live_binding(b) } else { !dirty.contains(b) }
-}
-
-// A result can outlive a temporary that supplied it. Keep the temporary's
-// upstream reads when its cell changes mid-call or its frame is collected.
-fn Vm.prune_reads(mut vm: Vm, dirty: Vec<Binding>) {
-    let old = std.mem.take(mut vm.reads)
-    for edge in old {
-        if !vm.keep_binding(edge.1, dirty) { continue }
-        if vm.keep_binding(edge.0, dirty) {
-            vm.reads.push(edge)
-            continue
-        }
-        let through: Vec<Binding> = [edge.0]
-        let i: u64 = 0
-        while i < through.len() {
-            for prior in old {
-                if prior.1 != through[i] { continue }
-                if vm.keep_binding(prior.0, dirty) {
-                    let link = (prior.0, edge.1)
-                    if !vm.reads.contains(link) { vm.reads.push(link) }
-                } else if !through.contains(prior.0) { through.push(prior.0) }
-            }
-            i += 1
-        }
+/// Drops the reads of bindings about to be swept.
+fn Vm.forget_reads(mut vm: Vm) {
+    if vm.reads.edges.is_empty() { return }
+    let gone: Set<Binding> = Set.new()
+    let all: Vec<Binding> = []
+    for k in 0..vm.reads.edges.len() {
+        if !vm.reads.live[k] { continue }
+        let e = vm.reads.edges[k]
+        if !vm.h.live_binding(e.source) && gone.insert(e.source) { all.push(e.source) }
+        if !vm.h.live_binding(e.owner) && gone.insert(e.owner) { all.push(e.owner) }
     }
+    if !all.is_empty() { vm.reads.forget(all, gone) }
+    vm.reads.compact()
 }

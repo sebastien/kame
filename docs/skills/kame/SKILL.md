@@ -3,7 +3,7 @@ name: kame
 description: Author, inspect, format, and debug Kame expressions, Kame programs (.km), Kash actions (.kash/.ksh), and document templates (.kmt). Use for the kame CLI, Kamefile and Makefile.km, build graphs, cache-aware tasks, process pipelines, text rendering, and GNU Make migration.
 ---
 
-# Kame languages
+# Kame and Kash (revision 3)
 
 Kame programs declare values and build work. Kash actions run processes and
 share Kame values and expressions. Templates render expressions into text.
@@ -17,59 +17,70 @@ share Kame values and expressions. Templates render expressions into text.
 
 Inspect fragments with `kame do parse --lang LANG` and format them with
 `kame do fmt --lang LANG`. Run expressions, Kame programs, and Kash actions
-with `kame do run`. Render templates using `render`. Check command-specific
+with `kame do run`. Render templates using `kame do render`. Check command-specific
 help on the executable you intend to use. [CLI reference](./ref/cli.md)
 
 ## Values and actions
 
 ```kame
-project = {name: "app", files: [./src/main.c, ./src/util.c]}
-rule ./summary.txt = "${project.name}: ${(count project.files)}\n"
+project = {name = "app", files = [./src/main.c, ./src/util.c]}
+./summary.txt = "${project.name}: ${count[project.files]}\n"
 ```
 
-Applications use whitespace. Use `(f x)` to group a call within a larger
-expression and `f ()` to call with no arguments. Compose text with
+Write `f[x y]`, `f[]` or `f[x mode="fast"]`. Keep `[` adjacent to its
+receiver. Separate arguments with whitespace. Define `f[x mode?="fast"] = …`
+or pass a lambda such as `map[([x] => x * 2) [1, 2]]`. Compose text with
 `"…${EXPR}…"` interpolation instead of `str` chains. Lists and records use commas.
 `nil` and `false` are false in conditionals. `value ?? fallback` takes the
 fallback for `nil`. Named predicates include `eq?`, `in?`, `has-key?`,
 `nil?`, and `empty?`. Use `|>` to pipe values between expressions and `|`
 to connect process streams in Kash.
 
-Kame program definitions are lazy. Kash `let name = expr` evaluates an eager
-binding, and `set name = expr` updates an eligible binding. `$name` supplies a
-value to a command, `(EXPR)` computes an argument, and `$...items` spreads a
-list into arguments. `$(COMMAND)` captures stdout subject to execution policy.
+`=` memoizes a reactive computation; `:=` takes a snapshot. Use `?=` for a
+configurable default, `+=` for list contributions and `<-` to mutate a
+writable binding. Reactive definitions cannot run processes or read clocks.
+
+```kash
+cmd = ["printf", "<%s>"]
+items = ["two words", ""]
+$ $cmd $items
+```
+
+Start source commands with `$ `, including in recipes. Only an interactive
+prompt can infer a command. A bare head runs a command; `normalize[config]`
+as a stage calls a function. A standalone list expands into arguments, even
+at the head, where it must start with an executable. Use `${EXPR}` for a
+computed word. `$(COMMAND)` captures stdout subject to execution policy.
 Use `line` to remove a single terminal LF from a capture when the producer
 guarantees one. [Kash reference](./ref/kash.md)
 
 ## Builds
 
 ```kame
-task default : ./build/app
+default : ./build/app
 
-rule ./build/{name}.o : ./src/{name}.c
-	cc -c $inputs.0 -o $outputs.0
+./build/{name}.o : ./src/{name}.c
+	$ cc -c $inputs[0] -o $outputs[0]
 
-rule ./build/app : ./build/main.o ./build/util.o
-	cc $...inputs -o $outputs.0
-
-task clean
-	rm -rf ./build
+./build/app : ./build/main.o ./build/util.o
+	$ cc $inputs -o $outputs[0]
 ```
 
 - Use explicit paths such as `./build/app` for filesystem targets. Named
   captures such as `{name}` connect matching outputs and inputs.
-- Use `task` for work that runs whenever reached, `task cached` for a
-  successful result that can be reused, and `service` for a managed process.
+- Use `name :` for work that runs whenever reached, `cached name :` for
+  reusable work, and `service name :` for a managed process. `build[mode] :`
+  declares a target constructor. `build["debug"]` makes a reference.
+  In `all : a b, c`, finish both `a` and `b` before evaluating `c`.
 - The default recipe language is Kash. Body bindings include `inputs`,
   `outputs`, `changed-inputs`, `captures`, named captures, and target
-  arguments. `rule ./path = EXPR` publishes text or bytes to a single output.
-- `; {shell: "sh"}` selects a foreign-shell recipe. It renders a document
-  template before the shell runs. Use `@{inputs.0}` for Kame interpolation
+  arguments. `./path = EXPR` publishes text or bytes to a single output.
+- `; {shell = "sh"}` selects a foreign-shell recipe. It renders a document
+  template before the shell runs. Use `@{inputs[0]}` for Kame interpolation
   and shell variable syntax for values belonging to the shell.
 - `include ./rules/common.km` adds declarations in the current scope.
-  `include? ./local.km` tolerates a missing file. `import ./lib/c as c`
-  binds exported names such as `c/compile`. Literal source paths resolve
+  `include? ./local.km` tolerates a missing file. `c = import[./lib/c]`
+  exposes exports such as `c.compile`. Literal source paths resolve
   relative to the file containing the statement.
 - Inspect dependencies with `kame do plan`, `kame do inputs`, and
   `kame do span --expand`. Use `kame -n TARGET` to preview the work before
@@ -82,14 +93,15 @@ existing `Makefile` alongside the Kame program. [Make migration guide](./ref/mak
 
 ## Templates
 
-Use `${EXPR}` for a lookup or a calculation, such as `${project.name}`
-or `@{count project.files}`. Document templates also support directives
+Use `${project.name}` in strings, paths and command words. In documents
+use `@{project.name}` or `@{count[project.files]}`. Templates support directives
 including `@if`, `@for`, `@let`, and `@include`. Use
 `kame do fmt --lang template --comment STYLE` to format directives embedded
 in host-language comments. [Template reference](./ref/templates.md)
 
 ## References
 
+- [Revision 3 specification](../../spec/055-unified-kame-kash-language.md)
 - [Language overview](./ref/language.md)
 - [Build rules and freshness](./ref/rules.md)
 - [Standard library and effects](./ref/library.md)

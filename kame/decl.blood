@@ -32,7 +32,7 @@ pub fn Vm.compile(mut vm: Vm, name: str, move text: Vec<u8>, kame: bool, module:
     }
     for x in vm.g.sets {
         if !vm.g.caught.contains(x.0) { continue }
-        let e = vm.err("PARSE_ERR", "set cannot assign a captured let", x.1)
+        let e = vm.err("PARSE_ERR", "`<-` cannot update a captured `:=` binding", x.1)
         vm.whole_line(e, x.1)
         fail e
     }
@@ -150,6 +150,10 @@ fn Vm.take_mistakes(mut vm: Vm, e: Err, source: u64, diags: Vec<kame.syntax.Dg>)
             let x = vm.err(d.code, d.message.clone(), 0)
             at = x.id.to_u64()
             vm.errs.all[i].more.push(x)
+        }
+        if first {
+            let hint = retired_hint(vm.code.sources[source].text, d.span.start, d.message)
+            if !hint.is_empty() { vm.errs.all[at].tips.push(hint) }
         }
         first = false
         vm.errs.all[at].code = d.code.clone()

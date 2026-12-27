@@ -23,6 +23,8 @@ pub struct RLine { pub text: str, pub span: Sp, pub template: Option<Tpl> = Opti
 pub struct Rule {
     direct: bool = false
     grouped: bool = false
+    /// Authored lines of grouped dependencies that hold comments.
+    noted: Vec<str> = []
     signature: str = ""
     pub kind: RK
     pub always: bool = false
@@ -162,8 +164,27 @@ fn Px.value_limit(p: Px, start: u64) -> u64 {
     p.n
 }
 
-// Header words, split at blanks outside quotes and delimiters.
-fn Px.header_words(p: Px, from: u64, end: u64) -> Vec<Sp> {
+/// End of the group that opens at `start`, or `start` when it never closes.
+fn group_end(s: Vec<u8>, start: u64, end: u64) -> u64 {
+    let depth: u64 = 0
+    let quoted = false
+    let k = start
+    while k < end {
+        let c = s[k]
+        k += 1
+        if c == '\\' { k += 1 } else if quoted { if c == '"' { quoted = false } } else if c == '"' { quoted = true } else if c == '#' && (white(s[k - 2]) || s[k - 2] == ',' || s[k - 2] == '(') {
+            while k < end && s[k] != '\n' { k += 1 }
+        } else if one_of("([{", c) { depth += 1 } else if one_of(")]}", c) {
+            depth -= 1
+            if depth == 0 { return k }
+        }
+    }
+    start
+}
+
+// Header words, split at blanks outside quotes and delimiters. Inside a
+// dependency group `#` begins a comment.
+fn Px.header_words(p: Px, from: u64, end: u64, grouped: bool) -> Vec<Sp> {
     let out: Vec<Sp> = []
     let k = from
     while k < end {
@@ -176,12 +197,16 @@ fn Px.header_words(p: Px, from: u64, end: u64) -> Vec<Sp> {
             k = next
             continue
         }
+        if grouped && p.s[k] == '#' {
+            while k < end && p.s[k] != '\n' { k += 1 }
+            continue
+        }
         let start = k
         let depth: i64 = 0
         let quoted = false
         while k < end {
             let b = p.s[k]
-            if !quoted && depth == 0 && continuation(p.s, k, end) != k { break }
+            if !quoted && depth == 0 && (continuation(p.s, k, end) != k || (grouped && b == '#' && p.s[k - 1] == ',')) { break }
             if b == '\\' && k + 1 < end {
                 k += 2
                 continue
@@ -210,7 +235,7 @@ pub fn Px.declaration(mut p: Px, start: u64) -> Rule {
         return r
     }
     let from = p.trim_white(head.start + width, end).start
-    let words = p.header_words(from, end)
+    let words = p.header_words(from, end, false)
     let skip: u64 = 0
     if !words.is_empty() {
         let w = p.slice(words[0].start, words[0].end)
@@ -256,15 +281,19 @@ pub fn Px.declaration(mut p: Px, start: u64) -> Rule {
         let deps = p.trim_white(inputs, tail)
         if direct && deps.start < deps.end && p.at(deps.start) == '(' {
             r.grouped = true
-            while p.at(deps.end - 1) != ')' && line_end < p.n {
-                line_end = p.logical_end(line_end + 1)
-                deps.end = p.trim_white(deps.start, line_end).end
-                tail = line_end
+            let close = group_end(p.s, deps.start, p.n)
+            if close == deps.start { p.error(deps.start, deps.end, "unclosed dependencies"); return r }
+            if close > end {
+                line_end = p.logical_end(close)
                 r.span.end = line_end
-            }
-            if p.at(deps.end - 1) != ')' { p.error(deps.start, deps.end, "unclosed dependencies"); return r }
+                end = std.num.max(close, p.trim_white(close, line_end).end)
+                tail = p.past(close, end)
+                if tail < end && !one_of(";=#", p.s[tail]) { p.error(tail, end, "unexpected text after dependencies"); return r }
+            } else if close != deps.end { p.error(close, deps.end, "unexpected text after dependencies"); return r }
+            deps.end = close
             deps.start += 1
             deps.end -= 1
+            if p.has_comment(deps.start, deps.end) { r.noted = [l.trim().clone() for l in p.slice(deps.start, deps.end).trim().split("\n")] }
         }
         p.rule_inputs(mut r, deps.start, deps.end)
     }
@@ -354,7 +383,7 @@ fn Px.take_goal(mut p: Px, move r: (Goal, Vec<Dg>), offset: u64) -> Goal {
 }
 
 fn Px.rule_targets(mut p: Px, mut r: Rule, start: u64, end: u64) {
-    let words = p.header_words(start, end)
+    let words = p.header_words(start, end, false)
     if words.is_empty() { return p.error(start, end, "expected rule output") }
     if r.kind != RK.File && words.len() != 1 { p.error(start, end, "expected one target") }
     for span in words {
@@ -421,8 +450,20 @@ fn path_glob(s: str) -> bool {
     false
 }
 
+// Whether a group holds a comment, which joining its lines would lose.
+fn Px.has_comment(p: Px, start: u64, end: u64) -> bool {
+    let words = p.header_words(start, end, true)
+    let from = start
+    for w in words {
+        for k in from..w.start { if p.s[k] == '#' { return true } }
+        from = w.end
+    }
+    for k in from..end { if p.s[k] == '#' { return true } }
+    false
+}
+
 fn Px.rule_inputs(mut p: Px, mut r: Rule, start: u64, end: u64) {
-    let items = p.header_words(start, end)
+    let items = p.header_words(start, end, r.grouped)
     let ordered = false
     for k in 0..items.len() {
         let span = items[k]
@@ -568,13 +609,23 @@ pub fn Px.format_rule(p: Px, at: u32, indent: str, body: bool) -> str {
     b.push_str(r.signature)
     b.push_str(" :")
     if r.grouped { b.push_str(" (") }
-    for k in 0..r.inputs.len() {
-        if r.inputs[k].order_only && (k == 0 || !r.inputs[k - 1].order_only) { b.push_str(" |") }
-        b.push_byte(' ')
+    if !r.noted.is_empty() {
+        for line in r.noted {
+            b.push_byte('\n')
+            if !line.is_empty() {
+                b.push_str(indent)
+                b.push_str(line)
+            }
+        }
+        b.push_byte('\n')
+    }
+    for k in 0..if r.noted.is_empty() { r.inputs.len() } else { 0 } {
+        if r.inputs[k].order_only && (k == 0 || !r.inputs[k - 1].order_only) { b.push_str(if k == 0 && r.grouped { "|" } else { " |" }) }
+        if k > 0 || !r.grouped || r.inputs[k].order_only { b.push_byte(' ') }
         b.push_str(r.inputs[k].text)
         if r.inputs[k].sequence_end { b.push_byte(',') }
     }
-    if r.grouped { b.push_str(" )") }
+    if r.grouped { b.push_byte(')') }
     if r.metadata != NO {
         b.push_str(" ; ")
         b.push_str(p.format_at(r.metadata, last_column(b), 0))

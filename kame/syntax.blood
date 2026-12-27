@@ -1153,6 +1153,14 @@ fn Px.record_body(mut p: Px) -> u32 {
             }
             f.span.end = p.pos
             let method = p.at(p.pos) == '['
+            if method && !f.quoted && p.opens_method_block(at) {
+                if !keys.insert(f.key.clone()) { p.error(at, f.span.end, "duplicate record field") }
+                f.value = p.method_block(at)
+                p.x[e.to_u64()].fields.push(move f)
+                if !p.diags.is_empty() { break }
+                p.skip()
+                continue
+            }
             if method { let _ = p.signature() }
             p.inline_space()
             if !p.has(p.pos, "+=") && !keys.insert(f.key.clone()) { p.error(at, f.span.end, "duplicate record field") }

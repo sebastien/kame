@@ -1539,7 +1539,7 @@ fn Vm.special(mut vm: Vm, p: Prepared, n: Node) -> Option<Exit> needs { std.sys.
             let sig: i32 = 15
             let any = false
             if n.flag == HEAD_AUTO {
-                for k in 1..p.argv.len() { if !p.argv[k].starts_with("-") && !p.argv[k].starts_with("job:") { fail vm.err("EXPR_INVALID", "kill requires an owned process handle; use x/kill for system PIDs", n.pos) } }
+                for k in 1..p.argv.len() { if !p.argv[k].starts_with("-") && !p.argv[k].starts_with("job:") { fail vm.err("EXPR_INVALID", "kill requires an owned process handle; use $$.kill for system PIDs", n.pos) } }
             }
             for k in 1..p.argv.len() {
                 let a = p.argv[k].clone()

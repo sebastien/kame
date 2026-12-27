@@ -1965,7 +1965,8 @@ fn Build.child(mut b: Build, mut vm: Vm, i: u64, link: i32, reply: i32) needs { 
     if vm.reports() && (r is .Ok(_) || (r is .Err(x) && x.id == EXITING && vm.exit_code == 0)) { for x in std.mem.take(mut vm.effects) { vm.event("effect", x) } }
     let cut: i64 = 0
     if relay is .Some(x) { cut = vm.stop_relay(x) }
-    if r is .Err(e) {
+    if r is .Err(failed) {
+        let e = failed
         if e.id == EXITING {
             if vm.exit_code == 0 { return }
             e = vm.err("RECIPE_FAIL", "recipe exited unsuccessfully", vm.exit_at)

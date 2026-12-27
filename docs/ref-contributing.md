@@ -9,7 +9,10 @@ define the boundaries and acceptance requirements.
 
 From the repository root, provide:
 
-- Blood 0.0.19. `blood guide` explains the language, `blood guide std` its library.
+- Use Blood 0.0.19, the version pinned in [CI](../.github/workflows/ci.yml).
+  Check `blood --version` before building. Blood 0.0.25 rejects mutations
+  of pattern bindings in `build.blood`, `usage.blood` and `vm.blood`.
+  `blood guide` explains the language, `blood guide std` its library.
 - For CLI tests: Bash, GNU Make, Python 3, `jq`, `rg` (ripgrep), `timeout`,
   `flock`, `sha256sum`, `ps`, `touch`, `mktemp`, `diff`, `realpath`, and
   `readlink`; some platforms need GNU utilities on PATH.

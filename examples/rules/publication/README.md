@@ -61,12 +61,12 @@ The examples' regression test performs these experiments in temporary copies.
 `notes/index.txt` is reserved: its output would collide with the assembled
 `public/index.txt`. The `pages` definition rejects it with an explicit error.
 
-`sources` is a value. `pages` transforms that value. In the index's `rule`
-header, `(index-path)` computes the output and `${pages}` expands the path list
+`sources` is a value. `pages` transforms that value. In the index's rule
+header, `${index-path}` computes the output and `${pages}` expands the path list
 into dependencies. `{name}` connects
-each output to its source. In a Kash recipe, `$inputs.0` and `$outputs.0` pass
+each output to its source. In a Kash recipe, `$inputs[0]` and `$outputs[0]` pass
 the first input and output paths. The index passes every dependency to `cat`
-with `$...inputs`, so adding a page changes both the graph and the command's
+with `$inputs`, so adding a page changes both the graph and the command's
 argument list.
 
 **Understand:** A computed value can determine the shape of the work graph.

@@ -10,7 +10,7 @@ the CLI on your PATH (or the absolute path to `dist/kame`).
 ## 1. From an expression to a program
 
 ```sh
-kame do run --lang expr -c 'subst ./notes/{name:*}.txt ./public/{name}.txt [./notes/hello.txt, ./notes/world.txt]'
+kame do run --lang expr -c 'subst[./notes/{name:*}.txt ./public/{name}.txt [./notes/hello.txt, ./notes/world.txt]]'
 kame -f ./01-values.km pages
 kame -f ./01-values.km publication
 kame -f ./01-values.km page-summary
@@ -74,7 +74,7 @@ when finished. There are still no generated pages.
 expressions and standalone `.km` programs an explicit read grant:
 
 ```sh
-kame do run --lang expr --allow-read -c 'files ./notes/*.txt'
+kame do run --lang expr --allow-read -c 'files[./notes/*.txt]'
 ```
 
 **Understand:** Resource discovery feeds the same value language; it is not a

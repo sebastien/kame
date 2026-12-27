@@ -10,23 +10,36 @@ block. Both use the same expressions. Inline Kame fragments supplied with
 ```kame
 VERSION = "1.2.3"
 FLAGS = ["-Wall", "-Wextra"]
-SOURCES = ./src/*.c
+SOURCES = files[./src/*.c]
 
-def greet name = "Hello, ${name}"
-default = greet "Ada"
+greet[name] = "Hello, ${name}"
+default = greet["Ada"]
 ```
 
 `NAME = EXPR` defines a lazy, memoized value. It can refer to definitions that
-appear later. `def NAME PARAM… = EXPR` defines a function, and an indented
+appear later. `NAME[PARAM…] = EXPR` defines a function, and an indented
 action block can supply its body. Define a zero-argument function with
-`def NAME () = EXPR` and call it with `NAME ()`. A final `rest...` parameter
+`NAME[] = EXPR` and call it with `NAME[]`. A final `rest...` parameter
 collects remaining arguments. A lazy value can also use an indented block
 following `NAME =`, with `return` supplying the value.
+
+```kash
+n := 1
+double = n * 2
+before := double
+n <- 3
+out![[before, double]]
+```
+
+This prints `[2,6]`: `before` keeps its snapshot and `double` recomputes
+after the update. A reactive definition cannot run a command, write a file
+or read the clock. An eager initializer still obeys its caller's phase and
+grants. Put process work in an action, outside declaration registration.
 
 `NAME ?= EXPR` supplies a configurable default. `--define NAME=VALUE` or
 `NAME=VALUE` passes literal text, while `--set NAME=LITERAL` passes typed
 data. Configuration defaults can use an authorized environment value.
-Use an explicit `env/NAME` expression to read an environment variable.
+Use an explicit `env.NAME` expression to read an environment variable.
 
 ```kame
 CHECKS ?= []
@@ -53,8 +66,8 @@ if mode == "debug"
 else
 	include ./release.km
 
-import ./lib/toolchain as tools
-from ./lib/config import mode-name as configured-mode
+tools = import[./lib/toolchain]
+configured-mode = import[./lib/config].mode-name
 ```
 
 Use literal explicit paths relative to the source containing the statement.
@@ -65,7 +78,7 @@ Inside a Kame declaration block, a computed include can use local bindings:
 
 ```kame
 for module in ["py", "js"]
-	if (sdk-module? module)
+	if sdk-module?[module]
 		include ./sdk/${module}.km
 ```
 
@@ -74,38 +87,35 @@ under the invocation's grants. Where discovered files need to reference
 each other's definitions, use a batch include in native Kame:
 
 ```kame
-include ...(files ${module/dir}/modules/*.km)
+include ...files[${module.dir}/modules/*.km]
 ```
 
 The files are composed in list order into a shared scope before registering
 outputs. Imports stay literal, and per-iteration includes stay local.
 Grouped batch expressions can span lines. File-backed `if` conditions can
-use `module/dir` and tracked discovery under the invocation's read grants.
+use `module.dir` and tracked discovery under the invocation's read grants.
 Helpers called during source selection or output registration may use
-`let`, local control flow and `return` in an indented body. Reached commands,
+`:=`, local control flow and `return` in an indented body. Reached commands,
 writes and environment assignments are invalid during planning.
 
-Imports load a module's exported names. The module declares its public
-bindings with `export NAME, …`. A plain import uses the source stem as a
-namespace, and `as` sets the namespace explicitly. Use `tools/name` to
-access a namespaced binding. A selective `from` import binds names directly
-and can rename them. Imported rules are available to the caller through
-exported functions returning rule values, which `generate` can register.
+`tools = import[./lib/toolchain]` exposes only names declared with `export`
+in that module. Select `tools.compile` or `tools[key]`. The first demand for
+an export initializes the module's eager bindings under the caller's phase
+restrictions. Imports share a module instance and register no targets.
+An exported function can return declarations for the caller to `generate`.
 
-Top-level Kame conditionals and loops run during declaration. Use an
-indented block for declarations and conditional includes. This phase
-applies restrictions on process and filesystem effects. A Kash source
-used as a module may declare `def`, imports, exports, and unconditional
-includes of Kash modules.
+Top-level Kame conditionals and loops run during registration. In Kash,
+include definition-only libraries; use a module import for a library with
+eager initializers. [Source composition](../../../spec/055-unified-kame-kash-language.md#11-modules)
 
 ## Run one or more sources
 
 ```sh
 kame do run --print-result ./greet.km
 kame do run ./greet.km --entry VERSION
-kame do run ./greet.km -c '(out! (greet "Lin"))'
+kame do run ./greet.km -c 'out![greet["Lin"]]'
 kame do run --lang expr -c '1 + 2'
-kame do run -c '(out! (json args))' -- 'one two' --help
+kame do run -c 'out![json[args]]' -- 'one two' --help
 ```
 
 Here `greet.km` contains the definitions in the first example. A value

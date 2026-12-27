@@ -2,68 +2,67 @@
 
 Kash runs process graphs with typed values and explicit argv construction.
 Files use `.kash` or `.ksh`. Indented Kame recipes use Kash by default.
-Use `; {shell: "sh"}` to select a foreign shell and render the body as a
+Use `; {shell = "sh"}` to select a foreign shell and render the body as a
 document template. Native and WASM share the `do run` runner.
 [Project Kash reference](../../../ref-kash.md)
 
 ```kash
-def name = "Ada Lovelace"
-def files = [./one.txt, ./two.txt]
-let revision = line $(git rev-parse --short HEAD)
+name = "Ada Lovelace"
+files = [./one.txt, ./two.txt]
+revision := line[$(git rev-parse --short HEAD)]
 
-echo "Hello, $name"
-cat $...files | wc -l
-echo revision=$revision
+$ echo "Hello, $name"
+$ cat $files | wc -l
+$ echo revision=$revision
 ```
 
-A statement beginning with `(EXPRESSION)` evaluates it for effects.
-Command words use the typed expansion rules below. Statements may end at
-a newline or a semicolon. Word-start `#` begins a comment.
-Use `$command` as a computed executable head.
-Use braces in qualified argument references, such as `${x/cp}`. To pass a
-literal backslash and zero to external `printf`, write `printf "%s\\0" $name`.
+In files and `-c` fragments start each command statement with `$ `.
+One marker covers the whole pipeline or command list. Captures and
+interactive prompt entries already provide a command context. Use
+`out![value]` to evaluate an application for effects. Word-start `#`
+begins a comment. `$ $command tail` uses a computed executable head;
+`$ $.cp $src $dest` selects the external executable explicitly.
 
 ## Eager bindings
 
 ```kash
-let workspace = line $(mktemp -d)
-defer rm -rf $workspace
-printf "%s\n" $workspace
+workspace := line[$(mktemp -d)]
+defer $ rm -rf $workspace
+$ printf "%s\n" $workspace
 ```
 
-`let NAME = VALUE` evaluates its initializer when reached and retains the
-value across suspension. A subsequent `set NAME = VALUE` updates that
-binding within the same invocation. `def NAME = VALUE` supplies a lazy
+`NAME := VALUE` evaluates its initializer when reached and retains the
+value across suspension. A subsequent `NAME <- VALUE` updates that
+binding within the same invocation. `NAME = VALUE` supplies a lazy
 value. Each function call, selected branch, and loop iteration has fresh
 local bindings.
 
 Eager names reserve their binding throughout the lexical scope. Reading
 one before initialization reports `BINDING_UNINITIALIZED`, including
 through a function or a lazy definition. CLI configuration cannot override
-a `let`. Dry-run skips initializer effects. An included definition-only
-library may use `let` inside its function bodies.
+a `:=`. Dry-run skips initializer effects. An included definition-only
+library may use `:=` inside its function bodies.
 
 ## Native functions
 
 ```kash
-def probe workspace
+probe[workspace] =
 	if $?(test -f "${workspace}/ready").ok
 		return true
 	return false
 
-let ready = probe ./workspace
+ready := probe[./workspace]
 ```
 
-The header uses `def NAME PARAMETER…`. A zero-parameter header uses `()`.
-A final `rest...` collects remaining arguments. An indented action block
-or `= EXPRESSION` provides the body. Each call uses its own arguments,
-locals, async work, and deferred cleanup.
+Use `name[parameters] = expression` or indent a block after `=`.
+`name[]` calls with zero arguments. A final `rest...` collects additional
+arguments. Each call has its own locals, async work and deferred cleanup.
 
-Functions can be used as command heads or evaluated for their return value.
-A command invocation discards an ordinary returned value. Its stdout and
-stderr stay connected to the process graph. `return VALUE` ends the function
-and runs its deferred cleanup. A function's process status comes from its
-completion, failure, or cancellation.
+A bare command head selects a builtin or executable. `$ probe[path]`
+invokes a lexical callable as a process stage. Its stdout and stderr stay
+connected to the graph; the stage discards an ordinary return value.
+`ready := probe[path]` keeps the return value. `return VALUE` runs deferred
+cleanup before leaving the function.
 
 A function with `yield VALUE` returns a lazy stream. `for` and `collect!`
 consume its values. A bare `return` ends a generator. An early stop cancels
@@ -96,17 +95,17 @@ is also invalid. Dry-run does not evaluate exit operands or request termination.
 ## Owned execution scopes
 
 ```kash
-let exports = {MODE: "release"}
-with cwd: ./project env: $exports
-	defer rm -f ./scratch
-	configure
-	compile
-verify-elsewhere
+exports := {MODE = "release"}
+with cwd=./project env=$exports
+	defer $ rm -f ./scratch
+	$ configure
+	$ compile
+$ verify-elsewhere
 ```
 
 `with` starts a nonempty indented body with fresh locals and its own async/cleanup
-lifetime. Its header occupies its own line and accepts optional `cwd: VALUE` and
-`env: VALUE` pairs, each once, in either order. Values use the same scalar cwd and
+lifetime. Its header occupies its own line and accepts optional `cwd=VALUE` and
+`env=VALUE` pairs, each once, in either order. Values use the same scalar cwd and
 typed environment-record grammar as process stage setup. Unknown setup keys and
 block timeouts are not supported. Document templates have their own scoped directives.
 
@@ -115,7 +114,7 @@ all values are validated before entering the body. Relative cwd resolves against
 the enclosing cwd. Environment records override inherited child environment
 entries without granting environment-read access or changing startup tool lookup.
 Calls and deferred expressions inherit the effective context. A stage override
-such as `cwd: ./build pwd` inside `with cwd: ./project` uses `./project/build`.
+such as `cwd=./build pwd` inside `with cwd=./project` uses `./project/build`.
 Neither the host's global cwd nor its environment is mutated.
 
 Each block joins its own work before normal completion, successful return, or
@@ -151,17 +150,17 @@ normal iteration deadline and interruption checks.
 ## Regular-file record loops
 
 ```kash
-for line from ./events.jsonl :lines
-	let event = (parse-json line)
-	inspect $event.name
+for line from ./events.jsonl "lines"
+	event := parse-json[line]
+	$ inspect $event.name
 
-for path from ./paths.list :nul
-	inspect $path
+for path from ./paths.list "nul"
+	$ inspect $path
 ```
 
 `from SOURCE FRAME` is distinct from materialized `in LIST`. SOURCE is one
-literal `:stdin`, or an expression or standalone reference yielding a nonempty local path string or
-`file:` resource. FRAME is literal `:lines` or `:nul`. The file is evaluated and
+literal `stdin`, or an expression or standalone reference yielding a nonempty local path string or
+`file:` resource. FRAME is literal `"lines"` or `"nul"`. The file is evaluated and
 opened once, requires read authority and regular-file storage, and participates
 in dependency tracking. It is not snapshotted against concurrent in-place writes.
 
@@ -180,7 +179,7 @@ retired. Invocation-owned values, process handles, callables and
 outer-scope defers retain their existing lifetimes. Results are not collected.
 Use `with` or a callable for cleanup that must finish per record.
 
-`for line from :stdin :lines` reads the invocation's remaining input without a
+`for line from stdin "lines"` reads the invocation's remaining input without a
 file grant. Closed input yields no records. One active reader claims that input;
 nested readers report `KASH_DOUBLE_CONSUME`, while body commands keep closed
 default input. On exit, the claim is released without closing the caller's
@@ -195,10 +194,10 @@ reading. Interactive terminal input remains closed.
 ```kash
 include ./lib/checks.kash
 include? ./lib/local.kash
-import ./lib/archive.km as archive
-def config = joinpath module/dir "defaults.json"
-check-config $config
-archive/create ./dist/app.tgz
+archive = import[./lib/archive.km]
+config = joinpath[module.dir "defaults.json"]
+$ check-config $config
+archive.create[./dist/app.tgz]
 ```
 
 Includes bind definitions in the caller's scope. Relative paths resolve
@@ -206,28 +205,28 @@ against the containing source. Kash files include Kash libraries. A
 loaded library may contain definitions, imports, exports, and includes.
 Repeated includes expand again, and conflicting definitions and active
 cycles are errors. Imports expose the declared exports of a module.
-Choose a namespace with `as`, or bind selected names through `from`.
+Bind selected exports directly, for example `create = archive.create`.
 
-`module/dir` and `module/file` use the authored source path, including inside
+`module.dir` and `module.file` use the authored source path, including inside
 an included function. Lexical symlink spelling is preserved. A relative
 include or import in inline or stdin input needs a file-backed source.
 Source loading retains the invocation's existing effect grants.
 [Modules](../../../spec/050-kash-libraries.md)
 
 In a direct Kash script, at the prompt, or in `init.kash`, use
-`source PATH [-- ARG …]` to run a file chosen at runtime. Relative paths
+`$ source PATH [-- ARG …]` to run a file chosen at runtime. Relative paths
 resolve from the current working directory. Default Kash-first CLI sessions
 can source files outside it; explicit `--allow-read` and
 `--no-default-grants` limit sourcing to granted paths:
 
 ```kash
-source $profile -- "preview"
-hello "Lin"                  # a top-level def from the sourced file
+$ source $profile -- "preview"
+hello["Lin"]                 # a function from the sourced file
 ```
 
 Arguments after `--` become the file's `args` as typed values. A successful
-source publishes its own top-level `def` bindings into the calling scope
-along with changes to the environment and working directory. Its `let` and
+source publishes its own top-level functions into the calling scope
+along with changes to the environment and working directory. Its local values and
 imported names stay private. Previously sourced names can be replaced;
 other bindings in the same scope cannot. A failed source publishes nothing.
 
@@ -235,48 +234,52 @@ other bindings in the same scope cannot. A failed source publishes nothing.
 
 | Form | Meaning |
 | --- | --- |
-| `$name`, `$project.name`, `${EXPR}` | Substitute a Kame value. |
-| `$...name`, `$...{project.command}` | Spread a flat list, including an executable at command position. |
-| `(EXPRESSION)` | Evaluate an argument or a scalar fragment of a mixed word. |
+| `$name`, `$project.name`, `$items[0]` | Substitute a binding, field or element. |
+| `$ $cmd $args` | Use a command prefix and expand a flat argument list. |
+| `${EXPRESSION}` | Evaluate a typed argument or render a fragment of a mixed word. |
 | `$(COMMAND)` | Capture exact UTF-8 stdout from a graph or sequential list. |
-| `${env/NAME}` | Read a permitted environment variable. |
+| `${env.NAME}` | Read a permitted environment variable. |
 | `'…'` and `"…"` | Group a literal word or a word with `$` substitutions respectively. |
 
 A scalar contributes one argument regardless of whitespace. A standalone
 `nil` contributes no argument. In a quoted or mixed word, `${EXPR}`
 renders the value as text, with spaces between list items and empty text
-for `nil`. Use a spread to pass a list as separate arguments. Raw `*.c`
-stays literal.
+for `nil`. Short fragments such as `prefix-$name` require scalars.
+A standalone unquoted list supplies one argument per scalar, preserving
+spaces and empty strings. An empty list supplies no arguments. In command
+position the first element must name an executable. Nested lists and nil
+elements fail before launch. Quote `*.c` to pass it literally; authored
+unquoted wildcards expand in the stage directory.
 
 Use braces to separate a reference from a suffix. `${name}.c` appends a
 suffix and `$name.c` accesses a field. An unbraced reference ends at `/`.
-Use `${lib/name}` for a qualified name. A missing uppercase binding can fall
+Use `${lib.name}` for a qualified name. A missing uppercase binding can fall
 back to a permitted environment read. Compose text with `"…${EXPR}…"` in
 strings and words instead of `str` chains, such as `"${root}/${name}"` rather
-than `(str root "/" name)`.
+than `str[root "/" name]`.
 
 ```kash
-biome --config-path=(js-biome-config)
-emit prefix-(name)-suffix (name).json
-cwd: ./build/(variant) MODE: release-(variant) tool > ./out/(name).txt
-tool < (input-name).txt
+$ biome --config-path=${js-biome-config}
+$ emit prefix-${name}-suffix ${name}.json
+$ cwd=./build/${variant} MODE=release-${variant} tool > ./out/${name}.txt
+$ tool < ${input-name}.txt
 ```
 
 Mixed words evaluate each fragment once. The same syntax applies to
 stage settings and redirection paths. Parentheses inside quotes stay
-text, and `"Repos ${(dirs REPOS)}"` renders the directory list in one
+text, and `"Repos ${dirs[REPOS]}"` renders the directory list in one
 argument. Foreign-shell and document templates use `@{EXPR}`.
 
 ### Recipe arguments and templates
 
 ```kame
 command = ["printf", "<%s>", "two words"]
-task show
-	$...command
+show :
+	$ $command
 ```
 
 A default Kash recipe reads `$name` and supplies a computed argument with
-`(EXPR)`. Foreign-shell recipes interpolate values with `@{EXPR}` and
+`${EXPR}`. Foreign-shell recipes interpolate values with `@{EXPR}` and
 apply shell quoting to their rendered text.
 [Rules and recipes](./rules.md)
 
@@ -290,10 +293,10 @@ Explicit paths resolve from the stage working directory. Stage environment
 report `TOOL_MISSING`. Run grants still apply; internal executable checks do
 not grant user filesystem-read authority.
 
-`aws ...`, `x/aws ...`, and `${x/aws} ...` use the same named tool resolver;
-`(tool "aws")` obtains a tracked executable value outside command position.
+`$ aws ...` and `$ $.aws ...` use the same named tool resolver;
+`tool["aws"]` obtains a tracked executable value outside command position.
 Unreached branches acquire no runtime tool dependencies. External-shell command
-names remain shell-resolved unless explicitly rendered through `@{x/NAME}`.
+names remain shell-resolved unless explicitly rendered through `@{$.NAME}`.
 
 Tracking a wrapper does not reveal its subprocesses: `bun x tsc` tracks Bun,
 not an inferred package/compiler graph. Declare scripts and other relevant
@@ -302,13 +305,13 @@ files as inputs when their contents affect the result.
 ## Process graphs
 
 ```kash
-cat < ./input.txt | sort > ./output.txt
-echo done >> ./log.txt
-cwd: ./build timeout: (nop 10) NODE_ENV: production npm test
+$ cat < ./input.txt | sort > ./output.txt
+$ echo done >> ./log.txt
+$ cwd=./build timeout=10 NODE_ENV=production npm test
 ```
 
-Process `|` streams stdout with bounded backpressure; value pipes inside
-`(...)` transform values. `<` provides stdin; `>` replaces stdout's file;
+Process `|` streams stdout with bounded backpressure; `|>` transforms values
+in expressions. `<` provides stdin; `>` replaces stdout's file;
 `>>` appends. Redirections belong to a stage and cannot conflict with a pipe:
 only the first stage may use `<`, only the last may use `>`/`>>`. Reserved
 `>&out` and `>&err` route command stdout to the current output or error sink;
@@ -318,14 +321,14 @@ file. `2>&1` copies stdout's destination at that point, so `> file 2>&1` merges
 both into the file and `2>&1 > file` leaves stderr on the previous stdout.
 `3>`, `1>&2`, and heredocs are not defined.
 
-`accept-exit: [1, 7]` accepts only those ordinary nonzero exits for that stage;
+`accept-exit=[1, 7]` accepts only those ordinary nonzero exits for that stage;
 the list must contain distinct integers from 1 through 255. It also works on
 `run!`. Empty lists accept nothing extra. Validation precedes graph launch and
 output opening. Raw Result status stays unchanged, while `effectiveStatus`,
 conditions, joins and failure policy reflect acceptance. Accepted exits never
 hide an unaccepted peer/worker failure, signal, deadline, launch or transport error.
 
-Setup pairs precede the executable. `cwd:` sets stage cwd, `timeout:` is in
+Setup pairs precede the executable. `cwd=` sets stage cwd, `timeout=` is in
 seconds (unlike CLI `--timeout` in milliseconds), and other valid keys override
 stage environment entries. An ordinary filename argument does not declare a
 dependency; an input redirection does. Grants do not sandbox an executable's
@@ -334,15 +337,15 @@ internal filesystem access.
 ### Typed capture
 
 ```kash
-let result = (capture! {stdout: true, stderr: true, stderrLimit: 4096} :accept-exit [1] "checker" "--report")
-printf %s (text result.stdout)
+result := capture!["checker" "--report" stdout=true stderr=true stderrLimit=4096 accept-exit=[1]]
+$ printf %s $text[result.stdout]
 ```
 
-`capture! POLICY SETUP... EXECUTABLE ARGUMENTS...` runs one typed-argv command
+`capture![executable ...args stdout=true]` runs one typed-argv command
 synchronously. Select stdout, stderr or both with booleans; omitted selections
 are false and at least one must be true. Positive integer `stdoutLimit` and
 `stderrLimit` independently default to the invocation capture limit. Unknown
-policy fields, invalid limits and `:async` fail before launch.
+policy fields, invalid limits and `async=true` fail before launch.
 
 Results retain raw status/stages and add exact `stdout`/`stderr` bytes (nil for
 unselected streams). Empty captured output is empty bytes. The matching
@@ -351,7 +354,7 @@ not also published; unselected streams stay live. Use `text` for explicit UTF-8
 decoding, which can fail separately. NUL and trailing newlines remain intact.
 Each stream is drained concurrently within its own limit; overflow cancels owned
 work and reports `CAPTURE_LIMIT`, never successful truncation. Failure acceptance
-is explicit through `accept-exit:`; signals and fatal errors remain failures.
+is explicit through `accept-exit=`; signals and fatal errors remain failures.
 Default input is closed. Pipelines, async capture and graph capture are not
 supported. See [Process inspection](../../../spec/049-process-inspection.md).
 
@@ -361,7 +364,7 @@ File-backed and inline standalone value/Kash sessions borrow piped or
 file-redirected data stdin (interactive terminal input remains closed):
 
 ```sh
-printf 'payload\n' | kame do run -l kash -c 'cat'
+printf 'payload\n' | kame do run -l kash -c '$ cat'
 ```
 
 Foreground commands, including functions, `with`, `run!`, and `pipe!`, receive
@@ -383,14 +386,14 @@ because replaying output cannot reproduce consumption of a borrowed stream.
 
 ### Stage environments
 
-`env: $EXPORTS` or `env: (EXPRESSION)` supplies a typed environment record,
-also accepted by `(run! :env EXPORTS ...)`. Keys must match
+`env=$EXPORTS` or `env=${EXPRESSION}` supplies a typed environment record,
+also accepted by `run![PROGRAM env=EXPORTS]`. Keys must match
 `[A-Za-z_][A-Za-z0-9_]*`; values must be strings without NUL. Empty strings are
-valid, and an empty record (for example `(parse-json "{}")`) leaves inheritance
+valid, and an empty record (for example `parse-json["{}"]`) leaves inheritance
 unchanged. No scalar conversion or list splicing is performed. The entire record
 is validated before launch, with diagnostics that omit evaluated values.
 
-Record assignments and ordinary `KEY:` overrides apply in authored order, last
+Record assignments and ordinary `KEY=value` overrides apply in authored order, last
 assignment wins. They affect only that stage, not sibling stages, later commands,
 the unit's environment store or its tool lookup. Record evaluation
 occurs only on reached runtime stages; dry-run defers it, and ordinary read/env/run
@@ -418,10 +421,10 @@ deferred commands, or compound async commands. An unhandled failed list stops
 later statements.
 
 ```kash
-compile && verify && publish
-probe || use-cache
-let message = $(printf "payload" >&out && printf "progress\n" >&err)
-printf "captured=%s\n" $message
+$ compile && verify && publish
+$ probe || use-cache
+message := $(printf "payload" >&out && printf "progress\n" >&err)
+$ printf "captured=%s\n" $message
 ```
 
 Here `message` is `payload`; `progress` is forwarded to the error sink. Sequential
@@ -434,7 +437,7 @@ Successful acceptance or recovery exits zero.
 Spaces, tabs, embedded line endings, CRLF, and every terminal newline are data.
 Use `strip` explicitly only when an identifier's contract permits removing all
 surrounding whitespace. For a producer with one terminal LF, use
-`(line TEXT)` to remove only that byte, preserving a preceding CR. Captured
+`line[TEXT]` to remove only that byte, preserving a preceding CR. Captured
 paths may themselves end in whitespace/newlines; do not trim them implicitly.
 
 ## Explicit process topology (POSIX)
@@ -443,18 +446,17 @@ Process groups run concurrently. A plain `|` is still exactly one stdout to one
 stdin; groups require an explicit connection policy:
 
 ```kash
-(cat ./first, cat ./second) |(merge) sort
-cat ./input |(broadcast) (cat > ./audit, wc -c)
+$ (cat ./first, cat ./second) |(merge) sort
+$ cat ./input |(broadcast) (cat > ./audit, wc -c)
 ```
 
 `merge` preserves each producer's byte order, with no cross-producer ordering or
 record-boundary guarantee. `broadcast` delivers all bytes to every destination;
 a slow destination eventually backpressures the source. `|(tee PATH)` copies the
-stream to that file and to its continuation; `|(tee :append PATH)` does not
+stream to that file and to its continuation; `|(tee append=true PATH)` does not
 truncate. A failing upstream status is unchanged. Every edge is bounded.
 Groups can nest and contain pipelines. Commas inside quoted words or embedded
-expressions do not separate members. `(EXPRESSION)` without a process-level
-comma remains a Kame expression.
+expressions do not separate members.
 
 The enclosing invocation owns all stages and native operator workers, including
 when the complete graph ends in `&`. Failure cancels peers. Capture rejects
@@ -466,8 +468,8 @@ a host with validated pipe-backed operand paths.
 Explicit line framing enables pure Boolean filters and frame-safe merge:
 
 ```kash
-cat ./events |(frame :lines)
-    |(filter (includes? "ERROR" item) | cat > ./errors)
+$ cat ./events |(frame "lines")
+    |(filter includes?["ERROR" item] | cat > ./errors)
     | cat > ./normal
 ```
 
@@ -476,7 +478,7 @@ per record. `item` is a UTF-8 string without its LF/CRLF terminator, while the
 forwarded bytes retain their exact delimiter. Partial EOF lines are valid;
 records over 64 KiB (including delimiter) fail. Predicates cannot observe host
 state, emit effects, execute processes, dynamically evaluate code, or suspend.
-External stages receive payload bytes automatically; `|(encode :lines)` also
+External stages receive payload bytes automatically; `|(encode "lines")` also
 provides an explicit byte boundary.
 
 `do parse --lang kash` exposes the resolved syntax-only topology: node IDs,
@@ -488,9 +490,9 @@ filters and rejoins at the first non-filter connection in the same lexical
 pipeline. Rejoining an external command's output requires explicit reframing:
 
 ```kash
-cat ./events |(frame :lines)
-    |(filter (includes? "legacy" item) | normalize |(frame :lines) >&)
-    |(filter (includes? "invalid" item) | cat > ./rejected)
+$ cat ./events |(frame "lines")
+    |(filter includes?["legacy" item] | normalize |(frame "lines") >&)
+    |(filter includes?["invalid" item] | cat > ./rejected)
     | cat > ./accepted
 ```
 
@@ -506,7 +508,7 @@ task. Its writer and reader must belong to one simultaneously launched graph:
 
 ```kash
 stream reports
-(
+$ (
     producer >&reports,
     &reports | consumer
 )
@@ -524,8 +526,8 @@ ports and are not available as general named endpoints.
 ### Scheduling and working buffers
 
 ```kash
-source |(frame :lines) |(balance :strategy round-robin) (worker-a, worker-b)
-source |(broadcast :buffer 4096) (audit, archive)
+$ produce |(frame "lines") |(balance strategy=round-robin) (worker-a, worker-b)
+$ produce |(broadcast buffer=4096) (audit, archive)
 ```
 
 `balance` requires framed records and assigns each record to exactly one child,
@@ -535,7 +537,7 @@ long-running processes, not new processes for each item. Unassigned children
 still receive EOF. Merge remains round-robin-ready with per-input ordering, not
 a globally ordered rejoin.
 
-`merge`, `broadcast`, and `balance` accept literal `:buffer BYTES` (1..65536).
+`merge`, `broadcast`, and `balance` accept literal `buffer=BYTES` (1..65536).
 For bytes it limits each transfer; for records it limits each input's complete
 payload assembly, excluding the private four-byte frame header. A larger record
 fails with `KASH_BUFFER_LIMIT`. Kernel pipes and bounded host stream buffers are
@@ -546,31 +548,31 @@ execution.
 Framed `broadcast` can opt into independent lossy destination queues:
 
 ```kash
-source |(frame :lines)
-  |(broadcast :buffer 4096 :items 8 :overflow drop-old) (audit, monitor)
+$ produce |(frame "lines")
+  |(broadcast buffer=4096 items=8 overflow=drop-old) (audit, monitor)
 ```
 
 - `drop-new`: discard a new record when its pending destination queue is full.
 - `drop-old`: evict oldest pending records until the newest fits.
-- `latest`: retain only the newest pending record (`:items 1`).
+- `latest`: retain only the newest pending record (`items=1`).
 
-`:items` bounds pending records per output (1..1024, default 64; latest uses 1).
-`:buffer` also bounds each output's pending payload bytes. One additional
+`items=` bounds pending records per output (1..1024, default 64; latest uses 1).
+`buffer=` also bounds each output's pending payload bytes. One additional
 in-flight record per output is protected from replacement, so partial writes
 cannot corrupt framing. Headers, queue metadata, and bounded host/OS buffers are
 additional. Retained records stay ordered; which records survive depends on
 timing. EOF drains retained records, and early child closure still fails the
 graph. Lossy policies require frames and are forbidden for `merge`/`balance`.
-`:overflow block` is the default lossless path, without an extra pending queue.
+`overflow=block` is the default lossless path, without an extra pending queue.
 
 ### Explicit merge ordering
 
 ```kash
-(source-a |(frame :lines), source-b |(frame :lines))
-  |(merge :order round-robin :buffer 4096) cat
+$ (source-a |(frame "lines"), source-b |(frame "lines"))
+  |(merge order=round-robin buffer=4096) cat
 ```
 
-`:order ready` is the default fair ready-input scheduler. `:order round-robin`
+`order=ready` is the default fair ready-input scheduler. `order=round-robin`
 waits for each open input's next whole record in port order, beginning with the
 first input, and skips inputs only after EOF. Unequal lengths and partial final
 lines remain lossless. Strict ordering requires framing and respects the same
@@ -582,10 +584,10 @@ consumed first. Implicit branch rejoins retain ready ordering.
 ### Graph failure collection
 
 ```kash
-(check-a, check-b) |(merge :failure collect) cat
+$ (check-a, check-b) |(merge failure=collect) cat
 ```
 
-The default `:failure fail-fast` cancels peers on failure. `:failure collect`
+The default `failure=fail-fast` cancels peers on failure. `failure=collect`
 instead lets siblings finish after ordinary nonzero executable exits. It applies
 to the **whole owning graph**, including anonymous producers; contradictory
 explicit policies are rejected before launch. It still reports failure, retaining
@@ -601,29 +603,29 @@ snapshots, and Results expose the effective policy.
 ### Explicit per-record commands
 
 ```kash
-source |(frame :lines) |(each) command args
+$ produce |(frame "lines") |(each) command args
 ```
 
 One directly executed process receives one exact record on stdin and then EOF.
 Empty input starts none. The argv/environment/cwd template is prepared once;
 record data is never parsed as shell text or interpolated into arguments.
 One active worker per operator preserves order and bounds memory. Stdout remains
-bytes; explicitly `|(frame :lines)` before a framed rejoin. Redirected stdout is
+bytes; explicitly `|(frame "lines")` before a framed rejoin. Redirected stdout is
 opened once for the whole graph, not truncated for each record. Live operands and
 stdin redirections cannot be used on the template. For parallelism, use explicit
 `balance` branches: `|(balance) (|(each) worker-a, |(each) worker-b)`.
 
 Workers use normal grants, failures, recovery, cancellation, and async ownership.
-`:failure collect` lets later records run after ordinary nonzero exits, retaining
+`failure=collect` lets later records run after ordinary nonzero exits, retaining
 the last nonzero status for the worker node. Signals and launch/transport errors
-are still fatal. A template `timeout:` covers the whole operator lifetime. There
+are still fatal. A template `timeout=` covers the whole operator lifetime. There
 is no unbounded per-record status history or implicit retry.
 
 ### Live stream arguments
 
 ```kash
-diff -u <(generate-old) <(generate-new)
-generate | diff -u <& ./baseline
+$ diff -u <(generate-old) <(generate-new)
+$ generate | diff -u <& ./baseline
 ```
 
 `<(graph)` starts a concurrent producer in the receiver's owned graph. `<&name`
@@ -647,8 +649,8 @@ truncating output files.
 Graph Result records have a `graph` field with terminal nodes and edges:
 
 ```kash
-let result = $?(printf "a\nb\n" |(frame :lines) |(broadcast) (cat > ./left, cat > ./right))
-(out! (json result.graph))
+result := $?(printf "a\nb\n" |(frame "lines") |(broadcast) (cat > ./left, cat > ./right))
+out![json[result.graph]]
 ```
 
 Nodes expose prepared IDs, kinds, executable paths, terminal states, and exit
@@ -680,35 +682,35 @@ I/O interest, not deadlock detection.
 | `captures` | Captured output segments in source order. |
 | `args` | Arguments of the current script or function. |
 
-Use ordinary field and index access, such as `inputs.0` or `args.0`.
+Use ordinary field and index access, such as `inputs[0]` or `args[0]`.
 Named captures and target arguments also bind in a recipe. Lexical bindings
 can shadow context names. Order-only prerequisites stay outside the normal
 input list.
 
 ```kame
-rule ./output : ./input
-	cat $...inputs > $outputs.0
+./output : ./input
+	$ cat $inputs > $outputs[0]
 ```
 
 ## Control, recovery, and ownership
 
 ```kash
 if $?(test -f ./output.txt).ok
-	echo exists
+	$ echo exists
 elif options.release
-	echo release
+	$ echo release
 else
-	echo missing
+	$ echo missing
 
 match target
 	./src/{name:*}.c =>
-		echo $name
+		$ echo $name
 	else =>
-		echo unknown
+		$ echo unknown
 ```
 
 Indent each body consistently. Conditions use Kame truthiness. Test a command
-with `$?(COMMAND).ok` or use `.state == :completed` to count accepted exits.
+with `$?(COMMAND).ok` or use `.state == "completed"` to count accepted exits.
 Only selected branches execute. A `match` arm binds captures in its body.
 
 - `CMD ?` accepts an ordinary nonzero exit while leaving live stderr visible.
@@ -722,13 +724,13 @@ Only selected branches execute. A `match` arm binds captures in its body.
 
 ```kash
 for source in fonts
-	converter $source
-	verifier $source
+	$ converter $source
+	$ verifier $source
 for source in ./src/{name:*}.c
-	compile $source ./build/${name}.o
+	$ compile $source ./build/${name}.o
 
 while $?(probe --pending).ok
-	worker --one
+	$ worker --one
 ```
 
 `for NAME in EXPRESSION` visits a list, stream or path pattern in order and
@@ -738,7 +740,7 @@ It matches all entry kinds; use `files` or `dirs` for filtered path lists
 without capture bindings. Empty lists and patterns with no matches do nothing.
 Each iteration has a fresh lexical scope. The body may use `break` or `continue`
 in its own invocation. Use
-`set` only for an eligible eager binding.
+`<-` only for an eligible eager binding.
 
 `while` accepts the same expression conditions as `if` and tests before
 each iteration. Each condition visit invokes fresh work, but looking up an outer
@@ -761,9 +763,9 @@ or computed command head to run external programs with those names.
 
 - Terminal `&` starts the entire graph asynchronously; normal session completion
   joins outstanding work. It is not daemonization or detachment.
-- Bind a handle with `let job = $&(worker)`. Read its outcome with
+- Bind a handle with `job := $&(worker)`. Read its outcome with
   `$?(wait $job)`.
-- Expression-level `(run! "command" args...)` and `(pipe! (run! ...) (run! ...))`
+- Expression-level `run!["command" ...args]` and `pipe![run![...] run![...]]`
   use the same graph executor. Synchronous results expose `status`, `signal`,
   `stages`, `stdoutCaptured`, and `stderrCaptured`; streams are live, not retained.
 - `await` is repeat-safe. Unobserved async failures fail the final invocation join;
@@ -772,15 +774,15 @@ or computed command head to run external programs with those names.
 ### Deferred cleanup
 
 ```kash
-let directory = line $(mktemp -d ./workspace.XXXXXX)
-defer rm -rf $directory
-defer (out! "finishing\n")
+directory := line[$(mktemp -d ./workspace.XXXXXX)]
+defer $ rm -rf $directory
+defer out!["finishing\n"]
 ```
 
 | Form | Registration | Cleanup |
 | --- | --- | --- |
-| `defer COMMAND` | Snapshot validated argv/setup/redirection operands; do not launch or open output. | Execute the prepared graph. |
-| `defer (EXPRESSION)` | Retain the expression and lexical scope. | Evaluate the expression. |
+| `defer $ COMMAND` | Snapshot validated argv/setup/redirection operands; do not launch or open output. | Execute the prepared graph. |
+| `defer f[args]` | Retain the expression and lexical scope. | Evaluate the expression. |
 
 Registration occurs only when reached at runtime, never during dry-run.
 Expressions keep normal laziness: an undemanded resource definition may first
@@ -794,7 +796,7 @@ join async work they start. Deferred commands cannot end in `&` or use a direct
 fallback; for compound cleanup defer a call to an authored Kash callable.
 Terminal `?` still explicitly accepts unsuccessful exits.
 
-Kame's `(finally! BODY CLEANUP)` is an explicit value-language scope, not ambient
+Kame's `finally![BODY CLEANUP]` is an explicit value-language scope, not ambient
 Kash registration. Both use the shared finalization host driver; an enclosing
 Kash invocation runs its remaining `defer` actions after reached `finally!`
 scopes have unwound during shutdown.
@@ -817,7 +819,7 @@ and [SDK migration boundaries](../../../sdk-migration-boundaries.md).
 
 ```sh
 kame do run ./publish.kash -- preview
-kame do run --lang kash -c 'echo hello'
+kame do run --lang kash -c '$ echo hello'
 kame do parse --lang kash ./publish.kash
 kame do fmt --lang kash -n ./publish.kash
 ```
@@ -852,20 +854,20 @@ resolves to the same Kame executable that's running Kash, it completes
 commands, options and project targets automatically. Register launchers or
 other binaries explicitly. A rule producing `./user/NAME.usage.kdl` in
 `$XDG_CONFIG_HOME/kash/completions.km` runs a spec-printing tool once per
-version, e.g. `mise usage > $outputs.0`.
+version, e.g. `mise usage > $outputs[0]`.
 [Command completion](../../../spec/058-kash-completion.md)
 
 ```sh
 kash                              # REPL when stdin is a terminal
 kash -i ./lib.kash                # preload, then read entries
 kash --login                     # load login profile, then REPL on a terminal
-kash -lc 'echo hello'             # login profile, then noninteractive command
+kash -lc '$ echo hello'             # login profile, then noninteractive command
 kame do run -i --allow-run
 ```
 
-Entries share one session and a failure ends only its entry. `let` and
-`def` bind names, and `set` updates eligible local bindings. Use `cd`
-and `set env/NAME = VALUE` to update session state. Foreground
+Entries share one session and a failure ends only its entry. `:=` and
+`=` bind names, and `<-` updates eligible local bindings. Use `cd`
+and `env.NAME <- VALUE` to update session state. Foreground
 commands receive the terminal; Ctrl-C reaches only them. A second interrupt
 while an interrupted entry settles kills its processes and ends the session
 with 130, skipping cleanup. On a terminal, entries are jobs: Ctrl-Z stops one
@@ -874,10 +876,10 @@ manage them (`%+`/`%%` current, `%-` previous), and a one-line `cmd &` or a
 final `&` line starts one in the background; a background read of the
 terminal stops it until `fg`. At the terminal prompt, a whole line such as
 `kill -9 1234` runs external `kill` for literal positive PIDs. In scripts or
-with a PID variable, write `x/kill -9 $pid`. On a terminal, a command's unsuccessful exit
+with a PID variable, write `$ $.kill -9 $pid`. On a terminal, a command's unsuccessful exit
 is not reported beyond its own output and status; `explain` shows the latest
-failure's full diagnostic. Use `let x = $(...)` to run a capture now;
-`def x = $(...)` is lazy and runs when `x` is used.
+failure's full diagnostic. Use `x := $(...)` to run a capture now;
+reactive `=` definitions reject process execution.
 
 The startup file `$KASH_INIT` (default `$XDG_CONFIG_HOME/kash/init.kash` or
 `~/.config/kash/init.kash`; empty disables) runs as entries before the first
@@ -886,8 +888,8 @@ returns the prompt string; `kash-rprompt` receives the same record and returns
 a right prompt, drawn at the right edge of the entry's last line:
 
 ```kash
-def kash-prompt info = "${info.name}${(if info.status == 0 then "" else " !")} $ "
-def kash-rprompt info = if info.jobs == 0 then "" else "[${info.jobs} jobs]"
+kash-prompt[info] = "${info.name}${(if info.status == 0 then "" else " !")} $ "
+kash-rprompt[info] = if info.jobs == 0 then "" else "[${info.jobs} jobs]"
 ```
 
 Login invocation (`-kash` as argv[0], or standalone `kash -l`/`--login`) loads
@@ -900,7 +902,7 @@ Standalone `kash -l` means login; use `--lang` for explicit language selection.
 Define interactive shortcuts as typed argv prefixes, invoked by bare name:
 
 ```kash-repl
-alias ls = x/eza ?? nil
+alias ls = $.eza ?? nil
 alias ll = ["ls", "-lah"]
 ll ./src | head -n 10
 alias ll                         # show one; alias alone lists all
@@ -915,8 +917,8 @@ profile. An alias whose prefix starts with `cd` invokes that builtin.
 Format startup files with `kame do fmt --lang kash -i ~/.config/kash/init.kash`.
 Alias declarations in ordinary scripts report `PARSE_ERR`.
 
-Use `set env/PATH = VALUE` to update later command and tool lookup or
-`set env/PATH = nil` to remove PATH. Relative and empty PATH entries use
+Use `env.PATH <- VALUE` to update later command and tool lookup or
+`env.PATH <- nil` to remove PATH. Relative and empty PATH entries use
 the lookup directory. Tool overrides and run grants stay in effect.
 Stage-local environment records leave the unit's lookup unchanged.
 

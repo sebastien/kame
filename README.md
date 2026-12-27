@@ -36,9 +36,9 @@ in that order. Put this in `Makefile.km`. The [bootstrap Makefile](Makefile)
 can forward GNU Make goals to Kame.
 
 ```kame
-task default : ./greeting.txt
+default : ./greeting.txt
 
-rule ./greeting.txt : ./name.txt = str "Hello, " (strip (text (read inputs.0))) "!\n"
+./greeting.txt : ./name.txt = str["Hello, " strip[text[read[inputs[0]]]] "!\n"]
 ```
 
 ```sh
@@ -51,7 +51,7 @@ printf 'Lin\n' > name.txt
 kame                       # rebuild: greeting.txt now contains Hello, Lin!
 ```
 
-`inputs.0` selects the first prerequisite. The `= EXPR` body returns text or
+`inputs[0]` selects the first prerequisite. The `= EXPR` body returns text or
 bytes for Kame to publish atomically to the file output. The `default` task
 runs whenever reached, and its file prerequisite is reused while its inputs
 and output have the same content.
@@ -61,20 +61,21 @@ and output have the same content.
 | Syntax | Meaning |
 | --- | --- |
 | `name = EXPR` | Lazy definition; a bare `name` reads its value. |
+| `name := EXPR`, `name <- EXPR` | Evaluate once when reached, and update that binding. |
 | `"text"`, `42`, `true`, `false`, `nil` | Literal values. Only `false` and `nil` are false in conditions. |
-| `["a", "b"]`, `{name: "app"}` | List and record. A comma or newline separates items. |
-| `f x`, `(x => uppercase x)` | Function call and anonymous function. |
-| `paths \|> map f` | Value pipe, equivalent to `map f paths`. |
-| `rule ./out : ./in`, `rule (output-path) : ./in` | File rules with a literal or computed output. |
-| `task build`, `task cached check`, `service server` | Always-run task, cached task, and managed service. |
-| `${name}`, `${f x}` | Substitute a value in a Kame string, path, rule header, or Kash command word. |
-| `@{name}`, `@{f x}` | Interpolate a value in a document template or foreign-shell recipe. |
-| `inputs.0`, `inputs`, `outputs.0` | First normal input, all normal inputs, and first output in rule context. |
+| `["a", "b"]`, `{name = "app"}` | List and record. A comma or newline separates items. |
+| `f[x] = EXPR`, `f[x]`, `([x] => uppercase[x])` | Function definition, call and anonymous function. |
+| `paths \|> map[f]` | Value pipe, equivalent to `map[f paths]`. |
+| `./out : ./in`, `${output-path} : ./in` | File rules with a literal or computed output. |
+| `build :`, `cached check :`, `service server :` | Always-run task, cached task, and managed service. |
+| `${name}`, `${f[x]}` | Substitute a value in a Kame string, path, rule header, or Kash command word. |
+| `@{name}`, `@{f[x]}` | Interpolate a value in a document template or foreign-shell recipe. |
+| `inputs[0]`, `inputs`, `outputs[0]` | First normal input, all normal inputs, and first output in rule context. |
 | `{name}`, `{path:**}` | Rule captures: one path segment or a path spanning directories; reuse captures in inputs. |
-| `x/cc` | Resolve and track the external `cc` executable in a Kash recipe. |
-| `; {shell: "sh"}`, `= EXPR` | Use a foreign shell for the indented recipe, or publish the result of an expression body. |
-| `cwd: ./build MODE: release ./app` | Set the directory and environment for one Kash stage. |
-| Kash `$name`, `$(command)`, `a \| b` | Pass a typed value, capture stdout, or connect process streams. |
+| `$.cc` | Resolve and track the external `cc` executable in a Kash recipe. |
+| `; {shell = "sh"}`, `= EXPR` | Use a foreign shell for the indented recipe, or publish the result of an expression body. |
+| `$ cwd=./build MODE=release ./app` | Set the directory and environment for one Kash stage. |
+| `$ command $name`, `$(command)`, `$ a \| b` | Run a process with a typed value, capture stdout, or connect process streams. |
 
 Expressions compute values; templates render text; Kash connects processes.
 See the [language reference](docs/skills/kame/ref/language.md) for details.
@@ -99,18 +100,18 @@ Compile C sources under `src/`, tracking headers in both `src/` and `lib/h/`:
 
 ```kame
 # Lazy definitions compute the source, header, and output sets.
-sources = files ./src/**/*.c
-headers = concat (files ./src/**/*.h) (files ./lib/h/**/*.h)
-objects = subst ./src/{path:**}.c ./build/{path}.o sources
+sources = files[./src/**/*.c]
+headers = concat[files[./src/**/*.h] files[./lib/h/**/*.h]]
+objects = subst[./src/{path:**}.c ./build/{path}.o sources]
 
-task default : ${objects}
+default : objects
 
 # Captures connect each output to its source; all headers are prerequisites.
-rule ./build/{path:**}.o : ./src/{path}.c ${headers}
-	x/cc -I ./lib/h -c $inputs.0 -o $outputs.0
+./build/{path:**}.o : ./src/{path}.c headers
+	$ $.cc -I ./lib/h -c $inputs[0] -o $outputs[0]
 ```
 
-`files` tracks discovery, `subst` maps source paths to object paths, and `x/cc`
+`files` tracks discovery, `subst` maps source paths to object paths, and `$.cc`
 tracks the compiler. Kame creates the output directory before running the
 recipe. Changing a declared header invalidates the dependent objects.
 

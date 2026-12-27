@@ -1518,8 +1518,9 @@ fn Vm.usage_op(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val fails { Err } {
                 if x is .Nil { continue }
                 let .Some(s) = vm.h.spec_of(x) else { fail vm.expects(op.name(), 1, "list of command spec records", v, pos) }
                 if out is .Some(m) {
-                    merge_spec(mut m, s)
-                    out = .Some(m)
+                    let all = m.clone()
+                    merge_spec(mut all, s)
+                    out = .Some(all)
                 } else { out = .Some(s) }
             }
             return vm.h.spec(out ?? Spec {})

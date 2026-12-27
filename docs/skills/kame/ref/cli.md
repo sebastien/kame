@@ -25,11 +25,11 @@ registration. Inline `-c` / `--command` sources cannot load selected includes.
 ## Execute values, rules, and processes
 
 ```sh
-kame do run --lang expr -c 'join "," ["a", "b"]'
+kame do run --lang expr -c 'join["," ["a", "b"]]'
 kame do run ./values.km result
 kame do run ./Makefile.km check
 kame do run ./publish.kash -- preview
-kame do run -c 'name = "Ada"' -c '(out! (uppercase name))'
+kame do run -c 'name = "Ada"' -c 'out![uppercase[name]]'
 ```
 
 Direct source execution is shorthand for `do run`. Execution accepts ordered,
@@ -64,7 +64,7 @@ support `--json` JSON Lines events for values, processes and diagnostics.
 including inline `-c` scripts and implicit `default` definitions. `--print-result`
 also displays the final script value; `expr` and explicitly selected entries retain canonical
 result display. This never depends on whether `out!` ran. Migrate implicit-display
-scripts with `(out! VALUE)` for exact data, a named entry, or `--print-result`.
+scripts with `out![VALUE]` for exact data, a named entry, or `--print-result`.
 
 ## Build targets
 
@@ -108,7 +108,7 @@ Primary options:
 
 `env/NAME=VALUE` is shorthand for a process environment override. Bare
 `NAME=VALUE` overrides a declared global or binds a declared named-target argument.
-For example, `task deploy {environment} {region=us-east}` accepts
+For example, `deploy[environment region?="us-east"] :` accepts
 `kame deploy environment=production`. Assignments are classified before source
 suffixes: `SDK_PATH=/path/sdk.km` is literal configuration, never a source file.
 Values remain literal even when they contain interpolation or process syntax;
@@ -120,15 +120,15 @@ configuration: `KAME_MODE=release kame` overrides an authored `MODE` definition.
 Precedence is explicit CLI configuration, then `KAME_<NAME>`, then the authored
 value, including `?=` defaults. `--define`, bare `NAME=VALUE` and environment
 overrides are literal strings, never evaluated expressions;
-function definitions cannot be overridden. Unknown explicit names fail, while
+functions and target constructors cannot be overridden. Unknown explicit names fail, while
 unrelated `KAME_` environment entries are ignored. This is definition
 configuration. Use `--env` for the child environment and `--allow-env` to
-grant reads through `env/NAME`. `do render --define` instead supplies template payload fields.
+grant reads through `env.NAME`. `do render --define` instead supplies template payload fields.
 
 Use `--set 'SDK_MODULES=["py", "js"]'` or `--set FLAG=false`
 for typed configuration; `--set=NAME=LITERAL` is also accepted. This configures
 declared values, not task arguments, child environments, or template payloads.
-Accepted data is nil, booleans, finite numbers, plain strings/symbols/paths,
+Accepted data is nil, booleans, finite numbers, plain strings and explicit paths,
 lists, and records with unique keys, nested below 256 levels. References,
 applications, interpolation, pattern values, wildcard paths,
 captures, and callables are rejected before any work runs. Verbatim strings can
@@ -147,8 +147,8 @@ occurs. Template-render payloads retain their separate `--define` interface.
 Recipes receive an explicit complete environment. The CLI starts from its
 environment and applies `--env` replacements; cache fingerprints include the
 authored environment assignments and named environment reads. Rules that execute
-processes also fingerprint the complete effective child environment after overrides;
-pure/declarative rules ignore unread inherited values.
+processes also track a default set of inherited variables. `ENV_INPUTS`
+changes that set. See [environment freshness](../../../implementation.md#environment-variables-that-cause-a-rebuild).
 
 ## Inspect before executing
 
@@ -193,7 +193,7 @@ deletion, substitution, or adjacent-letter swap; queries of at least five Unicod
 characters allow two edits. No matches returns an empty successful result.
 `list --json` retains one unstyled string array. Human output groups names under
 **Rules** (bare named rules and unexpanded patterns), **Services**, **Tasks**
-(explicit cached `task` declarations), and **Artifacts**, omitting empty groups.
+(`cached name :` declarations), and **Artifacts**, omitting empty groups.
 Each group has a distinct color; query ranking is retained within each group.
 Literal rule metadata `summary` values appear beside their targets.
 Tasks and artifacts show **ok** (green), **out of date** (amber), or **missing**
@@ -262,7 +262,7 @@ kame do fmt -n Makefile.km       # report files that differ; exit 1 if any
 kame do fmt -i Makefile.km       # replace formatted files atomically
 kame do fmt < Makefile.km        # write canonical source to stdout
 kame do parse --lang km Makefile.km
-kame do parse --lang kash -c '${x/cp} -pL -- $inputs.0 $outputs.0'
+kame do parse --lang kash -c '$ $.cp -pL -- $inputs[0] $outputs[0]'
 kame do parse --lang expr --check -c '42'
 kame do fmt --lang expr -c '[1,   2]'
 ```
@@ -297,9 +297,9 @@ Runner dry-run works for pure km/expr/Kash as well as mixed rule sessions.
 ## Evaluate a standalone expression
 
 ```sh
-kame do run --lang expr -c 'join "," ["a", "b"]'
-kame do run --lang expr --allow-read=./src -c './src/*.c'
-kame do run --lang expr --allow-env=HOME -c 'env/HOME'
+kame do run --lang expr -c 'join["," ["a", "b"]]'
+kame do run --lang expr --allow-read=./src -c 'files[./src/*.c]'
+kame do run --lang expr --allow-env=HOME -c 'env.HOME'
 ```
 
 Value-first (`km`/`expr`) sessions deny filesystem, environment, and process
@@ -314,21 +314,21 @@ Grant only what the expression needs:
 | `--allow-env[=NAMES]` | Reads of named environment variables. |
 
 Arguments after `--` are available as the same typed list through `args` in
-Kame and Kash. `args.0` selects the first operand.
-Each operand is one literal string, and no operands means `[]`. Normal builds
-and rule/Kash-first sessions default to recipe execution and working-directory
-read/write access; language-level environment reads and access outside that
-directory remain denied. Primary builds, watches, explicit source sessions, and
-`do render` accept grant options. Providing any explicit grants replaces the
-default capability set: omitted capabilities are denied, not inherited. Scoped
+Kame and Kash. `args[0]` selects the first operand.
+Each operand is one literal string, and no operands means `[]`. Builds and
+rule-first sessions default to process execution and working-directory
+read/write access. Kash-first sessions additionally allow environment reads.
+Each explicit grant replaces the default for its own capability. Repeated
+grants for one capability accumulate. Use `--no-default-grants` to start
+with all capabilities denied and then grant only what is needed. Scoped
 run grants require explicit executable paths for direct argv processes; legacy
 shell-text operations require an unrestricted run grant.
 Grants do not sandbox a launched executable's internal filesystem access.
 
-Render a document with `render PAYLOAD? STYLE? SOURCE`, for example:
+Render a document with `render[payload style source]`, for example:
 
 ```sh
-kame do run --lang expr --allow-read -c 'render ./page.html {title: "Hello"}'
+kame do run --lang expr --allow-read -c 'render[{title = "Hello"} ./page.html]'
 ```
 
 `do render` renders document files directly and supports parse-only `--check`:
@@ -354,7 +354,7 @@ Check formatting, inspect the plan and graph, then dry-run before building
 the selected target.
 
 Boundary diagnostics should identify the actual value kind, destination and
-authored span. Use `${name}` to interpolate a value and `${name ()}`
+authored span. Use `${name}` to interpolate a value and `${name[]}`
 to call a zero-argument function. A denied environment read needs an
 appropriate environment read grant.
 See [boundary recovery](../../../spec/011-diagnostics.md#language-boundary-recovery)

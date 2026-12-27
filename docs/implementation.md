@@ -69,7 +69,7 @@ A program sees the whole environment, but only some variables make its recipe ru
 again when they change:
 
 - those the rule sets, those given with `--env` or `env/NAME=`, and those that
-  Kame code or the text of a shell recipe names (`env/NAME`, `$NAME`): always
+  Kame code or the text of a shell recipe names (`env.NAME`, `$NAME`): always
 - of the others, a default set: `PATH`, `HOME`, the locale, `TZ`, the loader
   (`LD_*`), and what common compilers and languages read (`CC`, `CFLAGS`,
   `GOFLAGS`, `PYTHON*`, …). `MONITORED` in `kame/ambient.blood` is the full list.
@@ -166,7 +166,9 @@ Compared with the Go implementation (0.7.6), on the same machine:
 
 ### The test suite
 
-`tests/` is the shell suite of the Go version. What tested only Go was removed:
+The shell suite in `tests/` now exercises [revision 3](spec/055-unified-kame-kash-language.md).
+`T055-03` covers SDK examples, typed target identity and generated declarations.
+The suite originated with the Go version. What tested only Go was removed:
 the interface of its WebAssembly module, its JavaScript library and its
 packaging. Tests that relied on its internal files, or on any environment
 variable causing a rebuild, were changed. Checks in
@@ -219,7 +221,7 @@ process is an instance with its own memory, and all of them share one thread.
   14 to 15 s cold and 0.4 s with nothing to do. The WebAssembly build of Go takes
   30 s and 34 s. Memory reaches about 470 MiB, against 540 MiB.
 - The [test suite](#the-test-suite) runs most checks on this build too.
-- A recipe cannot take over the terminal there: `tty: true` is refused.
+- A recipe cannot take over the terminal there: `{tty = true}` is refused.
 - `source bash FILE as NAME` is refused there.
 - Calls nest 250 deep, against 1000. Watching polls on Windows.
 - Node has no `flock`. Runners keep each other out with entries in `FILE.held`
@@ -249,8 +251,8 @@ KAME_WASM_LD=/path/to/wasm-ld kame ./dist/kame-language.wasm
 - When a requested target fails, what only it needs is stopped, as with Go. Go
   counts the targets that were complete by then as not complete. With `--watch`,
   the independent targets are still built here.
-- `$(command)` alone on a line runs the text it printed, as in a shell. Go
-  runs the substitution and drops its output.
+- Source commands require `$ `. A capture such as `$(command)` returns
+  text. `$ $(command)` explicitly uses that text as a single command head.
 - JSON events give other reasons for a rebuild in some cases, and `attempt` is
   not always the same number.
 - A second diagnostic for the same mistake is sometimes missing, and some
@@ -258,8 +260,8 @@ KAME_WASM_LD=/path/to/wasm-ld kame ./dist/kame-language.wasm
 - When a stage of a pipeline fails, what the others already wrote is kept. Go
   sometimes loses it.
 - Merging records with plain bytes is refused, except when every input is a
-  channel: `(&r, &s) |(merge) cat` runs here, whatever the two carry.
-- Patterns that start with `../` match, as `rule ../{name}.o`. Go lists such a
+  channel: `$ (&r, &s) |(merge) cat` runs here, whatever the two carry.
+- Patterns that start with `../` match, as `../{name}.o :`. Go lists such a
   rule but finds no rule for `../a.o`.
 - Go runs recipes again after any change of the environment, also of `_` or
   `SHLVL`. `ENV_INPUTS = ["*"]` does that here.

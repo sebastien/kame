@@ -119,7 +119,10 @@ not itself prohibit CLI overrides.
   Write record fields as `key = value`. Keep `f[key=value]` and `f[key?=value]`
   tight in applications and signatures respectively.
 - Expanded lists use newlines between elements. Expanded records end each
-  field with a comma. Process groups never take a trailing comma.
+  field with a comma, except a method with a statement block, which its
+  dedent ends. Process groups never take a trailing comma.
+- Keep the authored lines of a dependency group that holds comments. Join
+  the lines of other groups.
 - Write no space inside brackets, braces or parentheses: `[a, b]`, `{a = 1}`,
   `([x] => x + 1)`. Empty collections are `[]` and `{}`.
 - Write zero-argument calls as `f[]`.

@@ -74,17 +74,17 @@ description: "Why I switched my blog to plain Markdown and kame."
 Look at the pattern rule in `Makefile.km`:
 
 ```kame
-rule ./build/posts/{name}.html : ./content/posts/{name}.md ./templates/post.html
+./build/posts/{name}.html : ./content/posts/{name}.md ./templates/post.html
 ```
 
 `{name}` captures the page name once and reuses it for the input and
 the output. The recipe renders the page with pandoc:
 
-```sh
-x/pandoc $inputs.0 --template ./templates/post.html -o $outputs.0
+```kash
+$ pandoc $inputs[0] --template ./templates/post.html -o $outputs[0]
 ```
 
-`$inputs.0` passes the Markdown path, and `$outputs.0` passes the HTML path. Edit the Markdown body, rebuild, and reload: that page
+`$inputs[0]` passes the Markdown path, and `$outputs[0]` passes the HTML path. Edit the Markdown body, rebuild, and reload: that page
 and the index rebuild because both depend on the Markdown file. If only the
 body changed, the index's contents remain the same.
 
@@ -129,9 +129,9 @@ that page plus the index, nothing else.
 The index rule declares its inputs with tracked glob expressions:
 
 ```kame
-posts = files ./content/posts/*.md
-projects = files ./content/projects/*.md
-rule ./build/index.html : ${posts} ${projects} ./templates/header.html ./templates/footer.html ./build/tools/row.sh
+posts = files[./content/posts/*.md]
+projects = files[./content/projects/*.md]
+./build/index.html : ${posts} ${projects} ./templates/header.html ./templates/footer.html ./build/tools/row.sh
 ```
 
 Adding a `.md` file changes the glob result, so the index
@@ -163,12 +163,12 @@ sorts each section in descending date order, and removes the directory with
 
 ```kash
 for post in posts
-	sh ./build/tools/row.sh $post >> $staging/posts
+	$ sh ./build/tools/row.sh $post >> $staging/posts
 ```
 
 The helper rule declares `./Makefile.km` as an input, so editing the helper
 rebuilds it and the index. The rule selects `/bin/sh` for the here-document
-and inserts the destination path with `@{outputs.0}`. The quoted here-document
+and inserts the destination path with `@{outputs[0]}`. The quoted here-document
 delimiter keeps expressions such as `"$f"` in the generated script.
 
 Projects work the same way through their own pattern rule. Open
@@ -181,7 +181,7 @@ notice the index row changes while posts stay untouched.
 column, system font, post list styling. It is copied verbatim:
 
 ```kame
-rule ./build/style.css : ./style.css
+./build/style.css : ./style.css
 ```
 
 Edit the CSS, rebuild, reload. Deleting the output and rebuilding

@@ -17,7 +17,7 @@ derived from spans when rendering diagnostics.
 
 A **token** is a source-level unit recognized by a parser, such as a name, path,
 number, delimiter, or expansion prefix. In the language grammar, an **atom** is
-one indivisible expression spelling, such as a name, number, path, symbol, or
+one indivisible expression spelling, such as a name, number, path, or
 quoted string. This is distinct from a stream **atom**, which is a published
 runtime value.
 
@@ -28,11 +28,11 @@ parser. Kame has separate ASTs and parsers for expressions, string templates,
 target templates, definitions, rules, and scripts. Parsed program ASTs are
 immutable and belong to the compiled program.
 
-### Name, symbol, and path
+### Name, label, and path
 
 A **name** is an identifier such as `build` or `sources`; it can refer to a
-definition, operation, or named target depending on context. A **symbol** such
-as `:ready` evaluates to its literal name. The boolean and nil literals are
+definition, operation, or named target depending on context. A **label** such
+as `"ready"` is a string. The boolean and nil literals are
 `true`, `false`, and `nil`. An authored **path** starts with `/`, `./`, or
 `../`, as in `./out/file`.
 
@@ -46,10 +46,10 @@ value.
 
 ### Definition
 
-A **definition** is a top-level named value or function declaration, for example
-`sources = ./src/*.c`. Definitions are lazy: the first use evaluates a
-definition node, and concurrent consumers share that work. A definition has its
-own resource namespace, so it can have the same spelling as a named rule.
+A **reactive definition** such as `sources = files[./src/*.c]` computes on
+first demand and shares its result until a dependency changes. `:=` takes
+an eager snapshot. `<-` updates a writable binding and invalidates dependents.
+`?=` supplies a configurable default and `+=` contributes list items.
 
 ### Scope, binding, and lexical function
 
@@ -61,9 +61,9 @@ Function definitions, lambdas, and placeholder sections share this callable mode
 ### Reference
 
 A **reference** starts with a name and follows components such as record keys,
-list indexes, slices, or selections: `project.name`, `files.0`, or
-`config.{host,port}`. These references select values; they do not themselves
-declare target dependencies. An **environment reference** such as `env/HOME`
+list indexes or selections: `project.name`, `files[0]`, or
+`config["host"]`. A **target reference** such as `build["debug"]` binds
+typed arguments without running work. An **environment reference** such as `env.HOME`
 performs a tracked, capability-checked read in both Kame and Kash.
 
 ### Control form
@@ -80,7 +80,7 @@ A **string template** is text containing literal segments and Kame expansions.
 Kame strings use `${EXPR}`. Document templates and foreign-shell recipes use
 `@{EXPR}`. Rule bodies bind
 `inputs`, `outputs`, `changed-inputs`, and `captures`. For example,
-`inputs.0` reads the first input and `outputs.0` reads the first output.
+`inputs[0]` reads the first input and `outputs[0]` reads the first output.
 
 ### Target template and capture
 
@@ -94,7 +94,7 @@ reference.
 ### Placeholder section
 
 A **placeholder section** is a short lexical function written around one
-expression with placeholders, such as `(sub ".c" ".o" _)`. `_`, `__`,
+expression with placeholders, such as `(subst[".c" ".o" _])`. `_`, `__`,
 and `_2` denote positional arguments. A placeholder only has this special meaning
 inside a section; elsewhere it remains an ordinary name.
 
@@ -104,8 +104,8 @@ A **pattern** is a first-class expression value written in a path pattern or
 parsed from text with `pattern`. Match groups, such as `{name:*}` and
 `{**}`, capture text. Template groups such as `{name}` and `{_0}` insert
 a prior capture.
-Patterns power `match?` predicates and the match-and-expand form of `sub`
-(`replace` is a deprecated alias). Substitution preserves nonmatches; matching
+Patterns power `match?` predicates and the match-and-expand form of `subst`.
+Substitution preserves nonmatches; matching
 returns a boolean. Patterns do not reclassify runtime strings containing braces;
 explicit regex groups use the bounded regex grammar.
 
@@ -117,17 +117,17 @@ A `.km` **program** contains definitions and may declare rules, tasks, and
 services. A `.kash` **script** contains typed commands and control flow. Both
 use the expression grammar in value context. `include PATH` composes source
 in the caller's scope at the inclusion point. `include? PATH` skips a missing
-file. `import` exposes a module's exports.
+file. `lib = import[./lib]` exposes a module's exports through `lib.name`.
 
 ### Rule
 
 A **rule** declares outputs, inputs, and an optional indented recipe. Kame
-classifies declarations by their leading keyword.
+classifies declarations by their subject and optional modifier.
 
-- A **file rule** uses `rule` and produces one or more filesystem artifacts.
-- A **phony task** uses `task`, has a named target, and runs
+- A **file rule** such as `./out : ./in` produces one or more filesystem artifacts.
+- A **phony task** such as `check :` has a named target and runs
   whenever it is reached.
-- A **cached task** uses `task cached` and may reuse a successful cached
+- A **cached task** uses `cached check :` and may reuse a successful cached
   execution.
 - A **service** is prefixed with `service` and represents a long-running action.
 
@@ -153,7 +153,7 @@ template and sends the result to that shell.
 
 **Rule selection** finds the literal or one unambiguous matching template rule
 for a requested target. A **rule instance** is that selected declaration plus its
-complete capture bindings. All outputs rendered by one instance map to the same
+capture bindings and typed arguments. All outputs rendered by one instance map to the same
 runtime node, so requests for sibling outputs share one execution.
 
 ### Plan, planning, and expansion
@@ -327,9 +327,9 @@ the host request, so denial (`CAP_DENIED`) has no side effect.
 
 ### Tool reference
 
-A **tool reference** obtains a resolved, tracked executable through `x/NAME` or
-`(tool NAME)`, rendered as `@{x/NAME}` in external-shell recipes or referenced
-as `$x/NAME` in Kash. Named lookup uses the driver's startup `PATH` and `--tool`
+A **tool reference** obtains a resolved, tracked executable through `$.NAME` or
+`tool[NAME]`. Use `@{$.cp}` in a foreign-shell recipe or `$ $.cp …` in
+Kash. Named lookup uses the unit's `PATH` and `--tool`
 overrides. Every reached Kash command head also acquires an executable dependency
 automatically; explicit executable paths resolve from stage cwd. Ordinary command
 names in external-shell text remain shell-resolved and are not tracked this way.

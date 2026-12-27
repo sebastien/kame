@@ -30,7 +30,7 @@ pub struct Vm {
     module_eager: Vec<(u32, u32)> = []
     initializing: Vec<u32> = []
     computing: Vec<Binding> = []
-    reads: Vec<(Binding, Binding)> = []
+    reads: ReadGraph = ReadGraph {}
     /// Interruption and watch state of the invocation.
     pub watch: Watch
     /// The interactive session.
@@ -447,7 +447,7 @@ pub fn Vm.collect(mut vm: Vm) {
     for c in vm.context { vm.h.mark(c.1) }
     vm.h.mark(vm.shown)
     if vm.stop_flow is .Return(v) { vm.h.mark(v) }
-    vm.prune_reads([])
+    vm.forget_reads()
     vm.h.sweep()
 }
 
@@ -1485,7 +1485,8 @@ fn Vm.eval_call(mut vm: Vm, n: Node) -> Val needs { std.sys.Env, std.os.Libc, st
     vm.busy += 1
     let r = try vm.push_arguments(f, list, mark, n.pos)
     vm.busy -= 1
-    if r is .Err(e) {
+    if r is .Err(failed) {
+        let e = failed
         // Operands are evaluated within their operation.
         if f is .Op(op) {
             if e.id < STOPPING { if vm.ungranted(op, n.pos) is .Some(x) { e = x } }
@@ -2185,7 +2186,7 @@ pub fn Vm.exec(mut vm: Vm, id: u32) -> Flow needs { std.sys.Env, std.os.Libc, st
                 2 => { if vm.h.funcs[vm.func.to_u64()].caps[n.c.to_u64()] is .Cell(c) { vm.h.cells[c.to_u64()] = v } }
                 _ => {
                     let name = vm.h.names[n.a.to_u64()].clone()
-                    fail vm.err("REF_MISSING", "set has no enclosing `let $name`", n.pos)
+                    fail vm.err("REF_MISSING", "`<-` has no enclosing `$name := …` binding", n.pos)
                 }
             }
         }
