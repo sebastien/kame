@@ -505,6 +505,11 @@ fn run_owner(fd: i32) -> str needs { Posix } {
     "${query[1]}"
 }
 
+/// Lists a run whose journal is damaged, or was never written.
+fn unreadable_run(id: str, json: bool) -> str needs { std.sys.Clock, Posix } {
+    if json { "{\"schema\":1,\"type\":\"run-status\",\"run\":\"$id\",\"state\":\"unreadable\",\"sequence\":0,\"started_ms\":0,\"observed_ms\":${wall_ns() / 1000000},\"counts\":{},\"active\":{},\"nodes\":[]}\n" } else { "$id unreadable\n" }
+}
+
 fn run_status(args: Vec<str>, json: bool) -> u8 needs { std.os.Libc, Posix, std.sys.Clock } {
     if args.len() > 1 { return usage_error(json, "OPT_VALUE_INVALID", "expected at most one run ID").0 }
     let ids = args.clone()
@@ -514,7 +519,13 @@ fn run_status(args: Vec<str>, json: bool) -> u8 needs { std.os.Libc, Posix, std.
     let rows: Vec<(i64, str)> = []
     for id in ids {
         let dir = run_folder(id, false)
-        if dir < 0 { return usage_error(json, "RUN_IO", "cannot open run").0 }
+        // One bad run does not hide the others from the list.
+        let alone = !args.is_empty()
+        if dir < 0 {
+            if alone { return usage_error(json, "RUN_IO", "cannot open run").0 }
+            rows.push((0i64, unreadable_run(id, json)))
+            continue
+        }
         let lock = match open_inside(dir, "lock", O_RDONLY | O_NONBLOCK) { .Ok(fd) => fd, _ => -1 }
         let j = Journal {}
         j.options.id = id.clone()
@@ -523,7 +534,11 @@ fn run_status(args: Vec<str>, json: bool) -> u8 needs { std.os.Libc, Posix, std.
         let after = if lock >= 0 { run_owner(lock) } else { "?" }
         let _ = Posix.close(lock)
         let _ = Posix.close(dir)
-        if !ok { return usage_error(json, "RUN_CORRUPT", "cannot read run journal").0 }
+        if !ok {
+            if alone { return usage_error(json, "RUN_CORRUPT", "cannot read run journal").0 }
+            rows.push((0i64, unreadable_run(id, json)))
+            continue
+        }
         let state = if before != after || after == "?" { "unknown" } else if j.state != "active" { j.state.clone() } else if !after.is_empty() { "active" } else { "interrupted" }
         let lines: Vec<str> = []
         let counts: Map<str, u64> = Map.new()

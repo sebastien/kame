@@ -5,7 +5,7 @@ import tempfile
 import json
 from pathlib import Path
 
-root = Path(__file__).resolve().parent.parent
+root = Path(__file__).resolve().parents[2]
 native = Path(os.environ.get('CLI_BIN', root / 'dist/kame'))
 wasm = Path(os.environ.get('KAME_TEST_WASM_WRAPPER', root / 'dist/kame.js'))
 expressions = [

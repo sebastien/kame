@@ -841,8 +841,9 @@ entries, and deferred discovery is not rendered as an empty set.
   for an unbounded worker region; unavailable safe cursor/layout capabilities
   select append-only text instead.
 - Avoid automatic terminal line wrapping in the replaceable region, including
-  accidental wrapping at the final column. Resize recomputes occupied rows and
-  safely clears stale owned content.
+  accidental wrapping at the final column. After a resize the region is drawn
+  again for the new size. A narrower terminal may have wrapped the old rows, so
+  they stay where they are and new ones follow below once the size has settled.
 - Use basic terminal colors/cursor operations; Unicode separators, hyperlinks,
   truecolor, and synchronized updates are not requirements.
 - Never enable raw mode or hide the cursor unnecessarily. Restore any changed

@@ -65,7 +65,7 @@ fn Look.new(b: Build, vm: Vm, kind: str, depth: i64) -> Look {
         let rules: Map<u64, u32> = Map.new()
         for k in 0..px.rules.len() { rules.insert(px.rules[k].span.start, k.to_u32()) }
         for x in script.items {
-            if x.def is .Some(d) { if d.name == "SHELL" && d.value != NONE { g.kash = px.names_kash(d.value) } }
+            if x.def is .Some(d) { if d.name == "SHELL" && d.value != NONE { g.kash = px.names_kash(d.value, true) } }
         }
         g.trees.push(.Some(Authored { px, script, rules }))
     }

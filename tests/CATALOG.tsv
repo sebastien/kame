@@ -3,7 +3,7 @@
 #
 # Not catalogued: tests/windows/ holds checks for a native Windows build, which does
 # not exist yet.
-tests/T059-01-durable.sh	059	runtime	Durable retries, recovery, manual replay and journal integrity
+tests/T059-01-runtime-durable.sh	059	runtime	Durable retries, recovery, manual replay and journal integrity
 tests/T046-01-kash-scripting.sh	046	kash	Kash scripting and publication workflows
 tests/T047-01-kash-output-ports-and-command-lists.sh	047	kash	Kash output ports and command lists
 tests/T048-01-kash-stderr.sh	048	kash	Stderr redirection order, capture and pipe aliases, tee copies and append, denial before effects

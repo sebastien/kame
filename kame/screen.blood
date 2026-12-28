@@ -9,6 +9,8 @@ const TICK_MS: i32 = 100
 const TICK_NS: u64 = 100000000
 /// How long a worker may print nothing before its row says so.
 const QUIET_NS: u64 = 5000000000
+/// How long a terminal that got narrower keeps its size before rows return.
+const SETTLE_NS: u64 = 300000000
 const LOG_MS: i32 = 10
 const LOG_NS: u64 = 10000000
 /// What earlier builds took: `KTM1`, then `MS<tab>TARGET` lines.
@@ -50,6 +52,10 @@ pub struct Screen {
     width: u64 = 0
     height: u64 = 0
     drawn: u64 = 0
+    /// The size at the last look, and until when no rows are drawn.
+    seen_width: u64 = 0
+    seen_height: u64 = 0
+    hold: u64 = 0
     from: u64 = 0
     feeds: Vec<Feed> = []
     /// Lines for the log that are not shown yet, and when the last ones were.
@@ -221,12 +227,13 @@ fn Screen.tasklike(s: Screen) -> bool {
     false
 }
 
-/// Takes the rows away, unless a resize may have moved them.
+/// Takes the rows away. A terminal that got narrower may have wrapped them, so
+/// how far up they begin is unknown: those stay, and new ones follow below.
 fn Screen.clear(mut s: Screen, mut out: std.bytes.Bytes) needs { std.os.Libc, Posix } {
     if s.rows.is_empty() { return }
-    if on_terminal(2) != (s.width, s.height) {
+    let size = on_terminal(2)
+    if size.0 < s.width || size.1 < s.height {
         s.rows.clear()
-        s.lost = true
         out.push_byte('\n')
         return
     }
@@ -238,7 +245,13 @@ fn Screen.clear(mut s: Screen, mut out: std.bytes.Bytes) needs { std.os.Libc, Po
 fn Screen.draw(mut s: Screen, mut out: std.bytes.Bytes, now: u64) needs { std.os.Libc, Posix } {
     if !s.live { return }
     let size = on_terminal(2)
-    if s.lost || s.partial || s.lent > 0 || size.0 < 40 || size.1 < 4 || (!s.rows.is_empty() && size != (s.width, s.height)) { return s.clear(mut out) }
+    // Each step of a window that is dragged smaller would leave its rows behind.
+    if size.0 < s.seen_width || size.1 < s.seen_height { s.hold = now + SETTLE_NS }
+    s.seen_width = size.0
+    s.seen_height = size.1
+    if size != (s.width, s.height) { s.clear(mut out) }
+    if s.lost || s.partial || s.lent > 0 || size.0 < 40 || size.1 < 4 { return s.clear(mut out) }
+    if now < s.hold { return }
     s.width = size.0
     s.height = size.1
     s.drawn = now

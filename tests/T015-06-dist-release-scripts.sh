@@ -116,7 +116,7 @@ git -C "$fixture" -c user.name=ReleaseTest -c user.email=release@example.invalid
 git -C "$fixture" checkout -q --detach
 revision=$(git -C "$fixture" rev-parse HEAD)
 # Staging signs the assets `kame release` builds into dist/ before publishing.
-for name in kame-linux-x86_64 kame-linux-arm64 kame-windows-x64.zip kame.wasm kame.js; do
+for name in kame-linux-x86_64 kame-linux-arm64 kame-darwin-arm64 kame-windows-x64.zip kame.wasm kame.js; do
 	printf 'prebuilt %s\n' "$name" >"$fixture/dist/$name"
 done
 release_test_keys "$TMPDIR/keys"

@@ -78,7 +78,8 @@ fn Parser.end_line(mut p: Parser, mut errs: Errs) fails { Err } {
     p.i += if p.at(0) == '\r' { 2 } else { 1 }
 }
 
-/// Whether the `SHELL` definition holds the name `kash`, bare or in a call.
+/// Whether the `SHELL` definition holds `kash`: the name, bare or in a call, or
+/// the string.
 fn Parser.names_kash(p: Parser) -> bool {
     let n = p.src.len()
     let k: u64 = 0
@@ -87,7 +88,7 @@ fn Parser.names_kash(p: Parser) -> bool {
         let line = p.slice(k, e)
         if line.starts_with("SHELL =") {
             let value = line[7..].trim()
-            return value == "kash" || value == "(kash)" || value == "nop[kash]" || value.starts_with("kash #")
+            return value == "kash" || value == "(kash)" || value == "nop[kash]" || value == "\"kash\"" || value.starts_with("kash #") || value.starts_with("\"kash\" #")
         }
         k = e + 1
     }
@@ -1726,7 +1727,9 @@ fn Parser.rule_parts(mut p: Parser, mut h: Heap, mut errs: Errs, free: bool) -> 
                     let value = p.code.nodes[p.code.item(record.a, j + 1).to_u64()]
                     if value.op == Op.Lambda && value.flag != 0 { value = p.code.nodes[p.code.protos[value.a.to_u64()].body.to_u64()] }
                     while value.op == Op.Group { value = p.code.nodes[value.a.to_u64()] }
-                    shell = value.op != Op.Name || h.names[value.a.to_u64()] != "kash"
+                    // The built-in interpreter is the name or the string `kash`.
+                    let text = if value.op == Op.Const && p.code.consts[value.a.to_u64()] is .Str(s) { h.strs[s.to_u64()].clone() } else { "" }
+                    shell = text != "kash" && (value.op != Op.Name || h.names[value.a.to_u64()] != "kash")
                 }
                 j += 2
             }

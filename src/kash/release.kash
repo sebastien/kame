@@ -5,7 +5,7 @@
 # tests. Writes use redirections, which take effect immediately; `write!` would
 # be deferred to the end of a recipe, after later steps read the files back.
 
-RELEASE_ASSETS = ["VERSION", "kame-linux-x86_64", "kame-linux-arm64", "kame-windows-x64.zip", "kame.js", "kame.wasm"]
+RELEASE_ASSETS = ["VERSION", "kame-linux-x86_64", "kame-linux-arm64", "kame-darwin-arm64", "kame-windows-x64.zip", "kame.js", "kame.wasm"]
 
 RELEASE_METADATA = ["PROVENANCE.json", "SHA256SUMS", "SHA256SUMS.sig"]
 
@@ -49,6 +49,7 @@ render-package-manifests[directory output version] =
 	payload := {
 		version = outer.version,
 		base = "https://github.com/sebastien/kame/releases/download/v${version}",
+		darwin_arm64 = file-sha256[joinpath[directory "kame-darwin-arm64"]],
 		linux_arm64 = file-sha256[joinpath[directory "kame-linux-arm64"]],
 		linux_x86_64 = file-sha256[joinpath[directory "kame-linux-x86_64"]],
 		windows_x64 = file-sha256[joinpath[directory "kame-windows-x64.zip"]],
@@ -344,7 +345,7 @@ last[items] = reduce[([previous item] => item) "" items]
 release-usage[name version slug tag] = join["\n" [
 	"## Downloads and usage",
 	"",
-	"- **kame-linux-{x86_64,arm64}** — standalone CLI.",
+	"- **kame-linux-{x86_64,arm64}**, **kame-darwin-arm64** — standalone CLI.",
 	"  Download the binary for your OS and architecture, rename it to `kame`,",
 	"  then `chmod +x kame` and `./kame --help`.",
 	"- **kame-windows-x64.zip** — Windows launcher and WASM runtime. Extract all",
@@ -368,9 +369,10 @@ release-usage[name version slug tag] = join["\n" [
 	"with your Kame arguments. For a permanent install:",
 	"`npm install --global ${name}@${version}`, then `kame --help`.",
 	"",
-	"Native binaries are available for Linux on x86_64 and arm64.",
+	"Native binaries are available for Linux on x86_64 and arm64, and for macOS 15",
+	"or later on Apple silicon.",
 	"The Windows archive includes a launcher and the JavaScript/WASM runtime and",
-	"requires Node.js. Other hosts, macOS among them, can use the Node/WASM pair.",
+	"requires Node.js. Other hosts, Intel Macs among them, can use the Node/WASM pair.",
 	"Homebrew and Scoop definitions live in [etc/](https://github.com/${slug}/tree/${tag}/etc),",
 	"not in release attachments.",
 	"",

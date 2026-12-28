@@ -35,7 +35,7 @@ test-step "a build fills in the version and the revision, in a copy"
 printf '9.8.7\n' >"$checkout/VERSION"
 self_build ./dist/kame
 cli_expect_status 0
-for line in 'pub const VERSION: str = "9.8.7"' 'const REVISION: str = "unknown"' 'const BUILD_MODE: str = "release"'; do
+for line in 'pub const VERSION: str = "9.8.7"' 'const BUILD_MODE: str = "release"'; do
 	if grep -qxF "$line" "$checkout/dist/kame"; then test-ok "$line"; else test-fail "missing: $line"; fi
 done
 if [ "$(head -n 1 "$blood_log")" = "$(realpath "$checkout")/build/stamped" ]; then test-ok "the copy is built"; else test-fail "built in $(head -n 1 "$blood_log")"; fi

@@ -1607,14 +1607,21 @@ fn loads_bindings(items: Vec<Item>) -> bool {
     false
 }
 
-fn Px.names_kash(p: Px, e: u32) -> bool {
+/// Whether `e` is the built-in interpreter: the string "kash", or the name `kash`
+/// while `builtin` says that no definition replaces it.
+fn Px.names_kash(p: Px, e: u32, builtin: bool) -> bool {
     let k = e
     while k != NO && p.kind(k) == K.Group && p.x[k.to_u64()].items.len() == 1 { k = p.x[k.to_u64()].items[0] }
     if k != NO && p.kind(k) == K.App && p.x[k.to_u64()].items.len() == 2 {
         let head = p.x[k.to_u64()].items[0]
         if p.kind(head) == K.Name && p.x[head.to_u64()].text == "nop" { k = p.x[k.to_u64()].items[1] }
     }
-    k != NO && p.kind(k) == K.Name && p.x[k.to_u64()].text == "kash"
+    if k == NO { return false }
+    if p.kind(k) == K.String {
+        let parts = p.x[k.to_u64()].parts.clone()
+        return parts.len() == 1 && parts[0].node == NO && parts[0].text == "kash"
+    }
+    builtin && p.kind(k) == K.Name && p.x[k.to_u64()].text == "kash"
 }
 
 /// Parses the recipes whose interpreter this source shows to be Kash.
@@ -1636,7 +1643,7 @@ pub fn Px.inspect_recipes(mut p: Px, mut s: Script) {
         standard = false
         builtin = false
     }
-    p.inspect_items(mut s.items, standard || (builtin && p.names_kash(shell)), builtin)
+    p.inspect_items(mut s.items, standard || p.names_kash(shell, builtin), builtin)
 }
 
 fn Px.inspect_items(mut p: Px, mut items: Vec<Item>, standard: bool, builtin: bool) {
@@ -1655,7 +1662,7 @@ fn Px.uses_kash(p: Px, metadata: u32, standard: bool, builtin: bool) -> bool {
     if metadata == NO { return standard }
     let i = metadata.to_u64()
     for f in p.x[i].fields { if f.spread { return false } }
-    for f in p.x[i].fields { if f.key == "shell" { return builtin && p.names_kash(f.value) } }
+    for f in p.x[i].fields { if f.key == "shell" { return p.names_kash(f.value, builtin) } }
     standard
 }
 

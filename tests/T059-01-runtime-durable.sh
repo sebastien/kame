@@ -196,6 +196,16 @@ PY
 	mv original-lock ".kame/runs/$id/lock"
 	test-ok "deadline persisted and only one writer could dispatch"
 
+	test-step "an unreadable run does not hide the others"
+	mkdir -m 700 .kame/runs/0123456789abcdef0123456789abcdef
+	"$KAME" do status >list
+	grep -q "^0123456789abcdef0123456789abcdef unreadable" list
+	grep -q "^$id " list
+	"$KAME" do status --json | jq -e -s 'any(.[]; .run == "0123456789abcdef0123456789abcdef" and .state == "unreadable")' >/dev/null
+	if "$KAME" do status 0123456789abcdef0123456789abcdef 2>/dev/null; then test-fail "unreadable run accepted"; fi
+	rmdir .kame/runs/0123456789abcdef0123456789abcdef
+	test-ok "the list names it and goes on"
+
 	test-step "failed header commit cannot start a recipe"
 	if (trap '' XFSZ; ulimit -f 0; "$KAME" --durable nospace >/dev/null 2>&1); then test-fail "write failure ignored"; fi
 	[[ ! -e unexpected ]]

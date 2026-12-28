@@ -29,6 +29,8 @@ stands for that ID. Never select the most recent run implicitly. The names
 `resume`, `retry` and `status` remain available as ordinary targets.
 
 * `do status` lists runs, newest first; with an ID it describes one run.
+  The list shows a run without a readable journal as `unreadable` and goes on;
+  asking for that run fails.
   Inspection reads committed state without loading project code, acquiring
   the writer lock, probing services or starting work.
 * `do resume RUN TARGET...` continues unfinished work. It preserves exhausted

@@ -6,7 +6,7 @@ revision: 3
 
 ## Purpose
 
-Kame ships native binaries for Linux and a Node/WebAssembly backend for other
+Kame ships native binaries for Linux and macOS and a Node/WebAssembly backend for other
 systems. The
 source-tree `bin/kame` launcher selects, verifies and caches a pinned release.
 `Kamefile` describes the build. The repository `Makefile` is only a portable
@@ -23,6 +23,7 @@ assets are published under
 | --- | --- |
 | `kame-linux-x86_64` | Linux amd64 native CLI |
 | `kame-linux-arm64` | Linux ARM64 native CLI |
+| `kame-darwin-arm64` | macOS native CLI for Apple silicon, macOS 15 or later |
 | `kame-windows-x64.zip` | `kame.cmd`, JS/WASM pair, ESM package metadata and `VERSION` |
 | `kame.js`, `kame.wasm` | Node CLI and its module |
 | `VERSION` | Pinned release version |
@@ -30,8 +31,8 @@ assets are published under
 | `SHA256SUMS` | Sorted SHA-256 manifest including provenance |
 | `SHA256SUMS.sig` | Ed25519 signature over the exact checksum manifest |
 
-macOS has no native binary yet: `kame/platform.blood` has its paths, but they were
-never run there. Download the matching platform binary,
+There is no binary for Intel Macs, which Blood cannot target: use Node/WASM.
+Durable builds need Linux. Download the matching platform binary,
 rename it to `kame`, make it executable and run `./kame --help`.
 There is no APE or `kame.com` artifact. Other systems can use Node/WASM where
 Node and the required host capabilities are available.
@@ -43,9 +44,15 @@ standalone JS/WASM downloads must also stay adjacent; rename the wrapper to
 `kame.mjs`, or use a directory with ESM package
 metadata. npm ships the same JS/WASM runtime pair.
 
-`make release-assets` builds both native binaries, the WASM pair and the Windows
-archive through incremental Kamefile rules. The binary of the other architecture
-needs a C compiler for it to link, named by `KAME_CROSS_CC`. `make dist-native` stages the current host
+`make release-assets` builds the Linux binary of its own architecture, the WASM pair
+and the Windows archive through incremental Kamefile rules. x86-64 binaries are
+compiled for x86-64-v2. The macOS binary and the Linux binary of the other
+architecture come from CI: `src/sh/fetch-ci-binary.sh` downloads them with `gh` from
+the successful `ci.yml` run for a push of the checked-out commit, so push that
+commit first. The macOS binary is fetched before anything is built. CI runs
+`src/sh/smoke-native.sh` on each binary before it offers it. `KAME_CROSS_CC` names a
+C compiler for the other Linux architecture to build that binary locally instead;
+on a Mac the macOS binary is built locally. `make dist-native` stages the current host
 binary under `dist/native/OS-ARCH/kame`. Those development directories are not
 release attachments. `make dist-release` stages exactly the required flat assets
 and signs them; missing files, symlinks or unexpected release assets are errors.
@@ -92,7 +99,7 @@ private distribution.
 ## Backend selection and dispatch
 
 `KAME_BACKEND` accepts `native`, `wasm` or `auto` (default). Native selection
-supports Linux on x86-64 and ARM64, using `uname` to select the signed
+supports Linux on x86-64 and ARM64 and macOS on ARM64, using `uname` to select the signed
 asset. A forced native selection on another platform fails clearly.
 
 Auto selection honors a usable cached choice, otherwise probes the matching
@@ -122,7 +129,7 @@ It is a plain `blood build` that only runs the Kamefile: the Kamefile builds
 `dist/kame` from `build/stamped`, a copy of the sources in which `version.blood`
 names the version, the revision and the build mode.
 
-Installation supports Linux on x86-64 and ARM64. It downloads the
+Installation supports Linux on x86-64 and ARM64 and macOS on ARM64. It downloads the
 platform asset and `SHA256SUMS` from `KAME_RELEASE_URL` (default: the
 `vKAME_VERSION` GitHub release of `KAME_REPOSITORY`) and installs only on a
 digest match. Without a trusted key this establishes integrity, not authorship;

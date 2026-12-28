@@ -12,9 +12,8 @@ Completed work and historical audit results are not retained here.
   of assets that fail verification.
 - [ ] Run `make test` and `make test-wasm` at the stable release revision. See
   [test requirements](docs/spec/013-tests.md).
-- [ ] Provide native macOS binaries. The arm64 build links but was never run; on
-  x86-64 Blood 0.0.19 emits relocations that the object format lacks. The
-  Homebrew formula is for Linux until then.
+- [ ] Run the CLI suites on macOS: CI only runs `src/sh/smoke-native.sh` there. No
+  Blood release targets x86-64 macOS.
 - [ ] Run the Linux arm64 binary on real hardware, not only under QEMU.
 - [ ] Run CI with the CLI suites; the workflow covers builds and package tests.
 

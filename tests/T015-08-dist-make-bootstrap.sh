@@ -17,7 +17,7 @@ mkdir -p "$project" "$stubs"
 cp "$CLI_ROOT/Makefile" "$project/Makefile"
 printf '9.9.9\n' >"$project/VERSION"
 
-case "$(uname -s)" in Linux) os=linux ;; *) os='' ;; esac
+case "$(uname -s)" in Linux) os=linux ;; Darwin) os=darwin ;; *) os='' ;; esac
 case "$(uname -m)" in x86_64 | amd64) arch=x86_64 ;; aarch64 | arm64) arch=arm64 ;; *) arch='' ;; esac
 asset="kame-$os-$arch"
 

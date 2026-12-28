@@ -236,7 +236,12 @@ blood-build[entry output options] =
 #
 # Blood 0.0.19 links release builds only, so there is one native binary.
 
+# x86-64 binaries run on processors without AVX2, from before about 2013.
+X86_CPU = "-march=x86-64-v2"
+
 ./dist/kame : KAME_INPUTS ./build/stamped/kame/version.blood
+	if host-arch[] == "x86_64"
+		env.BLOOD_CPU <- X86_CPU
 	blood-build["kame.main" outputs[0] []]
 
 # The same binary under its interpreter name: `kash FILE` runs Kash, and bare
@@ -251,21 +256,34 @@ BLOOD_TARGETS = {x86_64 = "x86_64-unknown-linux-gnu", arm64 = "aarch64-unknown-l
 
 host-arch[] = get[lowercase[line[$(uname -m)]] RELEASE_ARCHES]
 
-# Release binaries. Blood compiles for both, and needs a C compiler of the other
-# architecture to link: name it in KAME_CROSS_CC.
+# Release binaries. The one for the other architecture comes from CI, which built
+# and tested it for the commit checked out here, so that commit has to be pushed
+# first. With a C compiler of that architecture in KAME_CROSS_CC it is built here.
+CI_BINARIES = {x86_64 = "kame-Linux-X64", arm64 = "kame-Linux-ARM64"}
 KAME_CROSS_CC ?= ""
 CROSS_CC ?= ""
 
-./dist/kame-linux-{arch:~x86_64|arm64} : KAME_INPUTS ./build/stamped/kame/version.blood
+./dist/kame-linux-{arch:~x86_64|arm64} : KAME_INPUTS ./build/stamped/kame/version.blood ./src/sh/fetch-ci-binary.sh
+	if arch == "x86_64"
+		env.BLOOD_CPU <- X86_CPU
 	if arch == host-arch[]
 		blood-build["kame.main" outputs[0] []]
 	else
 		cross_cc := configured[KAME_CROSS_CC CROSS_CC]
 		if blank?[cross_cc]
-			fail!["set KAME_CROSS_CC to a C compiler for ${arch} Linux"]
-		env.BLOOD_CC <- cross_cc
-		env.BLOOD_RELEASE_CC <- cross_cc
-		blood-build["kame.main" outputs[0] ["--target", BLOOD_TARGETS[arch]]]
+			$ ./src/sh/fetch-ci-binary.sh $CI_BINARIES[arch] $outputs[0]
+		else
+			env.BLOOD_CC <- cross_cc
+			env.BLOOD_RELEASE_CC <- cross_cc
+			blood-build["kame.main" outputs[0] ["--target", BLOOD_TARGETS[arch]]]
+
+# Linking for macOS needs a Mac. Elsewhere this takes the binary that CI built and
+# tested for the commit checked out here, so that commit has to be pushed first.
+./dist/kame-darwin-arm64 : KAME_INPUTS ./build/stamped/kame/version.blood ./src/sh/fetch-ci-binary.sh
+	if line[$(uname -s)] == "Darwin"
+		blood-build["kame.main" outputs[0] []]
+	else
+		$ ./src/sh/fetch-ci-binary.sh kame-macOS-ARM64 $outputs[0]
 
 # Preserve a host-native CLI under a stable release platform identifier.
 ./dist/native/{platform}/kame : ./dist/kame
@@ -341,12 +359,9 @@ dist-windows : ./dist/kame-windows-x64.zip
 # Provenance includes a timestamp, so this stays a task rather than a file rule.
 # It does not collect native platform artifacts or rewrite package definitions.
 
-RELEASE_BINARIES = [
-    ./dist/kame-linux-x86_64,
-    ./dist/kame-linux-arm64,
-]
-
-release-assets : dist-wasm RELEASE_BINARIES ./dist/kame-windows-x64.zip
+# The comma is a barrier: both binaries from CI come from one run, so without it a
+# release stops at the first one, before the long builds.
+release-assets : ./dist/kame-darwin-arm64, ./dist/kame-linux-arm64 ./dist/kame-linux-x86_64 dist-wasm ./dist/kame-windows-x64.zip
 
 dist-release : release-assets ./VERSION ./src/kash/release.kash
 	public_key := configured[KAME_RELEASE_PUBLIC_KEY RELEASE_PUBLIC_KEY]

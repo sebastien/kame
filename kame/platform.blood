@@ -20,7 +20,7 @@ fn adopt_orphans() needs { Posix } {
     if std.os.target() is .Linux { let _ = Posix.prctl(36, 1, 0, 0, 0) }
 }
 
-pub fn child_door(pid: i32) -> i32 needs { Posix } { if std.os.target() is .Linux { Posix.pidfd_open(pid, 0) } else { -1 } }
+pub fn child_door(pid: i32) -> i32 needs { Posix } { if std.os.target() is .Linux { Posix.system_call(434, pid.to_i64(), 0).to_i32() } else { -1 } }
 
 /// A descriptor that delivers the blocked signals of `set`, or `ASKED`.
 fn signal_door(set: Vec<u64>) -> i32 needs { Posix } { if std.os.target() is .Linux { Posix.signalfd(-1, set, 526336) } else { ASKED } }

@@ -147,7 +147,7 @@ def checkHost(host: list[str], project: Path) -> None:
 
 
 def main() -> None:
-	root = Path(__file__).resolve().parents[1]
+	root = Path(__file__).resolve().parents[2]
 	native = str(Path(sys.argv[1]).resolve())
 	wasm = str(Path(sys.argv[2]).resolve())
 	with tempfile.TemporaryDirectory(prefix="cli-options-", dir=os.environ.get("TMPDIR")) as directory:

@@ -9,8 +9,13 @@ permissions:
   contents: read
 
 jobs:
+  # The release takes its Linux ARM64 and macOS binaries from here, see
+  # src/sh/fetch-ci-binary.sh.
   linux:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        system: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.system }}
     timeout-minutes: 45
     env:
       BLOOD_VERSION: 0.0.19
@@ -29,8 +34,42 @@ jobs:
         run: make build && dist/kame --version
       - name: Check and test the packages
         run: dist/kame test-unit
+      - name: Check the binary
+        run: src/sh/smoke-native.sh dist/kame
       - uses: actions/upload-artifact@v4
         with:
           name: kame-${{ runner.os }}-${{ runner.arch }}
           path: dist/kame
           if-no-files-found: error
+          retention-days: 90
+
+  # Blood has no compiler for Intel Macs.
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      BLOOD_VERSION: 0.0.19
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version "$BLOOD_VERSION"
+          rm install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Build
+        run: make dist/kame-darwin-arm64 && dist/kame-darwin-arm64 --version
+      - name: Check the binary
+        run: src/sh/smoke-native.sh dist/kame-darwin-arm64
+      # Informative: many of these tests read /proc.
+      - name: Test the packages
+        continue-on-error: true
+        run: blood test --release
+      - name: Name the binary
+        run: mkdir -p artifact && cp dist/kame-darwin-arm64 artifact/kame
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kame-${{ runner.os }}-${{ runner.arch }}
+          path: artifact/kame
+          if-no-files-found: error
+          retention-days: 90

@@ -15,7 +15,7 @@ staging="$root/staging"
 mkdir -p "$staging/dist" "$staging/src/sh"
 cp VERSION "$staging/"
 cp VERSION "$staging/dist/"
-for artifact in kame-linux-x86_64 kame-linux-arm64 kame-windows-x64.zip kame.wasm kame.js; do
+for artifact in kame-linux-x86_64 kame-linux-arm64 kame-darwin-arm64 kame-windows-x64.zip kame.wasm kame.js; do
 	# Linking for the other architecture needs its C compiler: a stand-in will do.
 	if [ -e "dist/$artifact" ]; then cp "dist/$artifact" "$staging/dist/"; else printf '%s\n' "$artifact" >"$staging/dist/$artifact"; fi
 done
@@ -24,7 +24,7 @@ release="$staging/dist/release"
 if python3 - "$release" <<'PY'; then test-ok "all platform runtime assets and verification metadata"; else test-fail "unexpected release contents or provenance"; fi
 import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
-assets = {"VERSION", "kame-linux-x86_64", "kame-linux-arm64", "kame-windows-x64.zip", "kame.js", "kame.wasm"}
+assets = {"VERSION", "kame-linux-x86_64", "kame-linux-arm64", "kame-darwin-arm64", "kame-windows-x64.zip", "kame.js", "kame.wasm"}
 assert {p.name for p in root.iterdir()} == assets | {"PROVENANCE.json", "SHA256SUMS", "SHA256SUMS.sig"}
 rows = dict(line.split("  ", 1)[::-1] for line in (root / "SHA256SUMS").read_text().splitlines())
 assert set(rows) == assets | {"PROVENANCE.json"}
@@ -76,7 +76,7 @@ formula = (root / "etc/kame.rb").read_text()
 scoop = json.loads((root / "etc/kame.json").read_text())
 assert f'version "{version}"' in formula
 assert 'bin.install_symlink "kame" => "kash"' in formula
-for platform in ("linux-x86_64", "linux-arm64"):
+for platform in ("linux-x86_64", "linux-arm64", "darwin-arm64"):
     name = f"kame-{platform}"
     digest = hashlib.sha256((root / f"dist/release/{name}").read_bytes()).hexdigest()
     assert digest in formula and f'/v{version}/{name}' in formula

@@ -310,6 +310,7 @@ install_wasm() {
 native_host() {
 	case $(uname -s 2>/dev/null) in
 	Linux) native_os=linux ;;
+	Darwin) native_os=darwin ;;
 	*) return 1 ;;
 	esac
 	case $(uname -m 2>/dev/null) in
@@ -317,6 +318,8 @@ native_host() {
 	aarch64 | arm64) native_arch=arm64 ;;
 	*) return 1 ;;
 	esac
+	# There is no binary for Macs with an Intel processor.
+	[ "$native_os-$native_arch" != darwin-x86_64 ] || return 1
 	printf '%s-%s' "$native_os" "$native_arch"
 }
 

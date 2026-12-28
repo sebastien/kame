@@ -24,7 +24,8 @@
 #   3. .kame/bootstrap/VERSION/kame    previously installed release
 #   4. `kame` on PATH                  only when `kame --version` matches
 #   5. GitHub release                  native binary for Linux on
-#                                      x86_64/arm64, checked against SHA256SUMS
+#                                      x86_64/arm64 or macOS on arm64, checked
+#                                      against SHA256SUMS
 #
 # Settings, from the command line or the environment:
 #   KAME_VERSION      release to use (default: contents of ./VERSION)
@@ -148,6 +149,7 @@ Makefile: ;
 #| 	else
 #| 		case "$(uname -s)" in
 #| 		Linux) os=linux ;;
+#| 		Darwin) os=darwin ;;
 #| 		*) echo "kame: no native release for $(uname -s); install the npm package or set KAME=PATH" >&2; exit 1 ;;
 #| 		esac
 #| 		case "$(uname -m)" in
@@ -156,6 +158,7 @@ Makefile: ;
 #| 		*) echo "kame: no native release for $(uname -m); install the npm package or set KAME=PATH" >&2; exit 1 ;;
 #| 		esac
 #| 		asset=kame-$os-$arch
+#| 		[ "$asset" != kame-darwin-x86_64 ] || { echo "kame: no native release for Intel Macs; install the npm package or set KAME=PATH" >&2; exit 1; }
 #| 		url=${KAME_RELEASE_URL:-https://github.com/${KAME_REPOSITORY:-sebastien/kame}/releases/download/v$version}
 #| 		temporary=$(mktemp -d)
 #| 		trap 'rm -rf "$temporary"' EXIT

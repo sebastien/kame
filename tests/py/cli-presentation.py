@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import codecs
 import errno
 import fcntl
 import json
@@ -79,12 +80,8 @@ def terminal(host: list[str], cwd: Path, mode: str, width: int = 80, resize: boo
 		assert process.wait(timeout=2) == 0, output
 		assert process.stdout.read() == b"", output
 		if resized_at is not None:
-			# Reads can lag queued old-size frames, and Node observes SIGWINCH
-			# asynchronously. Both presenters acknowledge unsafe reflow with a
-			# standalone newline (native frames end with synchronized-update off).
-			acknowledged = next((match.end() for match in re.finditer(rb"(?:\r\n|\x1b\[\?2026l)(?:\x1b\]9;4;\d;\d+\x1b\\)*\r\n", output) if match.end() > resized_at), None)
-			assert acknowledged is not None, output
-			assert not re.search(rb"\x1b\[[0-9]*A", output[acknowledged:]), output
+			# Four rows of 40 columns still hold a display.
+			assert len(output) > resized_at, output
 	finally:
 		if process.poll() is None:
 			process.kill()
@@ -92,6 +89,102 @@ def terminal(host: list[str], cwd: Path, mode: str, width: int = 80, resize: boo
 		process.stdout.close()
 		os.close(master)
 	return bytes(output)
+
+
+class Terminal:
+	"""The lines a terminal shows, wrapping again on a resize if `reflow`."""
+
+	def __init__(self, width: int, reflow: bool) -> None:
+		self.width, self.reflow = width, reflow
+		self.lines, self.row, self.column = [""], 0, 0
+
+	def feed(self, text: str) -> None:
+		for match in re.finditer(r"\x1b\[([?0-9;]*)([A-Za-z])|\x1b\][^\x1b\x07]*(?:\x1b\\|\x07)|(.)", text, re.S):
+			count, code, char = int(match[1]) if (match[1] or "").isdigit() else 1, match[2], match[3]
+			if code == "A":
+				assert count <= self.row, "the cursor left the output"
+				self.row -= count
+			elif code == "B":
+				self.row = min(self.row + count, len(self.lines) - 1)
+			elif code == "K":
+				self.lines[self.row] = "" if match[1] == "2" else self.lines[self.row][: self.column]
+			elif char == "\r":
+				self.column = 0
+			elif char == "\n":
+				self.row += 1
+				if self.row == len(self.lines):
+					self.lines.append("")
+			elif char:
+				assert self.column < self.width, ("a row wrapped", self.lines[self.row])
+				line = self.lines[self.row].ljust(self.column)
+				self.lines[self.row] = line[: self.column] + char + line[self.column + 1 :]
+				self.column += 1
+
+	def resize(self, width: int) -> None:
+		assert self.column == 0, "resized in the middle of a row"
+		if self.reflow and width < self.width:
+			lines, row = [], 0
+			for k, line in enumerate(self.lines):
+				if k == self.row:
+					row = len(lines)
+				lines += [line[at : at + width] for at in range(0, len(line), width)] or [""]
+			self.lines, self.row = lines, row
+		self.width = width
+
+
+def check_resizes(host: list[str], cwd: Path, reflow: bool) -> None:
+	"""Rows go on after a window is dragged smaller and larger, and the log stays."""
+	(cwd / "resize.km").write_text("default :\n\t$ echo kept\n\t$ sleep 3\n")
+	master, slave = pty.openpty()
+	size = lambda width: fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, width, 0, 0))
+	size(100)
+	process = subprocess.Popen(host + ["-f", "resize.km", "--color", "never", "--force", "default"], cwd=cwd, stdin=subprocess.DEVNULL, stdout=slave, stderr=slave, env=ENVIRONMENT)
+	os.close(slave)
+	screen, decoder = Terminal(100, reflow), codecs.getincrementaldecoder("utf-8")()
+
+	def follow(seconds: float) -> str:
+		seen, until = "", time.monotonic() + seconds
+		while (left := until - time.monotonic()) > 0:
+			if select.select([master], [], [], left)[0]:
+				try:
+					text = decoder.decode(os.read(master, 65536))
+				except OSError as error:
+					assert error.errno == errno.EIO, error
+					break
+				seen += text
+				screen.feed(text)
+		return seen
+
+	def resize(width: int) -> None:
+		size(width)
+		screen.resize(width)
+		process.send_signal(signal.SIGWINCH)
+
+	try:
+		assert "workers: 1" in follow(0.6), screen.lines
+		for width in [90, 80, 70]:
+			resize(width)
+			follow(0.05)
+		follow(0.7)
+		tally = lambda: [line for line in screen.lines if line.endswith(" - running")][-1]
+		before = tally()
+		assert len(before) == 68, ("not drawn for the new width", screen.lines)
+		follow(0.4)
+		assert tally() != before, ("the display stopped", screen.lines)
+		resize(110)
+		follow(0.4)
+		assert len(tally()) == 108, ("not drawn for the new width", screen.lines)
+		# One picture stays from before the window got smaller.
+		assert sum("workers: 1" in line for line in screen.lines) == 2, screen.lines
+		follow(5)
+		assert process.wait(timeout=2) == 0, screen.lines
+		assert screen.lines.count("kept") == 1, screen.lines
+		assert sum("workers: 1" in line for line in screen.lines) == 1, screen.lines
+	finally:
+		if process.poll() is None:
+			process.kill()
+		process.wait()
+		os.close(master)
 
 
 def check_host(host: list[str], root: Path, part: str = 'all') -> None:
@@ -245,6 +338,8 @@ def check_lifecycle(host: list[str], project: Path) -> None:
 					assert b"workers" in transaction and (b"1 ok" if width < 60 else b"1 complete") in transaction, transaction
 		resized = terminal(host, project, "ansi", width, resize=True)
 		assert b"running" in resized and b" - \xe2\x9c\x93" in resized, resized
+	for reflow in [True, False]:
+		check_resizes(host, project, reflow)
 	assert b"\x1b" not in terminal(host, project, "text")
 	small = terminal(host, project, "ansi", width=30)
 	# Taskbar progress does not own terminal rows or require a wide dashboard.

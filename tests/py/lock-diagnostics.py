@@ -323,7 +323,7 @@ def launcherLock(launcher: str, root: Path) -> None:
 
 def main() -> None:
 	binary, script = map(str, map(Path.resolve, map(Path, sys.argv[1:3])))
-	launcher = str(Path(__file__).resolve().parents[1] / "bin/kame")
+	launcher = str(Path(__file__).resolve().parents[2] / "bin/kame")
 	with tempfile.TemporaryDirectory(prefix="kame-lock-diagnostics-", dir="/tmp/opencode") as directory:
 		root = Path(directory)
 		nativeLocks(binary, root / "native")

@@ -1,6 +1,6 @@
 # Installation and backends
 
-Kame runs as a native CLI on Linux, or anywhere with Node.js as a JavaScript CLI
+Kame runs as a native CLI on Linux and on Apple silicon Macs, or anywhere with Node.js as a JavaScript CLI
 backed by WebAssembly. A Windows bundle includes the JavaScript and WASM
 runtime files. For a source build, use the
 [contributor guide](ref-contributing.md).
@@ -10,7 +10,7 @@ runtime files. For a source build, use the
 | Form | Requirements and use |
 | --- | --- |
 | Source-built `dist/kame` | [Blood](https://blood-lang.org/) at build time. The native binary runs without Node. |
-| Released native binary | Linux, on x86-64 or ARM64. Rename the downloaded binary to `kame`. |
+| Released native binary | Linux with glibc 2.34 or later, on x86-64 (x86-64-v2, since about 2009) or ARM64 with ARMv8.2; or macOS 15 or later on Apple silicon. Rename the downloaded binary to `kame`. |
 | Released `kame-windows-x64.zip` | Windows x64 and Node.js 18+. Keep all extracted files together and run `kame.cmd`. |
 | Released `kame.js` + `kame.wasm` | Node.js 18+; keep both files adjacent and rename `kame.js` to `kame.mjs`, or set `"type": "module"` in their directory's `package.json`. |
 | npm package | Node.js 18+ and npm; packages the WASM pair. |
@@ -34,7 +34,7 @@ An authored `clean` is an ordinary task, never an implicit target or fallback fo
 
 Choose an existing tag from [GitHub Releases](https://github.com/sebastien/kame/releases).
 `VERSION` in a checkout and locally staged assets do not establish publication.
-The release contains two native binaries, the Windows bundle, the standalone
+The release contains three native binaries, the Windows bundle, the standalone
 WASM pair, `VERSION`, `PROVENANCE.json`, `SHA256SUMS`, and `SHA256SUMS.sig`.
 
 Obtain the release operator's Ed25519 **public** key in PEM format and verify its
@@ -54,7 +54,7 @@ public_key=${KAME_RELEASE_PUBLIC_KEY:?Set an absolute trusted PEM key path}
 base="https://github.com/sebastien/kame/releases/download/v$version"
 mkdir kame-download
 cd kame-download
-for asset in kame-linux-x86_64 kame-linux-arm64 kame-windows-x64.zip \
+for asset in kame-linux-x86_64 kame-linux-arm64 kame-darwin-arm64 kame-windows-x64.zip \
   kame.js kame.wasm VERSION PROVENANCE.json SHA256SUMS SHA256SUMS.sig; do
   curl -fL "$base/$asset" -o "$asset"
 done
@@ -76,6 +76,9 @@ mv kame-linux-x86_64 kame
 chmod +x kame
 ./kame --help
 ```
+
+The macOS binary is not notarized by Apple. After downloading it with a browser,
+run `xattr -d com.apple.quarantine kame` once.
 
 Or run the verified WASM pair:
 

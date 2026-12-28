@@ -19,7 +19,8 @@ pub shareable extern service Posix {
     /// `out` must hold PATH_MAX bytes; returns 0 on failure.
     fn tee(from: i32, to: i32, size: u64, flags: u32) -> i64 = "tee";
     fn prctl(option: i32, a: u64, b: u64, c: u64, d: u64) -> i32 = "prctl";
-    fn pidfd_open(pid: i32, flags: u32) -> i32 = "pidfd_open";
+    /// A system call without a wrapper in glibc before 2.36.
+    fn system_call(number: i64, a: i64, b: i64) -> i64 = "syscall";
     fn setpgid(pid: i32, group: i32) -> i32 = "setpgid";
     fn readlink(@ptr path: [u8], @ptr mut out: [u8], size: u64) -> i64 = "readlink";
     fn pwrite_words(fd: i32, @ptr data: [u64], count: u64, at: i64) -> i64 = "pwrite";

@@ -1,14 +1,11 @@
 # The implementation
 
-The Blood executable described here uses the revision 2 source language.
-[Language revision 3](spec/055-unified-kame-kash-language.md) defines the
-next grammar and evaluation contract. Its examples and conformance cases
-require changes to the parser, evaluator and scheduler before they can run
-as specified. Use the [current language guide](skills/kame/ref/language.md)
-for executable examples.
+The Blood executable described here runs
+[language revision 3](spec/055-unified-kame-kash-language.md). Sources written
+for the Go implementation use an older one; see [Upgrading](ref-upgrading.md).
 
 Kame is written in [Blood](https://blood-lang.org/): the reactive build runner,
-the Kash scripting language and its interactive shell in one 4.9 MB executable.
+the Kash scripting language and its interactive shell in one 5 MB executable.
 It replaces an implementation in Go, whose last revision is commit `80552207`;
 "Go" below means that one. For setup and checks see
 [Contributing](ref-contributing.md).
@@ -26,6 +23,7 @@ a shell on a terminal; started as `kame`, it builds. `tools/width.py` writes
 | `kame/parse`, `kash`, `resolve`, `code` | Source to a flat node arena; names become slots |
 | `kame/vm`, `heap`, `lib`, `ops`, `pattern`, `template` | Evaluation, values, library |
 | `kame/cmd`, `graph`, `args` | Commands, pipelines, channels, `parse-args` |
+| `kame/durable` | Journaled builds: `--durable`, `do status`, `resume` and `retry` |
 | `kame/build`, `decl`, `watch`, `services`, `locks` | Rules, freshness, watching, services, locks between processes |
 | `kame/inspect`, `consumers`, `list`, `ledger` | `do plan`, `inputs`, `outputs`, `list` and `clean` |
 | `kame/events`, `screen`, `progress` | JSON events and the live display |
@@ -182,8 +180,8 @@ with the Go version too, were corrected.
 ### Platforms
 
 - Linux on x86-64 is what everything here was tested on, unless noted.
-- macOS on arm64 compiles and links into an executable, but against a stub of the
-  system library, and it has never been run. `kame/platform.blood` holds what
+- macOS on arm64 is built in CI, which runs `src/sh/smoke-native.sh` on it but not
+  the CLI suites. `kame/platform.blood` holds what
   differs. An earlier version of its paths without Linux calls was tested on
   Linux by forcing them on: 121 of 157 files passed, against 124. Pipes there
   cannot keep writes apart, so JSON events may join two of them. Watching polls.

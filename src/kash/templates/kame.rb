@@ -3,7 +3,12 @@ class Kame < Formula
   homepage "https://github.com/sebastien/kame"
   version "@{version}"
 
-  depends_on :linux
+  on_macos do
+    depends_on arch: :arm64
+    depends_on macos: :sequoia
+    url "@{base}/kame-darwin-arm64"
+    sha256 "@{darwin_arm64}"
+  end
 
   on_linux do
     on_arm do

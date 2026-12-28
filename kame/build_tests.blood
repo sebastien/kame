@@ -368,6 +368,28 @@ test "a shell recipe runs once with its values and keeps its failure" {
     }
 }
 
+/// Builds `./out` of a Kamefile anew and returns the status and its content.
+fn made(dir: str, src: str) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock, std.sys.Env } {
+    std.os.unlink_quiet("$dir/out")
+    let said = build(dir, src, "./out")
+    "$said${if slurp("$dir/out") is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }}"
+}
+
+test "the string kash is the built-in interpreter" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        // Kash bodies: as a template for another program, `return` would not publish.
+        assert made(dir, "./out : ; {shell = \"kash\"}\n\tx := \"rule\"\n\treturn x\n") == "0 rule"
+        assert made(dir, "SHELL = \"sh\"\n./out : ; {shell = \"kash\"}\n\tx := \"own\"\n\treturn x\n") == "0 own"
+        assert made(dir, "SHELL = \"kash\" # built in\n./out :\n\tx := \"all\"\n\treturn x\n") == "0 all"
+        assert made(dir, "SHELL = \"kash\"\n./out : ; {shell = \"sh\"}\n\tprintf sh > out\n") == "0 sh"
+        // Computed: the body was already read as a template.
+        assert made(dir, "NAME = \"kash\"\nSHELL = NAME\n./out :\n\tprintf no > out\n") == "1 "
+        t.close()?
+    }
+}
+
 /// Runs `kame -C dir ARG...` and returns its status and what it said.
 fn said(dir: str, args: Vec<str>) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock, std.sys.Env } {
     let kept = (try Posix.dup(2)).ok() ?? -1
@@ -647,6 +669,31 @@ test "a restarting service minds its own prerequisites only" {
         let _ = kame_in(dir, ["default"])
         assert text_at("$dir/runs") == "x\n"
         assert text_at("$dir/starts") == "x\nx\n"
+        t.close()?
+    }
+}
+
+// The records of a copied project name the files of the original.
+test "a copied project does not trust the records of the original" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = "${t.path()}/one"
+        let copy = "${t.path()}/two"
+        let source = std.bytes.of_str("./out : ./in ; {shell = \"sh\"}\n\tcp in out\ncached task : ./in\n\tseen := text[read[./seen]]\n\t$$ sh -c \"echo $$seen >> log\"\n")
+        for d in [dir.clone(), copy.clone()] {
+            let _ = write_atomic("$d/Kamefile", source)
+            let _ = write_atomic("$d/in", std.bytes.of_str("a"))
+        }
+        let _ = write_atomic("$dir/seen", std.bytes.of_str("one"))
+        let _ = write_atomic("$copy/seen", std.bytes.of_str("two"))
+        let _ = kame_in(dir, ["./out", "task"])
+        let _ = kame_in(dir, ["./out", "task"])
+        assert text_at("$dir/log") == "one\n"
+        let _ = kame_in(t.path(), ["do", "run", "--allow-run", "-l", "kash", "-c", "$$ cp -r one/.kame two/.kame"])
+        assert exists("$copy/.kame")
+        let _ = kame_in(copy, ["./out", "task"])
+        assert text_at("$copy/out") == "a"
+        assert text_at("$copy/log") == "two\n"
         t.close()?
     }
 }

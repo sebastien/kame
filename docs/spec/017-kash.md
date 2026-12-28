@@ -105,12 +105,16 @@ task posix ; {shell: ["/bin/sh", "-c"]}
 	printf '%s\n' "$MODE"
 ```
 
-The `shell` value is the built-in Kash interpreter value `kash` (the default),
-an executable string (with `-c` implied) or a nonempty list of interpreter argv
-strings. A build-wide `SHELL = "bash"` sets the default for every body that does
-not select its own. Per-rule selection does not propagate to prerequisites.
-Foreign-shell bodies are document templates rendered to one script (`055`
-§10.2); `$` and `$(…)` in them belong to that shell.
+The `shell` value is the built-in Kash interpreter `kash` (the default), written
+as the name or as the string `"kash"`, an executable string (with `-c` implied)
+or a nonempty list of interpreter argv strings. `"kash"` never looks for a
+program; `["kash", "-c"]` runs one from `PATH`. The interpreter decides how a
+body is parsed, so write `kash` in the metadata or in `SHELL` itself: a computed
+one is an error when the body was parsed for another shell. A build-wide
+`SHELL = "bash"` sets the default for every body that does not select its own.
+Per-rule selection does not propagate to prerequisites. Foreign-shell bodies are
+document templates rendered to one script (`055` §10.2); `$` and `$(…)` in them
+belong to that shell.
 
 A Kash body is parsed directly, without template expansion, and the entire body
 is parsed before any statement executes. Statements share the body bindings

@@ -1360,6 +1360,8 @@ fn Build.want(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, inst: 
 fn Build.settings(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let r = b.insts[i].rule.to_u64()
     let print = "${if b.opt.retry > 0 { "retry ${b.opt.retry}\n" } else { "" }}${vm.rules[r].body_text}\n${joined(b.insts[i].outputs, "\n")}"
+    // Records name files by absolute path: a copied project cannot use them.
+    print.push("\nin ${vm.dir}")
     // Limits decide how a recipe may end, so a record made under others is void.
     if vm.capture_limit != CAPTURE_LIMIT { print.push("\ncapture ${vm.capture_limit}") }
     if vm.rules[r].flags & RULE_CACHED != 0 && b.opt.timeout > 0 { print.push("\ntimeout ${b.opt.timeout}") }
@@ -1470,7 +1472,9 @@ fn Build.settings(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.
         shell = x?
         given = true
     }
-    if given && !(shell is .Sym(_) && vm.rules[r].kind != 3) {
+    // The string "kash" is the built-in interpreter, as the name is.
+    let own = if shell is .Str(s) { vm.h.strs[s.to_u64()] == "kash" } else { shell is .Sym(_) }
+    if given && !(own && vm.rules[r].kind != 3) {
         // A list is the whole command line before the script.
         if shell is .List(id) {
             for k in 0..vm.h.lists[id.to_u64()].len() {
@@ -1480,7 +1484,7 @@ fn Build.settings(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.
                 }
                 b.insts[i].shell.push(vm.h.strs[s.to_u64()].clone())
             }
-        } else if shell is .Str(s) { b.insts[i].shell = [vm.h.strs[s.to_u64()].clone(), "-c"] }
+        } else if shell is .Str(s) && !own { b.insts[i].shell = [vm.h.strs[s.to_u64()].clone(), "-c"] }
         if b.insts[i].shell.is_empty() || b.insts[i].shell[0].is_empty() { fail vm.err("EXPR_INVALID", "shell requires kash, an executable string, or a nonempty string argv list", 0) }
     }
     if b.insts[i].shell.is_empty() {

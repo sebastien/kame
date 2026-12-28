@@ -8,6 +8,7 @@ For current syntax, start with the [language overview](skills/kame/ref/language.
 - [Quickstart and build example](../README.md#quick-start)
 - [Installation and backends](ref-installation.md): release verification, host requirements, launcher setup
 - [Runnable lessons](../examples/README.md): independent values, rules and Kash processes, then composition
+- [Upgrading from 0.7](ref-upgrading.md)
 - [Migrating from GNU Make](skills/kame/ref/make-migration.md)
 - [Idioms and gotchas](idioms-and-gotchas.md)
 - [Glossary](glossary.md)
