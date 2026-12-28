@@ -137,6 +137,28 @@ pub fn open_pipe() -> std.sys.PipePair needs { std.sys.ProcSys, std.os.Libc, Pos
     p
 }
 
+/// Whether the readers of a pipe have left. Linux tells without being asked;
+/// macOS only answers `poll` for events that are asked for.
+fn readers_left(fd: i32) -> bool needs { Posix } {
+    let mac = std.os.target() is .MacOs
+    let batch: Vec<u64> = [if mac { fd.to_u64() | 17179869184 } else { fd.to_u64() }]
+    // POLLERR; macOS says POLLHUP.
+    Posix.poll_fds(mut batch, std.ffi.CNfds.from_u64(1), 0) > 0 && (batch[0] >> 48) & (if mac { 24 } else { 8 }) != 0
+}
+
+/// Waits up to 5 ms for the writers of a pipe to leave, whatever it holds.
+fn writers_leave(fd: i32) -> bool needs { Posix } {
+    let mac = std.os.target() is .MacOs
+    let batch: Vec<u64> = [if mac { poll_entry(fd) } else { fd.to_u64() }]
+    if Posix.poll_fds(mut batch, std.ffi.CNfds.from_u64(1), 5) <= 0 { return false }
+    let seen = batch[0] >> 48
+    if !mac { return seen != 0 }
+    if seen & 24 != 0 { return true }
+    // Something is there to read, which would end every wait at once.
+    pause(5000000)
+    false
+}
+
 /// Keeps the boundaries of writes to a pipe, where the system can.
 fn keep_writes_apart(fd: i32) needs { std.os.Libc, Posix } { if std.os.target() is .Linux || std.os.target() is .Wasm { let _ = try std.os.Libc.fcntl(fd, 4, if std.os.target() is .Linux && on_arm() { 65536 } else { 16384 }) } }
 

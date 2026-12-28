@@ -13,6 +13,7 @@ jobs:
   # src/sh/fetch-ci-binary.sh.
   linux:
     strategy:
+      fail-fast: false
       matrix:
         system: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.system }}

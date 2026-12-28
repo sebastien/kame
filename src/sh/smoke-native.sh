@@ -88,14 +88,16 @@ $ echo sum $n')"
 # A shell starts background programs with SIGINT ignored, and macOS drops ignored
 # signals. Ctrl-C in a terminal is not ignored, so give it its usual effect.
 background() { exec perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' "$@" </dev/null >background.log 2>&1; }
+# Some shells leave a program that ended as a zombie until they wait for it.
+running() { case "$(ps -o stat= -p "$watcher" 2>/dev/null)" in '' | Z*) return 1 ;; esac; }
 # Waits up to ten seconds for the program in the background to end.
 ended() {
 	n=0
-	while kill -0 "$watcher" 2>/dev/null && [ "$n" -lt 100 ]; do
+	while running && [ "$n" -lt 100 ]; do
 		sleep 0.1
 		n=$((n + 1))
 	done
-	if kill -0 "$watcher" 2>/dev/null; then
+	if running; then
 		cat background.log >&2
 		kill -9 "$watcher"
 		echo no
@@ -119,6 +121,25 @@ for signal in INT TERM; do
 	check "SIG$signal ends its recipe" "" "$(pgrep -f '^sleep 30.71$' || :)"
 done
 watcher=
+
+mkdir services
+cat >services/Kamefile <<'KAME'
+service web : ; {shell = "sh", stop = {grace-ms = 100}}
+	exec sleep 40.71
+
+default : web
+	$ true
+KAME
+started=$(date +%s)
+check "a build with a service succeeds" 0 "$(status "$kame" -C services)"
+check "the service stops with the build" "yes " "$([ $(($(date +%s) - started)) -lt 20 ] && echo yes || echo no) $(pgrep -f '^sleep 40.71$' || :)"
+started=$(date +%s)
+check "a silent stage ends when its reader left" ready "$(kash 'numbers[] =
+	out!["ready\n"]
+	while true
+		yield 42
+$ numbers[] | head -n 1')"
+check "it ends at once" yes "$([ $(($(date +%s) - started)) -lt 20 ] && echo yes || echo no)"
 
 mkdir plain
 printf './made : ./source\n\t$ cp $inputs[0] $outputs[0]\n' >plain/Kamefile

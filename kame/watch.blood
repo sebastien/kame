@@ -244,8 +244,11 @@ fn Watch.listen(mut w: Watch, fds: Vec<i32>, timeout: i32) -> Vec<bool> needs { 
 
 /// Waits until `fd` is ready, a signal arrives, or the readers of `out` left.
 fn Watch.listen_out(mut w: Watch, fd: i32, out: i32, timeout: i32) -> bool needs { std.os.Libc, Posix } {
-    let batch: Vec<u64> = [poll_entry(fd), poll_entry(if w.signals == ASKED { -1 } else { w.signals }), if out < 0 { 4294967295 } else { out.to_u64() }]
-    let n = w.wait_ready(mut batch, 3, timeout)
+    // macOS has to be asked about `out` now and then.
+    let asks = std.os.target() is .MacOs && out >= 0
+    let batch: Vec<u64> = [poll_entry(fd), poll_entry(if w.signals == ASKED { -1 } else { w.signals }), if out < 0 || asks { 4294967295 } else { out.to_u64() }]
+    let n = w.wait_ready(mut batch, 3, if asks && (timeout < 0 || timeout > ASK_MS) { ASK_MS } else { timeout })
+    if asks && readers_left(out) { w.closed = true }
     if n <= 0 { return false }
     if batch[1] >> 48 != 0 {
         let b = std.bytes.Bytes.new()

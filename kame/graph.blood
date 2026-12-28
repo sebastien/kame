@@ -1335,7 +1335,7 @@ fn Vm.pour(mut vm: Vm, mut outs: Vec<Outlet>, k: u64) -> bool needs { std.os.Lib
             outs[k].at = 0
         }
         let wrote = write_part(outs[k].fd, outs[k].now[outs[k].at..])
-        if wrote < 0 { return !broken(outs[k].fd) }
+        if wrote < 0 { return !readers_left(outs[k].fd) }
         outs[k].at += wrote.to_u64()
         if outs[k].at == outs[k].now.len() {
             vm.gauge.sent(k, outs[k].now)
@@ -1343,12 +1343,6 @@ fn Vm.pour(mut vm: Vm, mut outs: Vec<Outlet>, k: u64) -> bool needs { std.os.Lib
         }
     }
     true
-}
-
-/// Whether the readers of a pipe have left.
-fn broken(fd: i32) -> bool needs { Posix } {
-    let batch: Vec<u64> = [fd.to_u64()]
-    Posix.poll_fds(mut batch, std.ffi.CNfds.from_u64(1), 0) > 0 && (batch[0] >> 48) & 8 != 0
 }
 
 /// Selected records enter the branch; the remainder continues downstream.

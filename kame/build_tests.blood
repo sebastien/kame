@@ -272,7 +272,7 @@ test "records and bytes do not merge" {
 test "members of a group keep to the streams of the graph" {
     provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
         assert recipe("(cat ./file > ./log, cat ./file) |(merge) cat > ./rest")?.starts_with("1")
-        assert recipe("$$ (readlink /proc/self/fd/0, true) |(merge) cat > ./log")? == "0 /dev/null\n"
+        if std.os.target() is .Linux { assert recipe("$$ (readlink /proc/self/fd/0, true) |(merge) cat > ./log")? == "0 /dev/null\n" }
         assert recipe("stream r\n$$ (cat ./file >&r, &r | sort -r > ./log)")? == "0 two\none\n"
         assert recipe("for x in nil\n\t$$ printf a > ./log")?.starts_with("1")
     }
@@ -397,7 +397,7 @@ fn said(dir: str, args: Vec<str>) -> str needs { std.os.Libc, std.sys.ProcSys, P
     let _ = try Posix.dup2(file, 2)
     let code = kame_in(dir, args)
     let _ = try Posix.dup2(kept, 2)
-    let text = text_at("/proc/self/fd/$file")
+    let text = held_text(file)
     let _ = Posix.close(kept)
     let _ = Posix.close(file)
     "$code $text"
@@ -588,7 +588,7 @@ test "a tool is known by what it contains" {
         let src = "./out : ./in\n\t$$ ./tool > out\n"
         let _ = write_atomic("$dir/in", std.bytes.of_str("in"))
         for word in ["one", "two"] {
-            assert kash_apart("write![$dir/tool \"#!/bin/sh\\nprintf $word\\n\"]\n$$ chmod +x $dir/tool\n$$ touch -d @1000000000 $dir/tool\n") == ""
+            assert kash_apart("write![$dir/tool \"#!/bin/sh\\nprintf $word\\n\"]\n$$ chmod +x $dir/tool\n$$ touch -t 200109090146 $dir/tool\n") == ""
             assert build(dir, src, "./out") == "0 "
             assert text_at("$dir/out") == word
         }

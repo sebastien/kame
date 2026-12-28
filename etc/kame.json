@@ -1,14 +1,14 @@
 {
   "bin": [
     [
-      "kame.exe",
+      "kame.cmd",
       "kame"
     ]
   ],
   "depends": "nodejs",
   "description": "Build tool for projects described with Kame",
-  "hash": "d4a8f5a350bff3b8eb7ffcfb5a4a2fab4c35f92b57b0b8874f8ce50958aad797",
+  "hash": "985780502ae7fdca9601da0198ddc842304b7109cc1492a60fff033fae2e8e6d",
   "homepage": "https://github.com/sebastien/kame",
-  "url": "https://github.com/sebastien/kame/releases/download/v0.4.0/kame-windows-x64.zip",
-  "version": "0.4.0"
+  "url": "https://github.com/sebastien/kame/releases/download/v0.8.0/kame-windows-x64.zip",
+  "version": "0.8.0"
 }

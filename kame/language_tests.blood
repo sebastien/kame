@@ -16,6 +16,14 @@ fn kash(src: str) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Cl
 }
 
 /// As `kash`, with output that nothing captures.
+/// What an open file holds, from its start.
+fn held_text(fd: i32) -> str needs { std.os.Libc, Posix } {
+    let _ = Posix.lseek(fd, 0, 0)
+    let all = std.bytes.Bytes.new()
+    while read_fd(fd, mut all, 65536) > 0 {}
+    std.text.from_utf8_lossy(all.view_of())
+}
+
 fn kash_apart(src: str) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock, std.sys.Env } {
     let vm = Vm.new()
     vm.out_fd = memory_file()
@@ -24,7 +32,7 @@ fn kash_apart(src: str) -> str needs { std.os.Libc, std.sys.ProcSys, Posix, std.
     vm.flush()
     vm.close_shells()
     if r is .Err(e) { return "error ${vm.errs.all[e.id.to_u64()].code}" }
-    if slurp("/proc/self/fd/${vm.out_fd}") is .Some(b) { std.text.from_utf8_lossy(b.view_of()) } else { "" }
+    held_text(vm.out_fd)
 }
 
 fn pairs(pat: str, text: str) -> str {

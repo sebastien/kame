@@ -124,11 +124,8 @@ fn Vm.supervise_service(mut vm: Vm, link: i32, reply: i32, grace: i64, pos: u32)
             end_group(pid, 9)
             quit(if e.signal != 0 { 128 + e.signal.to_i32() } else { e.status.to_i32() })
         }
-        let batch = std.os.poll_batch(-1, 1)
         // Only the end of the build is of interest: replies are the recipe's.
-        batch.items[0] = std.os.PollFd { fd: reply, events: 0, revents: 0 }
-        let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 5)
-        if batch.items[0].revents != 0 { break }
+        if writers_leave(reply) { break }
     }
     let all = service_processes(pid)
     for p in all { let _ = send_signal(p, 15) }

@@ -1,27 +1,23 @@
 class Kame < Formula
   desc "Build tool for projects described with Kame"
   homepage "https://github.com/sebastien/kame"
-  version "0.4.0"
+  version "0.8.0"
 
   on_macos do
-    on_arm do
-      url "https://github.com/sebastien/kame/releases/download/v0.4.0/kame-darwin-arm64"
-      sha256 "c90b8d329530f49069e36d4cc78e333b6f47109fbbbaffb50672cba8b59389cd"
-    end
-    on_intel do
-      url "https://github.com/sebastien/kame/releases/download/v0.4.0/kame-darwin-x86_64"
-      sha256 "b1da5efa39d15753c2c6197584aaaf1c76e1a1b8bdb7227032d5399d6165b6ef"
-    end
+    depends_on arch: :arm64
+    depends_on macos: :sequoia
+    url "https://github.com/sebastien/kame/releases/download/v0.8.0/kame-darwin-arm64"
+    sha256 "bd682ca8efae05dbf32cd7853e5ac81c99259f8b8726f4ebbe8d6b9ac639ddb2"
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/sebastien/kame/releases/download/v0.4.0/kame-linux-arm64"
-      sha256 "b58991cfdb92d2a55a174cb288093d2085b21356a2ad5bdd48d5c37e062bedae"
+      url "https://github.com/sebastien/kame/releases/download/v0.8.0/kame-linux-arm64"
+      sha256 "f6a5e819fb77cabb8d79e4afbfaf028cb19eab1750bff79ad860536f101781e8"
     end
     on_intel do
-      url "https://github.com/sebastien/kame/releases/download/v0.4.0/kame-linux-x86_64"
-      sha256 "249be2c260b5a2b72dbf5db0096bd4e370d0af213f7c74f0bc0a6dc7da8f7e2b"
+      url "https://github.com/sebastien/kame/releases/download/v0.8.0/kame-linux-x86_64"
+      sha256 "d9b5b51e13256710b245179f8835bb838f6f67256121d08e836f4503e74c9d8a"
     end
   end
 
