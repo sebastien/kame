@@ -117,8 +117,10 @@ It selects the first of: `KAME=PATH`; a source build at
 an installed `.kame/bootstrap/VERSION/kame`; a `kame` on `PATH` whose
 `--version` reports `KAME_VERSION`; otherwise it installs the native release.
 `KAME_VERSION` defaults to `./VERSION`. The source build is rebuilt whenever a
-Blood source, `build.sh` or `VERSION` is newer, so a checkout never builds itself
-with a different Kame.
+Blood source is newer, so a checkout never builds itself with a different Kame.
+It is a plain `blood build` that only runs the Kamefile: the Kamefile builds
+`dist/kame` from `build/stamped`, a copy of the sources in which `version.blood`
+names the version, the revision and the build mode.
 
 Installation supports Linux on x86-64 and ARM64. It downloads the
 platform asset and `SHA256SUMS` from `KAME_RELEASE_URL` (default: the

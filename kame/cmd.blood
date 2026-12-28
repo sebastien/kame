@@ -823,7 +823,10 @@ fn Vm.spawn(mut vm: Vm, argv: Vec<str>, io: Io, setup: Setup, pos: u32) -> i32 n
             if io.error != 2 { let _ = std.sys.ProcSys.actions_dup(mut actions, io.error, 2) }
         }
         if io.input != 0 { let _ = std.sys.ProcSys.actions_dup(mut actions, io.input, 0) }
-        if !setup.dir.is_empty() { let _ = try std.sys.ProcSys.actions_dir(mut actions, setup.dir) }
+        if !setup.dir.is_empty() && (setup.dir.contains("\0") || Posix.spawn_dir(mut actions, c_path(setup.dir)) != 0) {
+            let _ = std.sys.ProcSys.actions_destroy(mut actions)
+            fail vm.no_directory(setup.dir, pos)
+        }
     }
     let pid = std.sys.SpawnPid { value: 0 }
     let env: Vec<str> = []

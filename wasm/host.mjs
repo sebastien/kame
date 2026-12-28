@@ -37,7 +37,7 @@ const CHUNK = 65536;
 const WHOLE = 4096;
 const SHARE = 20;
 
-// Calls that may wait: `build.sh` tells binaryen the same names.
+// Calls that may wait: the Kamefile tells binaryen the same names.
 const GIVES_WAY = new Set("host_read host_write poll host_wait nanosleep flock fcntl sigwait open openat host_clock sigpending".split(" "));
 
 const WAIT = Symbol("wait"), FORK = Symbol("fork");

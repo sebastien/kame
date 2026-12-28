@@ -22,12 +22,14 @@ From the repository root, provide:
 - `shfmt` when using `make fmt`.
 
 ```sh
-./build.sh                # dist/kame and dist/kash, without needing Kame
+make build                # dist/kame and dist/kash, without needing Kame
 dist/kame dist-wasm       # dist/kame.js and dist/kame.wasm, some minutes
 ```
 
-`make GOAL` does the same without a Kame at hand: the bootstrap builds one from
-the checkout into `.kame/bootstrap/source/`. Use `--release` with `blood`:
+`make GOAL` first builds a Kame from the checkout into
+`.kame/bootstrap/source/`, which then runs the Kamefile. That one builds from
+`build/stamped`, a copy of the sources that names the version and the revision.
+So the first build compiles twice; later ones are incremental. Use `--release` with `blood`:
 development builds do not link with Blood 0.0.19.
 
 ## Repository map

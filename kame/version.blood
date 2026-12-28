@@ -1,5 +1,5 @@
-// What `--version` tells. `build.sh` fills in the build for as long as it runs;
-// a plain `blood build` leaves these as they are.
+// What `--version` tells. The Kamefile fills in the build in a copy of the
+// sources, `build/stamped`; a plain `blood build` leaves these as they are.
 namespace kame
 
 /// The release, from the file VERSION.

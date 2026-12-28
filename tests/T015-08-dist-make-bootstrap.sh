@@ -144,13 +144,13 @@ checkout="$root/checkout"
 mkdir -p "$checkout/kame" "$checkout/reactive"
 cp "$project/Makefile" "$project/VERSION" "$checkout"
 touch "$checkout/workspace.blood" "$checkout/kame/main.blood" "$checkout/kame/version.blood"
-cat >"$checkout/build.sh" <<'SH'
+cat >"$stubs/blood" <<'SH'
 #!/bin/sh
 echo built >>builds
-mkdir -p "$(dirname "$2")" && cp "$STUBS/argv" "$2" && touch kame/version.blood
+while [ $# -gt 1 ]; do shift; done
+cp "$STUBS/argv" "$1"
 SH
-printf '#!/bin/sh\n' >"$stubs/blood"
-chmod +x "$checkout/build.sh" "$stubs/blood"
+chmod +x "$stubs/blood"
 source_build() { (cd "$checkout" && STUBS="$stubs" PATH="$stubs:$base_path" make -s build); }
 source_build && source_build
 if [ "$(wc -l <"$checkout/builds")" -eq 1 ]; then test-ok "built once"; else test-fail "builds: $(wc -l <"$checkout/builds")"; fi

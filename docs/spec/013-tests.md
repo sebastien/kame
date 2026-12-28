@@ -154,8 +154,8 @@ human stdout/stderr, never the append-only result log or exit codes.
 ## Binary contract (`tests/sh/lib-cli.sh`)
 
 - `KAME` points at `dist/kame`.
-- Outside prebuilt runs, `cli_build` runs `build.sh` when a source is newer than
-  the binary. `build.sh` holds a lock, so concurrent runs build once.
+- Outside prebuilt runs, `cli_build` runs `make dist/kame` when a source is newer
+  than the binary. It holds a lock, so concurrent runs build once.
 - Every invocation runs with a controlled environment (`LC_ALL=C`, `TZ=UTC`,
   `HOME=$TEST_PATH`, no leaked `TMPDIR`) and a `timeout` safety bound.
 - `CDPATH` is unset so `cd` cannot pollute captured output.

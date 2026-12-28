@@ -697,6 +697,10 @@ fn Build.halt(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sy
             continue
         }
         b.stop_recipe(mut vm, c)
+        if b.journal.fd >= 0 && c.phase == Phase.None {
+            let i = c.inst.to_u64()
+            let _ = try b.checkpoint(mut vm, i, if b.insts[i].policy.safe { "cancelled" } else { "needs-review" })
+        }
     }
     b.running = stay
     b.queue.clear()

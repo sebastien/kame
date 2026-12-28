@@ -39,6 +39,7 @@ enum Lang { Km, Kash, Expr }
 struct Fragment { name: str, text: Vec<u8>, lang: Lang, inline: bool, entries: Vec<str>, proto: u32, done: bool }
 
 struct Request {
+    durable: DurableOptions = DurableOptions {}
     command: str
     sources: Vec<Fragment>
     /// Operands before any source: targets of the discovered build file.
@@ -119,7 +120,8 @@ fn wants_value(name: str) -> bool {
     false
 }
 
-const FLAGS_WITH_VALUES: [str; 27] = [
+const FLAGS_WITH_VALUES: [str; 29] = [
+    "--pool", "--allow-replay",
     "-f", "--file", "-c", "--command", "-C", "--directory", "-j", "--jobs", "--define", "--set", "--env", "-l", "--lang", "--entry", "--capture-limit",
     "--log-limit", "--timeout", "--retry", "--tool", "--shell", "--color", "--diagnostic-format", "-o", "--output", "--depth", "--comment", "--cache-dir",
 ]
@@ -178,6 +180,7 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
     }
     let known = false
     if at + 1 < argv.len() { match argv[at + 1] {
+        "status" | "resume" | "retry" => { known = true }
         "build" | "run" | "list" | "plan" | "cat" | "render" | "inputs" | "outputs" | "span" | "tools" | "pick" | "clean" | "expr" | "fmt" | "parse" | "help" | "cache" | "kash" | "shell" => { known = true }
         _ => {}
     } }
@@ -215,6 +218,12 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
     if k < argv.len() && argv[k] == "do" {
         q.command = if k + 1 < argv.len() { argv[k + 1].clone() } else { "help" }
         k += 2
+    }
+    if q.command == "status" { return (run_status(plain_arguments(argv, k), json), false) }
+    if q.command == "resume" || q.command == "retry" {
+        q.durable.mode = q.command.clone()
+        q.command = "build"
+        q.ruled = true
     }
     if q.command == "span" { q.query.depth = 1 }
     let lang: Option<Lang> = .None
@@ -270,6 +279,11 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
             break
         }
         if a == "-" || !a.starts_with("-") {
+            if q.durable.recovering() && q.durable.id.is_empty() {
+                if !run_id(a) { return q.refuse(json, "OPT_VALUE_INVALID", "invalid durable run ID") }
+                q.durable.id = a
+                continue
+            }
             if a.starts_with("env/") && a.contains("=") {
                 let .Some(v) = assignment(a[4..].clone()) else { return q.refuse(json, "OPT_VALUE_INVALID", "environment assignment must be env/NAME=VALUE") }
                 q.env.push(v)
@@ -303,6 +317,15 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
             for f in ["--jobs", "--directory", "--log-limit", "--timeout", "--retry", "--capture-limit", "--shell", "--env"] { if f == a { return q.refuse(json, "OPT_VALUE_INVALID", "empty value for $a") } }
         }
         match a {
+            "--durable" if q.durable.mode.is_empty() && q.command == "build" => {
+                q.durable.mode = "new"
+                q.ruled = true
+                continue
+            }
+            "--failed" if q.durable.mode == "retry" => {
+                q.durable.failed = true
+                continue
+            }
             "-n" | "--dry-run" => {
                 q.opt.dry = true
                 continue
@@ -425,7 +448,15 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
                 if v.is_empty() { return q.refuse(json, "OPT_VALUE_INVALID", "empty value for $a") }
                 q.dir = v
             }
+            "--allow-replay" if q.durable.mode == "retry" => {
+                if !run_id(v) || !q.durable.allow.is_empty() { return q.refuse(json, "OPT_VALUE_INVALID", "expected one replay approval") }
+                q.durable.allow = v
+            }
+            "--pool" => {
+                if !q.durable.add_pool(v) { return q.refuse(json, "OPT_VALUE_INVALID", "expected distinct --pool NAME=N with N positive") }
+            }
             "-j" | "--jobs" if q.command != "render" => {
+                q.durable.jobs_set = true
                 if q.command == "cat" && parse_int(v).is_none() { return q.refuse(json, "OPT_VALUE_INVALID", "invalid numeric option value") }
                 let n = parse_int(v) ?? 0
                 if n < 1 { return q.refuse(json, "OPT_VALUE_INVALID", "jobs must be a positive integer") }
@@ -498,6 +529,15 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
             }
         }
     }
+    if q.durable.recovering() && q.durable.id.is_empty() { return q.refuse(json, "OPT_NO_VALUE", "expected durable run ID") }
+    if q.durable.mode == "retry" && q.durable.failed == !q.durable.allow.is_empty() { return q.refuse(json, "OPT_CONFLICT", "choose --failed or --allow-replay NODE") }
+    if !q.durable.mode.is_empty() {
+        if q.opt.retry != 0 || q.opt.watch >= 0 || q.opt.force || q.interactive || count > 1 || q.args.len() > 0 || q.opt.dry && q.durable.recovering() {
+            return q.refuse(json, "OPT_CONFLICT", "durable execution requires a finite single-project build without --force or --retry")
+        }
+        for f in files { if f.1 == "-" { return q.refuse(json, "OPT_CONFLICT", "durable builds require persistent sources") } }
+        for s in q.sources { if s.inline || s.lang != Lang.Km { return q.refuse(json, "OPT_CONFLICT", "durable builds require persistent Kame sources") } }
+    } else if !q.durable.pools.is_empty() { return q.refuse(json, "OPT_CONFLICT", "--pool requires durable execution") }
     if q.login && lang is .Some(l) && l != Lang.Kash || q.login && lang.is_none() && !q.interactive { return q.refuse(json, "OPT_CONFLICT", "--login requires --lang kash") }
     if q.interactive {
         for f in files { if f.1 == "-" { return q.refuse(json, "OPT_CONFLICT", "--interactive reads entries from stdin; it cannot also load source from stdin") } }
@@ -565,7 +605,7 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
             }
         }
         // Naming the sources makes it a session: values are entries too.
-        if explicit {
+        if explicit && q.durable.mode.is_empty() {
             q.command = "run"
             q.built = true
         } else if q.print { return q.refuse(json, "OPT_UNKNOWN", "unknown option: --print-result") }
@@ -1207,7 +1247,16 @@ fn Request.options(q: Request, quiet: bool) -> Options {
 fn Vm.build(mut vm: Vm, q: Request, roots: Vec<(str, Vec<(str, str)>)>, last: bool) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let e: reactive.Engine<Val, u32> = reactive.Engine.new()
     let b = Build.new(q.options(false))
+    b.journal.options = q.durable.clone()
+    if !q.durable.mode.is_empty() && !q.opt.dry {
+        if !b.open_run(mut vm, q, roots)? { return true }
+    }
     let r = try b.run(mut vm, mut e, roots)
+    let saved = b.close_run(vm, r is .Ok(true) && vm.watch.stop == 0)
+    if !saved {
+        b.leave_producers()
+        fail vm.err("RUN_IO", "could not commit durable run", 0)
+    }
     if r is .Err(x) {
         b.leave_producers()
         fail x

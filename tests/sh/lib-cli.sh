@@ -56,13 +56,12 @@ function cli_require_tools {
 
 # Function: cli_sources_newer BINARY
 # Reports success (0) when a native build input is newer than BINARY.
-# build.sh fills in kame/version.blood while it runs, so that file does not count.
 function cli_sources_newer {
 	local binary="$1"
 	[ ! -x "$binary" ] || [ -n "$(
-		find "$CLI_ROOT"/{workspace.blood,build.sh,VERSION,kame,reactive} \
-			-type f -newer "$binary" ! -name version.blood \
-			\( -name '*.blood' -o -name build.sh -o -name VERSION \) -print -quit 2>/dev/null
+		find "$CLI_ROOT"/{workspace.blood,VERSION,kame,reactive} \
+			-type f -newer "$binary" \
+			\( -name '*.blood' -o -name VERSION \) -print -quit 2>/dev/null
 	)" ]
 }
 
@@ -87,8 +86,14 @@ function cli_build {
 	if [ "${TEST_VERBOSE:-0}" != 1 ] && [ -n "${TEST_PATH:-}" ]; then
 		build_log="$TEST_PATH/cli-build.log"
 	fi
-	# build.sh serializes concurrent builds.
-	if ! "$CLI_ROOT/build.sh" --output "$CLI_BIN" >"$build_log" 2>&1; then
+	# Concurrent tests build once. A binary that is current by content keeps its
+	# time, so it is marked as newer than the sources.
+	mkdir -p "$CLI_ROOT/build"
+	if ! (
+		flock 9
+		! cli_sources_newer "$CLI_BIN" ||
+			{ env -u KAME -u MAKEFLAGS make -s -C "$CLI_ROOT" dist/kame && touch "$CLI_BIN"; } 9>&-
+	) 9>"$CLI_ROOT/build/.cli-build.lock" >"$build_log" 2>&1; then
 		if [ "$build_log" != "/dev/stderr" ] && [ -s "$build_log" ]; then
 			test_log "$(cat "$build_log")"
 		fi

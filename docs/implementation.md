@@ -13,7 +13,7 @@ It replaces an implementation in Go, whose last revision is commit `80552207`;
 "Go" below means that one. For setup and checks see
 [Contributing](ref-contributing.md).
 
-`--version` names the revision that `build.sh` was started from. A plain
+`--version` names the revision that the Kamefile built it from. A plain
 `blood build` says `unknown`. Started as `kash`, the executable runs scripts, or
 a shell on a terminal; started as `kame`, it builds. `tools/width.py` writes
 `kame/width.blood`, the widths of characters.
@@ -34,7 +34,7 @@ a shell on a terminal; started as `kame`, it builds. `tools/width.py` writes
 | `kame/foreign`, `relay` | Bash sessions kept by `source bash FILE as NAME`; nonblocking standard streams |
 | `kame/run`, `main`, `caps`, `os`, `platform` | Command line, permissions, system calls |
 | `kame/syntax*`, `format` | The full syntax tree, for `do fmt` and `do parse` |
-| `wasm/` | The runner on Node (`build.sh`, `host.mjs`, `claims.mjs`, `kame-cli.mjs`, joined by `pack.mjs`; `windows.mjs`, `kame.cmd` and `bundle.sh` for Windows), and formatting and parsing for JavaScript (`kame.mjs`) |
+| `wasm/` | The runner on Node (`link.sh`, `host.mjs`, `claims.mjs`, `kame-cli.mjs`, joined by `pack.mjs`; `windows.mjs`, `kame.cmd` and `bundle.sh` for Windows), and formatting and parsing for JavaScript (`kame.mjs`) |
 
 ### The engine
 

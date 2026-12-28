@@ -5,6 +5,9 @@ struct CommandInfo { name: str, usage: str, summary: str }
 
 fn commands() -> Vec<CommandInfo> {
     let out: Vec<CommandInfo> = []
+    out.push(CommandInfo { name: "status", usage: "kame do status [--json] [RUN]", summary: "inspect durable runs without loading project code" })
+    out.push(CommandInfo { name: "resume", usage: "kame do resume [OPTIONS] RUN [TARGET...]", summary: "continue unfinished work with the original targets and settings" })
+    out.push(CommandInfo { name: "retry", usage: "kame do retry (--failed | --allow-replay NODE) [OPTIONS] RUN [TARGET...]", summary: "retry exhausted safe recipes or authorize one reviewed replay" })
     out.push(CommandInfo { name: "run", usage: "kame do run [OPTIONS] INPUT... [-- ARG...]", summary: "execute ordered source fragments in one session" })
     out.push(CommandInfo { name: "kash", usage: "kame do kash [OPTIONS] INPUT... [-- ARG...]", summary: "execute Kash source (alias for do run --lang kash)" })
     out.push(CommandInfo { name: "shell", usage: "kame do shell [OPTIONS] [FILE.kash [ARG...]]", summary: "run a Kash source or start the interactive shell" })
@@ -35,6 +38,7 @@ pub fn help_text(topic: str) -> str {
         b.push("Kamefile, Makefile.km, make.km, src/km/main.km")
         b.push(".\nWithout targets, select default; without a source or arguments, show help.\n\nBuild options:\n")
         b.push(BUILD_HELP)
+        b.push("      --durable           journal a finite build under .kame/runs (Linux)\n      --pool NAME=N       limit concurrent durable recipes in a pool\n")
         b.push("\nExplicit execution: -l, --lang km|kash|expr; --entry NAME; --print-result.\nCapability grants: --allow-read[=ROOTS], --allow-write[=ROOTS], --allow-run[=ROOTS], --allow-env[=NAMES]. Use --no-default-grants for explicit grants only.\n")
     } else if topic != "do" {
         for c in commands() {

@@ -86,7 +86,8 @@ available. Kame cannot guarantee exactly-once external effects.
 For manual work with an unknown outcome, show `needs-review` and block its
 dependents. `kame do retry --allow-replay NODE RUN TARGET...` authorizes
 one further attempt of that specific failed, uncertain or invalidated instance after
-operator reconciliation. Use the opaque node ID from status. Bind approval
+operator reconciliation. Use the attempt-specific node ID shown after
+`--allow-replay` in status (`approval` in JSON). Bind approval
 to the current attempt and fingerprint, consume it durably before dispatch
 and reject stale approvals. `--failed` alone never grants this permission.
 There is no command to manufacture a successful result.

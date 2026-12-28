@@ -324,7 +324,8 @@ fn Build.unpark(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) -> b
         let said = p.said
         if b.locked(mut vm, p.task, p.since, mut said) {
             any = true
-            b.perform(mut vm, mut e, p.task)
+            if b.journal.fd >= 0 && p.task.work == Work.Start { b.starts.push(p.task) }
+            else { b.perform(mut vm, mut e, p.task) }
         } else { b.parked.push(Parked { task: p.task, since: p.since, said }) }
     }
     if b.parked.is_empty() { vm.watch.screen.blocked = .None }
@@ -386,17 +387,18 @@ fn Build.recall(mut b: Build, vm: Vm, i: u64) needs { Posix, std.os.Libc } {
     b.damaged = false
 }
 
-fn store_task(key: str, line: str) needs { Posix, std.os.Libc } {
+fn store_task(key: str, line: str) -> bool needs { Posix, std.os.Libc } {
     let sum = std.text.to_hex(std.crypto.sha256(std.bytes.of_str(line)).to_vec())
     let own = task_file(key)
-    if !write_atomic(own, std.bytes.of_str("$RECORD $sum\n$line")) { return }
+    if !write_atomic(own, std.bytes.of_str("$RECORD $sum\n$line")) { return false }
     // The oldest records make room.
     let all: Vec<(i64, str)> = []
     for x in list_folder(TASKS) ?? [] {
         let path = "$TASKS/${x.name}"
         if path != own && link_meta(path) is .Some(m) && m.is_file() { all.push((m.mtime, path)) }
     }
-    if all.len() < MAX_RECORDS { return }
+    if all.len() < MAX_RECORDS { return true }
     all.sort()
     for k in 0..all.len() + 1 - MAX_RECORDS { std.os.unlink_quiet(all[k].1) }
+    true
 }

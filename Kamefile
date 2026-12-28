@@ -42,13 +42,14 @@ configured[primary alias] = if blank?[primary] then alias else primary
 # --- Source sets ------------------------------------------------------------
 #
 # Globs are tracked, so adding or removing a source invalidates consumers.
-# build.sh fills in kame/version.blood while it runs, so that file is no input.
 
 KAME_INPUTS = concat[[
     ./workspace.blood,
-    ./build.sh,
     ./VERSION,
-] filter-out[./kame/version.blood files[./kame/*.blood]] files[./reactive/*.blood]]
+] files[./kame/*.blood] files[./reactive/*.blood]]
+
+# The JavaScript formatter and parser, see wasm/kame.mjs.
+LANGUAGE_SOURCES = files[./wasm/*.blood]
 
 RUNNER_SOURCES = [
     ./wasm/pack.mjs,
@@ -193,12 +194,50 @@ build : dist
 
 dist : ./dist/kame ./dist/kash
 
+# --- Stamped sources --------------------------------------------------------
+#
+# Binaries are built from a copy of the sources whose version.blood names the
+# version and the revision. Its own .blood store stays, so builds are incremental.
+
+STAMPED = "./build/stamped"
+
+# A shell, because git, jj or the repository may be missing.
+source-revision[] = line[$(sh -c "git rev-parse --short=12 HEAD 2>/dev/null || jj log --ignore-working-copy --no-graph -r @ -T 'commit_id.short(12)' 2>/dev/null || echo unknown")]
+
+./build/stamped/kame/version.blood : KAME_INPUTS LANGUAGE_SOURCES
+	version := strip[text[read[./VERSION]]]
+	if not[match?[pattern["{name:~[0-9A-Za-z.-]+}"] version]]
+		fail!["invalid version in VERSION: ${version}"]
+	revision := source-revision[]
+	$ rm -rf $STAMPED/kame $STAMPED/reactive $STAMPED/wasm
+	$ mkdir -p $STAMPED/kame $STAMPED/reactive $STAMPED/wasm
+	$ cp ./workspace.blood $STAMPED
+	$ cp ${files[./kame/*.blood]} $STAMPED/kame
+	$ cp ${files[./reactive/*.blood]} $STAMPED/reactive
+	$ cp $LANGUAGE_SOURCES $STAMPED/wasm
+	$ sed -e "s/^pub const VERSION: str = .*/pub const VERSION: str = \"${version}\"/" -e "s/^const REVISION: str = .*/const REVISION: str = \"${revision}\"/" -e "s/^const BUILD_MODE: str = .*/const BUILD_MODE: str = \"release\"/" ./kame/version.blood > $outputs[0]
+
+# Builds ENTRY into OUTPUT, which is replaced only once complete: it may be
+# the Kame that runs this. OPTIONS go to `blood build`. Blood compiles one object
+# at a time unless told otherwise: KAME_BLOOD_JOBS, by default one per processor.
+KAME_BLOOD_JOBS ?= ""
+BLOOD_JOBS ?= ""
+
+blood-build[entry output options] =
+	jobs := configured[KAME_BLOOD_JOBS BLOOD_JOBS]
+	env.BLOOD_JOBS <- if blank?[jobs] then line[$(sh -c "getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1")] else jobs
+	target := abspath[output]
+	$ mkdir -p $dirname[target]
+	with cwd=$STAMPED
+		$ blood build $entry --release $options -o ${target}.new
+	$ mv -f ${target}.new $target
+
 # --- Native binaries --------------------------------------------------------
 #
 # Blood 0.0.19 links release builds only, so there is one native binary.
 
-./dist/kame : KAME_INPUTS
-	$ ./build.sh --output ./dist/kame
+./dist/kame : KAME_INPUTS ./build/stamped/kame/version.blood
+	blood-build["kame.main" outputs[0] []]
 
 # The same binary under its interpreter name: `kash FILE` runs Kash, and bare
 # `kash` on a terminal starts the interactive REPL. A relative link keeps the
@@ -215,15 +254,18 @@ host-arch[] = get[lowercase[line[$(uname -m)]] RELEASE_ARCHES]
 # Release binaries. Blood compiles for both, and needs a C compiler of the other
 # architecture to link: name it in KAME_CROSS_CC.
 KAME_CROSS_CC ?= ""
+CROSS_CC ?= ""
 
-./dist/kame-linux-{arch:~x86_64|arm64} : KAME_INPUTS
-	$ mkdir -p ./dist
+./dist/kame-linux-{arch:~x86_64|arm64} : KAME_INPUTS ./build/stamped/kame/version.blood
 	if arch == host-arch[]
-		$ ./build.sh --output $outputs[0]
+		blood-build["kame.main" outputs[0] []]
 	else
-		if blank?[KAME_CROSS_CC]
+		cross_cc := configured[KAME_CROSS_CC CROSS_CC]
+		if blank?[cross_cc]
 			fail!["set KAME_CROSS_CC to a C compiler for ${arch} Linux"]
-		$ BLOOD_CC=$KAME_CROSS_CC BLOOD_RELEASE_CC=$KAME_CROSS_CC ./build.sh --stamp blood build kame.main --release --target $BLOOD_TARGETS[arch] -o $outputs[0]
+		env.BLOOD_CC <- cross_cc
+		env.BLOOD_RELEASE_CC <- cross_cc
+		blood-build["kame.main" outputs[0] ["--target", BLOOD_TARGETS[arch]]]
 
 # Preserve a host-native CLI under a stable release platform identifier.
 ./dist/native/{platform}/kame : ./dist/kame
@@ -246,8 +288,32 @@ dist-native : ./dist/kame
 # Needs wasm-ld (LLVM) and wasm-opt (binaryen); KAME_WASM_LD and KAME_WASM_OPT
 # name them when they are not on PATH.
 
-./dist/kame.wasm : KAME_INPUTS ./wasm/build.sh ./wasm/link.sh
-	$ ./wasm/build.sh
+KAME_WASM_LD ?= ""
+WASM_LD ?= ""
+KAME_WASM_OPT ?= ""
+WASM_OPT ?= ""
+
+WASM_TARGET = ["--target", "wasm32-unknown-unknown"]
+
+# The calls that may wait: `GIVES_WAY` in wasm/host.mjs, and `fork`.
+WASM_WAITS = ["fork", "host_read", "host_write", "poll", "host_wait", "nanosleep", "flock", "fcntl", "sigwait", "open", "openat", "host_clock", "sigpending"]
+
+WASM_FEATURES = ["bulk-memory", "bulk-memory-opt", "sign-ext", "simd", "nontrapping-float-to-int", "mutable-globals", "multivalue", "reference-types"]
+
+wasm-ld[] = configured[configured[KAME_WASM_LD WASM_LD] "wasm-ld"]
+
+wasm-opt[] = configured[configured[KAME_WASM_OPT WASM_OPT] "wasm-opt"]
+
+./dist/kame.wasm : KAME_INPUTS ./build/stamped/kame/version.blood ./wasm/link.sh
+	env.KAME_WASM_LD <- wasm-ld[]
+	env.BLOOD_WASM_LD <- abspath["./wasm/link.sh"]
+	blood-build["kame.main" "./build/kame.wasm" WASM_TARGET]
+	defer $ rm -f ./build/kame.wasm
+	waits := join["," map[([name] => "env.${name}") WASM_WAITS]]
+	features := map[([name] => "--enable-${name}") WASM_FEATURES]
+	optimizer := wasm-opt[]
+	$ $optimizer ./build/kame.wasm -O2 --asyncify "--pass-arg=asyncify-imports@${waits}" $features -o ./dist/kame.wasm.new
+	$ mv -f ./dist/kame.wasm.new ./dist/kame.wasm
 
 ./dist/kame.js : RUNNER_SOURCES
 	$ mkdir -p ./dist
@@ -258,10 +324,9 @@ wasm : ./dist/kame.wasm
 dist-wasm : ./dist/kame.wasm ./dist/kame.js
 
 # Formats and parses sources from JavaScript, see wasm/kame.mjs.
-LANGUAGE_SOURCES = files[./wasm/*.blood]
-
-./dist/kame-language.wasm : KAME_INPUTS LANGUAGE_SOURCES ./wasm/language.sh
-	$ ./wasm/language.sh
+./dist/kame-language.wasm : KAME_INPUTS LANGUAGE_SOURCES ./build/stamped/kame/version.blood
+	env.BLOOD_WASM_LD <- wasm-ld[]
+	blood-build["kame_wasm" outputs[0] concat[WASM_TARGET ["--emit", "cdylib"]]]
 
 # --- Windows ----------------------------------------------------------------
 

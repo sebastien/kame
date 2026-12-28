@@ -41,6 +41,7 @@ struct Why { code: str, message: str, kind: str = "", name: str = "", aspect: st
 struct Item { kind: u8, name: str, id: str }
 
 struct Inst {
+    policy: Policy = Policy {}
     target: u32 = NONE
     key: str
     /// `NONE` for a source file, whose `name` is its absolute path.
@@ -128,6 +129,7 @@ struct Child {
     blocked: u64
     error: bool
     again: bool
+    retry_status: i64 = 0
     /// How far a service is; `None` for other recipes.
     phase: Phase = Phase.None
     probe: Probe = Probe {}
@@ -149,6 +151,7 @@ struct Stamp { size: u64, mtime: i64, ctime: i64, ino: u64, id: str }
 pub struct Options { pub jobs: u64, pub dry: bool, pub force: bool, pub verbose: bool, pub quiet: bool, pub watch: i64, pub retry: u64, pub shell: Vec<str>, pub logs: u64 = 65536, pub timeout: u64 = 0, pub limited: bool = false, pub who: str = "kame" }
 
 pub struct Build {
+    journal: Journal = Journal {}
     /// The mistake that ended the build.
     fatal: Option<Err> = .None
     env_ids: Map<str, str> = Map.new()
@@ -593,7 +596,7 @@ fn Build.push(mut b: Build, mut e: reactive.Engine<Val, u32>, job: reactive.Job,
     b.ids += 1
     let t = Task { inst, work, job, id: b.ids }
     e.submit(job, b.ids)
-    if work == Work.Start { b.starts.push(t) } else { b.queue.push(t) }
+    if work == Work.Start || work == Work.Resume && b.journal.fd >= 0 { b.starts.push(t) } else { b.queue.push(t) }
 }
 
 fn Build.fail(mut b: Build, mut e: reactive.Engine<Val, u32>, job: reactive.Job, inst: u32) -> reactive.Poll {
@@ -648,6 +651,7 @@ fn Build.digest(mut b: Build, path: str) -> str needs { std.sys.Env, Posix, std.
 fn Build.measure(mut b: Build, path: str) -> str needs { std.sys.Env, Posix, std.os.Libc, std.sys.Clock } {
     let .Some(m) = meta(path) else { return "-" }
     if m.is_dir() { return "dir" }
+    if b.journal.options.recovering() { return file_digest(path, m.size) }
     if b.stamps.lookup(path) is .Some(s) {
         if s.size == m.size && s.mtime == m.mtime && s.ctime == m.ctime && s.ino == m.ino { return s.id.clone() }
     }
@@ -805,10 +809,10 @@ fn Build.persist(mut b: Build) needs { Posix, std.os.Libc } {
         b.log = all
         b.torn = false
     }
-    let _ = write_fd(fd, b.log.view_of())
+    let ok = write_fd(fd, b.log.view_of()) && (b.journal.fd < 0 || (try std.os.Libc.fsync(fd)) is .Ok(_))
     let file = std.os.from_raw(fd)
     std.os.close_quiet(move file)
-    b.log.clear()
+    if ok { b.log.clear() }
 }
 
 /// Identity of a definition: its value, or its source text for functions.
@@ -1391,10 +1395,20 @@ fn Build.settings(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.
         let text = std.bytes.Bytes.new()
         let _ = vm.h.push_source(mut text, v)
         print.push("\n${text.to_str() ?? ""}")
+        b.insts[i].policy = Policy {}
+        let retry_setting = false
         for k in 0..vm.h.recs[id.to_u64()].keys.len() {
             let key = vm.h.names[vm.h.recs[id.to_u64()].keys[k].to_u64()].clone()
             let x = vm.h.recs[id.to_u64()].vals[k]
             match key {
+                "pool" | "retry" | "replay" | "timeout-ms" if !b.journal.options.mode.is_empty() && !b.is_service(vm, i) => {
+                    if key == "retry" { retry_setting = true }
+                    if !b.insts[i].policy.read_setting(vm, key, x) {
+                        fail vm.err("EXPR_INVALID", "invalid durable setting: $key", vm.rules[r].pos)
+                    }
+                    let value = std.bytes.Bytes.new()
+                    if vm.h.push_source(mut value, x) { print.push("\n$key=${std.text.from_utf8_lossy(value.view_of())}") }
+                }
                 "shell" => {
                     shell = x
                     given = true
@@ -1443,6 +1457,10 @@ fn Build.settings(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.
                 _ => { if b.is_service(vm, i) { fail vm.service_problem("unknown service setting: $key") } }
             }
         }
+        if retry_setting && !b.insts[i].policy.safe { fail vm.err("EXPR_INVALID", "retry requires safe replay", vm.rules[r].pos) }
+        let pool = b.insts[i].policy.pool.clone()
+        if !pool.is_empty() && !b.journal.options.pools.contains_str(pool) { fail vm.err("EXPR_INVALID", "missing --pool limit for $pool", vm.rules[r].pos) }
+        if b.journal.fd >= 0 && (tty || foreground) { fail vm.err("OPT_CONFLICT", "durable recipes cannot borrow the terminal", vm.rules[r].pos) }
         vm.stack.truncate(vm.stack.len() - 1)
     }
     if !given && vm.h.name_ids_find("SHELL") is .Some(id) && vm.g.find(0, id) is .Some(k) {
@@ -1643,7 +1661,7 @@ fn Build.fresh(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, i: u6
         b.explain(mut vm, i, "reevaluate", Why { code: "guard-changed", message: "source/context guard changed" })
         old[0] = Item { kind: 'f', name: b.guard(vm), id: old[0].id.clone() }
         let key = b.record_key(vm, i)
-        if file { b.save_line(record_line(key, old)) } else { store_task(key, record_line(key, old)) }
+        if file { b.save_line(record_line(key, old)) } else { let _ = store_task(key, record_line(key, old)) }
         b.records.insert(key, old.clone())
     }
     true
@@ -1926,7 +1944,7 @@ fn Build.start(mut b: Build, mut vm: Vm, t: Task) -> bool needs { std.sys.Env, s
     b.insts[i].reads.clear()
     b.insts[i].logs.clear()
     for w in b.insts[i].wants { if !w.order && !w.symbol { b.insts[i].reads.push((w.path.clone(), stamp_of(w.path))) } }
-    if b.start_direct(mut vm, t) { return true }
+    if b.journal.fd < 0 && b.start_direct(mut vm, t) { return true }
     let link = vm.pipe(vm.rules[r].pos)?
     let reply = vm.pipe(vm.rules[r].pos)?
     // A child starts with a copy of the page tables of the whole graph.
@@ -1942,6 +1960,12 @@ fn Build.start(mut b: Build, mut vm: Vm, t: Task) -> bool needs { std.sys.Env, s
     let pid = vm.fork(vm.rules[r].pos)?
     if pid == 0 {
         if apart { let _ = Posix.setpgid(0, 0) }
+        // Keep the writer lease across exec even if the parent is killed.
+        // Only the lease is inherited, never the journal descriptor.
+        if b.journal.lock >= 0 {
+            let _ = Posix.close(b.journal.fd)
+            if (try Posix.dup(b.journal.lock)) is .Err(_) { quit(1) }
+        }
         let _ = Posix.close(link.read)
         let _ = Posix.close(reply.write)
         vm.behind_screen(b.insts[i].name, view)
@@ -1970,6 +1994,10 @@ fn Build.child(mut b: Build, mut vm: Vm, i: u64, link: i32, reply: i32) needs { 
     if b.is_service(vm, i) { vm.supervise_service(link, reply, b.insts[i].service.grace, vm.rules[b.insts[i].rule.to_u64()].pos) }
     if b.ledger >= 0 { let _ = Posix.close(b.ledger) }
     if b.is_service(vm, i) { vm.each = 0 } else if vm.each > 0 { vm.deadline = now_ns() + vm.each }
+    if b.insts[i].policy.timeout > 0 {
+        let end = now_ns() + b.insts[i].policy.timeout * 1000000
+        if vm.deadline == 0 || end < vm.deadline { vm.deadline = end }
+    }
     if !b.is_service(vm, i) {
         hold_outputs(b.held_names(vm, i))
     }
@@ -2014,7 +2042,8 @@ fn Build.child(mut b: Build, mut vm: Vm, i: u64, link: i32, reply: i32) needs { 
         let text = if vm.errs.all[e.id.to_u64()].code.is_empty() { "" } else { b.diagnose(mut vm, i, e) }
         // Mistakes in the source fail the same way again.
         let again = vm.errs.all[e.id.to_u64()].code != "PARSE_ERR" && vm.errs.all[e.id.to_u64()].code != "EXEC_CANCELLED"
-        let _ = write_fd(link, "E\t${escape(text)}\t${if again { "1" } else { "0" }}\t${if vm.errs.all[at].exited { 0 } else { vm.errs.all[at].status }}\n")
+        let reason = if vm.errs.all[at].code == "RECIPE_TIMEOUT" { "timeout" } else { "${vm.errs.all[at].status}" }
+        let _ = write_fd(link, "E\t${escape(text)}\t${if again { "1" } else { "0" }}\t${if vm.errs.all[at].exited { 0 } else { vm.errs.all[at].status }}\t$reason\n")
     }
 }
 
@@ -2173,7 +2202,9 @@ fn Build.accept(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.Li
     }
     for x in b.insts[i].logs { items.push(x.clone()) }
     let key = b.record_key(vm, i)
-    if file { b.save_line(record_line(key, items)) } else { store_task(key, record_line(key, items)) }
+    if file { b.save_line(record_line(key, items)) } else if !store_task(key, record_line(key, items)) && b.journal.fd >= 0 {
+        fail vm.err("RUN_IO", "cannot publish task record", 0)
+    }
     b.records.insert(key, move items)
 }
 
@@ -2264,9 +2295,12 @@ fn Build.carry_out(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t
             } else if vm.text && r is .Ok(_) { let _ = write_fd(2, "started [${b.insts[i].name}]\n") }
             if r is .Ok(_) && b.is_service(vm, i) { b.service_state(mut vm, i, "provisioning") }
             if r is .Ok(_) { r = try b.plan(mut vm, mut e, t.inst) }
+            if b.journal.fd >= 0 && r is .Ok(_) && !b.is_service(vm, i) {
+                r = try b.pending_node(mut vm, e, i)
+            }
             vm.unscope(kept)
             vm.frozen = 0
-            if r is .Err(x) && x.id.to_u64() < vm.errs.all.len() && vm.errs.all[x.id.to_u64()].fatal {
+            if r is .Err(x) && x.id.to_u64() < vm.errs.all.len() && (vm.errs.all[x.id.to_u64()].fatal || b.journal.fd >= 0) {
                 b.fatal = .Some(x)
                 b.starts.clear()
                 b.queue.clear()
@@ -2290,6 +2324,7 @@ fn Build.carry_out(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t
             let keep = b.insts[i].items.clone()
             let kept = vm.scope_env(b.insts[i].env)
             let r = try b.fresh(mut vm, mut e, i)
+            if r is .Ok(fresh) && b.journal.fd >= 0 { r = try b.reconcile(mut vm, i, fresh, keep.len()) }
             vm.unscope(kept)
             vm.restore(saved)
             if r is .Ok(true) {
@@ -2308,10 +2343,15 @@ fn Build.carry_out(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t
             b.explain_start(mut vm, i)
             b.drop_unwanted(mut vm)
             if b.is_service(vm, i) && b.adopt(mut vm, mut e, t) { return }
+            if (try b.checkpoint(mut vm, i, "running")) is .Err(err) {
+                b.finish_task(mut vm, mut e, t, .Err(err))
+                return
+            }
             let r = try b.start(mut vm, t)
             vm.restore(saved)
             if r is .Ok(true) { return }
             if r is .Err(x) {
+                if x.id != NEEDING { let _ = try b.checkpoint(mut vm, i, "failed") }
                 let keep = b.insts[i].items.clone()
                 b.finish_task(mut vm, mut e, t, .Err(x))
                 b.insts[i].items = keep
@@ -2340,6 +2380,7 @@ fn Build.settle(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t: T
     let i = t.inst.to_u64()
     b.verify_inputs(mut vm, i)
     if (try b.accept(mut vm, i)) is .Err(x) {
+        let _ = try b.checkpoint(mut vm, i, "failed")
         b.finish_task(mut vm, mut e, t, .Err(x))
         return
     }
@@ -2347,6 +2388,19 @@ fn Build.settle(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t: T
         let made = b.owned(vm, i)
         for s in b.insts[i].made { if !made.contains(s) { made.push(s.clone()) } }
         b.claim_outputs(mut vm, i, made)
+    }
+    if b.journal.fd >= 0 {
+        b.persist()
+        if !b.log.is_empty() {
+            let err = vm.err("RUN_IO", "cannot publish build records", 0)
+            b.fatal = .Some(err)
+            b.finish_task(mut vm, mut e, t, .Err(err))
+            return
+        }
+        if (try b.checkpoint(mut vm, i, "succeeded")) is .Err(err) {
+            b.finish_task(mut vm, mut e, t, .Err(err))
+            return
+        }
     }
     let v = Val.Int(b.revision(vm, i))
     b.finish_task(mut vm, mut e, t, .Ok(v))
@@ -2403,6 +2457,16 @@ fn Build.message(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, k: 
         }
         "E" => {
             b.running[k].error = true
+            if b.journal.fd >= 0 && f.len() > 4 && b.running[k].phase == Phase.None {
+                let code = if f[4] == "timeout" { 124i64 } else { std.num.max(0i64, parse_int(f[4]) ?? 0) }
+                b.running[k].retry_status = code
+                b.insts[i].policy.record.failure = if f[4] == "timeout" { "timeout" } else if code > 0 { "exit" } else { "recipe" }
+                if f[2] == "1" && b.insts[i].policy.record.used <= b.insts[i].policy.retries &&
+                    (f[4] == "timeout" || b.insts[i].policy.statuses.contains(code)) {
+                    b.running[k].again = true
+                    return
+                }
+            }
             if b.insts[i].tries < b.opt.retry && f.len() > 2 && f[2] == "1" {
                 b.running[k].again = true
                 return
@@ -2487,7 +2551,21 @@ fn Build.wait(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, timeou
             b.service_ended(mut vm, mut e, c, x)
             continue
         }
-        if c.again {
+        if b.journal.fd >= 0 && (c.error || x.status != 0) {
+            b.insts[i].policy.record.status = c.retry_status
+            if c.again {
+                let delay = b.insts[i].policy.backoff()
+                b.insts[i].policy.record.deadline = wall_ns() / 1000000 + delay.to_i64()
+                b.insts[i].policy.due = now_ns() + delay * 1000000
+                if (try b.checkpoint(mut vm, i, "backoff")) is .Ok(_) {
+                    b.insts[i].tries += 1
+                    b.starts.push(t)
+                    continue
+                }
+            }
+            let _ = try b.checkpoint(mut vm, i, if c.error { "failed" } else { "needs-review" })
+        }
+        if c.again && b.journal.fd < 0 {
             b.insts[i].tries += 1
             if (try b.start(mut vm, t)) is .Err(y) {
                 b.insts[i].failed = true
@@ -2530,6 +2608,12 @@ fn Build.report_notes(mut b: Build, mut vm: Vm) needs { std.os.Libc, std.sys.Pro
             continue
         }
         let good = n is .Done(_)
+        if b.journal.fd >= 0 && good && b.insts[i].policy.record.state == "pending" {
+            let _ = try b.checkpoint(mut vm, i, "succeeded")
+        }
+        if !good && b.journal.fd >= 0 && !b.insts[i].failed && b.insts[i].policy.record.number == 0 {
+            let _ = try b.checkpoint(mut vm, i, "blocked")
+        }
         b.finished.insert(b.insts[i].node, true)
         if good { b.complete += 1 } else { b.failures += 1 }
         let took = if b.insts[i].started == 0 { 0 } else { now_ns() - b.insts[i].started }
@@ -2641,6 +2725,10 @@ fn Build.serve(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) needs
         }
         let _ = e.run(mut b)
         b.report_notes(mut vm)
+        if b.journal.fd >= 0 && b.fatal.is_some() {
+            b.halt(mut vm)
+            break
+        }
         if e.eager && b.give_up_failed(mut vm, mut e) { continue }
         if !b.queue.is_empty() {
             for t in std.mem.take(mut b.queue) {
@@ -2653,17 +2741,32 @@ fn Build.serve(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) needs
         // Recipes blocked on a generated file do not hold a job slot.
         let active: u64 = 0
         for c in b.running { if c.blocked == 0 && c.phase != Phase.Ready { active += 1 } }
-        if !b.starts.is_empty() && active < b.opt.jobs && b.running.len() < MAX_JOBS {
-            let t = b.starts[0]
-            b.starts.drop_front(1)
+        let slot: u64 = 0
+        if b.journal.fd >= 0 {
+            let now = now_ns()
+            while slot < b.starts.len() && !b.available(b.starts[slot].inst.to_u64(), now) { slot += 1 }
+        }
+        if slot < b.starts.len() && active < b.opt.jobs && (b.running.len() < MAX_JOBS || b.starts[slot].work == Work.Resume) {
+            let t = b.starts[slot]
+            if slot == 0 { b.starts.drop_front(1) } else { let _ = try b.starts.remove(slot) }
             let said: u64 = 0
             if b.locked(mut vm, t, now_ns(), mut said) { b.perform(mut vm, mut e, t) } else { b.parked.push(Parked { task: t, since: now_ns(), said }) }
             continue
         }
         if b.fatal.is_some() { b.parked.clear() }
         if !b.parked.is_empty() && b.unpark(mut vm, mut e) { continue }
-        if !b.busy() || b.fatal.is_some() && b.running.is_empty() { break }
+        if !b.busy() && b.starts.is_empty() || b.fatal.is_some() && b.running.is_empty() { break }
         let wait = b.service_wait()
+        if b.journal.fd >= 0 && !b.starts.is_empty() {
+            let now = now_ns()
+            for t in b.starts {
+                let due = b.insts[t.inst.to_u64()].policy.due
+                if due > now || due > 0 && b.available(t.inst.to_u64(), now) && active < b.opt.jobs {
+                    let ms = if due > now { ((due - now) / 1000000 + 1).to_i32() } else { 1i32 }
+                    if wait < 0 || ms < wait { wait = ms }
+                }
+            }
+        }
         if vm.watch.on() { wait = if wait < 0 { 200 } else { std.num.min(wait, 200) } }
         if vm.watch.screen.live || vm.watch.screen.bar { wait = if wait < 0 { TICK_MS } else { std.num.min(wait, TICK_MS) } }
         if !b.parked.is_empty() { wait = if wait < 0 { RETRY_MS } else { std.num.min(wait, RETRY_MS) } }
@@ -2758,13 +2861,16 @@ pub fn Build.run(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, roo
     }
     if first is .Some(f) { fail f }
     b.roots = nodes.clone()
-    e.eager = !vm.watch.on() && b.opt.watch < 0
+    e.eager = b.journal.fd < 0 && !vm.watch.on() && b.opt.watch < 0
     vm.open_screen(b.opt, [r.0.clone() for r in roots])
     if vm.watch.screen.begun { b.times = recorded_times() }
     // The settings of every root are checked before the first one has effects.
     for n in nodes {
         let inst = b.index.lookup_str(e.key(n)) ?? NONE
         if inst != NONE { b.insts[inst.to_u64()].claimed = true }
+        if b.journal.fd >= 0 && inst != NONE && b.insts[inst.to_u64()].rule != NONE && b.is_service(vm, inst.to_u64()) {
+            fail vm.err("OPT_CONFLICT", "a durable run requires finite roots", 0)
+        }
         if inst == NONE || b.insts[inst.to_u64()].rule == NONE || vm.rules[b.insts[inst.to_u64()].rule.to_u64()].meta is .Nil { continue }
         let saved = vm.save()
         let r = try b.prepare(mut vm, inst)

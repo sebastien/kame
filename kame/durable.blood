@@ -1,0 +1,564 @@
+// Finite builds: recovery records contain identities, never replayable commands.
+namespace kame
+
+struct DurableOptions {
+    mode: str = ""
+    id: str = ""
+    failed: bool = false
+    allow: str = ""
+    jobs_set: bool = false
+    pools: Map<str, u64> = Map.new()
+}
+
+fn DurableOptions.recovering(o: DurableOptions) -> bool { o.mode == "resume" || o.mode == "retry" }
+
+fn DurableOptions.add_pool(mut o: DurableOptions, text: str) -> bool {
+    let .Some(pair) = assignment(text) else { return false }
+    let n = parse_int(pair.1) ?? 0
+    if n < 1 || !env_name(pair.0) || o.pools.contains_str(pair.0) { return false }
+    o.pools.insert(pair.0.clone(), n.to_u64())
+    true
+}
+
+fn run_id(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for i in 0..32 { if !is_hex(id.byte(i)) { return false } }
+    true
+}
+
+struct Attempt {
+    failure: str = "-"
+    deps: str = "-"
+    proof: str = "-"
+    started: i64 = 0
+    state: str = ""
+    fingerprint: str = "-"
+    number: u64 = 0
+    budget: u64 = 0
+    used: u64 = 0
+    deadline: i64 = 0
+    status: i64 = 0
+    at: i64 = 0
+    pool: str = "-"
+    safe: bool = false
+}
+
+// The stable node identifies the producer. Approval identifies this particular
+// outcome; replaying yesterday's operator command cannot approve today's failure.
+fn Attempt.approval(a: Attempt, run: str, node: str) -> str {
+    if a.state != "needs-review" && (a.safe || (a.state != "failed" && a.state != "running")) { return "" }
+    text_digest("$run:$node:${a.number}:${a.fingerprint}")[..32].clone()
+}
+
+struct Policy {
+    pool: str = ""
+    safe: bool = false
+    retries: u64 = 0
+    delay: u64 = 250
+    maximum: u64 = 30000
+    statuses: Vec<i64> = []
+    timeout: u64 = 0
+    due: u64 = 0
+    node: str = ""
+    record: Attempt = Attempt {}
+}
+
+fn Policy.read_setting(mut p: Policy, vm: Vm, key: str, x: Val) -> bool {
+    if key == "pool" || key == "replay" {
+        let .Str(s) = x else { return false }
+        let name = vm.h.strs[s.to_u64()].clone()
+        if key == "pool" {
+            if !env_name(name) { return false }
+            p.pool = name
+        } else {
+            if name != "manual" && name != "safe" { return false }
+            p.safe = name == "safe"
+        }
+        return true
+    }
+    if key == "timeout-ms" {
+        let .Int(n) = x else { return false }
+        if n <= 0 || n > 2147483647 { return false }
+        p.timeout = n.to_u64()
+        return true
+    }
+    let .Rec(id) = x else { return false }
+    let r = id.to_u64()
+    for k in 0..vm.h.recs[r].keys.len() {
+        let name = vm.h.names[vm.h.recs[r].keys[k].to_u64()].clone()
+        let value = vm.h.recs[r].vals[k]
+        if name == "statuses" {
+            let .List(l) = value else { return false }
+            for v in vm.h.lists[l.to_u64()] {
+                let .Int(status) = v else { return false }
+                if status < 1 || status > 255 { return false }
+                p.statuses.push(status)
+            }
+        } else {
+            let .Int(n) = value else { return false }
+            if n < 0 || n > 2147483647 { return false }
+            match name {
+                "attempts" => { p.retries = n.to_u64() }
+                "backoff-ms" => { p.delay = n.to_u64() }
+                "max-backoff-ms" => { p.maximum = n.to_u64() }
+                _ => { return false }
+            }
+        }
+    }
+    p.delay <= p.maximum
+}
+
+fn Policy.backoff(p: Policy) -> u64 {
+    let delay = p.delay
+    let k: u64 = 1
+    while delay > 0 && delay < p.maximum && k < p.record.used {
+        delay = std.num.min(delay * 2, p.maximum)
+        k += 1
+    }
+    delay
+}
+
+test "durable backoff saturates and pool names are unique" {
+    let p = Policy {}
+    p.record.used = 1
+    assert p.backoff() == 250
+    p.record.used = 2
+    assert p.backoff() == 500
+    p.record.used = 2147483647
+    assert p.backoff() == 30000
+    p.delay = 0
+    assert p.backoff() == 0
+    let o = DurableOptions {}
+    assert o.add_pool("network=2")
+    assert !o.add_pool("network=5")
+    assert !o.add_pool("model=0")
+    assert !run_id("../../outside")
+}
+
+fn Build.checkpoint(mut b: Build, mut vm: Vm, i: u64, state: str) needs { std.os.Libc, Posix, std.sys.Clock } fails { Err } {
+    if b.journal.fd < 0 || b.insts[i].policy.node.is_empty() { return }
+    if state == "running" && vm.rules[b.insts[i].rule.to_u64()].kind == 0 { return }
+    let a = b.insts[i].policy.record.clone()
+    a.state = state.clone()
+    a.at = wall_ns() / 1000000
+    if state == "running" {
+        a.failure = "-"
+        a.started = a.at
+        a.number += 1
+        a.used += 1
+        a.status = 0
+        a.deadline = 0
+    }
+    if state == "failed" && a.failure == "-" { a.failure = "recipe" }
+    if state == "needs-review" { a.failure = "uncertain" }
+    if state == "blocked" { a.failure = "dependency" }
+    if state == "succeeded" || state == "reused" {
+        let key = b.record_key(vm, i)
+        if b.records.lookup_str(key) is .Some(items) { a.proof = text_digest(record_line(key, items)) }
+    }
+    if !b.journal.append(vm, b.insts[i].policy.node, a) {
+        let err = vm.err("RUN_IO", "durable journal write failed", 0)
+        b.fatal = .Some(err)
+        fail err
+    }
+    b.insts[i].policy.record = a
+}
+
+// Engine keys contain declaration indices, which shift when a rule is inserted.
+fn Build.run_node(b: Build, vm: Vm, i: u64) -> str {
+    let x = b.insts[i].rule
+    if x == NONE { return text_digest("input:${b.insts[i].key}")[..32].clone() }
+    let key = if vm.rules[x.to_u64()].flags & 3 == RULE_FILE {
+        "file:${b.record_key(vm, i)}"
+    } else { "task:${b.full_name(vm, i)}" }
+    text_digest(key)[..32].clone()
+}
+
+fn Build.pending_node(mut b: Build, mut vm: Vm, e: reactive.Engine<Val, u32>, i: u64) needs { std.os.Libc, Posix, std.sys.Clock } fails { Err } {
+    let node = b.run_node(vm, i)
+    let deps: Vec<str> = []
+    for w in b.insts[i].wants {
+        if w.node != NONE && b.index.lookup_str(e.key(w.node)) is .Some(k) { deps.push(b.run_node(vm, k.to_u64())) }
+    }
+    b.insts[i].policy.node = node.clone()
+    b.journal.reached.insert(node.clone(), true)
+    if b.journal.nodes.lookup_str(node) is .Some(old) { b.insts[i].policy.record = old.clone() }
+    b.insts[i].policy.record.deps = "-"
+    if !deps.is_empty() { b.insts[i].policy.record.deps = joined(deps, ",") }
+    if !b.journal.nodes.contains_str(node) { b.checkpoint(mut vm, i, "pending")? }
+}
+
+fn Build.reconcile(mut b: Build, mut vm: Vm, i: u64, fresh: bool, planned: u64) -> bool needs { std.os.Libc, Posix, std.sys.Clock } fails { Err } {
+    if b.journal.fd < 0 || b.is_service(vm, i) || vm.rules[b.insts[i].rule.to_u64()].kind == 0 { return fresh }
+    let node = b.insts[i].policy.node.clone()
+    let material = b.insts[i].print.clone()
+    // A cache hit restores observations made by the previous recipe. Only
+    // planned observations and declared input digests exist on a cold run.
+    for k in 0..b.insts[i].items.len() {
+        let item = b.insts[i].items[k].clone()
+        if k < planned || item.kind == 'i' { material.push("\0${item.kind}:${item.name}:${item.id}") }
+    }
+    let hash = text_digest(material)
+    let p = b.insts[i].policy.clone()
+    p.node = node.clone()
+    p.record = Attempt { fingerprint: hash.clone(), deps: p.record.deps.clone(), pool: if p.pool.is_empty() { "-" } else { p.pool.clone() }, safe: p.safe }
+    let decision = "ready"
+    if b.journal.nodes.lookup_str(node) is .Some(old) {
+        p.record.number = old.number
+        p.record.budget = old.budget
+        let same = old.fingerprint == hash
+        let uncertain = old.state == "running" || old.state == "needs-review"
+        if same {
+            p.record.used = old.used
+            p.record.status = old.status
+            p.record.failure = old.failure.clone()
+            p.record.started = old.started
+        } else if old.number > 0 {
+            p.record.budget += 1
+        }
+        if fresh && (old.number == 0 || same && (old.state == "succeeded" || old.state == "reused")) {
+            decision = "reused"
+        } else if (old.state == "running" || old.state == "cancelled") && same && old.safe && p.safe {
+            // Acquiring the inherited OFD lease established that the old
+            // foreground process tree no longer holds the run.
+            if old.used > p.retries {
+                if b.journal.options.failed {
+                    p.record.used = 0
+                    p.record.budget += 1
+                } else { decision = "failed" }
+            }
+        } else if uncertain || old.state == "cancelled" || ((!p.safe || !old.safe) && old.number > 0) {
+            if b.journal.options.allow != node || !same {
+                decision = "needs-review"
+            } else {
+                p.record.used = 0
+                p.record.budget += 1
+            }
+        } else if same && old.state == "failed" {
+            if b.journal.options.failed && p.safe {
+                p.record.used = 0
+                p.record.budget += 1
+            } else { decision = "failed" }
+        } else if same && old.state == "backoff" {
+            p.record.deadline = old.deadline
+            let delay = std.num.max(0i64, old.deadline - wall_ns() / 1000000).to_u64()
+            p.due = now_ns() + std.num.min(delay, p.backoff()) * 1000000
+            decision = "backoff"
+        }
+    } else if fresh { decision = "reused" }
+    b.insts[i].policy = p
+    if decision == "ready" && b.journal.options.allow == node {
+        // Consume approval together with the running record, never in a queued state.
+        return false
+    }
+    b.checkpoint(mut vm, i, decision)?
+    if decision == "failed" { fail vm.err("RUN_FAILED", "retry exhausted node $node with do retry --failed", 0) }
+    if decision == "needs-review" {
+        let approval = b.insts[i].policy.record.approval(b.journal.options.id, node)
+        fail vm.err("RUN_REVIEW", "reconcile effects for $node before using --allow-replay $approval", 0)
+    }
+    decision == "reused"
+}
+
+fn Build.available(b: Build, i: u64, now: u64) -> bool {
+    if b.insts[i].policy.due > now { return false }
+    let pool = b.insts[i].policy.pool.clone()
+    if pool.is_empty() { return true }
+    let limit = b.journal.options.pools.lookup_str(pool) ?? 0
+    let count: u64 = 0
+    for c in b.running {
+        if c.blocked == 0 && b.insts[c.inst.to_u64()].policy.pool == pool { count += 1 }
+    }
+    count < limit
+}
+
+struct Journal {
+    reached: Map<str, bool> = Map.new()
+    revision: str = ""
+    started: i64 = 0
+    options: DurableOptions = DurableOptions {}
+    lock: i32 = -1
+    fd: i32 = -1
+    seq: u64 = 0
+    valid: u64 = 0
+    tag: str = ""
+    state: str = ""
+    limits: str = ""
+    nodes: Map<str, Attempt> = Map.new()
+    broken: bool = false
+}
+
+fn run_folder(id: str, create: bool) -> i32 needs { std.os.Libc, Posix } {
+    if !run_id(id) { return -1 }
+    let .Ok(root) = (try std.os.Libc.open(".", O_RDONLY | directory_flag() | O_CLOEXEC, 0)) else { return -1 }
+    let dir = root
+    for name in [".kame", "runs", id.clone()] {
+        if create {
+            let made = try Posix.mkdirat(dir, c_path(name), 448)
+            if (name == id && made is .Err(_)) || (try std.os.Libc.fsync(dir)) is .Err(_) {
+                let _ = Posix.close(dir)
+                return -1
+            }
+        }
+        let next = open_inside(dir, name, O_RDONLY | directory_flag())
+        let _ = Posix.close(dir)
+        let .Ok(d) = next else { return -1 }
+        dir = d
+        if name == id {
+            let st = std.sys.zero_stat()
+            if (try std.os.Libc.fstat(dir, mut st)) is .Err(_) || std.sys.stat_uid(st) != Posix.geteuid() || std.sys.stat_mode(st).to_u32() & 63 != 0 {
+                let _ = Posix.close(dir)
+                return -1
+            }
+        }
+    }
+    dir
+}
+
+fn Journal.close(mut j: Journal) needs { Posix } {
+    if j.fd >= 0 { let _ = Posix.close(j.fd) }
+    if j.lock >= 0 { let _ = Posix.close(j.lock) }
+    j.fd = -1
+    j.lock = -1
+}
+
+// Each newline commits one checksum-framed record. Never accept a damaged
+// complete frame as a torn tail. A reader leaves an unfinished suffix alone.
+fn Journal.load_run(mut j: Journal, dir: i32) -> bool needs { std.os.Libc, Posix } {
+    let .Ok(m) = stat_inside(dir, "journal") else { return false }
+    if !m.is_file() { return false }
+    // Read a fixed prefix even while another process appends records.
+    let .Ok(fd) = open_inside(dir, "journal", O_RDONLY | O_NONBLOCK) else { return false }
+    let bytes = std.bytes.Bytes.new()
+    if is_private(fd) {
+        while bytes.len() < m.size && read_fd(fd, mut bytes, std.num.min(65536u64, m.size - bytes.len())) > 0 {}
+    }
+    let _ = Posix.close(fd)
+    if bytes.len() != m.size { return false }
+    let .Ok(text) = (try bytes.to_str()) else { return false }
+    for line in text.split("\n") {
+        if j.valid + line.len() >= text.len() { break }
+        if line.len() < 66 || line.byte(64) != ' ' || text_digest(line[65..].clone()) != line[..64] { return false }
+        let f = line[65..].clone().split(" ")
+        j.seq += 1
+        j.valid += line.len() + 1
+        if f.len() != 20 || f[0] != "v1" || f[1] != "${j.seq}" || f[17] != j.options.id || f[18].len() != 64 { return false }
+        if f[12] != "0" && f[12] != "1" || f[11] != "-" && !env_name(f[11]) { return false }
+        if f[14] != "-" { for dep in f[14].split(",") { if !run_id(dep) { return false } } }
+        for k in [2u64, 6, 7, 8, 9, 10, 16] { if (parse_int(f[k]) ?? -1) < 0 { return false } }
+        if f[3] == "-" {
+            if f[5] != "active" && f[5] != "failed" && f[5] != "succeeded" && f[5] != "cancelled" { return false }
+            if j.seq == 1 && f[5] != "active" || f[4].len() != 64 { return false }
+            j.revision = f[18].clone()
+            if j.seq == 1 { j.tag = f[4].clone(); j.started = parse_int(f[2]) ?? 0 }
+            if j.tag != f[4] { return false }
+            j.state = f[5].clone()
+            j.limits = f[13].clone()
+        } else {
+            if !run_id(f[3]) || j.state != "active" || j.revision != f[18] { return false }
+            match f[5] {
+                "pending" | "ready" | "running" | "backoff" | "failed" | "blocked" | "needs-review" | "succeeded" | "reused" | "cancelled" | "retired" => {}
+                _ => { return false }
+            }
+            j.nodes.insert(f[3].clone(), Attempt {
+                failure: f[19].clone(),
+                deps: f[14].clone(), proof: f[15].clone(), started: parse_int(f[16]) ?? 0,
+                at: parse_int(f[2]) ?? 0, fingerprint: f[4].clone(), state: f[5].clone(),
+                number: (parse_int(f[6]) ?? 0).to_u64(), budget: (parse_int(f[7]) ?? 0).to_u64(),
+                used: (parse_int(f[8]) ?? 0).to_u64(), deadline: parse_int(f[9]) ?? 0,
+                status: parse_int(f[10]) ?? 0, pool: f[11].clone(), safe: f[12] == "1",
+            })
+        }
+    }
+    j.seq > 0
+}
+
+fn Attempt.fields(a: Attempt, node: str) -> str {
+    let dependencies = if a.deps == "-" { "" } else { joined([json_text(s) for s in a.deps.split(",")], ",") }
+    "\"node\":${json_text(node)},\"state\":${json_text(a.state)},\"attempt\":${a.number},\"budget\":${a.budget},\"failure\":${json_text(a.failure)},\"status\":${a.status},\"at_ms\":${a.at},\"started_ms\":${a.started},\"retry_ms\":${a.deadline},\"pool\":${json_text(a.pool)},\"dependencies\":[$dependencies]"
+}
+
+fn Journal.append(mut j: Journal, vm: Vm, node: str, a: Attempt) -> bool needs { std.os.Libc, Posix, std.sys.Clock } {
+    if j.broken { return false }
+    let seq = j.seq + 1
+    let line = "v1 $seq ${a.at} $node ${a.fingerprint} ${a.state} ${a.number} ${a.budget} ${a.used} ${a.deadline} ${a.status} ${a.pool} ${if a.safe { "1" } else { "0" }} ${j.limits}"
+    line.push(" ${a.deps} ${a.proof} ${a.started} ${j.options.id} ${j.revision} ${a.failure}")
+    if !write_fd(j.fd, "${text_digest(line)} $line\n") || (try std.os.Libc.fsync(j.fd)) is .Err(_) {
+        j.broken = true
+        return false
+    }
+    j.seq = seq
+    if vm.json {
+        vm.event(if node != "-" { "run-node" } else if a.state == "active" { "run-start" } else { "run-end" },
+            ",\"run\":\"${j.options.id}\",\"sequence\":$seq,${a.fields(node)}")
+    }
+    true
+}
+
+fn Journal.mark_run(mut j: Journal, vm: Vm, state: str) -> bool needs { std.os.Libc, Posix, std.sys.Clock } {
+    let a = Attempt { state: state.clone(), at: wall_ns() / 1000000, fingerprint: j.tag.clone() }
+    j.append(vm, "-", a)
+}
+
+fn Build.close_run(mut b: Build, vm: Vm, good: bool) -> bool needs { std.os.Libc, Posix, std.sys.Clock } {
+    if b.journal.fd < 0 { return true }
+    // Only a complete traversal proves that an old node is no longer needed.
+    if good && b.journal.options.recovering() {
+        let retired: Vec<str> = []
+        b.journal.nodes.for_each { node, a =>
+            if !b.journal.reached.contains_str(node) { retired.push(node.clone()) }
+        }
+        for node in retired {
+            let a = b.journal.nodes.lookup_str(node) ?? Attempt {}
+            a.state = "retired"
+            a.at = wall_ns() / 1000000
+            if !b.journal.append(vm, node, a) { break }
+        }
+    }
+    let ok = b.journal.mark_run(vm, if vm.watch.stop != 0 { "cancelled" } else if good { "succeeded" } else { "failed" })
+    b.journal.close()
+    ok
+}
+
+fn Build.open_run(mut b: Build, mut vm: Vm, q: Request, roots: Vec<(str, Vec<(str, str)>)>) -> bool needs { std.os.Libc, Posix, std.sys.Clock } fails { Err } {
+    if !(std.os.target() is .Linux) { fail vm.err("FEATURE_UNSUP", "durable builds require a Linux lock owner query", 0) }
+    let identity = "v1:$VERSION:${vm.dir}:${q.capture}:${q.opt.timeout}"
+    for s in q.sources {
+        identity.push("\0km:${normalize(absolute(vm.dir, s.name))}")
+        for arg in s.entries { if assignment(arg).is_some() { identity.push("\0override:$arg") } }
+    }
+    for r in roots {
+        identity.push("\0root:${r.0}")
+        for p in r.1 { identity.push("\0arg:${p.0}=${p.1}") }
+    }
+    for group in [q.defines.clone(), q.typed.clone(), q.tools.clone(), q.env.clone()] {
+        identity.push("\0group")
+        for p in group { identity.push("\0${p.0}=${p.1}") }
+    }
+    for s in q.opt.shell { identity.push("\0shell:$s") }
+    let tag = text_digest(identity)
+    let create = q.durable.mode == "new"
+    let id = if create { text_digest("$tag:${wall_ns()}:${own_pid()}")[..32].clone() } else { q.durable.id.clone() }
+    let dir = run_folder(id, create)
+    if dir < 0 { fail vm.err("RUN_IO", "cannot open durable run $id", 0) }
+    let result = try b.acquire_run(mut vm, q, dir, tag, id, create)
+    let _ = Posix.close(dir)
+    if !(result is .Ok(true)) { b.journal.close() }
+    result?
+}
+
+fn Build.acquire_run(mut b: Build, mut vm: Vm, q: Request, dir: i32, tag: str, id: str, create: bool) -> bool needs { std.os.Libc, Posix, std.sys.Clock } fails { Err } {
+    let flags = if create { O_CREAT | O_EXCL } else { 0 }
+    let .Ok(lock) = open_inside(dir, "lock", O_RDWR | flags) else { fail vm.err("RUN_IO", "cannot open run lock", 0) }
+    b.journal.lock = lock
+    if !is_private(lock) { fail vm.err("RUN_IO", "unsafe lock file", 0) }
+    // F_OFD_SETLK. A distinct byte offset identifies each acquisition to
+    // read-only F_OFD_GETLK observers. Lock through EOF, so all writers conflict.
+    let guard: Vec<u64> = [1, wall_ns().to_u64(), 0, 0]
+    if (try Posix.lock_range(lock, 37, guard)) is .Err(e) {
+        if e.code == 11 || e.code == 13 { fail vm.err("RUN_BUSY", "cannot acquire run $id", 0) }
+        fail vm.err("FEATURE_UNSUP", "durable builds require open file description locks", 0)
+    }
+    let .Ok(fd) = open_inside(dir, "journal", O_RDWR | O_APPEND | flags) else { fail vm.err("RUN_IO", "cannot open journal", 0) }
+    b.journal.fd = fd
+    if !is_private(fd) || (try std.os.Libc.fsync(dir)) is .Err(_) { fail vm.err("RUN_IO", "unsafe run directory", 0) }
+    b.journal.options = q.durable.clone()
+    b.journal.options.id = id.clone()
+    if !create {
+        if !b.journal.load_run(dir) { fail vm.err("RUN_CORRUPT", "invalid run journal", 0) }
+        if b.journal.tag != tag { fail vm.err("RUN_MISMATCH", "repeat the original targets and settings", 0) }
+        if !q.durable.allow.is_empty() {
+            let approved = ""
+            b.journal.nodes.for_each { node, a =>
+                if a.approval(id, node) == q.durable.allow { approved = node.clone() }
+            }
+            if approved.is_empty() { fail vm.err("RUN_NODE", "unknown or stale replay approval; check do status", 0) }
+            b.journal.options.allow = approved
+        }
+        if b.journal.state == "succeeded" {
+            if vm.json { vm.event("run-end", ",\"run\":\"$id\",\"state\":\"succeeded\"") } else { let _ = write_fd(2, "run $id succeeded\n") }
+            return false
+        }
+        if (try Posix.ftruncate(fd, b.journal.valid.to_i64())) is .Err(_) { fail vm.err("RUN_IO", "cannot repair journal tail", 0) }
+        let limits = b.journal.limits.split(",")
+        if !q.durable.jobs_set { b.opt.jobs = (parse_int(limits[0]) ?? 0).to_u64() }
+        if b.opt.jobs == 0 { fail vm.err("RUN_CORRUPT", "invalid job limit", 0) }
+        for k in 1..limits.len() {
+            let .Some(p) = assignment(limits[k]) else { fail vm.err("RUN_CORRUPT", "invalid pool", 0) }
+            if !q.durable.pools.contains_str(p.0) && !b.journal.options.add_pool(limits[k]) { fail vm.err("RUN_CORRUPT", "invalid pool limit", 0) }
+        }
+    }
+    b.journal.tag = tag.clone()
+    b.journal.revision = text_digest(b.guard(vm))
+    let limits = "${b.opt.jobs}"
+    b.journal.options.pools.for_each { name, n => limits.push(",$name=$n") }
+    b.journal.limits = limits
+    if !b.journal.mark_run(vm, "active") { fail vm.err("RUN_IO", "could not start run", 0) }
+    if !vm.json { let _ = write_fd(2, "run $id\n") }
+    true
+}
+
+fn run_owner(fd: i32) -> str needs { Posix } {
+    let query: Vec<u64> = [1, 0, 0, 0]
+    if (try Posix.query_lock(fd, 36, mut query)) is .Err(_) { return "?" }
+    if query[0] & 65535 == 2 { return "" }
+    "${query[1]}"
+}
+
+fn run_status(args: Vec<str>, json: bool) -> u8 needs { std.os.Libc, Posix, std.sys.Clock } {
+    if args.len() > 1 { return usage_error(json, "OPT_VALUE_INVALID", "expected at most one run ID").0 }
+    let ids = args.clone()
+    if ids.is_empty() {
+        for x in list_folder(".kame/runs") ?? [] { if run_id(x.name) { ids.push(x.name.clone()) } }
+    }
+    let rows: Vec<(i64, str)> = []
+    for id in ids {
+        let dir = run_folder(id, false)
+        if dir < 0 { return usage_error(json, "RUN_IO", "cannot open run").0 }
+        let lock = match open_inside(dir, "lock", O_RDONLY | O_NONBLOCK) { .Ok(fd) => fd, _ => -1 }
+        let j = Journal {}
+        j.options.id = id.clone()
+        let before = if lock >= 0 { run_owner(lock) } else { "?" }
+        let ok = j.load_run(dir)
+        let after = if lock >= 0 { run_owner(lock) } else { "?" }
+        let _ = Posix.close(lock)
+        let _ = Posix.close(dir)
+        if !ok { return usage_error(json, "RUN_CORRUPT", "cannot read run journal").0 }
+        let state = if before != after || after == "?" { "unknown" } else if j.state != "active" { j.state.clone() } else if !after.is_empty() { "active" } else { "interrupted" }
+        let lines: Vec<str> = []
+        let counts: Map<str, u64> = Map.new()
+        let active: Map<str, u64> = Map.new()
+        let now = wall_ns() / 1000000
+        j.nodes.for_each { node, saved =>
+            let a = saved.clone()
+            if a.state == "running" && state == "interrupted" && !a.safe {
+                a.state = "needs-review"
+                a.failure = "uncertain"
+            }
+            let n = counts.lookup_str(a.state) ?? 0
+            counts.insert(a.state.clone(), n + 1)
+            if a.state == "running" && state == "active" {
+                let used = active.lookup_str(a.pool) ?? 0
+                active.insert(a.pool.clone(), used + 1)
+            }
+            if !args.is_empty() {
+                let token = a.approval(id, node)
+                let elapsed = if a.started == 0 { 0i64 } else { std.num.max(0i64, (if a.state == "running" { now } else { a.at }) - a.started) }
+                if json { lines.push("{${a.fields(node)},\"elapsed_ms\":$elapsed,\"approval\":${json_text(token)}}") }
+                else {
+                    let review = if token.is_empty() { "" } else { " --allow-replay $token" }
+                    lines.push("  $node ${a.state} attempt=${a.number} status=${a.status} failure=${a.failure} elapsed_ms=$elapsed retry_ms=${a.deadline} pool=${a.pool}$review\n")
+                }
+            }
+        }
+        let totals: Vec<str> = []
+        let pools: Vec<str> = []
+        counts.for_each { key, n => totals.push(if json { "${json_text(key)}:$n" } else { "$key=$n" }) }
+        active.for_each { key, n => pools.push("${json_text(key)}:$n") }
+        let row = if json { "{\"schema\":1,\"type\":\"run-status\",\"run\":\"$id\",\"state\":\"$state\",\"sequence\":${j.seq},\"started_ms\":${j.started},\"observed_ms\":$now,\"counts\":{${joined(totals, ",")}},\"active\":{${joined(pools, ",")}},\"nodes\":[${joined(lines, ",")}]}\n" } else { "$id $state (${j.nodes.len()} nodes) ${joined(totals, " ")}\n${joined(lines, "")}" }
+        rows.push((j.started, row))
+    }
+    rows.sort_by({ a, b => b.0.cmp(a.0) })
+    for row in rows { let _ = write_fd(1, row.1) }
+    0
+}

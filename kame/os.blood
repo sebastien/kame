@@ -2,6 +2,9 @@
 namespace kame
 
 pub shareable extern service Posix {
+    // glibc and Darwin both expose this extension; Blood 0.0.25 gates
+    // ProcSys.actions_dir on Darwin.
+    fn spawn_dir(mut actions: std.sys.SpawnActions, @ptr path: [u8]) -> i32 = "posix_spawn_file_actions_addchdir_np";
     fn fork() -> i32 fails { std.os.Errno } = "fork";
     fn close(fd: i32) -> i32 = "close";
     fn dup(fd: i32) -> i32 fails { std.os.Errno } = "dup";
@@ -25,6 +28,7 @@ pub shareable extern service Posix {
     fn pread_bytes(fd: i32, @ptr mut data: [u8], count: u64, at: i64) -> i64 = "pread";
     fn ftruncate(fd: i32, size: i64) -> i32 fails { std.os.Errno } = "ftruncate";
     fn lock_range(fd: i32, command: i32, ...@ptr lock: [u64]) -> i32 fails { std.os.Errno } = "fcntl";
+    fn query_lock(fd: i32, command: i32, ...@ptr mut lock: [u64]) -> i32 fails { std.os.Errno } = "fcntl";
     fn sigpending(@ptr mut set: [u64]) -> i32 = "sigpending";
     fn sigwait(@ptr set: [u64], @ptr mut sig: [i32]) -> i32 = "sigwait";
     fn uname(@ptr mut names: [u8]) -> i32 = "uname";

@@ -126,14 +126,16 @@ Makefile: ;
 #|
 #| if [ -n "$kame" ]; then
 #| 	:
-#| elif [ -f workspace.blood ] && [ -x build.sh ] && command -v blood >/dev/null 2>&1; then
-#| 	# Kame's own checkout always builds itself from its sources. build.sh
-#| 	# fills in kame/version.blood while it runs.
+#| elif [ -f workspace.blood ] && [ -f kame/version.blood ] && command -v blood >/dev/null 2>&1; then
+#| 	# Kame's own checkout always builds itself from its sources. This Kame
+#| 	# only runs the Kamefile, which builds the one with a revision.
 #| 	kame=$home/source/kame
-#| 	if [ ! -x "$kame" ] || [ -n "$(find workspace.blood build.sh VERSION kame reactive -newer "$kame" \
-#| 		\( -name '*.blood' -o -name build.sh -o -name VERSION \) \
-#| 		! -name version.blood 2>/dev/null | head -n 1)" ]; then
-#| 		./build.sh --output "$kame" >&2
+#| 	if [ ! -x "$kame" ] || [ -n "$(find workspace.blood kame reactive -newer "$kame" \
+#| 		-name '*.blood' 2>/dev/null | head -n 1)" ]; then
+#| 		mkdir -p "$home/source"
+#| 		BLOOD_JOBS=${BLOOD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)} \
+#| 			blood build kame.main --release -o "$kame.$$" >&2
+#| 		mv -f "$kame.$$" "$kame"
 #| 	fi
 #| else
 #| 	[ -n "$version" ] || { echo 'kame: set KAME_VERSION or provide ./VERSION' >&2; exit 1; }

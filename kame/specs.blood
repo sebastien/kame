@@ -200,7 +200,10 @@ fn Vm.start_program_at(mut vm: Vm, path: str, argv: Vec<str>, fds: [i32; 3], dir
     let actions = std.sys.SpawnActions { words: [0; 12] }
     let _ = std.sys.ProcSys.actions_init(mut actions)
     for k in 0..3 { if fds[k] >= 0 { let _ = std.sys.ProcSys.actions_dup(mut actions, fds[k], k.to_i32()) } }
-    if !dir.is_empty() { let _ = try std.sys.ProcSys.actions_dir(mut actions, dir) }
+    if !dir.is_empty() && (dir.contains("\0") || Posix.spawn_dir(mut actions, c_path(dir)) != 0) {
+        let _ = std.sys.ProcSys.actions_destroy(mut actions)
+        return -1
+    }
     let pid = std.sys.SpawnPid { value: 0 }
     let graph = std.mem.replace(mut vm.desk.graph, -1)
     let code = vm.spawn_apart(mut pid, path, false, mut actions, argv, envp)
