@@ -57,7 +57,7 @@ builtin : ; {shell = "kash"}
 	$ printf %s $x > ./builtin.txt
 
 slow :
-	$ sleep 30
+	$ sleep 30.71
 KAME
 
 check "a parallel build succeeds" 0 "$(status "$kame" -j 4 all)"
@@ -85,19 +85,40 @@ check "much output through a pipe" 1048576 "$(kash '$ head -c 1048576 /dev/zero 
 check "a reduction over a list" "sum 6" "$(kash 'n := reduce[([a b] => add[a b]) 0 [1, 2, 3]]
 $ echo sum $n')"
 
-"$kame" --watch all </dev/null >watch.log 2>&1 &
+# A shell starts background programs with SIGINT ignored, and macOS drops ignored
+# signals. Ctrl-C in a terminal is not ignored, so give it its usual effect.
+background() { exec perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV or die' "$@" </dev/null >background.log 2>&1; }
+# Waits up to ten seconds for the program in the background to end.
+ended() {
+	n=0
+	while kill -0 "$watcher" 2>/dev/null && [ "$n" -lt 100 ]; do
+		sleep 0.1
+		n=$((n + 1))
+	done
+	if kill -0 "$watcher" 2>/dev/null; then
+		cat background.log >&2
+		kill -9 "$watcher"
+		echo no
+	else echo yes; fi
+}
+
+background "$kame" --watch all &
 watcher=$!
 sleep 2
 echo again >src/1.txt
 wait_for out/1.up AGAIN >/dev/null
 check "watching rebuilds" AGAIN "$(cat out/1.up)"
-kill -INT "$watcher" 2>/dev/null || :
-n=0
-while kill -0 "$watcher" 2>/dev/null && [ "$n" -lt 100 ]; do
-	sleep 0.1
-	n=$((n + 1))
+kill -INT "$watcher"
+check "an interrupt ends watching" yes "$(ended)"
+for signal in INT TERM; do
+	background "$kame" slow &
+	watcher=$!
+	sleep 1
+	kill -"$signal" "$watcher"
+	check "SIG$signal ends a build" yes "$(ended)"
+	check "SIG$signal ends its recipe" "" "$(pgrep -f '^sleep 30.71$' || :)"
 done
-check "an interrupt ends watching" yes "$(kill -0 "$watcher" 2>/dev/null && echo no || echo yes)"
+watcher=
 
 mkdir plain
 printf './made : ./source\n\t$ cp $inputs[0] $outputs[0]\n' >plain/Kamefile
