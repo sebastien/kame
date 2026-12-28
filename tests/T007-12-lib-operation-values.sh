@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/005-evaluation.md — first-class operations and syntax-only forms
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T007-12 first-class operation values"
 test-step "build native and WASM artifacts"
 cli_require_tools

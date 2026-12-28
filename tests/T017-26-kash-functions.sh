@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Specs: docs/spec/{004-language,005-evaluation,007-library,017-kash}.md
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T017-26 native Kash functions and explicit value construction"
 cli_build
 wasm_wrapper=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}

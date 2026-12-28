@@ -131,7 +131,7 @@ graph before starting new effects:
 
 Compilation failure does not tear down the retained session: malformed or missing
 sources produce authored diagnostics, keep existing services active and
-supervised, continue watching attempted sources, and start no candidate effects
+supervised (including restarts), continue watching attempted sources, and start no candidate effects
 until repair succeeds. Successful reconciliation removes obsolete services and
 drops their resource interest.
 

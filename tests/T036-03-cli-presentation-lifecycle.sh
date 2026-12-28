@@ -2,12 +2,12 @@
 # Spec: docs/spec/036-cli_ansi.md — watch and terminal presentation
 set -euo pipefail
 # shellcheck disable=SC1091
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T036-03 terminal and watch presentation"
 cli_build
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi
 wasm_wrapper=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 test-step "terminal reflow, raw child cursor ownership and watch cycles"
-python3 "$CLI_ROOT/tests/cli-presentation.py" "$CLI_BIN" "$wasm_wrapper" lifecycle
+python3 "$CLI_ROOT/tests/py/cli-presentation.py" "$CLI_BIN" "$wasm_wrapper" lifecycle
 test-ok "native and WASM terminal/watch presentation"
 test-end

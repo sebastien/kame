@@ -58,15 +58,7 @@ fn Vm.arg_list(mut vm: Vm, op: Lib, mark: u64, k: u64, pos: u32) -> u64 needs { 
 
 /// A record argument whose keys do not repeat, as those of JSON text may.
 fn Vm.arg_unique(mut vm: Vm, op: Lib, mark: u64, k: u64, pos: u32) -> u64 fails { Err } {
-    if vm.stack[mark + k] is .Rec(id) {
-        let r = id.to_u64()
-        let good = true
-        if vm.h.recs[r].keys.len() > 1 {
-            let seen: Set<u32> = Set.new()
-            for x in vm.h.recs[r].keys { if !seen.insert(x) { good = false } }
-        }
-        if good { return r }
-    }
+    if vm.stack[mark + k] is .Rec(id) && vm.h.recs[id.to_u64()].unique() { return id.to_u64() }
     fail vm.expects(op.name(), k + 1, "record with unique keys", vm.stack[mark + k], pos)
 }
 
@@ -261,7 +253,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
         .HasKey => {
             vm.want(op, mark, 2, pos)?
             let key = vm.arg_text(op, mark, 0, pos)?
-            let r = vm.arg_rec(op, mark, 1, pos)?
+            let r = vm.arg_unique(op, mark, 1, pos)?
             Val.Bool(if vm.h.name_ids_find(vm.h.strs[key.to_u64()]) is .Some(k) { vm.h.recs[r].find(k).is_some() } else { false })
         }
         .Put => {
@@ -333,6 +325,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             if vm.rendering > 0 { fail vm.err("PHASE_INVALID", "finally! is invalid in this execution phase", pos) }
             let body = vm.stack[mark + argc - 2]
             let clean = vm.stack[mark + argc - 1]
+            for k in argc - 2..argc { if !vm.takes_nothing(vm.stack[mark + k]) { fail vm.expects("finally!", k + 1, "callable without required parameters", vm.stack[mark + k], vm.operand_pos(pos, k)) } }
             let limit: i64 = 5000
             if argc > 2 {
                 let .Rec(options) = vm.stack[mark] else { fail vm.expects("finally!", 1, "options record", vm.stack[mark], pos) }
@@ -356,6 +349,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             // What the body started ends before the cleanup.
             let late = vm.join_jobs(owned, if r is .Err(e) { .Some(e) } else { .None })
             if late is .Some(e) && r is .Ok(_) { r = .Err(e) }
+            if r is .Ok(v) && v is .Stream(_) { r = .Err(vm.err("EXPR_INVALID", "`finally!` body cannot return an open stream; collect it first", pos)) }
             let code = vm.exit_code
             vm.restore(saved)
             vm.stack.push(if r is .Ok(v) { v } else { Val.Nil })
@@ -385,6 +379,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             }
             if now_ns() >= end { vm.stuck = true }
             if cleaned is .Ok(_) && now_ns() >= end { cleaned = .Err(vm.err("FINALIZE_TIMEOUT", "cleanup exhausted its finalization deadline", pos)) }
+            if cleaned is .Ok(v) && v is .Stream(_) { cleaned = .Err(vm.err("EXPR_INVALID", "`finally!` cleanup cannot return an open stream", pos)) }
             if cleaned is .Err(x) {
                 let e = if now_ns() >= end { vm.err("FINALIZE_TIMEOUT", "cleanup exhausted its finalization deadline", pos) } else { x }
                 let .Err(first) = r else { fail e }
@@ -603,7 +598,7 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
         }
         .Strip => {
             vm.want(op, mark, 1, pos)?
-            let s = vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()].trim()
+            let s = stripped(vm.h.strs[vm.arg_text(op, mark, 0, pos)?.to_u64()])
             vm.h.str(move s)
         }
         .Line => {
@@ -629,7 +624,11 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             vm.want(op, mark, 2, pos)?
             let .Pat(id) = vm.stack[mark] else { fail vm.expects(op.name(), 1, "match pattern", vm.stack[mark], pos) }
             let pat = vm.h.strs[id.to_u64()].clone()
-            if is_template(pat) { fail vm.expects(op.name(), 1, "match pattern", vm.stack[mark], pos) }
+            if is_template(pat) {
+                let e = vm.expects(op.name(), 1, "match pattern", vm.stack[mark], pos)
+                vm.errs.all[e.id.to_u64()].code = "PAT_INVALID"
+                fail e
+            }
             let text = vm.arg_path(op, mark, 1, pos)?
             let m = vm.match_or_fail(pat, text, pos)?
             if op == Lib.IsMatch { return Val.Bool(m.is_some()) }
@@ -710,12 +709,15 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             let .Pat(id) = vm.stack[mark] else { fail vm.expects("bind", 1, "path template", vm.stack[mark], pos) }
             let .Rec(r) = vm.stack[mark + 1] else { fail vm.expects("bind", 2, "capture record", vm.stack[mark + 1], pos) }
             let template = vm.h.strs[id.to_u64()].clone()
+            if !is_template(template) { fail vm.expects("bind", 1, "path template", vm.stack[mark], pos) }
             let caps: Vec<(str, str)> = []
             for k in 0..vm.h.recs[r.to_u64()].keys.len() {
                 let name = vm.h.names[vm.h.recs[r.to_u64()].keys[k].to_u64()].clone()
                 let v = vm.record_member(r, vm.h.recs[r.to_u64()].keys[k], pos)? ?? Val.Nil
+                if !(v is .Str(_) || v is .Int(_) || v is .Float(_) || v is .Path(_)) { fail vm.err("EXPR_INVALID", "`bind` field $name expects string, number or path; got ${vm.h.kind(v)}", vm.operand_pos(pos, 1)) }
                 caps.push((name, vm.text_of(v, pos)?))
             }
+            if place_named(template) is .Some(n) { fail vm.err("PAT_INVALID", "pattern reference is missing: $n", pos) }
             let s = vm.fill(template, caps, pos)?
             vm.expanded(move s)
         }
@@ -939,7 +941,10 @@ fn Vm.operate(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.E
             vm.want(op, mark, 1, pos)?
             let text = match vm.stack[mark] {
                 .Str(id) => vm.h.strs[id.to_u64()].clone(),
-                .Bytes(id) => std.text.from_utf8_lossy(vm.h.blobs[id.to_u64()]),
+                .Bytes(id) => {
+                    let .Ok(s) = try std.text.from_utf8_slice(vm.h.blobs[id.to_u64()].view_of()) else { fail vm.err("JSON_INVALID", "JSON input contains bytes that are not valid UTF-8", pos) }
+                    s.clone()
+                }
                 v => { fail vm.expects("parse-json", 1, "string", v, pos) }
             }
             let at: u64 = 0
@@ -1142,7 +1147,7 @@ fn Vm.traverse(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val needs { std.sys.
     let callable = if op == Lib.Map { f.applicable() } else { f is .Func(_) || f is .Op(_) }
     if op == Lib.Map && !callable { fail vm.expects("map", 1, "callable", f, pos) }
     if vm.stack[mark + 1] is .Rec(id) {
-        let r = id.to_u64()
+        let r = vm.arg_unique(op, mark, 1, pos)?
         let out = Rec.new()
         for k in 0..vm.h.recs[r].keys.len() {
             let key = vm.h.recs[r].keys[k]
@@ -1211,6 +1216,7 @@ fn Vm.selects(mut vm: Vm, f: Val, callable: bool, keep: bool, x: Val, key: Val, 
     let same: Option<bool> = .None
     if vm.h.comparable(x) { same = vm.h.equal(f, x) }
     let .Some(same) = same else { fail vm.incomparable(op, x, f, pos) }
+    if !same { vm.need_alike(op, f, x, pos)? }
     same
 }
 
@@ -1317,6 +1323,7 @@ fn Vm.subst_one(mut vm: Vm, mark: u64, x: Val, strict: bool, pos: u32) -> Val ne
     match v {
         .Pat(t) => {
             let template = vm.h.strs[t.to_u64()].clone()
+            if !is_template(template) { fail vm.err("PAT_INVALID", "expansion cannot be a matching pattern", pos) }
             let s = vm.fill(template, caps, pos)?
             vm.expanded(move s)
         }
@@ -1334,8 +1341,6 @@ fn Vm.expanded(mut vm: Vm, move s: str) -> Val {
     if s.starts_with("./") || s.starts_with("../") || s.starts_with("/") || s.contains("://") { Val.Path(vm.h.text(move s)) } else { vm.h.str(move s) }
 }
 
-fn token_byte(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '-' || c >= 128 }
-
 /// Replaces occurrences of `from` that are whole identifiers.
 fn replace_tokens(s: str, from: str, to: str) -> str {
     let b: [u8] = s
@@ -1346,9 +1351,16 @@ fn replace_tokens(s: str, from: str, to: str) -> str {
         let at = text_find(b, f, k)
         out.push_bytes(b[k..at])
         if at >= b.len { break }
-        k = at + f.len
-        let whole = (at == 0 || !token_byte(b[at - 1])) && (k >= b.len || !token_byte(b[k]))
-        if whole { out.push_str(to) } else { out.push_bytes(f) }
+        let end = at + f.len
+        let whole = (at == 0 || !is_token_scalar(scalar_before(b, at).0)) && (end >= b.len || !is_token_scalar(rune_at(b, end).0))
+        if whole {
+            out.push_str(to)
+            k = end
+        } else {
+            // Another candidate may begin inside of this one.
+            k = at + rune_at(b, at).1
+            out.push_bytes(b[at..k])
+        }
     }
     out.to_str() ?? ""
 }
@@ -1405,6 +1417,26 @@ pub fn Vm.fill(mut vm: Vm, template: str, caps: Vec<(str, str)>, pos: u32) -> st
     out.to_str() ?? ""
 }
 
+/// The first positional reference of a template, which named fields never fill.
+fn place_named(template: str) -> Option<str> {
+    let b: [u8] = template
+    let k: u64 = 0
+    while k < b.len {
+        if b[k] == '\\' {
+            k += 2
+            continue
+        }
+        if b[k] == '{' {
+            let end = k + 1
+            while end < b.len && name_char(b[end]) { end += 1 }
+            let name = std.bytes.to_str(b[k + 1..end]) ?? ""
+            if positional(name).is_some() { return .Some(name) }
+        }
+        k += 1
+    }
+    .None
+}
+
 /// Whether every element is a scalar of one ordered kind.
 fn same_kind(xs: Vec<Val>) -> bool {
     for x in xs {
@@ -1459,6 +1491,7 @@ fn Vm.discover(mut vm: Vm, op: Lib, mark: u64, argc: u64, pos: u32) -> Val needs
                 let pat = vm.h.strs[id.to_u64()].clone()
                 if is_template(pat) { fail vm.expects(op.name(), k + 1, "path pattern or list of paths", vm.stack[mark + k], pos) }
                 let named = pat.clone()
+                if is_uri(pat) && uri_parts(pat, true) is .Err(what) { fail vm.err("RES_INVALID", what.clone(), pos) }
                 pat = vm.host_pattern(pat)
                 // After `cd`, paths are no longer relative to the start.
                 let moved = !pat.starts_with("/") && !vm.caps.start.is_empty() && vm.dir != vm.caps.start
@@ -1468,7 +1501,7 @@ fn Vm.discover(mut vm: Vm, op: Lib, mark: u64, argc: u64, pos: u32) -> Val needs
                 let first = found.len()
                 if vm.planning { vm.searched.push((named.clone(), pat.clone(), pos, k + 1)) }
                 vm.expand_glob(pat, true, mut found)
-                if pat.starts_with("/") && !moved { for j in first..found.len() { if found[j].starts_with("${vm.dir}/") { found[j] = "./${relative_to(vm.dir, found[j])}" } } }
+                if pat.starts_with("/") && !moved && !is_uri(named) { for j in first..found.len() { if found[j].starts_with("${vm.dir}/") { found[j] = "./${relative_to(vm.dir, found[j])}" } } }
                 if is_uri(named) { for j in first..found.len() { found[j] = vm.resource_name(named, found[j]) } }
                 if with | without != 0 {
                     vm.watch_for('G', pat, pat)
@@ -1771,7 +1804,7 @@ fn Vm.run_values(mut vm: Vm, op: Lib, mark: u64, argc: u64, pos: u32) -> Val nee
                 }
                 "stdoutLimit" | "stderrLimit" => {
                     let .Int(n) = v else { fail vm.err("EXPR_INVALID", "capture limits require positive finite byte counts", pos) }
-                    if n <= 0 { fail vm.err("EXPR_INVALID", "capture limits require positive finite byte counts", pos) }
+                    if n <= 0 || n > 2147483647 { fail vm.err("EXPR_INVALID", "capture limits require byte counts from 1 through 2147483647", pos) }
                     if name == "stdoutLimit" { limits.0 = n.to_u64() } else { limits.1 = n.to_u64() }
                 }
                 _ => { fail vm.err("EXPR_INVALID", "unknown capture policy field", pos) }
@@ -1997,6 +2030,11 @@ fn Vm.result_record(mut vm: Vm, e: Exit, out: Option<std.bytes.Bytes>, err: Opti
     r.put(vm.h.name("stderrCaptured"), Val.Bool(err.is_some()))
     r.put(vm.h.name("effectiveStatus"), Val.Int(e.status))
     r.put(vm.h.name("effectiveSignal"), Val.Int(e.signal))
+    r.put(vm.h.name("state"), vm.h.str("completed"))
+    r.put(vm.h.name("ok"), Val.Bool(raw == 0))
+    r.put(vm.h.name("value"), Val.Nil)
+    r.put(vm.h.name("error"), Val.Nil)
+    r.put(vm.h.name("graph"), Val.Nil)
     if out is .Some(b) { r.put(vm.h.name("stdout"), vm.h.blob(b.view_of().to_vec())) }
     if err is .Some(b) { r.put(vm.h.name("stderr"), vm.h.blob(b.view_of().to_vec())) }
     vm.h.rec(move r)

@@ -401,6 +401,26 @@ fn push_quoted(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('"')
 }
 
+/// Whether source text spells a pattern as a path atom.
+fn is_atom_text(s: str) -> bool {
+    if !(s.starts_with("./") || s.starts_with("../") || s.starts_with("/") || s.contains("://")) || !has_glob(s) { return false }
+    let b: [u8] = s
+    let depth: u64 = 0
+    let k: u64 = 0
+    while k < b.len {
+        match b[k] {
+            '\\' => { k += 1 }
+            '{' => { depth += 1 }
+            '}' => { if depth > 0 { depth -= 1 } }
+            ' ' | '\t' | '\n' | '\r' | '"' | '\'' => { return false }
+            '(' | ')' | ';' | ',' | '#' | '$' | '`' => { if depth == 0 { return false } }
+            _ => {}
+        }
+        k += 1
+    }
+    true
+}
+
 /// Canonical expression source; false for runtime-only values.
 pub fn Heap.push_source(h: Heap, mut out: std.bytes.Bytes, v: Val) -> bool {
     match v {
@@ -442,7 +462,7 @@ pub fn Heap.push_source(h: Heap, mut out: std.bytes.Bytes, v: Val) -> bool {
         }
         .Pat(id) => {
             let s = h.strs[id.to_u64()]
-            if s.starts_with("./") || s.starts_with("../") || s.starts_with("/") || s.contains("://") { out.push_str(s) } else {
+            if is_atom_text(s) { out.push_str(s) } else {
                 out.push_str("std.pattern[")
                 push_quoted(mut out, s)
                 out.push_byte(']')
@@ -578,6 +598,7 @@ pub fn Heap.comparable(h: Heap, v: Val) -> bool {
             true
         }
         .Rec(id) => {
+            if !h.recs[id.to_u64()].unique() { return false }
             for x in h.recs[id.to_u64()].vals { if !h.comparable(x) { return false } }
             true
         }
@@ -630,6 +651,14 @@ pub fn Heap.kind(h: Heap, v: Val) -> str {
 }
 
 /// Structural equality; `.None` when either side is not comparable.
+/// Whether every key is there once.
+pub fn Rec.unique(r: Rec) -> bool {
+    if r.keys.len() < 2 { return true }
+    let seen: Set<u32> = Set.new()
+    for x in r.keys { if !seen.insert(x) { return false } }
+    true
+}
+
 pub fn Heap.equal(h: Heap, a: Val, b: Val) -> Option<bool> {
     if is_resource(h, a) || is_resource(h, b) { return .None }
     match a {

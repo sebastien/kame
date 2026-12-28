@@ -2,7 +2,7 @@
 # Spec: docs/spec/011-diagnostics.md — language-boundary recovery
 # Spec: docs/spec/055-unified-kame-kash-language.md — authored spans across grammar boundaries
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T011-04 language-boundary recovery"
 cli_build
 cd "$CLI_ROOT"

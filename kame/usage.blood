@@ -211,6 +211,7 @@ fn Kdl.quoted(mut p: Kdl) -> str fails { Unread } {
             p.pos = i + 1
             return std.text.from_utf8_lossy(out.view_of())
         }
+        if c == '\n' || c == '\r' { fail Unread { why: "a quoted string cannot span lines" } }
         if c != '\\' {
             out.push_byte(c)
             i += 1
@@ -235,12 +236,15 @@ fn Kdl.quoted(mut p: Kdl) -> str fails { Unread } {
                     code = code * 16 + kame.syntax.digit_value(p.b[k]).to_u32()
                 }
                 let s = ""
-                std.text.push_scalar(mut s, if code > 1114111 || code >= 55296 && code < 57344 { 65533 } else { code })
+                if code > 1114111 || code >= 55296 && code < 57344 { fail Unread { why: "invalid unicode escape" } }
+                std.text.push_scalar(mut s, code)
                 out.push_str(s)
                 i = end
             }
             ' ' | '\t' | '\n' | '\r' => { while i + 1 < p.b.len() && (p.b[i + 1] == ' ' || p.b[i + 1] == '\t' || p.b[i + 1] == '\r' || p.b[i + 1] == '\n') { i += 1 } }
-            _ => { out.push_byte(e) }
+            // KDL v1 also escapes the slash.
+            '"' | '\\' | '/' => { out.push_byte(e) }
+            _ => { fail Unread { why: "unknown escape: \\${piece(p.b, i, i + 1)}" } }
         }
         i += 1
     }
@@ -499,7 +503,8 @@ fn fish_statements(text: str) -> Option<Vec<Vec<Fin>>> {
         } else if c == '\\' {
             i += 1
             if i >= b.len() { return .None }
-            if b[i] == '\n' { s.end() } else {
+            // A continued line goes on within the word.
+            if b[i] != '\n' {
                 s.word.push(match b[i] { 'n' => '\n', 't' => '\t', x => x })
                 s.within = true
             }
@@ -510,7 +515,11 @@ fn fish_statements(text: str) -> Option<Vec<Vec<Fin>>> {
                 if i >= b.len() { return .None }
                 let d = b[i]
                 let more = i + 1 < b.len()
-                if d == '\\' && more && (b[i + 1] == c || b[i + 1] == '\\' || c == '"' && (b[i + 1] == '$' || b[i + 1] == '\n')) {
+                if d == '\\' && more && c == '"' && b[i + 1] == '\n' {
+                    i += 2
+                    continue
+                }
+                if d == '\\' && more && (b[i + 1] == c || b[i + 1] == '\\' || c == '"' && b[i + 1] == '$') {
                     i += 1
                 } else if d == c { break } else if c == '"' && (d == '$' || d == '(') { s.live = true }
                 s.word.push(b[i])
@@ -620,6 +629,7 @@ fn Fishy.apply(d: Fishy, mut s: Spec) {
     let complete = if d.files { "file" } else if d.none { "none" } else { "" }
     if d.shorts.is_empty() && d.names.is_empty() && d.olds.is_empty() {
         if s.args.is_empty() { s.args.push(Operand { name: "argument", variadic: true, optional: true }) }
+        if s.args[0].help.is_empty() { s.args[0].help = d.help.clone() }
         for c in d.args { if !s.args[0].choices.contains(c) { s.args[0].choices.push(c.clone()) } }
         if !complete.is_empty() && s.args[0].complete != "file" { s.args[0].complete = complete }
         return
@@ -633,6 +643,17 @@ fn Fishy.apply(d: Fishy, mut s: Spec) {
         f.optional = !d.valued
         f.choices = d.args.clone()
         if d.args.is_empty() { f.complete = complete }
+    }
+    // Several declarations of one option add up.
+    for k in 0..s.flags.len() {
+        if !f.names.any({ n => s.flags[k].names.contains(n) }) || f.value.is_empty() { continue }
+        if s.flags[k].value.is_empty() {
+            s.flags[k].value = f.value.clone()
+            s.flags[k].optional = f.optional
+        } else if !f.optional { s.flags[k].optional = false }
+        for c in f.choices { if !s.flags[k].choices.contains(c) { s.flags[k].choices.push(c.clone()) } }
+        if s.flags[k].complete.is_empty() { s.flags[k].complete = f.complete.clone() }
+        break
     }
     merge_spec(mut s, Spec { flags: [f] })
 }

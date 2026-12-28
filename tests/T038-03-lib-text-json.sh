@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/038-direct-kash-and-values.md — explicit text and JSON boundaries
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T038-03 scalar text and JSON"
 test-step "build artifacts"
 cd "$CLI_ROOT"

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/041-pattern-predicates-and-substitution.md
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T041-01 patterns predicates and substitution"
 cli_build
 cd "$CLI_ROOT"

@@ -205,7 +205,10 @@ script, recipe, capture, or interactive entry. It runs cleanup while unwinding.
 
 Recipe metadata can grant scoped environment reads and removals through
 `{authority = {read = […], unset = […]}}`. Use `{tty = true, foreground = true}`
-to hand the terminal to foreground recipe commands when supported.
+to hand the terminal to foreground recipe commands when supported. Other
+recipes run in process groups of their own, so the system stops one that opens
+the terminal by itself, such as a `sudo` that asks for a password; the build
+then says `RECIPE_STOPPED`.
 `env.NAME <- VALUE` updates the unit's child environment. Use
 `env.NAME <- nil` to remove a variable under the applicable authority.
 Use `env[name] <- VALUE` when a string expression supplies the name,

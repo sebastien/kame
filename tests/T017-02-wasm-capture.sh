@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/017-kash.md — Native/WASM embedded-command parity
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 
 test-start "T017-02 embedded Kash backend parity"
 test-step "build artifacts"

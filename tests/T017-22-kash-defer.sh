@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/017-kash.md — invocation-scoped deferred cleanup
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T017-22 Kash deferred cleanup"
 cli_build
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi

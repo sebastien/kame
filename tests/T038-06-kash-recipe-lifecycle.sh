@@ -2,7 +2,7 @@
 # Spec: docs/spec/038-direct-kash-and-values.md — service and executable-watch ownership
 set -euo pipefail
 # shellcheck disable=SC1091,SC2016
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T038-06 direct Kash recipe lifecycle"
 cli_build
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi

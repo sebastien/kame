@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/038-direct-kash-and-values.md — direct authored Kash
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T038-01 direct Kash recipes and expressions"
 test-step "build native and WASM artifacts"
 cd "$CLI_ROOT"

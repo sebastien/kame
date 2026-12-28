@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/050-kash-libraries.md — flat Kash library includes
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T050-01 Kash rule includes"
 cli_build
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi

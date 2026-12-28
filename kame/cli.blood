@@ -111,16 +111,16 @@ fn cache_main(argv: Vec<str>, from: u64, json: bool) -> u8 needs { std.sys.Env, 
         return 1
     }
     let found: Vec<(str, str, u64, str)> = []
-    if link_meta("$dir/$TASKS") is .Some(t) && t.is_dir() {
-        let names = [x.name.clone() for x in list_folder("$dir/$TASKS") ?? []]
+    for backend in ["tasks", "host", "file-context", "timing"] {
+        let place = "$dir/.kame/cache/$backend"
+        if !(link_meta(place) is .Some(t) && t.is_dir()) { continue }
+        let names = [x.name.clone() for x in list_folder(place) ?? []]
         names.sort()
         for name in names {
-            let path = "$dir/$TASKS/$name"
-            if link_meta(path) is .Some(m) && m.is_file() { found.push(("tasks", name.clone(), m.size, path.clone())) }
+            let path = "$place/$name"
+            if link_meta(path) is .Some(m) && m.is_file() { found.push((backend.clone(), name.clone(), m.size, path.clone())) }
         }
     }
-    // What is known about files is one log.
-    if link_meta("$dir/$STATE") is .Some(m) && m.is_file() { found.push(("file-context", "state.log", m.size, "$dir/$STATE")) }
     if action == "list" {
         if json {
             let rows = ["{\"backend\":\"${x.0}\",\"key\":${json_text(x.1)},\"bytes\":${x.2}}" for x in found]

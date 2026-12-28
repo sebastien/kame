@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/037-build-inspection.md
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T037-01 recursive build inspection"
 test-step "build both hosts"
 cli_require_tools

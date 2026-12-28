@@ -269,7 +269,10 @@ pub fn Px.declaration(mut p: Px, start: u64) -> Rule {
         p.pos = open
         let params = p.signature()
         if p.pos != subject.end { p.error(open, subject.end, "invalid target parameters") }
-        r.signature = p.slice(open, subject.end)
+        p.check_parameters(params)
+        let text = std.bytes.Bytes.new()
+        p.write_params(mut text, params, true)
+        r.signature = text.into_str_lossy()
         for x in params {
             let default = if x.fallback == NO { "" } else { p.compact(x.fallback) }
             r.args.push(TaskArg { name: x.name.clone(), default, optional: x.fallback != NO, span: x.span })

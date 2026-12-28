@@ -51,7 +51,7 @@ development builds do not link with Blood 0.0.19.
 | --- | --- |
 | `blood check && blood test --release` | Engine, language and build tests; run after every edit. |
 | `make test-unit` | The same, and the tests of the Node host. |
-| `tests/harness.sh -q tests/T013-04-meta-layer-examples.sh` | One CLI suite. |
+| `tests/sh/harness.sh -q tests/T013-04-meta-layer-examples.sh` | One CLI suite. |
 | `make test-cli` | All CLI suites, on the native build and on Node. |
 | `make test-wasm` | The curated suites that compare the two. |
 | `make test` | `test-unit` and `test-cli`. |

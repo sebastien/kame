@@ -172,7 +172,7 @@ struct Relay { marks: i32, acks: i32, old_marks: i32, old_acks: i32, pid: i32, o
 ///
 /// With `log`, what was printed is also reported there, up to `most` bytes
 /// for each stream.
-fn Vm.start_relay(mut vm: Vm, target: str, log: i32, most: u64) -> Relay needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+fn Vm.start_relay(mut vm: Vm, target: str, log: i32, most: u64, each: i64) -> Relay needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let out = vm.pipe(0)?
     let err = vm.pipe(0)?
     let marks = vm.pipe(0)?
@@ -187,7 +187,7 @@ fn Vm.start_relay(mut vm: Vm, target: str, log: i32, most: u64) -> Relay needs {
         let _ = Posix.close(marks.write)
         let _ = Posix.close(acks.read)
         vm.marks_fd = -1
-        let cut = vm.relay(target, out.read, err.read, marks.read, acks.write, log, most)
+        let cut = vm.relay(target, out.read, err.read, marks.read, acks.write, log, most, each)
         quit(cut)
     }
     let _ = Posix.close(out.read)
@@ -227,7 +227,7 @@ fn Vm.stop_relay(mut vm: Vm, r: Relay) -> i64 needs { std.os.Libc, std.sys.ProcS
     if end is .Some(x) { x.status & 3 } else { 0 }
 }
 
-fn Vm.relay(vm: Vm, target: str, out: i32, err: i32, from: i32, acks: i32, log: i32, most: u64) -> i32 needs { std.sys.Clock, std.os.Libc, Posix } {
+fn Vm.relay(vm: Vm, target: str, out: i32, err: i32, from: i32, acks: i32, log: i32, most: u64, each: i64) -> i32 needs { std.sys.Clock, std.os.Libc, Posix } {
     let fds: [i32; 2] = [out, err]
     let bufs: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
     let kept: Vec<std.bytes.Bytes> = [std.bytes.Bytes.new(), std.bytes.Bytes.new()]
@@ -310,7 +310,14 @@ fn Vm.relay(vm: Vm, target: str, out: i32, err: i32, from: i32, acks: i32, log: 
             let line = std.bytes.Bytes.new()
             line.push_str(target)
             if about.starts_with(",\"request\"") { line.push_str(about) }
-            push_data(mut line, bufs[k].view_range(0, whole))
+            // A service prints for as long as it runs: each event is bounded.
+            let shown = whole
+            if each >= 0 && whole > each.to_u64() {
+                shown = each.to_u64()
+                shown = whole_text(bufs[k].view_range(0, shown))
+            }
+            push_data(mut line, bufs[k].view_range(0, shown))
+            if shown < whole { line.push_str(",\"truncated\":true") }
             if about.starts_with(",\"span\"") { line.push_str(about) }
             vm.event(if k == 0 { "stdout" } else { "stderr" }, line.to_str() ?? "")
             bufs[k].consume(whole)
@@ -402,7 +409,7 @@ fn Vm.mark_statement(mut vm: Vm) needs { std.os.Libc, std.sys.ProcSys, Posix, st
 
 /// Runs one source as a labelled statement and reports how it ended.
 fn Vm.statement(mut vm: Vm, q: Request, k: u64) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
-    let relay = vm.start_relay(",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0", -1, 0)?
+    let relay = vm.start_relay(",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0", -1, 0, -1)?
     vm.marking = q.sources[k].lang != Lang.Expr
     let r = try vm.fragment(q, k)
     vm.marking = false

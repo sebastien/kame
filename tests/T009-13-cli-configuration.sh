@@ -2,7 +2,7 @@
 # Spec: docs/spec/004-language.md — Definitions
 # Spec: docs/spec/009-cli.md — Build configuration
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T009-13 build definition configuration"
 test-step "build artifacts"
 cli_require_tools

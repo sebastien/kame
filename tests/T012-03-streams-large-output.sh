@@ -2,7 +2,7 @@
 # Spec: docs/spec/012-streams.md — bounded retention, lossless live streams
 # Spec: docs/spec/010-wasm.md — bounded instance memory
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T012-03 large CLI streams"
 test-step "build artifacts"
 cli_require_tools

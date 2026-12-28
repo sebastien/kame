@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/017-kash.md — Standalone source parsing and formatting
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 
 test-start "T017-06 Kash source parser and formatter parity"
 test-step "build artifacts"

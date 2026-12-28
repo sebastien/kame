@@ -2,7 +2,7 @@
 # Specs: docs/spec/017-kash.md and
 #        docs/spec/047-kash-output-ports-and-command-lists.md
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T017-23 operational Kash contracts"
 cli_build
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi

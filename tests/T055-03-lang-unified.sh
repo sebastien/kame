@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/055-unified-kame-kash-language.md — shared language conformance
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T055-03 unified source, values and target requests"
 cli_require_tools
 cli_build

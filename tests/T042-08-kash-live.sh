@@ -2,7 +2,7 @@
 # Spec: docs/spec/042-kash-streaming.md — bounded live progress snapshots
 # shellcheck disable=SC1091
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T042-08 Kash live graph snapshots"
 cd "$CLI_ROOT"
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make dist-wasm >/dev/null; fi

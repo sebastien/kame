@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/029-pattern-extensions.md — runtime pattern values
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 
 test-start "T014-03 runtime pattern construction"
 test-step "build native and WASM runners"

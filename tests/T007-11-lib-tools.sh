@@ -2,7 +2,7 @@
 # Spec: docs/spec/007-library.md — tool resolution
 # Spec: docs/spec/009-cli.md — Tool overrides
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T007-11 shared build tool resolution"
 test-step "build artifacts"
 cli_require_tools

@@ -10,7 +10,7 @@ namespace kame
 struct SeenSource { path: str, shown: str, kind: u8, stamp: str, id: str }
 
 /// A service that survives a reload of the program.
-struct Kept { key: str, print: str, child: Child, service: ServiceConfig }
+struct Kept { key: str, print: str, origin: str, child: Child, service: ServiceConfig }
 
 pub struct Watch {
     /// Quiet milliseconds before a rebuild, or -1 when not watching.
@@ -24,6 +24,8 @@ pub struct Watch {
     /// The signal that ended the invocation, or 0.
     pub stop: i64
     signals: i32
+    /// Further signals that end a build in order.
+    endings: u64 = 0
     /// An interactive session also hears of its children and of Ctrl-Z.
     desk: bool = false
     resized: bool = false
@@ -43,6 +45,10 @@ pub struct Watch {
     scanned: u64
     took: u64
     kept: Vec<Kept>
+    /// In a process that only finds out whether a changed program can be used:
+    /// where it says which sources it read, or -1.
+    trial: i32 = -1
+    good: bool = false
     /// Locks of the services that keep running.
     locks: Vec<Held> = []
     pub screen: Screen = Screen {}
@@ -86,8 +92,22 @@ fn usual_signals() -> Vec<u64> {
     set
 }
 
+/// SIGHUP and SIGQUIT, where this program does not ignore them. A terminal
+/// sends them to our group only, and recipes have groups of their own.
+fn ending_signals() -> u64 needs { std.sys.ProcSys, Posix } {
+    if std.os.target() is .Wasm { return 0 }
+    let set: u64 = 0
+    for sig in [1i32, 3] {
+        let old = on_signal(sig, 1)
+        let _ = on_signal(sig, old)
+        if old != 1 { set = set | 1u64 << (sig - 1).to_u64() }
+    }
+    set
+}
+
 fn Watch.signal_set(w: Watch) -> Vec<u64> {
     let set = usual_signals()
+    set[0] = set[0] | w.endings
     if w.desk { set[0] = set[0] | DESK_SIGNALS }
     set
 }
@@ -124,6 +144,13 @@ fn Watch.guard(mut w: Watch) needs { Posix } {
     let set = w.signal_set()
     hold_signals(true, set)
     if w.signals < 0 { w.signals = signal_door(set) }
+}
+
+/// The same for a build, which also has to end its recipes when the terminal
+/// goes away.
+fn Watch.guard_build(mut w: Watch) needs { std.sys.ProcSys, Posix } {
+    if w.signals < 0 { w.endings = ending_signals() }
+    w.guard()
 }
 
 /// Gives the signals back their usual effect. A watching invocation keeps
@@ -409,6 +436,7 @@ fn Watch.begin(mut w: Watch) needs { Posix, std.os.Libc, std.sys.Clock } {
 
 /// Reports the end of a cycle and that the invocation waits.
 fn Watch.settle(mut w: Watch, good: bool, complete: u64, failed: u64, cancelled: u64) needs { Posix, std.os.Libc, std.sys.Clock } {
+    w.good = good
     if w.settled { return }
     w.settled = true
     w.last = (complete, failed)
@@ -451,7 +479,8 @@ fn Watch.no_source(mut w: Watch, names: Vec<str>, code: str, message: str) -> (u
 }
 
 /// Waits until something the program used changes. False when interrupted.
-fn Vm.await_change(mut vm: Vm) -> bool needs { std.os.Libc, Posix, std.sys.Clock } {
+fn Vm.await_change(mut vm: Vm) -> bool needs { std.os.Libc, Posix, std.sys.ProcSys, std.sys.Clock } {
+    vm.conclude_trial(vm.watch.good)
     vm.watch.guard()
     vm.place_seen()
     vm.watch.dirty = true
@@ -648,6 +677,17 @@ fn Watch.stop_child(mut w: Watch, c: Child) needs { std.sys.Env, std.os.Libc, st
 // ---------------------------------------------------------------------------
 // The build's side
 
+/// Stops one recipe, and waits until it is gone.
+fn Build.stop_recipe(mut b: Build, mut vm: Vm, c: Child) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if c.phase != Phase.None { return vm.watch.stop_child(c) }
+    vm.watch.end_tree(c.pid)
+    let _ = Posix.close(c.link)
+    let _ = Posix.close(c.reply)
+    let _ = Posix.close(c.above)
+    let _ = reap(c.pid, true)
+    if c.direct { b.let_go_here(vm, c.inst.to_u64()) }
+}
+
 /// Stops every recipe. The targets under way end as cancelled.
 fn Build.halt(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     let stay: Vec<Child> = []
@@ -656,14 +696,7 @@ fn Build.halt(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sy
             stay.push(c.clone())
             continue
         }
-        if c.phase != Phase.None { vm.watch.stop_child(c) } else {
-            vm.watch.end_tree(c.pid)
-            let _ = Posix.close(c.link)
-            let _ = Posix.close(c.reply)
-            let _ = Posix.close(c.above)
-            let _ = reap(c.pid, true)
-            if c.direct { b.let_go_here(vm, c.inst.to_u64()) }
-        }
+        b.stop_recipe(mut vm, c)
     }
     b.running = stay
     b.queue.clear()
@@ -707,10 +740,12 @@ fn Build.place(mut b: Build, mut vm: Vm) needs { std.os.Libc, Posix } {
     }
 }
 
-/// The nodes whose inputs differ from what they were made with.
-fn Build.changed_nodes(mut b: Build, mut vm: Vm, mut names: Vec<str>) -> Vec<u32> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+/// The nodes whose inputs differ from what they were made with, of all or `only`
+/// of some instances.
+fn Build.changed_nodes(mut b: Build, mut vm: Vm, only: Vec<u64>, mut names: Vec<str>) -> Vec<u32> needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     let out: Vec<u32> = []
     for i in 0..b.insts.len() {
+        if !only.is_empty() && !only.contains(i) { continue }
         let node = b.insts[i].node
         if b.insts[i].rule == NONE {
             if b.insts[i].mark.is_empty() { continue }
@@ -731,7 +766,7 @@ fn Build.changed_nodes(mut b: Build, mut vm: Vm, mut names: Vec<str>) -> Vec<u32
             // A generated input may already have been consumed in this cycle.
             if !(kind == 'g' || kind == 'G' || kind == 't' || kind == 'm' || (kind == 'r' && (b.insts[i].failed || b.generated.contains_str(b.insts[i].items[k].name)))) { continue }
             let path = b.insts[i].items[k].name.clone()
-            let id = if kind == 'r' { b.measure(path) } else if kind != 't' { vm.entry_id(kind, path) } else { (try b.identify(mut vm, kind, path)).ok() ?? "?" }
+            let id = if kind == 'r' || kind == 't' { b.measure(normalize(absolute(vm.dir, path))) } else { vm.entry_id(kind, path) }
             if id == b.insts[i].items[k].id { continue }
             b.insts[i].items[k].id = id
             if !out.contains(node) { out.push(node) }
@@ -749,11 +784,20 @@ fn Build.look_around(mut b: Build, mut vm: Vm) -> bool needs { std.sys.Env, std.
     if !vm.watch.dirty && !vm.watch.polling { return false }
     vm.watch.dirty = false
     let names: Vec<str> = []
-    let nodes = b.changed_nodes(mut vm, mut names)
+    let nodes = b.changed_nodes(mut vm, [], mut names)
     vm.watch.scanned = now_ms()
     for s in names { vm.watch.queued(s) }
     for n in nodes { b.pending.push(n) }
-    if nodes.is_empty() || !vm.watch.cancel { return false }
+    if !vm.watch.cancel { return false }
+    // The program itself counts too. The next look finds that change again.
+    let old = [s.id.clone() for s in vm.watch.seen]
+    if vm.sources_changed() {
+        for k in 0..old.len() {
+            if vm.watch.seen[k].id == old[k] { continue }
+            names.push(vm.watch.seen[k].path.clone())
+            vm.watch.seen[k].id = old[k].clone()
+        }
+    } else if nodes.is_empty() { return false }
     vm.warn_cancelled(names)
     vm.watch.cancelled = true
     b.halt(mut vm)
@@ -772,6 +816,8 @@ fn Build.watch(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) needs
         let pending = std.mem.take(mut b.halted)
         for n in std.mem.take(mut b.pending) { pending.push(n) }
         let reload = false
+        // The program was changed into one that cannot be used.
+        let broken = false
         let last = now_ms()
         let changed: u64 = if pending.is_empty() { 0 } else { last }
         vm.watch.dirty = true
@@ -790,24 +836,32 @@ fn Build.watch(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) needs
                     changed = now
                 }
                 let names: Vec<str> = []
-                for n in b.changed_nodes(mut vm, mut names) {
+                for n in b.changed_nodes(mut vm, [], mut names) {
                     pending.push(n)
-                    changed = now
+                    if !broken { changed = now }
                 }
                 for s in names { vm.watch.queued(s) }
             }
-            if changed > 0 && now - changed >= vm.watch.quiet.to_u64() { break }
+            if changed > 0 && now - changed >= vm.watch.quiet.to_u64() {
+                // Services stay supervised until there is a program for them.
+                if !reload || b.running.is_empty() && b.later.is_empty() || b.try_program(mut vm, mut e) { break }
+                if vm.watch.trial >= 0 { return }
+                reload = false
+                broken = true
+                changed = 0
+                continue
+            }
             let wait = vm.watch.pause(changed, last)
             let service = b.service_wait()
             b.wait(mut vm, mut e, if service >= 0 { std.num.min(service, wait) } else { wait })
-            b.tend(mut vm, mut e)
+            b.tend(mut vm, mut e, false)
             b.report_notes(mut vm)
             b.print_errors(mut vm)
         }
         if reload {
             for c in std.mem.take(mut b.running) {
                 let i = c.inst.to_u64()
-                vm.watch.kept.push(Kept { key: b.insts[i].key.clone(), print: b.insts[i].print.clone(), child: c.clone(), service: b.insts[i].service.clone() })
+                vm.watch.kept.push(Kept { key: b.service_key(i), print: b.insts[i].print.clone(), origin: b.insts[i].origin.clone(), child: c.clone(), service: b.insts[i].service.clone() })
             }
             // The next version of the program takes these over.
             for h in std.mem.take(mut b.held) { vm.watch.locks.push(h.clone()) }
@@ -844,13 +898,14 @@ fn Build.adopt(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t: Ta
         b.insts[i].up = false
         break
     }
-    b.insts[i].restarts = 0
+    if b.insts[i].again { b.insts[i].again = false } else { b.insts[i].restarts = 0 }
+    let key = b.service_key(i)
     for k in 0..vm.watch.kept.len() {
-        if vm.watch.kept[k].key != b.insts[i].key { continue }
+        if vm.watch.kept[k].key != key { continue }
         let end = vm.watch.kept.len() - 1
         vm.watch.kept.swap(k, end)
         let .Some(old) = vm.watch.kept.try_pop() else { return false }
-        if old.print != b.insts[i].print {
+        if old.print != b.insts[i].print || old.origin != b.origin_of(vm, i) {
             vm.watch.stop_child(old.child)
             return false
         }
@@ -859,9 +914,142 @@ fn Build.adopt(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t: Ta
         c.job = t.job
         c.id = t.id
         b.insts[i].service = old.service.clone()
+        b.insts[i].origin = old.origin.clone()
         b.running.push(c)
         b.service_ready(mut vm, mut e, b.running.len() - 1)
         return true
     }
+    // Another instance of the rule may be this one with other arguments.
+    let rule = service_rule(key)
+    let k = vm.watch.kept.len()
+    while k > 0 {
+        k -= 1
+        let theirs = vm.watch.kept[k].key.clone()
+        if service_rule(theirs) == rule && !b.knows_service(vm, theirs) { vm.watch.end_kept(k) }
+    }
     false
+}
+
+/// A service is known by its name and arguments: rules change places.
+fn Build.service_key(b: Build, i: u64) -> str {
+    let key = b.insts[i].name.clone()
+    for s in b.insts[i].scope { key.push("\t${s.0}=${s.1}") }
+    key
+}
+
+/// The name of a service without its arguments.
+fn service_rule(key: str) -> str {
+    let k = std.bytes.find_byte(std.bytes.of_str(key), 0, key.len(), '\t')
+    let name = key[..k].clone()
+    if first_space(name) is .Some(at) { name[..at].clone() } else { name }
+}
+
+fn Build.knows_service(b: Build, vm: Vm, key: str) -> bool {
+    for i in 0..b.insts.len() { if b.is_service(vm, i) && b.service_key(i) == key { return true } }
+    false
+}
+
+fn Watch.end_kept(mut w: Watch, k: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let last = w.kept.len() - 1
+    w.kept.swap(k, last)
+    if w.kept.try_pop() is .Some(old) { w.stop_child(old.child) }
+}
+
+/// Ends the services that the program does not declare any more, before
+/// anything of it runs.
+fn Build.drop_undeclared(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
+    let k = vm.watch.kept.len()
+    while k > 0 {
+        k -= 1
+        let name = service_rule(vm.watch.kept[k].key)
+        if vm.choose(name, false)? is .Some(c) && vm.rules[c.rule.to_u64()].flags & 3 == RULE_SERVICE { continue }
+        vm.watch.end_kept(k)
+    }
+}
+
+/// Ends the services that nothing requires, once all that is required is known.
+fn Build.drop_unwanted(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.watch.kept.is_empty() { return }
+    for x in b.insts { if x.rule != NONE && x.step == Step.New { return } }
+    let k = vm.watch.kept.len()
+    while k > 0 {
+        k -= 1
+        if !b.knows_service(vm, vm.watch.kept[k].key) { vm.watch.end_kept(k) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Trying a changed program
+
+/// Ends a process that tries a program, telling the sources it has read.
+fn Vm.conclude_trial(mut vm: Vm, good: bool) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    if vm.watch.trial < 0 { return }
+    vm.flush()
+    let out = ""
+    for x in vm.watch.seen { out.push("${x.kind}\t${escape(x.path)}\t${escape(x.shown)}\t${x.stamp}\t${x.id}\n") }
+    let _ = write_fd(vm.watch.trial, out)
+    quit(if good { 0 } else { 1 })
+}
+
+/// Loads the changed program in a process of its own while the services stay
+/// under supervision. When it cannot be used, what it said is shown, and this
+/// one goes on. In that process, it returns with `trial` set.
+fn Build.try_program(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let files = [memory_file(), memory_file(), memory_file()]
+    let forked: Result<i32, Err> = if files[0] < 0 || files[1] < 0 || files[2] < 0 { .Err(Err { id: EXITING }) } else { try vm.fork(0) }
+    let .Ok(pid) = forked else {
+        for f in files { if f >= 0 { let _ = Posix.close(f) } }
+        return true
+    }
+    if pid == 0 {
+        vm.forked = false
+        let _ = try Posix.dup2(files[0], 1)
+        let _ = try Posix.dup2(files[1], 2)
+        vm.watch.trial = files[2]
+        vm.watch.notify = -1
+        // Services and locks stay with the other process.
+        b.running.clear()
+        b.later.clear()
+        b.held.clear()
+        b.lease = -1
+        b.ledger = -1
+        return false
+    }
+    let end: Option<Exit> = .None
+    while end is .None {
+        b.wait(mut vm, mut e, 5)
+        if vm.watch.stop != 0 {
+            kill_tree(pid, 9)
+            end = reap(pid, true)
+            break
+        }
+        b.tend(mut vm, mut e, false)
+        b.report_notes(mut vm)
+        b.print_errors(mut vm)
+        end = reap(pid, false)
+    }
+    let good = end is .Some(x) && x.status == 0 && x.signal == 0
+    if !good && vm.watch.stop == 0 {
+        vm.watch.cycle += 1
+        for k in 0..2 { let _ = write_fd(if k == 0 { 2 } else { 1 }, file_text(files[1 - k]).view_of()) }
+        for line in std.text.from_utf8_lossy(file_text(files[2]).view_of()).lines() {
+            let f = fields(std.bytes.of_str(line))
+            if f.len() != 5 { continue }
+            let kind = (parse_int(f[0]) ?? 0).to_u8()
+            let known = false
+            for s in vm.watch.seen { if s.kind == kind && s.path == f[1] { known = true } }
+            if !known { vm.watch.seen.push(SeenSource { kind, path: f[1].clone(), shown: f[2].clone(), stamp: f[3].clone(), id: f[4].clone() }) }
+        }
+        vm.place_seen()
+        vm.watch.dirty = true
+    }
+    for f in files { let _ = Posix.close(f) }
+    good
+}
+
+fn file_text(fd: i32) -> std.bytes.Bytes needs { Posix, std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    let _ = Posix.lseek(fd, 0, 0)
+    while read_fd(fd, mut out, 65536) > 0 {}
+    out
 }

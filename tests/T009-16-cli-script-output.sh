@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/009-cli.md — Script output framing and literal assignments
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T009-16 script output and assignment classification"
 cd "$CLI_ROOT"
 cli_build

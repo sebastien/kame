@@ -101,6 +101,10 @@ Cancellation is idempotent. A process that exits during cancellation reports
 cancelled or timed out according to the initiating request, plus its observed
 status when available.
 
+A terminal signals only the process group of Kame, so SIGHUP and SIGQUIT cancel
+a build like SIGINT and SIGTERM do, unless they were ignored when Kame started.
+A build mentions a recipe that is seen stopped once, as `RECIPE_STOPPED`.
+
 CLI shutdown waits for this sequence. Kame guarantees termination of
 descendants that remain in the process group it created. A descendant that
 deliberately creates a new session escapes this guarantee; stronger containment

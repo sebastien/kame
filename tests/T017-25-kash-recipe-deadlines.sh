@@ -2,7 +2,7 @@
 # Spec: docs/spec/017-kash.md — shared recipe deadlines and failed background work
 set -euo pipefail
 # shellcheck disable=SC1091
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T017-25 Kash recipe deadlines"
 cli_build
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}${KAME_WASM:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi
@@ -10,8 +10,8 @@ wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}
 for backend in native wasm; do
 	if [ "$backend" = native ]; then runner=("$CLI_BIN"); else runner=(node "$wasm_cli"); fi
 	test-step "$backend recipe deadlines and failed background-work cleanup"
-	python3 "$CLI_ROOT/tests/recipe-settings.py" "$CLI_ROOT" "$backend" "$CLI_BIN" lifecycle
-	python3 "$CLI_ROOT/tests/kash-recipes.py" "$CLI_ROOT" "$backend" "$CLI_BIN" lifecycle
+	python3 "$CLI_ROOT/tests/py/recipe-settings.py" "$CLI_ROOT" "$backend" "$CLI_BIN" lifecycle
+	python3 "$CLI_ROOT/tests/py/kash-recipes.py" "$CLI_ROOT" "$backend" "$CLI_BIN" lifecycle
 	test-ok "$backend recipe deadlines"
 	test-step "$backend mixed-session and expression process deadlines"
 	for source in session expression; do

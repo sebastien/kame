@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/006-runtime.md — scoped recipe environments
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T006-06 scoped recipe environments"
 test-step "build artifacts"
 cli_require_tools

@@ -7,6 +7,8 @@ pub enum SK { Comment, Defn, Rule, Expr, Include, Command, Generate, Composition
 pub struct Def {
     pub span: Sp, pub name: str, pub name_span: Sp, pub function: bool, pub explicit_def: bool, pub eager: bool, pub default: bool
     pub contribution: bool, pub params: Vec<Prm>, pub value: u32
+    /// What follows the value on its last line.
+    pub comment: str = ""
 }
 pub struct Named { pub name: str, pub span: Sp, pub alias: str = "", pub alias_span: Sp }
 pub struct Module {
@@ -156,8 +158,12 @@ fn Def.new(start: u64, end: u64) -> Def {
 
 fn Px.check_names(mut p: Px, d: Def) {
     if !d.name.is_empty() && !binding_name(d.name) { p.error(d.name_span.start, d.name_span.end, "expected a binding name") }
+    p.check_parameters(d.params)
+}
+
+fn Px.check_parameters(mut p: Px, params: Vec<Prm>) {
     let seen: Set<str> = Set.new()
-    for x in d.params {
+    for x in params {
         if !binding_name(x.name) { p.error(x.span.start, x.span.end, "expected a parameter name") }
         if !seen.insert(x.name.clone()) { p.error(x.span.start, x.span.end, "duplicate parameter name") }
     }
@@ -243,7 +249,9 @@ fn Px.definition(mut p: Px, start: u64, end: u64, kash: bool) -> Option<Def> {
     while k < end {
         let next = continuation(p.s, k, end)
         if next != k { k = next } else if p.s[k] == '#' {
+            let note = k
             while k < end && p.s[k] != '\n' { k += 1 }
+            d.comment = p.slice(note, k)
             break
         } else if white(p.s[k]) { k += 1 } else { break }
     }
@@ -272,7 +280,7 @@ fn Px.definition_end(mut p: Px, start: u64, line: u64) -> u64 {
 
 pub fn Px.format_definition(p: Px, d: Def, compact: bool) -> str {
     if d.eager { return p.compact(d.value) }
-    if d.value != NO && p.kind(d.value) == K.Func { return p.format_control(d.value, "\t") }
+    if d.value != NO && p.kind(d.value) == K.Func { return p.format_control(d.value, p.unit) }
     let b = std.bytes.Bytes.new()
     if d.explicit_def { b.push_str("def ") }
     b.push_str(d.name)
@@ -288,7 +296,8 @@ pub fn Px.format_definition(p: Px, d: Def, compact: bool) -> str {
         b.push_byte(' ')
         b.push_str(value)
     } else {
-        b.push_str("\n\t")
+        b.push_byte('\n')
+        b.push_str(p.unit)
         b.push_str(p.format_at(d.value, 8, 8))
     }
     b.into_str_lossy()
@@ -1725,6 +1734,7 @@ pub fn Px.format_script(p: Px, s: Script, indent: str) -> str {
                     b.push_str(p.format_control(d.value, indent))
                 } else if kind == K.Func { b.push_str(p.format_control(d.value, indent)) } else if d.eager { b.push_str(p.format_statement(d.value, indent)) } else {
                     b.push_str(p.format_definition(d, s.kash && indent != "\t"))
+                    put_comment_tail(mut b, d.comment)
                 }
             }
             .Expr | .Command => {
@@ -1774,7 +1784,10 @@ fn put_comment_tail(mut b: std.bytes.Bytes, comment: str) {
 
 fn Px.put_declaration(p: Px, mut b: std.bytes.Bytes, x: Item, indent: str, depth: u64) {
     match x.kind {
-        .Defn => { if x.def is .Some(d) { put_lines(mut b, p.format_definition(d, false), indent, depth) } }
+        .Defn => { if x.def is .Some(d) {
+            put_lines(mut b, p.format_definition(d, false), indent, depth)
+            put_comment_tail(mut b, d.comment)
+        } }
         .Rule => { put_lines(mut b, p.format_rule_item(x, indent), indent, depth) }
         .Include => {
             b.push_str(if x.optional { "include? " } else { "include " })

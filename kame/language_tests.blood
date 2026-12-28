@@ -446,3 +446,78 @@ test "entries that declare rules are told from commands" {
     assert entry_state("clean :\n\t$$ echo x") == BLOCK
     assert entry_state("echo a") == 0
 }
+
+test "cleanup of a loop body belongs to the invocation around it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash_apart("gen[] =\n\tdefer $$ printf D\n\tyield 1\n\tyield 2\nfor x in gen[]\n\tdefer $$ printf $$x\n$$ printf Z\n") == "DZ21"
+        assert kash_apart("gen[] =\n\tdefer $$ printf D\n\tyield 1\nfor x in gen[]\n\tdefer $$ printf B\n\tfail![\"no\"]\n") == "error USER_ERROR"
+    }
+}
+
+test "a capture counts every output that goes to it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("v := $$((printf a >&out, printf b))\n") == "error KASH_AMBIGUOUS_CAPTURE"
+        assert kash("v := $$((printf a >&out, printf b >&err))\nout![v]\n").ends_with("a")
+        assert kash("v := $$(printf a >&out)\nout![v]\n") == "a"
+    }
+}
+
+test "early reads are never an outcome" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("f[] =\n\tg[] = x\n\tr := $$?(g[])\n\tx := 1\n\treturn r\nout![f[]]\n") == "error BINDING_UNINITIALIZED"
+        assert kash("r := run![\"true\"]\nout![r.state \":\" fmt[r.ok] \":\" fmt[r.value]]\n") == "completed:true:nil"
+    }
+}
+
+test "values keep to the documented edges" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let twice = "parse-json[\"\"\"{\"a\":1,\"a\":2}\"\"\"]"
+        assert kash("out![1 / 2]\n") == "0.5"
+        assert kash("out![strip[\" a \"]]\n") == "a"
+        assert kash("out![sorted[[true, false, true]]]\n") == "[false,true,true]"
+        assert kash("x = nil\nout![[...x]]\n") == "error EXPR_INVALID"
+        assert kash("out![match?[pattern[\"a/{x}\"] \"a/b\"]]\n") == "error PAT_INVALID"
+        assert kash("x := $twice\nout![x == x]\n") == "error EXPR_INVALID"
+    }
+}
+
+test "canonical text of rules, comments and indentation" {
+    for s in ["x = [1 # c\n\t+ 2]\n", "x = 1 # c\n\t+ 2\n"] {
+        let once = canonical("km", s)
+        assert once.contains("# c") && once.contains("+ 2")
+        assert canonical("km", once) == once
+    }
+    let o = Language { fmt: true, lang: "kash", indent: "spaces", width: 2, comment: "", in_place: false, check: false, json: false, plain: true, dir: "", inputs: [], color: false }
+    let r = o.format("<test>", std.bytes.of_str("f[a] =\n\treturn a\n"), true)
+    assert r is .Ok(_)
+}
+
+test "capture bounds stay within 31 bits" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        assert kash("r := capture![{stdoutLimit = 2147483648} \"true\"]\n") == "error EXPR_INVALID"
+    }
+}
+
+test "usage files keep to KDL" {
+    for s in ["bin \"x\ny\"\n", "bin \"x\"\nabout \"\\q\"\n", "bin \"x\"\nabout \"\\u{D800}\"\n"] { assert (try read_usage(s)) is .Err(_) }
+    let good = try read_usage("bin \"x\"\nabout \"a\\n\\u{41}\\\"\"\n")
+    assert good is .Ok(_)
+}
+
+test "fish declarations add up" {
+    let s = read_fish("foo", "complete -c foo -l format -d \"line1\\\nline2\"\ncomplete -c foo -l format -r -a \"json text\"\ncomplete -c foo -a one\\\ntwo -d \"pick\"\ncomplete -c foo -l dyn -a '$$x'\n")
+    assert s.flags.len() == 1
+    assert s.flags[0].help == "line1line2"
+    assert s.flags[0].value == "value"
+    assert s.flags[0].choices.len() == 2
+    assert s.args[0].choices[0] == "onetwo"
+    assert s.args[0].help == "pick"
+}
+
+test "patterns of resources are decoded and normalized" {
+    assert uri_parts("mem://ns/a%2Fb.txt", true).ok().map({ move p => p.2 }) == .Some("a/b.txt")
+    assert uri_parts("mem://ns/sub/../*.txt", true).ok().map({ move p => p.2 }) == .Some("*.txt")
+    assert uri_parts("mem://ns/%2A.txt", true).ok().map({ move p => p.2 }) == .Some("\\*.txt")
+    assert uri_parts("file://localhost/x", true) is .Err(_)
+    assert canonical_uri("file:///a/%2A%3f") == .Ok("file:///a/*%3F")
+}

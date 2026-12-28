@@ -57,6 +57,17 @@ fn yielded(fd: i32, file: str, shared: bool) -> bool needs { Posix, std.os.Libc 
     true
 }
 
+/// Opens a file of our own state, or returns -1. A link leads to a file of
+/// somebody else.
+fn open_own(file: str, mode: u32, more: i32) -> i32 needs { std.os.Libc, Posix } {
+    if link_meta(file) is .Some(m) && !m.is_file() { return -1 }
+    let .Ok(fd) = (try std.os.Libc.open(file, O_RDWR | O_CREAT | O_CLOEXEC | more, mode)) else { return -1 }
+    let st = std.sys.zero_stat()
+    if (try std.os.Libc.fstat(fd, mut st)) is .Ok(_) && link_meta(file) is .Some(m) && m.ino == std.sys.stat_ino(st) { return fd }
+    let _ = Posix.close(fd)
+    -1
+}
+
 /// Only a regular file with one name may be written to.
 fn is_private(fd: i32) -> bool needs { std.os.Libc } {
     let st = std.sys.zero_stat()
@@ -236,7 +247,8 @@ fn Build.locked(mut b: Build, mut vm: Vm, t: Task, since: u64, mut said: u64) ->
     if names.is_empty() { return true }
     if t.work == Work.Start && b.lease < 0 {
         if (try std.os.mkdir_all(OUTPUTS)) is .Err(_) { return true }
-        let .Ok(fd) = (try std.os.Libc.open("$OUTPUTS/lock", O_RDWR | O_CREAT | O_CLOEXEC, 384)) else { return true }
+        let fd = open_own("$OUTPUTS/lock", 384, 0)
+        if fd < 0 { return true }
         let r = if is_private(fd) { try_hold(fd, LOCK_SH) } else { -1 }
         if r == 0 && yielded(fd, "$OUTPUTS/lock", true) { r = 1 }
         if r == 1 {
@@ -269,7 +281,8 @@ fn Build.locked(mut b: Build, mut vm: Vm, t: Task, since: u64, mut said: u64) ->
             continue
         }
         let _ = try std.os.mkdir_all(dirname(name.file))
-        let .Ok(fd) = (try std.os.Libc.open(name.file, O_RDWR | O_CREAT | O_CLOEXEC, 438)) else { continue }
+        let fd = open_own(name.file, 438, 0)
+        if fd < 0 { continue }
         // A file with a second name belongs to somebody else.
         let r = if is_private(fd) { try_hold(fd, LOCK_EX) } else { -1 }
         if r == 0 && yielded(fd, name.file, false) { r = 1 }

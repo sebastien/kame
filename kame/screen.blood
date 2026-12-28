@@ -7,14 +7,16 @@ namespace kame
 
 const TICK_MS: i32 = 100
 const TICK_NS: u64 = 100000000
+/// How long a worker may print nothing before its row says so.
+const QUIET_NS: u64 = 5000000000
 const LOG_MS: i32 = 10
 const LOG_NS: u64 = 10000000
 /// What earlier builds took: `KTM1`, then `MS<tab>TARGET` lines.
 const TIMES: str = ".kame/cache/timing/times"
 const LONGEST_MS: i64 = 604800000
 
-/// A recipe or service that occupies a row.
-struct Worker { inst: u32, target: str, tool: str = "", state: str = "", from: u64 = 0, ready: bool = false, used: bool = true, last: str = "" }
+/// A recipe or service that occupies a row, with what it printed last and when.
+struct Worker { inst: u32, target: str, tool: str = "", state: str = "", from: u64 = 0, ready: bool = false, used: bool = true, last: str = "", heard: u64 = 0 }
 
 /// The output of a recipe, with the line that has not ended yet and the
 /// styles left on by those before.
@@ -139,6 +141,17 @@ fn Screen.remaining(s: Screen, inst: u32, now: u64) -> i64 {
     0
 }
 
+/// The last line of a worker within `width` cells, with its age once nothing
+/// followed for a while: an old line must not pass for the current state.
+fn Worker.said(w: Worker, now: u64, width: u64) -> str {
+    let since = if w.last.is_empty() { w.from } else { w.heard }
+    let quiet = if now > since { now - since } else { 0 }
+    if quiet < QUIET_NS { return if w.last.is_empty() { "" } else { clipped("↳ ${w.last}", width) } }
+    if w.last.is_empty() { return clipped("↳ no output yet", width) }
+    let age = " · ${seconds(quiet / 1000000000 * 1000000000)} ago"
+    "${clipped("↳ ${w.last}", width - cells_of(age))}$age"
+}
+
 fn Screen.compose(s: Screen, now: u64) -> Vec<str> {
     let color = s.color
     let running: u64 = 0
@@ -158,7 +171,9 @@ fn Screen.compose(s: Screen, now: u64) -> Vec<str> {
     let hidden: u64 = 0
     // Rows that are left show what the workers printed last.
     let spare = if room > running { room - running } else { 0 }
-    let half = s.width / 2 - 8
+    // The command gets the room that a narrow display gives to the target.
+    let wide = s.width >= 80
+    let half = if wide { s.width * 3 / 8 - 4 } else { s.width / 2 - 8 }
     for k in 0..s.workers.len() {
         if !s.workers[k].used || s.workers[k].ready { continue }
         if out.len() > room {
@@ -171,8 +186,8 @@ fn Screen.compose(s: Screen, now: u64) -> Vec<str> {
         for _ in cells_of(name) + 2..half { line.push(" ") }
         line.push("  ${padded(s.workers[k].state, 11, "36", color)}")
         let used = slot.len() + half + 13
-        if s.width >= 80 {
-            let size = s.width / 4 - 8
+        if wide {
+            let size = s.width * 3 / 8 - 12
             line.push("  ${padded(s.workers[k].tool, size, "33", color)}")
             used += 2 + size
         }
@@ -186,10 +201,10 @@ fn Screen.compose(s: Screen, now: u64) -> Vec<str> {
         for _ in cells_of(time)..left { line.push(" ") }
         line.push(clipped(time, left))
         out.push(line)
-        if spare > 0 && !s.workers[k].last.is_empty() {
+        let said = s.workers[k].said(now, s.width - 7)
+        if spare > 0 && !said.is_empty() {
             spare -= 1
             room += 1
-            let said = clipped("↳ ${s.workers[k].last}", s.width - 7)
             out.push("     ${if color { paint("2", said) } else { said }}")
         }
     }
@@ -342,7 +357,10 @@ fn Screen.absorb(mut s: Screen, k: u64, data: std.bytes.Bytes) needs { std.os.Li
     let all = std.mem.replace(mut s.feeds[k].line, std.bytes.Bytes.new())
     let b = all.view_of()
     let last = last_shown(b)
-    if !last.is_empty() { for j in 0..s.workers.len() { if s.workers[j].used && s.workers[j].inst == s.feeds[k].inst { s.workers[j].last = last.clone() } } }
+    if !last.is_empty() { for j in 0..s.workers.len() { if s.workers[j].used && s.workers[j].inst == s.feeds[k].inst {
+        s.workers[j].last = last.clone()
+        s.workers[j].heard = now_ns()
+    } } }
     let end = b.len
     while end > 0 && b[end - 1] != '\n' { end -= 1 }
     let rest = b.len - end
@@ -533,6 +551,7 @@ fn Screen.occupy(mut s: Screen, inst: u32, target: str, state: str, tool: str) n
     for k in 0..s.workers.len() {
         if s.workers[k].used && s.workers[k].inst == inst {
             w.last = s.workers[k].last.clone()
+            w.heard = s.workers[k].heard
             s.workers[k] = w
             return
         }
@@ -667,6 +686,23 @@ test "a worker shows its last line while there is room" {
     assert s.compose(0).len() == 5
     s.height = 5
     assert s.compose(0).len() == 4
+}
+
+test "a quiet worker says since when" {
+    let w = Worker { inst: 1, target: "a", last: "compiling x", heard: 1000000000 }
+    assert w.said(5900000000, 40) == "↳ compiling x"
+    assert w.said(32400000000, 40) == "↳ compiling x · 31.0s ago"
+    assert cells_of(w.said(32400000000, 21)) <= 21
+    assert w.said(32400000000, 21).ends_with(" · 31.0s ago")
+    w.last = ""
+    assert w.said(1000000000, 40) == ""
+    assert w.said(32400000000, 40) == "↳ no output yet"
+}
+
+test "a row names the whole command" {
+    assert command_text(["/usr/bin/blood", "test", "--release"]) == "blood test --release"
+    assert command_text(["/bin/a", "x", "|", "/bin/b"]) == "a x | b"
+    assert command_text(["sh", "-c", "one\ntwo"]) == "sh -c one two"
 }
 
 test "styles left on belong to the recipe" {

@@ -4,7 +4,7 @@
 set -euo pipefail
 
 # shellcheck disable=SC1091
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 
 test-start "T013-01 test catalog consistency"
 
@@ -17,12 +17,12 @@ else
 	exit 1
 fi
 
-test-step "catalog names follow T<spec>-<seq>-<category>-<topic>.sh"
+test-step "catalog names follow T<spec>-<seq>-<category>-<topic>.sh or .tear.ts"
 while IFS=$'\t' read -r file spec category covers; do
 	if [ -z "$file" ] || [ "${file#\#}" != "$file" ]; then
 		continue
 	fi
-	if printf '%s' "$file" | grep -Eq '^tests/T[0-9]{3}-[0-9]{2}-(host|lang|eval|runtime|lib|cache|cli|diag|streams|meta|patterns|wasm|dist|kash)-[a-z0-9-]+\.sh$'; then
+	if printf '%s' "$file" | grep -Eq '^tests/T[0-9]{3}-[0-9]{2}-(host|lang|eval|runtime|lib|cache|cli|diag|streams|meta|patterns|wasm|dist|kash)-[a-z0-9-]+\.(sh|tear\.ts)$'; then
 		test-ok "name $(basename "$file")"
 	else
 		test-fail "invalid catalog name: $file"
@@ -63,7 +63,7 @@ fi
 
 test-step "every test script has a catalog row"
 missing=0
-for test_file in "$CLI_ROOT"/tests/T*.sh; do
+for test_file in "$CLI_ROOT"/tests/T*.sh "$CLI_ROOT"/tests/T*.tear.ts; do
 	relative="tests/$(basename "$test_file")"
 	if grep -q "^$relative	" "$catalog"; then
 		continue

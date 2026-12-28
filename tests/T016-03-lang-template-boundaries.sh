@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/016-templates.md — reference/call and directive boundaries
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T016-03 directive boundaries and canonical interpolation"
 test-step "build both hosts"
 cd "$CLI_ROOT"

@@ -832,7 +832,32 @@ fn Parser.diverted(p: Parser, id: u32) -> bool {
 
 /// A capture needs one stream, so a graph may not end in separate outputs.
 fn Parser.need_terminal(p: Parser, mut errs: Errs, id: u32, at: u64) fails { Err } {
-    if p.scattered(id) { fail errs.make("KASH_AMBIGUOUS_CAPTURE", "capture requires one unmerged terminal stdout", at.to_u32() + p.base) }
+    if p.scattered(id) || p.presented(id) > 1 { fail errs.make("KASH_AMBIGUOUS_CAPTURE", "capture requires one unmerged terminal stdout", at.to_u32() + p.base) }
+}
+
+/// How many outputs of a graph go to the sink that captures it.
+fn Parser.presented(p: Parser, id: u32) -> u64 {
+    let n = p.code.nodes[id.to_u64()]
+    match n.op {
+        .Cmd => {
+            let k: u64 = 0
+            while k < p.code.count(n.a) {
+                if p.code.item(n.a, k) == ITEM_TO_OUT { return 1 }
+                k += 3
+            }
+            if p.diverted(id) { 0 } else { 1 }
+        }
+        .Pipe => p.presented(p.code.item(n.a, p.code.count(n.a) - 1)),
+        .Accept => p.presented(n.a),
+        .Conn => {
+            if n.flag == G_CHANNELS || n.flag == G_COPY { return p.presented(n.a) }
+            if !p.is_mux(id) { return 1 }
+            let all: u64 = 0
+            for k in 0..p.code.count(n.a) { all += p.presented(p.code.item(n.a, k)) }
+            all
+        }
+        _ => 1,
+    }
 }
 
 fn Parser.scattered(p: Parser, id: u32) -> bool {
@@ -1571,7 +1596,7 @@ fn Parser.rule_parts(mut p: Parser, mut h: Heap, mut errs: Errs, free: bool) -> 
                     let values: Vec<u32> = []
                     for key in sig.names {
                         let param = h.names[key.to_u64()]
-                        if param == "inputs" || param == "outputs" || param == "changed-inputs" { fail p.fail(mut errs, from, "reserved target parameter") }
+                        if param == "inputs" || param == "outputs" || param == "changed-inputs" || param == "captures" { fail p.fail(mut errs, from, "reserved target parameter") }
                         args.push(key)
                         args.push(NONE)
                         values.push(p.add(Op.Name, 0, key, 0, 0, from))

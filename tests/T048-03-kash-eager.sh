@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/048-kash-practical-scripting.md — eager immutable bindings
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T048-03 Kash eager immutable bindings"
 cli_build
 wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}

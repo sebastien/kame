@@ -410,6 +410,7 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
                 if parse_int(v).is_none() { return q.refuse(json, "OPT_VALUE_INVALID", "invalid numeric option value") }
                 if n < 0 { return q.refuse(json, "OPT_VALUE_INVALID", "timeout must be nonnegative") }
                 limit = n
+                q.opt.timeout = n.to_u64()
             }
             "-l" | "--lang" => {
                 lang = .Some(match v {
@@ -441,6 +442,7 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
                 if a == "--define" { q.defines.push(d) } else if a == "--set" {
                     // The later of two options for one name wins.
                     q.defines = [x.clone() for x in q.defines if x.0 != d.0]
+                    q.typed = [x.clone() for x in q.typed if x.0 != d.0]
                     let probe = Vm.new()
                     if probe.eval_literal(d.1).is_none() { return q.refuse(json, "OPT_VALUE_INVALID", "--set requires NAME=LITERAL (no names, interpolation, patterns, or calls)") }
                     q.typed.push(d)
@@ -620,7 +622,7 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
     if limit > 0 && shared && !q.interactive {
         w.until = now_ns() + (limit.to_u64() + 1000) * 1000000
         // A supervisor enforces the limit on the whole invocation.
-        w.guard()
+        w.guard_build()
         if (try Posix.fork()) is .Ok(pid) && pid > 0 {
             let _ = Posix.setpgid(pid, pid)
             // The invocation stops itself first, which leaves time for cleanup.
@@ -654,7 +656,7 @@ fn kame_main(argv: Vec<str>, start: u64, mut w: Watch) -> (u8, bool) needs { std
     w.color = vm.color
     if vm.json && w.cycle == 0 { vm.event("invocation-started", ",\"command\":\"$command\"${if q.opt.dry { ",\"dryRun\":true" } else { "" }}") }
     if watching {
-        w.guard()
+        w.guard_build()
         w.begin()
     }
     vm.watch = std.mem.replace(mut w, Watch.new())
@@ -749,7 +751,7 @@ fn Vm.entry(mut vm: Vm, name: str, g: u32, print: bool) -> bool needs { std.sys.
         return false
     }
     let who = target_fields(name, 1, "definition", name)
-    let relay = vm.start_relay(",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0", -1, 0)?
+    let relay = vm.start_relay(",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0", -1, 0, -1)?
     let r = try vm.entry_value(name, g, print)
     vm.flush()
     let _ = vm.stop_relay(relay)
@@ -860,9 +862,23 @@ fn Vm.defined(vm: Vm, name: str) -> Option<u32> {
     if vm.g.vals[i] is .Unset && vm.g.lazy[i] == NONE && vm.g.more[i].is_empty() { .None } else { .Some(k) }
 }
 
+/// The failure of a session of definitions in which nothing was asked for.
+fn Vm.no_default_value(mut vm: Vm) -> Err {
+    let names: Vec<str> = []
+    for k in 0..vm.g.names.len() {
+        let name = vm.h.names[vm.g.names[k].to_u64()].clone()
+        if vm.g.owners[k] == 0 && !names.contains(name) && vm.defined(name).is_some() { names.push(name) }
+    }
+    let e = vm.err("TGT_NO_DEFAULT", "unknown value entry: default", 0)
+    vm.errs.all[e.id.to_u64()].notes.push("available definitions: ${if names.is_empty() { "(none)" } else { joined(names, ", ") }}")
+    e
+}
+
 /// A target constructor is a lexical binding, but cannot take a CLI override.
 fn Vm.overridable(vm: Vm, name: str) -> bool {
-    !vm.targets.tasks.contains_str(name) && vm.defined(name).is_some()
+    if vm.targets.tasks.contains_str(name) { return false }
+    let .Some(k) = vm.defined(name) else { return false }
+    !(vm.g.vals[k.to_u64()] is .Func(_))
 }
 
 fn only_operands(entries: Vec<str>) -> bool {
@@ -999,7 +1015,7 @@ fn Vm.session(mut vm: Vm, mut q: Request) -> bool needs { std.sys.Env, std.os.Li
         vm.watch.rows = target_rows(vm.standings(q, ""))
         return true
     }
-    if q.command != "list" { vm.offer_clean()? }
+    if q.command != "list" && (q.command != "run" || !vm.declared.is_empty()) { vm.offer_clean()? }
     if q.command == "list" {
         let names: Vec<str> = []
         for x in q.sources { for t in x.entries { names.push(t.clone()) } }
@@ -1100,21 +1116,22 @@ fn Vm.session(mut vm: Vm, mut q: Request) -> bool needs { std.sys.Env, std.os.Li
         if q.sources[k].lang != Lang.Expr { vm.index_targets() }
     }
     if q.command == "tools" && !q.check { return vm.inspect(q, [])? }
-    if !worked && !empty {
+    // An inspection needs a target, even of a source without any.
+    if !worked && (!empty || q.command == "cat" || vm.look && q.command != "tools") {
         if q.command == "run" && vm.targets.tasks.lookup_str("default").is_none() {
             let .Some(g) = vm.defined("default") else { 
                 if q.built || !vm.declared.is_empty() {
                     vm.entries = false
                     fail vm.no_default()
                 }
-                fail vm.err("TGT_NO_DEFAULT", "unknown value entry: default", 0)
+                fail vm.no_default_value()
             }
             let asks = false
             if vm.watch.on() { good = vm.entry_apart("default", g, q.print, mut asks)? && good } else { asks = vm.entry("default", g, q.print)? }
             return if asks { vm.build(q, [("default", [])], good)? && good } else { good }
         }
         if q.command != "run" && vm.choose("default", false)?.is_none() && vm.defined("default").is_none() {
-            if q.command == "build" && vm.declared.is_empty() { fail vm.err("TGT_NO_DEFAULT", "unknown value entry: default", 0) }
+            if q.command == "build" && vm.declared.is_empty() { fail vm.no_default_value() }
             fail vm.no_default()
         }
         roots.push(("default", []))
@@ -1183,7 +1200,7 @@ fn Vm.compile_expr(mut vm: Vm, name: str, move text: Vec<u8>) -> u32 fails { Err
 }
 
 fn Request.options(q: Request, quiet: bool) -> Options {
-    Options { jobs: q.opt.jobs, dry: q.opt.dry, force: q.opt.force, verbose: q.opt.verbose, quiet: quiet || q.json, watch: q.opt.watch, retry: q.opt.retry, shell: q.opt.shell.clone(), logs: q.opt.logs, limited: q.opt.limited, who: q.opt.who.clone() }
+    Options { jobs: q.opt.jobs, dry: q.opt.dry, force: q.opt.force, verbose: q.opt.verbose, quiet: quiet || q.json, watch: q.opt.watch, retry: q.opt.retry, shell: q.opt.shell.clone(), logs: q.opt.logs, timeout: q.opt.timeout, limited: q.opt.limited, who: q.opt.who.clone() }
 }
 
 /// Builds targets of the session; the `last` build of it may watch.

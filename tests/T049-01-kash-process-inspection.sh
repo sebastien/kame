@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/049-process-inspection.md — typed capture and optional lookup
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" )")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" )")/sh/lib-bootstrap.sh"
 test-start "T049-01 typed process inspection"
 cli_build
 wasm_runner=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}

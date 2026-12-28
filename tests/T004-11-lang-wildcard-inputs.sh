@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/004-language.md — literal wildcard rule inputs
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T004-11 wildcard inputs"
 test-step "build artifacts"
 cli_require_tools

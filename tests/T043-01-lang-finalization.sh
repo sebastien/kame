@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/043-kame-finalization.md
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T043-01 Kame scoped finalization"
 cli_require_tools
 cli_build

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/029-pattern-extensions.md — anonymous and positional rule captures
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 
 test-start "T004-14 anonymous and positional rule captures"
 test-step "build native and WASM runners"

@@ -5,7 +5,7 @@
 set -euo pipefail
 
 # shellcheck disable=SC1091
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 
 test-start "T010-14 wasm JSON event stream"
 cd "$CLI_ROOT"
@@ -108,7 +108,7 @@ else
 fi
 
 test-step "JSON expressions and generated reads agree across hosts"
-if CLI_BIN="$CLI_BIN" KAME_TEST_WASM_WRAPPER="$wasm_wrapper" python3 "$CLI_ROOT/tests/json-operation.py"; then
+if CLI_BIN="$CLI_BIN" KAME_TEST_WASM_WRAPPER="$wasm_wrapper" python3 "$CLI_ROOT/tests/py/json-operation.py"; then
 	test-ok "parse-json values, failures and template-produced reads match native"
 else
 	test-fail "JSON parity or generated-read regression"

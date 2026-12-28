@@ -81,6 +81,23 @@ fn graph_words(words: Vec<str>) -> Vec<str> {
     out
 }
 
+/// A command for the row of its worker: programs without their directory, on
+/// one line and bounded in size.
+fn command_text(words: Vec<str>) -> str {
+    let out = ""
+    let head = true
+    for w in words {
+        let text = if head { basename(w) } else { w.clone() }
+        head = w == "|" || w == ";"
+        if !out.is_empty() { out.push(" ") }
+        for c in text.chars() {
+            if out.len() >= PROCESS_BYTES { return "$out…" }
+            if c < ' ' || c == '\u{7f}' { out.push(" ") } else { std.text.push_char(mut out, c) }
+        }
+    }
+    out
+}
+
 /// Announces a command; `words` separates pipeline stages with `|`.
 fn Vm.command_started(mut vm: Vm, words: Vec<str>) -> Shown needs { std.sys.ProcSys, std.os.Libc, Posix, std.sys.Clock } {
     vm.commands += 1
@@ -119,7 +136,7 @@ fn Vm.command_started(mut vm: Vm, words: Vec<str>) -> Shown needs { std.sys.Proc
     vm.shown_id = s.id.to_u64()
     if vm.showing {
         // The build shows it in the row of this recipe.
-        let _ = write_fd(vm.trace.link, "P\t${escape(s.words[0])}\n")
+        let _ = write_fd(vm.trace.link, "P\t${escape(command_text(s.words))}\n")
     } else if vm.json && vm.marks_fd >= 0 && !vm.hushed {
         if !vm.verbatim {
             let first = true

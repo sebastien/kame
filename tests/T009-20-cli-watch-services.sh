@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/020-watch.md — service retention across watch cycles and source reload
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T009-20 watch-retained services"
 cli_build
 wasm_cli=${KAME_TEST_WASM_WRAPPER:-"$CLI_ROOT/dist/kame.js"}

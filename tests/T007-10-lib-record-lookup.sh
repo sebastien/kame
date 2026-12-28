@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/007-library.md — computed record lookup
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T007-10 computed record lookup"
 test-step "build artifacts"
 cli_require_tools

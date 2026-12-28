@@ -205,3 +205,98 @@ tests/T055-02-kash-callable-stages.sh	055	kash	Typed callable arguments, byte ro
 tests/T055-03-lang-unified.sh	055	lang	Revision 3 application, SDK command arguments, typed target identity and generated declarations
 tests/T015-08-dist-make-bootstrap.sh	015	dist	POSIX make bootstrap under GNU and BSD make: single-invocation goal, flag, assignment and stdin forwarding, explicit KAME, version-matched PATH kame, checksum-verified pinned release install and offline reuse
 tests/T009-20-cli-watch-services.sh	009	cli	Native/WASM watched services survive asset invalidation, cancel-on-change, source reload and malformed-source repair; changed services restart after reaping and session shutdown releases retained services
+tests/T040-02-cli-clean-environment.tear.ts	040	cli	Automatic clean ignores volatile environment changes when validating owned outputs
+tests/T040-03-cli-clean-ownership.tear.ts	040	cli	Automatic clean keep, release, modified and dry-run eligibility
+tests/T006-13-runtime-env-inputs.tear.ts	006	runtime	ENV_INPUTS and KAME_ENV_INPUTS monitored environment invalidation
+tests/T003-03-host-recipe-cwd.tear.ts	003	host	Recipe shell working directory matches PWD environment
+tests/T006-14-runtime-rule-freshness.tear.ts	006	runtime	Pattern rule build and freshness across input and output changes
+tests/T008-04-cache-clean-timing.tear.ts	008	cache	Cache clean removes timing history with task records
+tests/T008-05-cache-timeout-identity.tear.ts	008	cache	Explicit timeout is part of cached task identity
+tests/T008-06-cache-capture-limit.tear.ts	008	cache	Changing capture limit invalidates rule reuse
+tests/T006-15-runtime-changed-inputs.tear.ts	006	runtime	changed-inputs deduplicates canonical input spellings
+tests/T006-16-runtime-env-dependency.tear.ts	006	runtime	Named environment read is a reusable material dependency
+tests/T006-17-runtime-env-inputs-order.tear.ts	006	runtime	KAME_ENV_INPUTS entries precede Kamefile ENV_INPUTS entries
+tests/T045-01-patterns-group-shadow.tear.ts	045	patterns	Shadowed grouped output sibling fails planning before execution
+tests/T022-01-lang-reserved-param.tear.ts	022	lang	Reserved recipe bindings are rejected as target parameters
+tests/T022-02-lang-target-reference.tear.ts	022	lang	Requesting a definition holding a target reference builds it
+tests/T006-18-runtime-tool-digest.tear.ts	006	runtime	Tool byte digest changes invalidate reuse despite matching metadata
+tests/T040-04-cli-clean-bare-target.tear.ts	040	cli	Bare clean target is available without authored rules
+tests/T008-07-cache-timing-clean.tear.ts	008	cache	Cache clean removes retained timing records
+tests/T008-08-cache-timing-list.tear.ts	008	cache	Cache list includes timing records
+tests/T040-05-cli-clean-declaration-block.tear.ts	040	cli	Generated declarations make clean context unverifiable
+tests/T040-06-cli-clean-failed-write.tear.ts	040	cli	Failed grouped production marks explicit writes uncertain
+tests/T040-07-cli-clean-human-provenance.tear.ts	040	cli	Human clean report includes producer provenance
+tests/T040-08-cli-outputs-symlink.tear.ts	040	cli	Ownership state is not followed through a symlinked outputs directory
+tests/T040-09-cli-clean-partial-ledger.tear.ts	040	cli	Torn uncertain ledger record preserves the output
+tests/T040-10-cli-clean-cache.tear.ts	040	cli	Cache clean preserves the ownership ledger and artifacts
+tests/T040-11-cli-clean-readonly-ledger.tear.ts	040	cli	Unrecordable production reports a visible failure
+tests/T040-12-cli-clean-recovery-receipt.tear.ts	040	cli	Outstanding recovery receipt blocks ownership release
+tests/T040-13-cli-clean-truncated-keep.tear.ts	040	cli	Truncated keep marker still protects an output
+tests/T039-01-runtime-unreadable-output.tear.ts	039	runtime	Unreadable declared output is rejected after production
+tests/T018-02-lang-fmt-comment-continuation.tear.ts	018	lang	Formatted comment continuation reparses
+tests/T018-03-lang-fmt-indent-spaces.tear.ts	018	lang	Formatter expands definitions with space indentation
+tests/T018-04-lang-fmt-rule-signature.tear.ts	018	lang	Formatter canonicalizes target signature spacing
+tests/T050-03-kash-import-operand.tear.ts	050	kash	Kash import rejects quoted operands at parse time
+tests/T022-03-lang-placeholder-param.tear.ts	022	lang	Placeholder target parameters are rejected
+tests/T022-04-lang-target-param-validation.tear.ts	022	lang	Duplicate target parameters are rejected
+tests/T030-01-lang-template-auto-inline.tear.ts	030	lang	Inline template directive mismatch reports TPL_BLOCK
+tests/T011-05-diag-trace-tab-column.tear.ts	011	diag	Trace frame columns account for tab display width
+tests/T011-06-diag-unclosed-delimiter.tear.ts	011	diag	Unclosed application reports one missing delimiter diagnostic
+tests/T009-21-cli-baseline.tear.ts	009	cli	Baseline target listing and expression formatting
+tests/T008-09-cache-clean-records.tear.ts	008	cache	Cache clean removes host and timing records
+tests/T008-10-cache-list-records.tear.ts	008	cache	Cache list includes host and timing records
+tests/T009-22-cli-cat-empty.tear.ts	009	cli	do cat with empty source reports TGT_NO_DEFAULT
+tests/T009-23-cli-order-discovery.tear.ts	009	cli	Target before -c discovers the source and appends fragments
+tests/T018-05-lang-fmt-comments.tear.ts	018	lang	Formatter preserves trailing comments
+tests/T009-24-cli-fmt-conflict.tear.ts	009	cli	Conflicting formatter output modes report OPT_CONFLICT
+tests/T009-25-cli-function-override.tear.ts	009	cli	Configuration rejects overriding a declared function
+tests/T045-02-patterns-group-shadow-plan.tear.ts	045	patterns	Plan rejects a grouped output shadowed by a literal rule
+tests/T037-02-cli-inspection-empty.tear.ts	037	cli	Inspection commands with empty source report TGT_NO_DEFAULT
+tests/T009-26-cli-pick-no-terminal.tear.ts	009	cli	do pick without a terminal reports PICK_UNAVAILABLE before running a picker
+tests/T037-03-cli-plan-empty.tear.ts	037	cli	do plan with empty source reports TGT_NO_DEFAULT
+tests/T009-27-cli-repeated-set.tear.ts	009	cli	Repeated --set options use last-option-wins semantics
+tests/T009-28-cli-run-default-names.tear.ts	009	cli	do run without a default lists available names
+tests/T047-02-kash-ambiguous-capture.tear.ts	047	kash	Multiple capture outputs report KASH_AMBIGUOUS_CAPTURE
+tests/T017-27-kash-defer-generator.tear.ts	017	kash	Generator and loop defers run at invocation end in order
+tests/T043-02-lang-finally-stream.tear.ts	043	lang	finally! rejects an open stream body result
+tests/T043-03-lang-finally-validate.tear.ts	043	lang	finally! callback validation precedes body execution
+tests/T050-04-kash-include-dup-fn.tear.ts	050	kash	Repeated function include reports a duplicate definition
+tests/T050-05-kash-module-private.tear.ts	050	kash	Private module members are not visible to importers
+tests/T055-04-kash-language-sanity.tear.ts	055	kash	Eager loop, defer, redirection and file operations sanity
+tests/T049-02-kash-run-outcome-fields.tear.ts	049	kash	run! result exposes state, ok and value outcome fields
+tests/T055-05-kash-source-redirection.tear.ts	055	kash	Runtime Kash source rejects redirection before effects
+tests/T017-28-kash-timeout-recovery.tear.ts	017	kash	Timeout failure does not select an || fallback
+tests/T048-12-kash-uninitialized-outcome.tear.ts	048	kash	Uninitialized eager binding propagates through outcome inspection
+tests/T048-13-kash-with-cd.tear.ts	048	kash	with cwd resolves cd relative to the effective directory
+tests/T007-17-lib-controls.tear.ts	007	lib	Numeric, library and template pattern control cases
+tests/T007-18-lib-boundaries.tear.ts	007	lib	Library operation boundary and error cases
+tests/T005-07-eval-numeric.tear.ts	005	eval	Division yields floats and nonfinite arithmetic is rejected
+tests/T014-05-patterns-template-operands.tear.ts	014	patterns	Pattern formatting, template operands and render argument order
+tests/T003-04-host-child-pgid.tear.ts	003	host	Recipe child gets a distinct process group
+tests/T040-14-cli-lock-symlink.tear.ts	040	cli	Project lock symlink is not followed to its target
+tests/T024-05-runtime-service-descendant.tear.ts	024	runtime	Service teardown reaps adopted descendant processes
+tests/T024-06-runtime-service-restart-prereq.tear.ts	024	runtime	Service restart rebuilds an invalidated prerequisite
+tests/T020-08-runtime-watch-service-prereq.tear.ts	020	runtime	Watch reload restarts a service after prerequisite invalidation
+tests/T049-03-kash-capture-limit.tear.ts	049	kash	Typed capture rejects stdout limits above the supported maximum
+tests/T038-07-lib-parse-json-utf8.tear.ts	038	lib	parse-json rejects invalid UTF-8 bytes with JSON_INVALID
+tests/T028-01-cli-python-build-target.tear.ts	028	cli	Python client builds and returns a normalized target value
+tests/T028-02-cli-python-error.tear.ts	028	cli	Python client raises KameError for spawn and cwd failures
+tests/T031-02-runtime-render-resource.tear.ts	031	runtime	render accepts a memory resource template through grants and host
+tests/T031-03-runtime-resource-glob-cwd.tear.ts	031	runtime	file URI glob inside cwd keeps canonical display
+tests/T031-04-runtime-resource-glob-invalid.tear.ts	031	runtime	Invalid file URI pattern is rejected instead of treated as a local glob
+tests/T031-05-runtime-resource-glob-pattern.tear.ts	031	runtime	Resource glob patterns decode percent escapes and normalize parent segments
+tests/T031-06-runtime-resource-plan-identity.tear.ts	031	runtime	Plan preserves canonical resource URI identity
+tests/T024-01-runtime-service-exit-zero.tear.ts	024	runtime	Service ending with status zero restarts or fails
+tests/T024-02-runtime-service-log-bytes.tear.ts	024	runtime	Service log-bytes bounds each stdout and stderr event
+tests/T024-03-runtime-service-meta.tear.ts	024	runtime	Invalid and misplaced service metadata fails before prerequisites
+tests/T024-04-runtime-service-write.tear.ts	024	runtime	Service body cannot publish a file output
+tests/T058-01-kash-completion-interface.tear.ts	058	kash	Completion interface lists long flags for a double-dash prefix
+tests/T058-02-kash-fish-completions.tear.ts	058	kash	Fish completion declarations parse quotes, continuations and repeats
+tests/T058-03-kash-usage-kdl.tear.ts	058	kash	Usage KDL rejects invalid newlines and escapes
+tests/T020-01-runtime-watch-cancel-source-reload.tear.ts	020	runtime	Watch cancel-on-change cancels active recipes before source reload
+tests/T020-02-runtime-watch-order-only.tear.ts	020	runtime	Watch rebuilds an invalidated order-only prerequisite
+tests/T020-03-runtime-watch-service-adoption.tear.ts	020	runtime	Watch source reload adopts an unchanged service without restart
+tests/T020-04-runtime-watch-malformed-supervision.tear.ts	020	runtime	Malformed watch source keeps retained service supervision active
+tests/T020-05-runtime-watch-removed-service.tear.ts	020	runtime	Watch reaps a removed service before new effects
+tests/T020-06-runtime-watch-service-replacement.tear.ts	020	runtime	Changed watch service is reaped before its replacement starts
+tests/T020-07-runtime-watch-service-prereq-reload.tear.ts	020	runtime	Watch source reload restarts a service when its prerequisite is invalidated

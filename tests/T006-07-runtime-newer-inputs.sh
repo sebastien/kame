@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/006-runtime.md — newer input selector
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T006-07 newer input selection"
 test-step "build artifacts"
 cli_require_tools

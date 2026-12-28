@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/031-resource-protocols.md — resource URI CLI behavior
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 
 test-start "T031-01 resource URI protocols"
 test-step "build native and WASM runners"

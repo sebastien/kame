@@ -1,6 +1,6 @@
 # CLI test fixtures
 
-Fixtures consumed by the end-to-end shell suite in `tests/T*-*.sh`. They are
+Fixtures consumed by the end-to-end suite in `tests/T*`. They are
 immutable inputs: tests copy them into their scratch directory with
 `fixture_copy` and never build inside this tree.
 

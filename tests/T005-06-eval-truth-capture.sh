@@ -2,7 +2,7 @@
 # Spec: docs/spec/005-evaluation.md — Truth and emptiness
 # Spec: docs/spec/017-kash.md — Lossless capture and explicit conversion
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T005-06 truth, emptiness and lossless capture"
 cd "$CLI_ROOT"
 cli_build

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/004-language.md — ordered lazy list contributions
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T004-18 declarative list contributions"
 test-step "build native and WASM artifacts"
 cli_require_tools

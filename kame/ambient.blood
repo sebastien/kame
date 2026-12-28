@@ -45,6 +45,10 @@ fn env_counts(own: Vec<str>, usual: Vec<str>, name: str) -> bool {
     usual.any({ x => env_matches(x, name) })
 }
 
+/// Variables that terminals and sessions set anew, which decide nothing about
+/// a build unless its sources name them.
+const VOLATILE: str = "_ SHLVL PWD OLDPWD PPID TERM TERM_* COLORTERM COLUMNS LINES WINDOWID SSH_* TMUX TMUX_PANE STY XDG_SESSION_* GPG_TTY"
+
 /// The variables that a script for another shell names, as `$NAME` or
 /// `${NAME`, in order. Those that shells set themselves are left out.
 fn env_names(text: str) -> Vec<str> {
@@ -75,10 +79,10 @@ fn env_names(text: str) -> Vec<str> {
     out
 }
 
-/// Reads `ENV_INPUTS`, a definition of the Kamefile. Without one,
-/// `KAME_ENV_INPUTS` may hold the entries for every project.
+/// Reads `ENV_INPUTS`, a definition of the Kamefile. The entries of
+/// `KAME_ENV_INPUTS` go before it, so those of the Kamefile decide.
 fn Build.monitor(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
-    b.monitored = []
+    b.monitored = if vm.env.lookup_str("KAME_ENV_INPUTS") is .Some(s) { words_of(s) } else { [] }
     let pos: u32 = 0
     if vm.h.name_ids_find("ENV_INPUTS") is .Some(id) && vm.g.find(0, id) is .Some(k) {
         if vm.g.lazy[k.to_u64()] != NONE { pos = vm.code.nodes[vm.g.lazy[k.to_u64()].to_u64()].pos }
@@ -86,7 +90,7 @@ fn Build.monitor(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std
         let r = try vm.global(k, pos)
         vm.deciding = vm.scouting
         match r? {
-            .Str(s) => { b.monitored = words_of(vm.h.strs[s.to_u64()]) }
+            .Str(s) => { for w in words_of(vm.h.strs[s.to_u64()]) { b.monitored.push(w.clone()) } }
             .List(l) => {
                 for j in 0..vm.h.lists[l.to_u64()].len() {
                     let .Str(s) = vm.h.lists[l.to_u64()][j] else { fail vm.err("EXPR_INVALID", "ENV_INPUTS requires a list of environment names", pos) }
@@ -95,7 +99,7 @@ fn Build.monitor(mut b: Build, mut vm: Vm) needs { std.sys.Env, std.os.Libc, std
             }
             _ => fail vm.err("EXPR_INVALID", "ENV_INPUTS requires a list of environment names", pos),
         }
-    } else if vm.env.lookup_str("KAME_ENV_INPUTS") is .Some(s) { b.monitored = words_of(s) }
+    }
     for x in b.monitored {
         let name = if x.starts_with("-") { x[1..].clone() } else { x.clone() }
         if name.is_empty() || name.starts_with("-") || name.contains("=") || words_of(name).len() != 1 || words_of(name)[0] != name {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/044-value-producing-rule-bodies.md
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T044-01 value-producing rule bodies"
 cd "$CLI_ROOT"
 cli_build

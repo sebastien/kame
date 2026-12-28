@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/029-pattern-extensions.md — regex groups in rule targets
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 
 test-start "T004-15 rule regex captures"
 test-step "build native and WASM runners"

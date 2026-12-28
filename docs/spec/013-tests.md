@@ -27,7 +27,8 @@ and no skipped assertions.
 | --- | --- | --- |
 | Package tests | `blood check`, `blood test --release` | reactive engine, language, builds |
 | Node host tests | `node --test wasm/*.test.mjs` | lock claims, Windows paths and quoting |
-| End-to-end | `tests/harness.sh`, `make test-cli` | compiled binary and Node runner, real system calls |
+| End-to-end | `tests/sh/harness.sh`, `make test-cli` | compiled binary and Node runner, real system calls |
+| Tear model tests | `npm run test:tear` | model-based CLI and host checks |
 | Curated Node runs | `make test-wasm` | the suites that compare both |
 
 `make test-unit` runs the first two. End-to-end conformance uses `dist/kame`:
@@ -37,14 +38,21 @@ Blood 0.0.19 links release builds only, so there is no debug binary.
 
 ```text
 tests/
-  harness.sh                       runner
-  lib-bootstrap.sh                 shared test-script bootstrap
-  lib-testing.sh                   primitives and reporting
-  lib-cli.sh                       CLI binary, invocation, assertion helpers
-  CATALOG.tsv                      machine-readable test catalog
   T<SSS>-<NN>-<category>-<topic>.sh
-  py/                              Python embedding API suite
-  *.py                             kebab-case drivers for one T* entry
+  T<SSS>-<NN>-<category>-<topic>.tear.ts
+  sh/
+    harness.sh                     runner
+    lib-bootstrap.sh               shared test-script bootstrap
+    lib-testing.sh                 primitives and reporting
+    lib-cli.sh                     CLI binary, invocation, assertion helpers
+    lib-release.sh                 release fixture helpers
+  py/
+    test_kame.py                   Python embedding API suite
+    *.py                           kebab-case drivers for one T* entry
+  ts/
+    tear-kame-host.ts              shared model-test host
+  CATALOG.tsv                      machine-readable test catalog
+  PARALLEL.tsv                     reviewed parallel-safe shell tests
   data/cli/<fixture>/              build trees, inputs, scripts
   data/lang/                       shared language fixtures
   data/README.md                   fixture catalog and conventions
@@ -56,18 +64,20 @@ tests/
 - `category` is a thematic label, not a one-to-one spec mapping: `host`, `lang`,
   `eval`, `runtime`, `lib`, `cache`, `cli`, `wasm`, `diag`, `streams`, `meta`,
   `patterns`, `dist`, or `kash`. Later governing specs may reuse these labels.
-- `lib-*.sh` files are support libraries and are never executed as tests.
+- `tests/sh/lib-*.sh` files are support libraries and are never executed as tests.
+- `tests/ts/` holds support code for tear model tests; root `.tear.ts` files are
+  tests and use the same spec-mapped identifier scheme.
 - Nothing under `tests/data/` is executed as a test.
-- `tests/py/` holds the Python client's suite, which `T010-33` runs.
-- Top-level `tests/*.py` are kebab-case drivers for exactly one `T*` entry, run
-  as `python3 tests/<name>.py`. They are not catalog rows themselves.
-- Every catalog test script has one `CATALOG.tsv` row; `T013-01` enforces both
-  directions plus the naming scheme.
+- `tests/py/test_kame.py` holds the Python client's suite, which `T010-33` runs.
+- Other `tests/py/*.py` are kebab-case drivers for exactly one `T*` entry, run
+  as `python3 tests/py/<name>.py`. They are not catalog rows themselves.
+- Every catalog test script, shell or tear, has one `CATALOG.tsv` row;
+  `T013-01` enforces both directions plus the naming scheme.
 
 ## Harness contract
 
-- `tests/harness.sh [-q|-v] [-j JOBS] [FILE...]` runs every `tests/*.sh` except
-  `lib-*.sh` and `harness.sh`; nested harness directories are never discovered.
+- `tests/sh/harness.sh [-q|-v] [-j JOBS] [FILE...]` runs every `tests/*.sh`
+  except support scripts; nested harness directories are never discovered.
 - Each test is a separate process started from the repository root.
 - The harness executes a source snapshot so editing its file cannot corrupt an
   active loop. Suite invocations in one checkout hold an exclusive lock around
@@ -98,7 +108,7 @@ tests/
   `TMPDIR`, and changes into it; `test-end` reports and removes it.
 - Results are recorded in an append-only file inside the scratch directory, so
   assertions made in subshells or background jobs still reach the report.
-- Test scripts source `tests/lib-bootstrap.sh` (which loads `lib-testing.sh`
+- Test scripts source `tests/sh/lib-bootstrap.sh` (which loads `lib-testing.sh`
   and `lib-cli.sh`), call `test-start`, run steps and assertions, and finish
   with `test-end`.
 
@@ -141,7 +151,7 @@ human stdout/stderr, never the append-only result log or exit codes.
   CLI build output) are verbose-only; the CLI build log is retained and shown
   if the build fails.
 
-## Binary contract (`tests/lib-cli.sh`)
+## Binary contract (`tests/sh/lib-cli.sh`)
 
 - `KAME` points at `dist/kame`.
 - Outside prebuilt runs, `cli_build` runs `build.sh` when a source is newer than
@@ -303,7 +313,7 @@ Conformance for [043-kame-finalization.md](043-kame-finalization.md) covers:
 
 ## Suite acceptance criteria
 
-- `tests/harness.sh` exits 0 on a clean checkout after `make test-cli`.
+- `tests/sh/harness.sh` exits 0 on a clean checkout after `make test-cli`.
 - Every catalog test file has a row and every row resolves to a file.
 - No test writes under `tests/data`.
 - Normalized event streams and artifacts are identical across fresh copies.

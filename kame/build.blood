@@ -89,6 +89,10 @@ struct Inst {
     service: ServiceConfig = ServiceConfig {}
     up: bool = false
     restarts: i64 = 0
+    /// What its prerequisites were made from when it started, and whether it
+    /// starts again because they changed.
+    origin: str = ""
+    again: bool = false
     /// How often a service was given up and started again, and its last state.
     generation: u64 = 0
     attempt: u64 = 1
@@ -142,7 +146,7 @@ enum Note { Done(u32), Failed(u32), Cancelled(u32) }
 
 struct Stamp { size: u64, mtime: i64, ctime: i64, ino: u64, id: str }
 
-pub struct Options { pub jobs: u64, pub dry: bool, pub force: bool, pub verbose: bool, pub quiet: bool, pub watch: i64, pub retry: u64, pub shell: Vec<str>, pub logs: u64 = 65536, pub limited: bool = false, pub who: str = "kame" }
+pub struct Options { pub jobs: u64, pub dry: bool, pub force: bool, pub verbose: bool, pub quiet: bool, pub watch: i64, pub retry: u64, pub shell: Vec<str>, pub logs: u64 = 65536, pub timeout: u64 = 0, pub limited: bool = false, pub who: str = "kame" }
 
 pub struct Build {
     /// The mistake that ended the build.
@@ -153,6 +157,8 @@ pub struct Build {
     /// Open files of the ownership ledger, or -1; `unowned` when it cannot be
     /// kept, and then nothing is claimed.
     ledger: i32 = -1
+    /// Whether it was said that outputs are not claimed.
+    disowned: bool = false
     lease: i32 = -1
     /// The file of output locks, and an empty input, for direct recipes.
     targets: i32 = -1
@@ -166,6 +172,9 @@ pub struct Build {
     /// Locks held against other processes, and the steps that wait for one.
     held: Vec<Held> = []
     parked: Vec<Parked> = []
+    /// When recipes were last looked at, and those that were seen stopped.
+    looked: u64 = 0
+    still: Vec<i32> = []
     /// Identity of the build, and how many sources belong to it.
     context: str = ""
     authored: u64 = 0
@@ -686,8 +695,11 @@ fn shared_digest(path: str, m: Meta) -> str needs { std.sys.Clock, std.sys.Env, 
 
 /// Hashes in pieces, so large artifacts stay out of memory. The buffer is no
 /// larger than a file of the expected `size` needs.
+/// Stands for the digest of a file that may not be read.
+const UNREADABLE: str = "?"
+
 fn file_digest(path: str, size: u64) -> str needs { Posix, std.os.Libc } {
-    let .Ok(fd) = (try std.os.Libc.open(path, O_RDONLY | O_CLOEXEC, 0)) else { return "?" }
+    let .Ok(fd) = (try std.os.Libc.open(path, O_RDONLY | O_CLOEXEC, 0)) else { return UNREADABLE.clone() }
     let h = std.crypto.Sha256.new()
     let buf = std.bytes.Bytes.new()
     let piece = std.num.min(std.num.max(size + 1, 512), 262144)
@@ -856,7 +868,7 @@ fn Build.identify(mut b: Build, mut vm: Vm, kind: u8, name: str) -> str needs { 
             let .Some(k) = vm.g.find(module, id) else { return "-" }
             vm.definition_id(k)?
         }
-        't' => if meta(name) is .Some(m) { "${m.size}:${m.mtime}:${m.ino}" } else { "-" },
+        't' => b.digest(normalize(absolute(vm.dir, name))),
         _ => "",
     }
 }
@@ -1003,6 +1015,13 @@ fn Build.resolve(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, nam
             if outputs.contains(s) { fail vm.err("PARSE_ERR", "duplicate output path: $s", vm.rules[r].pos) }
             outputs.push(s)
         }
+        // A producer has to own all that it writes.
+        if outputs.len() > 1 { for k in 0..outputs.len() {
+            if !has_braces(vm.rules[r].outputs[k]) { continue }
+            let .Some(o) = vm.choose(normalize(absolute(vm.dir, outputs[k])), true)? else { continue }
+            if o.rule == c.rule && same_caps(o.caps, c.caps) { continue }
+            fail vm.ambiguous(outputs[k], c.rule, vm.rules[r].outputs[k].clone(), o.rule, vm.shown_pattern(o.rule, outputs[k]))
+        } }
         // A file outside of the project keeps the spelling of its request.
         if !full.is_empty() && !name.starts_with("/") && full.starts_with(if vm.dir == "/" { "/" } else { "${vm.dir}/" }) { label = "./${relative_to(vm.dir, full)}" }
     } else { outputs.push(name.clone()) }
@@ -1337,6 +1356,9 @@ fn Build.want(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, inst: 
 fn Build.settings(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let r = b.insts[i].rule.to_u64()
     let print = "${if b.opt.retry > 0 { "retry ${b.opt.retry}\n" } else { "" }}${vm.rules[r].body_text}\n${joined(b.insts[i].outputs, "\n")}"
+    // Limits decide how a recipe may end, so a record made under others is void.
+    if vm.capture_limit != CAPTURE_LIMIT { print.push("\ncapture ${vm.capture_limit}") }
+    if vm.rules[r].flags & RULE_CACHED != 0 && b.opt.timeout > 0 { print.push("\ntimeout ${b.opt.timeout}") }
     for s in b.insts[i].scope { print.push("\n${s.0}=${s.1}") }
     b.insts[i].env = []
     b.insts[i].shell = []
@@ -1417,7 +1439,8 @@ fn Build.settings(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.
                     if !(x is .Bool(_)) { fail vm.err("EXPR_INVALID", "foreground metadata requires true or false", 0) }
                     foreground = x.truthy()
                 }
-                _ => {}
+                "ready" | "health" | "restart" | "stop" | "log-bytes" => { if !b.is_service(vm, i) { fail vm.err("EXPR_INVALID", "$key metadata requires a service", 0) } }
+                _ => { if b.is_service(vm, i) { fail vm.service_problem("unknown service setting: $key") } }
             }
         }
         vm.stack.truncate(vm.stack.len() - 1)
@@ -1536,9 +1559,9 @@ fn Build.fresh(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, i: u6
     let listed: Map<str, bool> = Map.new()
     for k in 0..ids.len() {
         let w = b.insts[i].wants[k].clone()
-        if w.path.is_empty() || w.order || listed.contains_str(w.name) { continue }
+        if w.path.is_empty() || w.order || listed.contains_str(w.path) { continue }
         if !lost && inputs.lookup_str(relative_to(vm.dir, w.path)) is .Some(id) && id == ids[k] { continue }
-        listed.insert(w.name.clone(), true)
+        listed.insert(w.path.clone(), true)
         b.insts[i].changed.push(w.name)
     }
     // The outcome of a task that is not cached cannot be told apart.
@@ -1578,7 +1601,7 @@ fn Build.fresh(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, i: u6
             return false
         }
     }
-    for x in old { if x.kind == 'i' || x.kind == 'D' { declared += 1 } else if x.kind == 'r' || x.kind == 'm' || x.kind == 'g' || x.kind == 'G' || x.kind == 'd' { others += 1 } }
+    for x in old { if x.kind == 'i' || x.kind == 'D' { declared += 1 } else if x.kind == 'r' || x.kind == 'm' || x.kind == 'g' || x.kind == 'G' || x.kind == 'd' || x.kind == 'e' { others += 1 } }
     if declared != mine {
         for x in old {
             if x.kind != 'i' && x.kind != 'D' { continue }
@@ -1690,7 +1713,7 @@ fn Build.explain_start(b: Build, mut vm: Vm, i: u64) needs { std.sys.Clock, std.
 fn Build.explain_run(b: Build, mut vm: Vm, i: u64) needs { std.sys.Clock, std.os.Libc, Posix } {
     let w = b.insts[i].why.clone()
     let inputs = false
-    for x in b.insts[i].items { if x.kind == 'i' || x.kind == 'd' || x.kind == 'g' || x.kind == 'r' { inputs = true } }
+    for x in b.insts[i].items { if x.kind == 'i' || x.kind == 'd' || x.kind == 'g' || x.kind == 'r' || x.kind == 'e' { inputs = true } }
     if w.code == "guard-changed" { w = Why { code: "implementation-changed", message: "implementation changed" } } else if !inputs && w.kind.is_empty() { w = Why { code: "proof-unverifiable", message: UNPROVEN } }
     b.explain(mut vm, i, "execute", w)
 }
@@ -1914,14 +1937,18 @@ fn Build.start(mut b: Build, mut vm: Vm, t: Task) -> bool needs { std.sys.Env, s
         vm.watch.screen.lent += 1
     } else { vm.watch.screen.occupy(t.inst, b.insts[i].name, "evaluating", "kame") }
     let view: Option<std.sys.PipePair> = if vm.watch.screen.live { (try vm.pipe(0)).ok() } else { .None }
+    // A session places its own groups, and a borrowed terminal belongs to ours.
+    let apart = !vm.desk.on && !b.insts[i].tty
     let pid = vm.fork(vm.rules[r].pos)?
     if pid == 0 {
+        if apart { let _ = Posix.setpgid(0, 0) }
         let _ = Posix.close(link.read)
         let _ = Posix.close(reply.write)
         vm.behind_screen(b.insts[i].name, view)
         b.child(mut vm, i, link.write, reply.read)
         quit(0)
     }
+    if apart { let _ = Posix.setpgid(pid, pid) }
     let _ = Posix.close(link.write)
     let _ = Posix.close(reply.read)
     if view is .Some(p) {
@@ -1957,7 +1984,7 @@ fn Build.child(mut b: Build, mut vm: Vm, i: u64, link: i32, reply: i32) needs { 
     let cached = vm.rules[b.insts[i].rule.to_u64()].flags & RULE_CACHED != 0
     // Commands that do not get the terminal keep writing to a pipe.
     let split = b.insts[i].tty && Posix.isatty(vm.out_fd) == 1
-    if vm.json || cached || split { relay = (try vm.start_relay(b.fields_of(vm, i), if cached { link } else { -1 }, if cached || b.opt.limited { b.opt.logs } else { 0 })).ok() }
+    if vm.json || cached || split { relay = (try vm.start_relay(b.fields_of(vm, i), if cached { link } else { -1 }, if cached || b.opt.limited { b.opt.logs } else { 0 }, if b.is_service(vm, i) { b.insts[i].service.log_bytes } else { -1 })).ok() }
     let r = try b.recipe(mut vm, i)
     vm.flush()
     if r is .Ok(_) || (r is .Err(x) && x.id == EXITING && vm.exit_code == 0) {
@@ -2134,6 +2161,7 @@ fn Build.accept(mut b: Build, mut vm: Vm, i: u64) needs { std.sys.Env, std.os.Li
             let full = normalize(absolute(vm.dir, s))
             let id = b.identity(full)
             if id == "-" || (link_meta(full) is .Some(m) && !m.is_link() && is_dir(full)) { fail vm.err("OUTPUT_MISSING", "recipe omitted readable declared output: $s", 0) }
+            if id == UNREADABLE && link_meta(full) is .Some(m) && m.is_file() { fail vm.err("OUTPUT_MISSING", "recipe omitted readable declared output: $s", 0) }
             items.push(Item { kind: 'o', name: full, id })
         }
     }
@@ -2278,6 +2306,7 @@ fn Build.carry_out(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, t
             b.insts[i].ran = true
             b.thaw(mut vm)
             b.explain_start(mut vm, i)
+            b.drop_unwanted(mut vm)
             if b.is_service(vm, i) && b.adopt(mut vm, mut e, t) { return }
             let r = try b.start(mut vm, t)
             vm.restore(saved)
@@ -2336,6 +2365,8 @@ fn Build.message(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, k: 
             let kind = (parse_int(f[1]) ?? 0).to_u8()
             if kind == 'W' {
                 b.insts[i].made.push(f[2].clone())
+                // Until the recipe is accepted nobody can vouch for the file.
+                b.doubt_outputs(mut vm, i, [f[2].clone()])
                 return
             }
             if kind == 'w' {
@@ -2582,6 +2613,25 @@ fn Build.give_up_failed(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u3
     true
 }
 
+/// Mentions a recipe that stands still. One that asks for the terminal without
+/// being given it is stopped by the system, and would seem to hang.
+fn Build.notice_stopped(mut b: Build, mut vm: Vm) needs { Posix, std.os.Libc, std.sys.Clock } {
+    if !(std.os.target() is .Linux) || now_ns() - b.looked < 1000000000 { return }
+    b.looked = now_ns()
+    for c in b.running {
+        if c.phase != Phase.None || b.still.contains(c.pid) { continue }
+        let all: Vec<i32> = []
+        descendants(c.pid, mut all)
+        for p in all {
+            let .Some(raw) = slurp("/proc/$p/stat") else { continue }
+            if !std.text.from_utf8_lossy(raw.view_of()).contains(") T ") { continue }
+            b.still.push(c.pid)
+            vm.input_warning("RECIPE_STOPPED", "[${b.insts[c.inst.to_u64()].name}] recipe is stopped (PID $p); one that asks for the terminal needs `tty = true, foreground = true` in the settings of its rule")
+            break
+        }
+    }
+}
+
 fn Build.serve(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     while true {
         if b.fatal.is_some() {
@@ -2624,7 +2674,8 @@ fn Build.serve(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) needs
             b.unlock_all()
             return
         }
-        b.tend(mut vm, mut e)
+        b.tend(mut vm, mut e, true)
+        b.notice_stopped(mut vm)
         if vm.watch.on() && b.look_around(mut vm) { break }
     }
     if !vm.watch.on() && !b.running.is_empty() { b.release_services(mut vm) }
@@ -2682,9 +2733,10 @@ fn Build.warn_unstable(mut b: Build, mut vm: Vm) needs { std.sys.Clock, Posix, s
 /// Builds the requested targets. Returns false when any of them failed.
 pub fn Build.run(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, roots: Vec<(str, Vec<(str, str)>)>) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     let from = now_ns()
-    vm.watch.guard()
+    if vm.desk.on { vm.watch.guard() } else { vm.watch.guard_build() }
     b.load()
     b.monitor(mut vm)?
+    b.drop_undeclared(mut vm)?
     let nodes: Vec<u32> = []
     let first: Option<Err> = .None
     if b.opt.dry && !b.opt.quiet && !vm.dry { let _ = write_fd(2, "info build: dry-run · no effects or processes\n") }
@@ -2719,6 +2771,8 @@ pub fn Build.run(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, roo
         vm.restore(saved)
         if r is .Err(x) && x.id < STOPPING { fail x }
     }
+    // A candidate program is good once its roots are.
+    vm.conclude_trial(true)
     let ready = true
     for n in nodes {
         // A cleaning happens between the targets around it.

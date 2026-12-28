@@ -2,8 +2,8 @@
 # Spec: docs/spec/015-distribution.md — minimal signed releases and package definitions
 # Spec: docs/spec/013-tests.md — T015-04-dist-signed-release
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-release.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-release.sh"
 
 test-start "T015-04 signed release and provenance"
 cd "$CLI_ROOT"

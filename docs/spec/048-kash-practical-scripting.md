@@ -379,7 +379,8 @@ Direct body work and calls inherit this context; stage setup may override it.
 A relative stage `cwd:` override resolves against the enclosing execution scope's
 effective cwd, not the boundary's original directory. With boundary cwd `/repo`,
 `with cwd: ./project` containing `cwd: ./build pwd` runs `pwd` in
-`/repo/project/build`.
+`/repo/project/build`. `cd` in the body moves within that directory; the
+enclosing directory returns when the block ends.
 
 The overlay applies to processes started within the block; it does not write the
 unit's environment store. `env/NAME` and bare `ENV-NAME` reads, and executable

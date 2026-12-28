@@ -348,6 +348,7 @@ infer an executable by parsing shell text. Use a shell or operation label when
 that is all the host established. Apply specification 027's bounds: at most eight
 arguments and 160 UTF-8 bytes per stage, and four stages, with explicit truncation.
 No environment values or process input belong in command summaries.
+The tool column shows this summary, with the program's name instead of its path.
 
 Services are distinct from ordinary worker occupancy: show starting/stopping work
 and summarize ready services separately. A ready service is not a completed build
@@ -816,7 +817,9 @@ entries, and deferred discovery is not rendered as an empty set.
   publishing raw child output to the same terminal and redraw only at a safe
   boundary. Suspended live rendering leaves ordinary append-only messages usable.
 - While a recipe runs, the row of its worker is followed by the last line that it
-  printed, which its next line replaces. An unterminated chunk or a line redrawn
+  printed, which its next line replaces. After five seconds without output the
+  line carries its age, as in `↳ linking app · 31.0s ago`, or reads
+  `↳ no output yet`: programs that work silently must not look current. An unterminated chunk or a line redrawn
   with a carriage return shows only there, and goes to the log when it ends.
   Colours do not end the live rows. For child output that moves the cursor
   otherwise, disable live rewriting for the affected invocation. Never insert a

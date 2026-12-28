@@ -127,8 +127,8 @@ words of the SYNOPSIS name the command.
 declarations for the command are used: `-c`, `-s`, `-l`, `-o`, `-d`, `-r`,
 `-f`, `-x`, `-F`, `-k` and a literal `-a` word list, with quoting, comments,
 line continuations and clustered short options. A declaration inside a
-function or other block, or with a variable, command substitution (including
-in a quoted `-a`), pipeline, `-n` condition, `-w` wrap or other unsupported
+function or other block, or with a variable or command substitution (also
+within single quotes in `-a`, which fish expands when completing), pipeline, `-n` condition, `-w` wrap or other unsupported
 option, is skipped whole. A file whose statements cannot be split, such as one
 with an unclosed quote, contributes nothing.
 

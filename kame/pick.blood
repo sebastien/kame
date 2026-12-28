@@ -193,6 +193,10 @@ fn pick_main(argv: Vec<str>, from: u64, json: bool, mut w: Watch) -> (u8, bool) 
     let targets = std.mem.replace(mut w.rows, "")
     w = Watch.new()
     if made.0 != 0 { return made }
+    // Pickers read keys from the terminal and draw on stderr.
+    let door = (try std.os.Libc.open("/dev/tty", O_RDWR | O_CLOEXEC, 0)).ok() ?? -1
+    if door >= 0 { let _ = Posix.close(door) }
+    if door < 0 || Posix.isatty(2) != 1 { return usage_error(json, "PICK_UNAVAILABLE", "interactive selection requires a terminal") }
     let row = match choose_row(picker, "$targets${command_rows()}", "kame> ", "targets, then commands", PICK_PREVIEW, json) {
         .Ok(r) => r,
         .Err(code) => { return (code, false) }

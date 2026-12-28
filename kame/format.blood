@@ -32,6 +32,7 @@ fn Language.read(mut o: Language, argv: Vec<str>, start: u64) -> Option<(str, st
     let indent = false
     let width = false
     let comment = false
+    let mode = ""
     while k < argv.len() {
         let a = argv[k].clone()
         if !ended && a == "--" {
@@ -82,6 +83,8 @@ fn Language.read(mut o: Language, argv: Vec<str>, start: u64) -> Option<(str, st
                 }
                 "--output" => {
                     if v != "json" && v != "ansi" && v != "text" { return .Some((bad, "output must be ansi, text, or json")) }
+                    if !mode.is_empty() && mode != v { return .Some((clash, "conflicting output modes")) }
+                    mode = v.clone()
                     o.json = v == "json"
                 }
                 "--color" => { if v != "auto" && v != "always" && v != "never" { return .Some((bad, "invalid color mode: $v")) } }
@@ -94,7 +97,11 @@ fn Language.read(mut o: Language, argv: Vec<str>, start: u64) -> Option<(str, st
         }
         k += 1
         if !taken { continue }
-        if a == "--json" { o.json = true } else if a == "--check" || (o.fmt && a == "-n") { o.check = true } else if o.fmt && (a == "-i" || a == "--in-place") { o.in_place = true } else {
+        if a == "--json" {
+            if !mode.is_empty() && mode != "json" { return .Some((clash, "conflicting output modes")) }
+            mode = "json"
+            o.json = true
+        } else if a == "--check" || (o.fmt && a == "-n") { o.check = true } else if o.fmt && (a == "-i" || a == "--in-place") { o.in_place = true } else {
             return .Some(("OPT_UNKNOWN", "unknown option: $a"))
         }
     }
@@ -181,6 +188,7 @@ fn Language.format(o: Language, name: str, text: Vec<u8>, file: bool) -> Result<
                 indent = ""
                 for _ in 0..o.width { indent.push(" ") }
             }
+            p.unit = indent.clone()
             let s = if o.lang == "kash" { p.kash_script(false) } else { p.program(file) }
             if o.lang != "kash" {
                 p.check_assignments(s)

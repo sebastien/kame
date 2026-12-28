@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/017-kash.md — expression statements, computed env and named context
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T017-20 Kash expressions, environments and execution context"
 test-step "build both hosts"
 cd "$CLI_ROOT"

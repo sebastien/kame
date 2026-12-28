@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/010-wasm.md — forwarded declarative build writes
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T010-21 declarative build effect publication"
 test-step "build artifacts"
 cli_require_tools

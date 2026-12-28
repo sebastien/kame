@@ -60,6 +60,8 @@ class _ProcessOwner:
 
                 await self._await_cleanup(asyncio.create_task(reap()))
                 raise
+            except OSError as error:
+                raise KameError(f"cannot start Kame: {error}", stderr=str(error)) from error
             self._processes.add(process)
             if self._closed:
                 await self._await_cleanup(asyncio.create_task(self._stop(process)))
@@ -140,6 +142,13 @@ def _grant_args(grants: Mapping[str, Iterable[str] | bool] | None) -> list[str]:
         else:
             result.extend(f"{option}={name}" for name in value)
     return result
+
+
+
+
+def _target_name(target: Any) -> Any:
+    # Events name a file target `./out` however it was requested.
+    return os.path.normpath(target) if isinstance(target, str) and target else target
 
 
 class Kame(_ProcessOwner):
@@ -270,7 +279,7 @@ class KameProgram(_ProcessOwner):
             args.extend(selected)
         output = await self._run(args, grants=grants)
         events = [json.loads(line) for line in output.splitlines() if line.strip()]
-        results = [{"target": target, "value": next((event.get("value") for event in reversed(events) if event.get("target") == target and "value" in event), None)} for target in selected]
+        results = [{"target": target, "value": next((event.get("value") for event in reversed(events) if _target_name(event.get("target")) == _target_name(target) and "value" in event), None)} for target in selected]
         return {"results": results, "events": events}
 
     async def watch(self, targets: str | Iterable[str], *, grants: Mapping[str, Iterable[str] | bool] | None = None, jobs: int | None = None, debounce_ms: int | None = None, cancel_on_change: bool = False) -> KameWatch:

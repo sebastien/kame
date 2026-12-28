@@ -59,8 +59,11 @@ fn read_ledger(text: std.bytes.Bytes, root: str) -> Ledger {
     let of = ""
     while k < v.len {
         let e = std.bytes.find_byte(v, k, v.len, '\n')
-        // The end of an interrupted write was never relied upon.
-        if e >= v.len { break }
+        // An interrupted write; the next producer vouches for what precedes it.
+        if e >= v.len {
+            out.bad = true
+            break
+        }
         let line = std.text.from_utf8_lossy(v[k..e])
         k = e + 1
         out.lines += 1
@@ -103,9 +106,12 @@ fn Build.join_producers(mut b: Build) -> bool needs { std.sys.Clock, std.os.Libc
     if b.unowned { return false }
     // Without a ledger nothing is claimed, so nothing is ever removed.
     b.unowned = true
+    // State behind a link could be another project's.
+    if link_meta(OUTPUTS) is .Some(m) && m.is_link() { return false }
     if (try std.os.mkdir_all(OUTPUTS)) is .Err(_) { return false }
     if b.lease < 0 {
-        let .Ok(fd) = (try std.os.Libc.open("$OUTPUTS/lock", O_RDWR | O_CREAT | O_CLOEXEC, 384)) else { return false }
+        let fd = open_own("$OUTPUTS/lock", 384, 0)
+        if fd < 0 { return false }
         let good = is_private(fd) && hold(fd, LOCK_SH)
         while good && yielded(fd, "$OUTPUTS/lock", true) {
             pause(20000000)
@@ -118,7 +124,8 @@ fn Build.join_producers(mut b: Build) -> bool needs { std.sys.Clock, std.os.Libc
         sign_lock(fd, b.opt.who)
         b.lease = fd
     }
-    let .Ok(fd) = (try std.os.Libc.open("$OUTPUTS/ledger", O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 384)) else { return false }
+    let fd = open_own("$OUTPUTS/ledger", 384, O_APPEND)
+    if fd < 0 { return false }
     b.ledger = fd
     b.unowned = false
     let size = Posix.lseek(fd, 0, 2)
@@ -161,7 +168,12 @@ fn Build.build_context(mut b: Build, vm: Vm) -> str {
         h.update([0])
     }
     let more: Vec<str> = []
-    vm.env.for_each { k, v => more.push("e $k=$v") }
+    let volatile = words_of(VOLATILE)
+    vm.env.for_each { k, v =>
+        let counts = !env_counts([], volatile, k)
+        if !counts && k != "_" { for j in 0..n { if std.bytes.find(vm.code.sources[j].text.view_of(), 0, vm.code.sources[j].text.len(), k) < vm.code.sources[j].text.len() { counts = true } } }
+        if counts { more.push("e $k=$v") }
+    }
     vm.tools.for_each { k, v => more.push("t $k=$v") }
     let set: Vec<(str, Val)> = []
     vm.overrides.for_each { k, v => set.push((k.clone(), v)) }
@@ -191,9 +203,18 @@ fn Build.doubt_outputs(mut b: Build, mut vm: Vm, i: u64, paths: Vec<str>) needs 
     let _ = write_fd(b.ledger, out)
 }
 
+fn Vm.warn_state(mut vm: Vm, text: str) needs { std.sys.Clock, Posix, std.os.Libc } {
+    if vm.json { vm.event("input-warning", ",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0,\"diagnostic\":{\"code\":\"CLEAN_STATE\",\"severity\":\"warning\",\"message\":${json_text(text)}}") } else { let _ = write_fd(2, "warning[CLEAN_STATE]: $text\n") }
+}
+
 /// Claims the outputs of an accepted recipe.
 fn Build.claim_outputs(mut b: Build, mut vm: Vm, i: u64, paths: Vec<str>) needs { std.sys.Env, std.os.Libc, Posix, std.sys.Clock } {
-    if b.opt.dry || paths.is_empty() || !b.join_producers() { return }
+    if b.opt.dry || paths.is_empty() { return }
+    if !b.join_producers() {
+        if !b.disowned { vm.warn_state("output ownership cannot be recorded in $OUTPUTS; automatic cleanup will preserve these outputs") }
+        b.disowned = true
+        return
+    }
     let context = b.build_context(vm)
     let out = ""
     let unsure = false
@@ -208,8 +229,7 @@ fn Build.claim_outputs(mut b: Build, mut vm: Vm, i: u64, paths: Vec<str>) needs 
     }
     if unsure {
         // A partly understood group stays uncertain as a whole.
-        let text = "output ownership is uncertain; automatic cleanup will preserve this production"
-        if vm.json { vm.event("input-warning", ",\"target\":\"\",\"node\":0,\"generation\":0,\"attempt\":0,\"diagnostic\":{\"code\":\"CLEAN_STATE\",\"severity\":\"warning\",\"message\":${json_text(text)}}") } else { let _ = write_fd(2, "warning[CLEAN_STATE]: $text\n") }
+        vm.warn_state("output ownership is uncertain; automatic cleanup will preserve this production")
         return
     }
     let _ = write_fd(b.ledger, out)
@@ -219,7 +239,8 @@ fn Build.claim_outputs(mut b: Build, mut vm: Vm, i: u64, paths: Vec<str>) needs 
 /// called in the process of the recipe, whose end releases it.
 fn hold_outputs(names: Vec<str>) needs { std.os.Libc, Posix } {
     if names.is_empty() { return }
-    let .Ok(fd) = (try std.os.Libc.open("$OUTPUTS/targets", O_RDWR | O_CREAT | O_CLOEXEC, 384)) else { return }
+    let fd = open_own("$OUTPUTS/targets", 384, 0)
+    if fd < 0 { return }
     for n in lock_spots(names) { lock_byte(fd, n) }
 }
 
@@ -622,9 +643,16 @@ fn Look.obstacle(g: Look, vm: Vm) -> Option<Obstacle> {
     }
     for s in 0..g.trees.len() {
         let .Some(t) = g.trees[s] else { continue }
-        for x in t.script.items { if x.kind == kame.syntax.SK.Generate { return .Some(g.obstacle_at(vm, "generated-declarations", s, (x.span.start, x.span.end))) } }
+        for x in t.script.items { if x.kind == kame.syntax.SK.Generate || loops_over_rules(x) { return .Some(g.obstacle_at(vm, "generated-declarations", s, (x.span.start, x.span.end))) } }
     }
     first
+}
+
+/// Whether a declaration is a loop that declares rules.
+fn loops_over_rules(x: kame.syntax.Item) -> bool {
+    if x.over is .Some(l) { for y in l.items { if y.kind == kame.syntax.SK.Rule || y.kind == kame.syntax.SK.Generate || loops_over_rules(y) { return true } } }
+    for b in x.branches { for y in b.items { if loops_over_rules(y) { return true } } }
+    false
 }
 
 fn Look.obstacle_at(g: Look, vm: Vm, reason: str, source: u64, span: (u64, u64)) -> Obstacle {
@@ -701,7 +729,7 @@ fn Vm.clean(mut vm: Vm, mut b: Build, loaded: bool, invalid: bool, dry: bool, js
     }
     let out = ""
     for v in items {
-        out.push("${v.state} ${v.path} · ${v.reason}\n")
+        out.push("${v.state} ${v.path} · ${v.reason}${if v.producer.is_empty() { "" } else { " · producer ${v.producer}" }}\n")
         if !v.recovery.is_empty() { out.push("recovery: ${v.recovery}\n") }
     }
     if blocker is .Some(o) { out.push("clean: context-unverifiable · ${o.reason} · ${o.source}:${o.line}:${o.column}\n") }
@@ -713,7 +741,7 @@ fn Vm.clean(mut vm: Vm, mut b: Build, loaded: bool, invalid: bool, dry: bool, js
 
 /// The `clean` target every build has unless it declares its own.
 fn Vm.offer_clean(mut vm: Vm) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
-    if vm.targets.tasks.contains_str("clean") || vm.defined("clean").is_some() || vm.declared.is_empty() { return }
+    if vm.targets.tasks.contains_str("clean") || vm.defined("clean").is_some() || vm.code.sources.is_empty() { return }
     let id = vm.rules.len().to_u32()
     vm.rules.push(RuleDef { flags: RULE_TASK | RULE_ALWAYS, outputs: ["clean"], inputs: Val.Nil, body: Val.Nil, meta: Val.Nil, kind: CLEANING, args: [], defaults: [], captures: [], pos: vm.code.sources[0].base, body_text: "" })
     vm.targets.tasks.insert("clean", id)

@@ -940,6 +940,16 @@ fn Px.line_style(p: Px, start: u64, end: u64) -> str {
             if p.directive_word(inner.start, inner.end).0 != D.None { return style.clone() }
         }
     }
+    for style in ["html", "c", "powershell"] {
+        let marks = delimiters(style)
+        let k = r.start
+        while p.find(k, r.end, marks.0) is .Some(open) {
+            let .Some(close) = p.find(open + marks.0.len(), r.end, marks.1) else { break }
+            let inner = p.trim(open + marks.0.len(), close)
+            if p.directive_word(inner.start, inner.end).0 != D.None { return style.clone() }
+            k = close + marks.1.len()
+        }
+    }
     for pair in [("//", "c"), ("#", "hash"), ("--", "dash"), (";", "semi"), ("%", "percent"), ("::", "batch")] {
         if p.within(r.start, r.end, pair.0) && p.directive_at(r.start + pair.0.len(), r.end) { return pair.1.clone() }
     }

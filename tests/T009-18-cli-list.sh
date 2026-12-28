@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/skills/kame/ref/cli.md — declared target/artifact discovery
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T009-18 target listing and typo matching"
 cli_require_tools
 cli_build

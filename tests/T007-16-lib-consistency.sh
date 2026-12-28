@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Specs: docs/spec/{004-language,007-library,017-kash}.md
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T007-16 predicate, sequence and Kash value consistency"
 cli_build
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi

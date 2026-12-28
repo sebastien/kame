@@ -533,3 +533,120 @@ test "a definition of target references builds them" {
         t.close()?
     }
 }
+
+test "every spelling of an input is one changed input" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/a", std.bytes.of_str("a"))
+        assert build(dir, "./out : ./a ./x/../a\n\t$$ printf %s $$changed-inputs > out\n", "./out") == "0 "
+        assert text_at("$dir/out") == "./a"
+        assert build(dir, "pick[captures] :\n\t$$ printf x >> log\n", "pick") == "1 "
+        t.close()?
+    }
+}
+
+test "limits of a run belong to what it recorded" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/in", std.bytes.of_str("in"))
+        assert build(dir, "cached memo :\n\t$$ printf x >> log\n./out : ./in ; {shell = kash}\n\tx := $$(printf abc)\n\twrite![./out x]\n", "./out") == "0 "
+        for limit in ["5000", "5000", "6000"] { assert kame_in(dir, ["--timeout", limit.clone(), "memo"]) == 0 }
+        assert text_at("$dir/log") == "xx"
+        assert kame_in(dir, ["--capture-limit", "2", "./out"]) == 1
+        t.close()?
+    }
+}
+
+test "a tool is known by what it contains" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let src = "./out : ./in\n\t$$ ./tool > out\n"
+        let _ = write_atomic("$dir/in", std.bytes.of_str("in"))
+        for word in ["one", "two"] {
+            assert kash_apart("write![$dir/tool \"#!/bin/sh\\nprintf $word\\n\"]\n$$ chmod +x $dir/tool\n$$ touch -d @1000000000 $dir/tool\n") == ""
+            assert build(dir, src, "./out") == "0 "
+            assert text_at("$dir/out") == word
+        }
+        t.close()?
+    }
+}
+
+test "outputs that nobody can vouch for stay, and are said to" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/in", std.bytes.of_str("in"))
+        assert build(dir, "./a ./b : ./in\n\twrite![./side \"S\"]\n\twrite![./a \"A\"]\n", "./a") == "1 "
+        let text = said(dir, ["do", "clean"])
+        assert text.contains("preserved side · uncertain-production · producer")
+        assert exists("$dir/side")
+        assert build(dir, "for x in files[./i*]\n\t./made : ./in\n\t\t$$ cp in made\n", "./made") == "0 "
+        assert said(dir, ["do", "clean"]).contains("generated-declarations")
+        assert exists("$dir/made")
+        t.close()?
+        // Ownership is never kept through a link.
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/in", std.bytes.of_str("in"))
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str(MADE))
+        assert kash_apart("$$ mkdir -p $dir/.kame/actual\n$$ ln -s actual $dir/.kame/outputs\n") == ""
+        assert said(dir, ["all"]).contains("CLEAN_STATE")
+        assert !exists("$dir/.kame/actual/ledger")
+        t.close()?
+    }
+}
+
+test "a service that ends or is misconfigured fails what relies on it" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let user = "user : d ; {shell = \"sh\"}\n\tsleep 2\n"
+        assert build(dir, "service d : ; {shell = \"sh\", stop = {grace-ms = 50}}\n\tprintf x >> log\n\tsleep 0.05\n$user", "user") == "1 x"
+        assert build(dir, "service d : ; {shell = \"sh\", restart = {attempts = 1, backoff-ms = 1}}\n\tprintf x >> log\n\tsleep 0.05\n$user", "user") == "1 xx"
+        let before = "pre :\n\t$$ printf x >> log\n"
+        assert build(dir, "${before}service d : pre ; {bogus = 1}\n\t$$ sleep 1\n", "d") == "1 "
+        assert build(dir, "${before}d : pre ; {ready = {argv = [\"true\"]}}\n\t$$ true\n", "d") == "1 "
+        t.close()?
+    }
+}
+
+test "programs find their directory in PWD" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = try std.os.mkdir_all("$dir/sub")
+        assert build(dir, "all : ; {shell = kash}\n\t$$ test $$(pwd) = $$(printenv PWD)\n\t$$ cwd=./sub sh -c \"test \\$$PWD = \\$$(pwd -P)\"\n\t$$ cd ./sub\n\t$$ test $$(pwd) = $$(printenv PWD)\n", "all") == "0 "
+        t.close()?
+    }
+}
+
+test "a linked lock file is left alone" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = try std.os.mkdir_all("$dir/.kame/outputs")
+        let _ = write_atomic("$dir/mine", std.bytes.of_str("mine"))
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("./out :\n\t$$ sh -c 'ps -o pgid= -p $$$$ > out'\n"))
+        let _ = try std.os.symlink("../../mine", "$dir/.kame/outputs/lock")
+        assert kame_in(dir, ["./out"]) == 0
+        assert text_at("$dir/mine") == "mine"
+        t.close()?
+    }
+}
+
+// An input that only the consumer uses changes while the service restarts.
+test "a restarting service minds its own prerequisites only" {
+    provide { std.sys.Host, std.os.Libc, std.sys.ProcSys, Posix } {
+        let t = std.r#test.TempDir.new()?
+        let dir = t.path().clone()
+        let _ = write_atomic("$dir/in", std.bytes.of_str("a"))
+        let _ = write_atomic("$dir/Kamefile", std.bytes.of_str("service s : ; {shell = \"sh\", restart = {attempts = 2, backoff-ms = 20}, stop = {grace-ms = 50}}\n\techo x >> starts\n\tif [ ! -f again ]; then while [ ! -f go ]; do sleep 0.01; done; touch again; exit 1; fi\n\ttouch second; exec sleep 30\ndefault : ./in, s ; {shell = \"sh\"}\n\techo x >> runs; echo b > in; touch go\n\twhile [ ! -f second ]; do sleep 0.01; done\n"))
+        let _ = kame_in(dir, ["default"])
+        assert text_at("$dir/runs") == "x\n"
+        assert text_at("$dir/starts") == "x\nx\n"
+        t.close()?
+    }
+}

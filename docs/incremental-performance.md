@@ -77,7 +77,7 @@ that producer again on every retry.
 The fix records already-complete, non-suspect producers when resolving
 a read and still registers the dependency. Generated reads are compared
 with the digest observed by the reader, so an edit outside Kame can still
-invalidate it. The chain regression in [watch-runtime.py](../tests/watch-runtime.py)
+invalidate it. The chain regression in [watch-runtime.py](../tests/py/watch-runtime.py)
 also changes a second input while the producer stays complete.
 
 ### Retained memory

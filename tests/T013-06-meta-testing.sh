@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/013-tests.md — Test helper lifecycle and isolation
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T013-06 test helper regressions"
 
 # Nested helpers and harnesses use only this scratch tree, including HOME/logs.
 scratch="$TEST_PATH"
-mkdir -p "$scratch/home/Desktop" "$scratch/runner/tests"
+mkdir -p "$scratch/home/Desktop" "$scratch/runner/tests/sh"
 printf 'valuable-a\n' >"$scratch/home/Desktop/a.txt"
 printf 'valuable-b\n' >"$scratch/home/Desktop/b.txt"
-cp "$CLI_ROOT/tests/"{lib-testing.sh,lib-cli.sh,harness.sh} "$scratch/runner/tests/"
+cp "$CLI_ROOT/tests/sh/"{lib-testing.sh,lib-cli.sh,harness.sh} "$scratch/runner/tests/sh/"
 cat >"$scratch/fixture.sh" <<'SH'
 #!/usr/bin/env bash
 source "$HELPERS/lib-testing.sh"
@@ -55,7 +55,7 @@ for mode in fatal abort silent-fatal silent-abort success failure diff json-vali
     mkdir -p "$case_dir"
     status=0
     (cd "$scratch" && env HOME="$scratch/home" NOCOLOR=1 \
-      HELPERS="$scratch/runner/tests" CASE_DIR="$case_dir" \
+      HELPERS="$scratch/runner/tests/sh" CASE_DIR="$case_dir" \
       timeout --kill-after=2 10 bash "$scratch/fixture.sh" "$mode" "$lifecycle") \
       >"$case_dir/out" 2>"$case_dir/err" || status=$?
     case "$mode" in
@@ -86,7 +86,7 @@ for lifecycle in start init; do
     mkdir -p "$case_dir"
     status=0
     # shellcheck disable=SC2016 # The child expands these variables.
-    (cd "$scratch" && env HELPERS="$scratch/runner/tests" CASE_DIR="$case_dir" \
+    (cd "$scratch" && env HELPERS="$scratch/runner/tests/sh" CASE_DIR="$case_dir" \
       bash -c 'source "$HELPERS/lib-testing.sh"; test-"$1" cancellation; printf "%s\n" "$TEST_PATH" >"$CASE_DIR/path"; kill -s "$2" "$$"; touch "$CASE_DIR/continued"' bash "$lifecycle" "$signal") \
       >"$case_dir/out" 2>"$case_dir/err" || status=$?
     want_status=130
@@ -121,7 +121,7 @@ for verbosity in -q -v; do
     env_args=(env)
     if [ "$shell_env" = unset ]; then env_args+=(-u SHELL); else env_args+=("$shell_env"); fi
     (cd "$scratch/runner" && "${env_args[@]}" HOME="$scratch/home" NOCOLOR=1 \
-      timeout --kill-after=2 10 bash tests/harness.sh "$verbosity" tests/bash-fixture.sh) \
+      timeout --kill-after=2 10 bash tests/sh/harness.sh "$verbosity" tests/bash-fixture.sh) \
       >"$scratch/harness.out" 2>"$scratch/harness.err" || status=$?
     test-expect "$status" 0 "$verbosity/$shell_env harness status"
     cli_expect_file "$scratch/home/harness-ran" $'ran\n'
@@ -140,7 +140,7 @@ TEST_RUNTIME_CACHE_DIR="$previous_cache"
 status=0
 (cd "$scratch/runner" && env HOME="$scratch/home" NOCOLOR=1 \
   TEST_RUNTIME_CACHE_DIR="$runtime_cache" timeout --kill-after=2 10 \
-  bash tests/harness.sh -q -j 1 tests/bash-fixture.sh) \
+  bash tests/sh/harness.sh -q -j 1 tests/bash-fixture.sh) \
   >"$scratch/harness.out" 2>"$scratch/harness.err" || status=$?
 test-expect "$status" 0 "cached ETA harness status"
 test-contains "$scratch/harness.err" 'ETA: ~17s (1/1 cached)' && test-ok "cached runtime appears in ETA"

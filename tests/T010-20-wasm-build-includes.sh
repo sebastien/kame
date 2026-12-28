@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/009-cli.md, docs/spec/010-wasm.md — build source includes
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T010-20 build includes and authored diagnostics"
 test-step "build artifacts"
 cd "$CLI_ROOT"

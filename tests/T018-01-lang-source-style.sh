@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/018-source-style.md — canonical expression layouts
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T018-01 canonical source style"
 test-step "build artifacts"
 cli_require_tools

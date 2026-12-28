@@ -335,8 +335,8 @@ test-unit :
 	$ blood test --release
 	$ node --test ./wasm/claims.test.mjs ./wasm/windows.test.mjs
 
-test-cli : dist dist-wasm ./tests/harness.sh
-	$ KAME_TEST_PREBUILT=$abspath["."] ./tests/harness.sh
+test-cli : dist dist-wasm ./tests/sh/harness.sh
+	$ KAME_TEST_PREBUILT=$abspath["."] ./tests/sh/harness.sh
 
 # Run each script in order and stop at the first failure.
 test-wasm : dist dist-wasm TEST_WASM

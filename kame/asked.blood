@@ -179,7 +179,7 @@ fn asked_words(words: Vec<str>, prefix: str) -> Reply needs { std.sys.Env, std.o
             }
             return asked_values(name, "$name=", v, args)
         }
-        if prefix.starts_with("-") && prefix != "--" {
+        if prefix.starts_with("-") {
             let r = Reply { code: REPLY_ONLY }
             for f in own_flags(args).split("|") {
                 let (names, about) = told(f)

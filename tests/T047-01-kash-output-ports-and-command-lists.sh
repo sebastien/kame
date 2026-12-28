@@ -2,7 +2,7 @@
 # Spec: docs/spec/047-kash-output-ports-and-command-lists.md
 # shellcheck disable=SC1010,SC1091,SC2016
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T047-01 Kash output ports, command lists, and exit fidelity"
 cli_build
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi

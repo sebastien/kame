@@ -2,7 +2,7 @@
 # Spec: docs/spec/042-kash-streaming.md — Slice C named channels
 # shellcheck disable=SC1091,SC2016
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T042-03 Kash named channel parity"
 cd "$CLI_ROOT"
 cli_build

@@ -2,14 +2,14 @@
 # Spec: docs/spec/013-tests.md — Harness contract
 set -euo pipefail
 # shellcheck disable=SC1091
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 # The synthetic harness tests exercise their own prebuild behavior.
 unset KAME_TEST_PREBUILT
 
 test-start "T013-08 harness scheduling and results"
 repo="$TEST_PATH/runner"
-mkdir -p "$repo/tests"
-cp "$CLI_ROOT/tests/harness.sh" "$CLI_ROOT/tests/lib-testing.sh" "$repo/tests/"
+mkdir -p "$repo/tests/sh"
+cp "$CLI_ROOT/tests/sh/harness.sh" "$CLI_ROOT/tests/sh/lib-testing.sh" "$repo/tests/sh/"
 printf 'dist/kame dist-wasm:\n\t@:\n' >"$repo/Makefile"
 
 cat >"$repo/tests/a.sh" <<'SH'
@@ -42,7 +42,7 @@ harness_jobs=1
 run_harness() {
 	local status=0
 	(cd "$repo" && env -u CLI_BIN KAME_TEST_VERBOSITY=compact KAME_TEST_JOBS="$harness_jobs" \
-		TEST_RUNTIME_CACHE_DIR="$repo/cache" timeout 15 bash tests/harness.sh "$@") >"$repo/output" 2>&1 || status=$?
+		TEST_RUNTIME_CACHE_DIR="$repo/cache" timeout 15 bash tests/sh/harness.sh "$@") >"$repo/output" 2>&1 || status=$?
 	return "$status"
 }
 
@@ -82,7 +82,7 @@ run_harness -j 0 tests/b.sh || status=$?
 if [ "$status" = 2 ]; then test-ok "invalid worker count rejected"; else test-fail "invalid worker status=$status"; fi
 
 test-step "an empty selection succeeds"
-if run_harness -j 1 tests/lib-testing.sh; then test-ok "empty selection succeeds"; else test-fail "empty selection failed"; fi
+if run_harness -j 1 tests/sh/lib-testing.sh; then test-ok "empty selection succeeds"; else test-fail "empty selection failed"; fi
 
 test-step "OSC progress uses ETA weights, falls back to counts, and restores the terminal"
 if python3 - "$repo" <<'PYOSC'; then
@@ -105,7 +105,7 @@ def progress(name: str, files: list[str], durations: dict[str, int], term: str =
 		(cache / f'{file}.sh.seconds').write_text(f'{seconds}\n')
 	master, slave = pty.openpty()
 	environment = dict(os.environ, TERM=term, NOCOLOR='1', TEST_RUNTIME_CACHE_DIR=str(cache))
-	process = subprocess.Popen(['timeout', '15', 'bash', 'tests/harness.sh', '-q', '-j', '1', *files],
+	process = subprocess.Popen(['timeout', '15', 'bash', 'tests/sh/harness.sh', '-q', '-j', '1', *files],
 		cwd=repo, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=slave)
 	os.close(slave)
 	output = bytearray()
@@ -135,7 +135,7 @@ assert progress('eta', files, {'b': 1, 'c': 9}) == (0, [(1, 0), (1, 10), (1, 100
 assert progress('partial', files, {'b': 3}) == (0, [(1, 0), (1, 50), (1, 100), (0, 0)])
 assert progress('failure', ['tests/d.sh', 'tests/b.sh'], {'d': 9, 'b': 1}) == (1, [(1, 0), (2, 90), (2, 100), (0, 0)])
 assert progress('dumb', files, {}, term='dumb') == (0, [])
-assert progress('empty', ['tests/lib-testing.sh'], {}) == (0, [])
+assert progress('empty', ['tests/sh/lib-testing.sh'], {}) == (0, [])
 (repo / 'tests/osc-wait.sh').write_text('sleep 60\n')
 status, sequences = progress('cancel', ['tests/osc-wait.sh'], {}, cancel=True)
 assert status == 143 and sequences[0] == (1, 0) and sequences[-1] == (0, 0), (status, sequences)
@@ -189,7 +189,7 @@ else
 fi
 test-step "signals cancel workers without failures or further scheduling"
 cat >"$repo/tests/cancel.sh" <<'SH'
-source tests/lib-testing.sh
+source tests/sh/lib-testing.sh
 test-start cancellation
 printf '%s\n' "$TEST_PATH" >"$ORIGINAL_PATH/scratch-path"
 sleep 60 &
@@ -242,7 +242,7 @@ for args in (['-q', '-j', '1'], ['-q', '-j', '2'], ['-v', '-j', '1']):
 		for name in ('ready', 'continued', 'scheduled-after-cancel', 'detached-pid'):
 			(repo / name).unlink(missing_ok=True)
 		with (repo / 'cancel-output').open('w') as output:
-			process = subprocess.Popen(['bash', 'tests/harness.sh', *args, 'tests/cancel.sh', 'tests/after.sh'], cwd=repo, stdout=output, stderr=output, start_new_session=True)
+			process = subprocess.Popen(['bash', 'tests/sh/harness.sh', *args, 'tests/cancel.sh', 'tests/after.sh'], cwd=repo, stdout=output, stderr=output, start_new_session=True)
 			try:
 				deadline = time.monotonic() + 10
 				while not (repo / 'ready').exists():
@@ -282,7 +282,7 @@ for sig in (signal.SIGINT, signal.SIGTERM):
 	for name in ('setup-ready', 'ready', 'scheduled-after-cancel'):
 		(repo / name).unlink(missing_ok=True)
 	with (repo / 'setup-output').open('w') as output:
-		process = subprocess.Popen(['bash', 'tests/harness.sh', '-j', '2', 'tests/cancel.sh', 'tests/after.sh'], cwd=repo,
+		process = subprocess.Popen(['bash', 'tests/sh/harness.sh', '-j', '2', 'tests/cancel.sh', 'tests/after.sh'], cwd=repo,
 			env={**os.environ, 'PATH': str(bin_dir) + os.pathsep + os.environ['PATH']},
 			stdout=output, stderr=output, start_new_session=True)
 		try:
@@ -316,7 +316,7 @@ test-step "editing the harness file cannot corrupt an active run"
 cat >"$repo/tests/rewrite.sh" <<'SH'
 python3 - <<'PY'
 from pathlib import Path
-path = Path('tests/harness.sh')
+path = Path('tests/sh/harness.sh')
 path.write_text('\n' * 10000 + path.read_text())
 PY
 SH

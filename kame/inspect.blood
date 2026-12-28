@@ -94,7 +94,7 @@ fn Look.resource(mut g: Look, vm: Vm, kind: str, name: str, request: str, depth:
     let display = request.clone()
     if kind == "file" || kind == "glob" {
         display = name.clone()
-        if name.starts_with("${vm.dir}/") { display = "./${name[vm.dir.len() + 1..]}" }
+        if is_uri(request) { display = canonical_uri(request).ok() ?? request.clone() } else if name.starts_with("${vm.dir}/") { display = "./${name[vm.dir.len() + 1..]}" }
     }
     g.res.push(LRes {
         kind: kind.clone(), name: name.clone(), display, request: request.clone(), depth, producer: 0, root: false, input: false, artifact: false,
@@ -144,7 +144,7 @@ fn Look.known_name(vm: Vm, name: str) -> bool { !pathlike(name) && vm.defined(na
 
 /// Kind and canonical name of a requested target.
 fn Look.key_of(mut g: Look, mut vm: Vm, name: str) -> (str, str) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
-    if pathlike(name) && !name.contains(" ") { return ("file", normalize(absolute(vm.dir, vm.homed(name)))) }
+    if pathlike(name) && !name.contains(" ") { return ("file", normalize(absolute(vm.dir, vm.host_file(vm.homed(name))))) }
     let i = (try g.select(mut vm, name)).ok() ?? NONE
     if i != NONE {
         let k = i.to_u64()
@@ -154,7 +154,7 @@ fn Look.key_of(mut g: Look, mut vm: Vm, name: str) -> (str, str) needs { std.sys
         for a in g.arguments(vm, i) { key.push("\u{0}${a.0}\u{0}${a.1}") }
         return (rule_kind(vm.rules[r].flags), key)
     }
-    if pathlike(name) { return ("file", normalize(absolute(vm.dir, name))) }
+    if pathlike(name) { return ("file", normalize(absolute(vm.dir, vm.host_file(name)))) }
     if vm.targets.tasks.lookup_str(vm.split_request(name).0) is .Some(r) { return (rule_kind(vm.rules[r.to_u64()].flags), name.clone()) }
     (if Look.known_name(vm, name) { "definition" } else { "target" }, name.clone())
 }
@@ -447,7 +447,7 @@ fn Look.claim_outputs(mut g: Look, vm: Vm, producer: u64, depth: i64) {
     let inst = g.prods[producer - 1].inst
     if inst == NONE || g.prods[producer - 1].kind != "file" { return }
     for s in g.b.insts[inst.to_u64()].outputs {
-        let id = g.resource(vm, "file", normalize(absolute(vm.dir, s)), s, depth)
+        let id = g.resource(vm, "file", normalize(absolute(vm.dir, vm.host_file(s))), s, depth)
         g.res[id - 1].producer = producer
         g.res[id - 1].artifact = true
         g.prods[producer - 1].outputs.push(id)

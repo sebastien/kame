@@ -2,7 +2,7 @@
 # Spec: docs/spec/017-kash.md — deferred cleanup deadlines and cancellation
 set -euo pipefail
 # shellcheck disable=SC1091,SC2016
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T017-24 Kash deferred cleanup lifecycle"
 cli_build
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make -C "$CLI_ROOT" dist-wasm >/dev/null; fi

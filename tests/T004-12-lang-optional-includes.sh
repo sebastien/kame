@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/004-language.md — optional configuration includes
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T004-12 optional includes"
 test-step "build artifacts"
 cli_require_tools

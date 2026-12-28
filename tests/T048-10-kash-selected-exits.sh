@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/048-kash-practical-scripting.md — selected ordinary exits
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T048-10 Kash selected ordinary exits"
 cli_build
 if [ -n "${KAME_TEST_WASM_WRAPPER:-}" ]; then

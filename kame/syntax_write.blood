@@ -25,14 +25,16 @@ fn new_line(mut b: std.bytes.Bytes, indent: str, level: u64) {
 pub fn Px.format_at(p: Px, e: u32, column: u64, indent: u64) -> str {
     let b = std.bytes.Bytes.new()
     p.lay(mut b, e, column, indent, 0)
-    p.restore(e, b.into_str_lossy())
+    let own = std.bytes.Bytes.new()
+    push_times(mut own, p.unit, indent / 8)
+    p.restore(e, b.into_str_lossy(), own.into_str_lossy())
 }
 
 /// Expression text on one line, unless a literal or comment needs more.
 pub fn Px.compact(p: Px, e: u32) -> str {
     let b = std.bytes.Bytes.new()
     p.put(mut b, e)
-    p.restore(e, b.into_str_lossy())
+    p.restore(e, b.into_str_lossy(), "")
 }
 
 fn Px.fits(p: Px, e: u32, column: u64, tail: u64) -> bool {
@@ -495,7 +497,7 @@ fn Px.lay_chain(p: Px, mut b: std.bytes.Bytes, e: u32, level: u64, next: u64, co
         return
     }
     p.lay_chain(mut b, p.x[e.to_u64()].items[1], level, next, column, indent, 0)
-    new_line(mut b, "\t", next)
+    new_line(mut b, p.unit, next)
     b.push_str(op)
     b.push_byte(' ')
     p.lay_chain(mut b, p.x[e.to_u64()].items[2], level, next, next * 8 + op.len() + 1, next * 8, tail)
@@ -523,10 +525,10 @@ fn Px.lay_record(p: Px, mut b: std.bytes.Bytes, e: u32, level: u64) {
         if f.value != NO && p.kind(f.value) == K.Func {
             // The block ends its own field.
             b.push_byte('\n')
-            p.put_control(mut b, f.value, "\t", next)
+            p.put_control(mut b, f.value, p.unit, next)
             continue
         }
-        new_line(mut b, "\t", next)
+        new_line(mut b, p.unit, next)
         if f.spread {
             b.push_str("...")
             p.lay(mut b, f.value, next * 8 + 3, next * 8, 1)
@@ -538,13 +540,13 @@ fn Px.lay_record(p: Px, mut b: std.bytes.Bytes, e: u32, level: u64) {
                 b.push_byte(' ')
                 p.put(mut b, f.value)
             } else {
-                new_line(mut b, "\t", next + 1)
+                new_line(mut b, p.unit, next + 1)
                 p.lay(mut b, f.value, (next + 1) * 8, (next + 1) * 8, 1)
             }
         }
         b.push_byte(',')
     }
-    new_line(mut b, "\t", level)
+    new_line(mut b, p.unit, level)
     b.push_byte('}')
 }
 
@@ -556,11 +558,11 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
     let level = indent / 8
     if kind == K.RuleVal {
         let first = true
-        for line in p.format_rule(p.x[i].rule, "\t", true).split("\n") {
+        for line in p.format_rule(p.x[i].rule, p.unit, true).split("\n") {
             if !first {
                 b.push_byte('\n')
                 if !line.is_empty() {
-                    push_times(mut b, "\t", level)
+                    push_times(mut b, p.unit, level)
                     push_times(mut b, " ", indent % 8)
                 }
             }
@@ -573,9 +575,9 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
     let fits = p.fits(e, column, tail)
     if kind == K.Capture && (p.nested_graph(e) || !fits) {
         p.put_action(mut b, e)
-        new_line(mut b, "\t", level + 1)
-        p.put_graph(mut b, e, "\t", level + 1)
-        new_line(mut b, "\t", level)
+        new_line(mut b, p.unit, level + 1)
+        p.put_graph(mut b, e, p.unit, level + 1)
+        new_line(mut b, p.unit, level)
         b.push_byte(')')
         return
     }
@@ -587,7 +589,7 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
             let n = p.x[i].items.len()
             p.lay(mut b, p.x[i].items[0], column, indent, 0)
             for k in 1..n {
-                new_line(mut b, "\t", next)
+                new_line(mut b, p.unit, next)
                 b.push_str("|> ")
                 p.lay(mut b, p.x[i].items[k], next * 8 + 3, next * 8, if k + 1 == n { tail } else { 0 })
             }
@@ -597,7 +599,7 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
             b.push_byte('(')
             if p.kind(child) == K.Cond && p.x[child.to_u64()].items.len() >= 3 {
                 p.lay_branches(mut b, child, next)
-                new_line(mut b, "\t", level)
+                new_line(mut b, p.unit, level)
                 b.push_byte(')')
                 return
             }
@@ -606,18 +608,18 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
                 b.push_str(" =>")
                 child = p.x[child.to_u64()].body[0]
             }
-            new_line(mut b, "\t", next)
+            new_line(mut b, p.unit, next)
             p.lay(mut b, child, next * 8, next * 8, 0)
-            new_line(mut b, "\t", level)
+            new_line(mut b, p.unit, level)
             b.push_byte(')')
         }
         .List => {
             b.push_byte('[')
             for k in p.x[i].items {
-                new_line(mut b, "\t", next)
+                new_line(mut b, p.unit, next)
                 p.lay(mut b, k, next * 8, next * 8, 0)
             }
-            new_line(mut b, "\t", level)
+            new_line(mut b, p.unit, level)
             b.push_byte(']')
         }
         .Spread => {
@@ -631,7 +633,7 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
             p.lay(mut b, items[0], column, indent, 1)
             b.push_byte('[')
             for k in 1..items.len() {
-                new_line(mut b, "\t", next)
+                new_line(mut b, p.unit, next)
                 let name = p.x[items[k].to_u64()].argument
                 let start = next * 8
                 if !name.is_empty() {
@@ -641,7 +643,7 @@ pub fn Px.lay(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64, t
                 }
                 p.lay(mut b, items[k], start, next * 8, 0)
             }
-            new_line(mut b, "\t", level)
+            new_line(mut b, p.unit, level)
             b.push_byte(']')
         }
         _ => { p.put(mut b, e) }
@@ -652,18 +654,18 @@ fn Px.lay_branches(p: Px, mut b: std.bytes.Bytes, e: u32, level: u64) {
     let items = p.x[e.to_u64()].items
     let k: u64 = 0
     while k + 1 < items.len() {
-        new_line(mut b, "\t", level)
+        new_line(mut b, p.unit, level)
         let word = if k == 0 { "if " } else { "elif " }
         b.push_str(word)
         p.lay(mut b, items[k], level * 8 + word.len(), level * 8, 5)
         b.push_str(" then")
-        new_line(mut b, "\t", level + 1)
+        new_line(mut b, p.unit, level + 1)
         p.lay(mut b, items[k + 1], (level + 1) * 8, (level + 1) * 8, 0)
         k += 2
     }
-    new_line(mut b, "\t", level)
+    new_line(mut b, p.unit, level)
     b.push_str("else")
-    new_line(mut b, "\t", level + 1)
+    new_line(mut b, p.unit, level + 1)
     p.lay(mut b, items[items.len() - 1], (level + 1) * 8, (level + 1) * 8, 0)
 }
 
@@ -692,18 +694,18 @@ fn Px.put_match(p: Px, mut b: std.bytes.Bytes, e: u32, column: u64, indent: u64)
             end += 1
         }
         if end == first {
-            new_line(mut b, "\t", next)
+            new_line(mut b, p.unit, next)
             b.push_str(heads[first])
             b.push_str(" =>")
             if !p.x[arms[first].to_u64()].body.is_empty() {
-                new_line(mut b, "\t", next + 1)
+                new_line(mut b, p.unit, next + 1)
                 p.lay(mut b, p.x[arms[first].to_u64()].body[0], (next + 1) * 8, (next + 1) * 8, 0)
             }
             first += 1
             continue
         }
         for k in first..end {
-            new_line(mut b, "\t", next)
+            new_line(mut b, p.unit, next)
             b.push_str(heads[k])
             push_times(mut b, " ", width - text_columns(heads[k], 0))
             b.push_str(" => ")
@@ -933,7 +935,7 @@ fn next_byte(s: str, from: u64, spans: Vec<Sp>, mut known: u64) -> u64 {
 }
 
 // Puts comments and blank lines back at the bytes they stood between.
-fn Px.restore(p: Px, e: u32, move formatted: str) -> str {
+fn Px.restore(p: Px, e: u32, move formatted: str, indent: str) -> str {
     if e == NO { return formatted }
     let .Some(c) = p.x[e.to_u64()].trivia else { return formatted }
     let none: Vec<Sp> = []
@@ -964,14 +966,24 @@ fn Px.restore(p: Px, e: u32, move formatted: str) -> str {
         let left = canonical[anchor - 1] + 1
         let right = canonical[anchor]
         out.push_str(formatted[start..left])
-        put_gap(mut out, c.text[authored[anchor - 1] + 1..authored[anchor]].clone(), formatted[left..right].clone(), c.indent, formatted.byte(right))
+        // An operator goes on with an item only from a deeper line.
+        let least = ""
+        if one_of("+-*/%<>=!|?&", formatted.byte(right)) || (canonical[anchor - 1] + 1 < right && (formatted[right..].starts_with("and ") || formatted[right..].starts_with("or "))) {
+            let done = out.view_of()
+            let from = done.len
+            while from > 0 && done[from - 1] != '\n' { from -= 1 }
+            let to = from
+            while to < done.len && blank(done[to]) { to += 1 }
+            least = "${if from == 0 { indent } else { std.text.from_utf8_lossy(done[from..to]) }}${p.unit}"
+        }
+        put_gap(mut out, c.text[authored[anchor - 1] + 1..authored[anchor]].clone(), formatted[left..right].clone(), c.indent, formatted.byte(right), least, p.unit)
         start = right
     }
     out.push_str(formatted[start..])
     out.into_str_lossy()
 }
 
-fn put_gap(mut out: std.bytes.Bytes, authored: str, formatted: str, structural: str, next: u8) {
+fn put_gap(mut out: std.bytes.Bytes, authored: str, formatted: str, structural: str, next: u8, least: str, unit: str) {
     if formatted.contains(",") { out.push_byte(',') }
     let broken = formatted.contains("\n")
     let cut = formatted.len()
@@ -985,12 +997,13 @@ fn put_gap(mut out: std.bytes.Bytes, authored: str, formatted: str, structural: 
         while n < line.len() && blank(line.byte(n)) { n += 1 }
         let leading = line[..n].clone()
         if k > 0 && !structural.is_empty() && leading.starts_with(structural) { leading = leading[structural.len()..].clone() }
+        if k > 0 && text_columns(leading, 0) < text_columns(least, 0) { leading = least.clone() }
         let mark: u64 = 0
         while mark < line.len() && line.byte(mark) != '#' { mark += 1 }
         if mark < line.len() {
             if k == 0 { out.push_byte(' ') } else if broken {
                 out.push_str(indent)
-                if one_of(")]}", next) { out.push_byte('\t') }
+                if one_of(")]}", next) { out.push_str(unit) }
             } else { out.push_str(leading) }
             out.push_str(trim_end(line[mark..].clone()))
         } else if k + 1 == lines.len() { out.push_str(if broken { indent } else { leading }) }

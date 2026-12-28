@@ -2,7 +2,7 @@
 # Spec: docs/spec/006-runtime.md — Reading declared inputs, Inputs Changing During Production
 set -euo pipefail
 # shellcheck disable=SC1091
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 
 test-start "T006-12 rule bodies and their own inputs"
 cli_require_tools

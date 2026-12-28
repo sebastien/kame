@@ -209,6 +209,7 @@ fn Build.start_step(mut b: Build, mut vm: Vm, t: Task, step: u64, steps: u64, mo
     // Before the program can change them.
     let reads: Vec<(str, str)> = [(x.1.clone(), stamp_of(x.1)) for x in seen if x.0 == 'r']
     vm.flush()
+    let shown = command_text(argv)
     let pid = vm.start_program_here(path, argv, io)
     close_fds(files)
     let door = if pid > 0 { child_door(pid) } else { -1 }
@@ -227,7 +228,7 @@ fn Build.start_step(mut b: Build, mut vm: Vm, t: Task, step: u64, steps: u64, mo
         return false
     }
     if view is .Some(p) { vm.watch.screen.feeds.push(Feed { fd: p.read, inst: t.inst, line: std.bytes.Bytes.new() }) }
-    vm.watch.screen.occupy(t.inst, b.insts[i].name, "running", path)
+    vm.watch.screen.occupy(t.inst, b.insts[i].name, "running", shown)
     b.running.push(Child { inst: t.inst, pid, link: door, reply: -1, buf: std.bytes.Bytes.new(), job: t.job, id: t.id, blocked: 0, error: false, again: false, direct: true, step, steps, above })
     for x in reads { b.insts[i].reads.push((x.0.clone(), x.1.clone())) }
     for x in seen { if x.0 == 'w' { b.insts[i].wrote.push(x.1.clone()) } else if x.0 != 'd' { b.observe(mut vm, i, x.0, x.1) } }
@@ -273,7 +274,9 @@ fn Vm.start_program_here(mut vm: Vm, path: str, argv: Vec<str>, io: Io) -> i32 n
     let _ = std.sys.ProcSys.attrs_init(mut attrs)
     let none = std.sys.SigSet { words: [0; 16] }
     let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
-    let _ = std.sys.ProcSys.attrs_flags(mut attrs, 8)
+    // Also a process group of its own, unless a session places it.
+    let _ = std.sys.ProcSys.attrs_pgroup(mut attrs, 0)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, if vm.desk.on { 8 } else { 10 })
     let pid = std.sys.SpawnPid { value: 0 }
     let r = try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .Some(attrs), argv, vm.envp)
     let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
@@ -291,7 +294,7 @@ fn Build.held_names(b: Build, vm: Vm, i: u64) -> Vec<str> {
 /// Takes the locks of `hold_outputs` for this process, unless one is taken.
 fn Build.hold_here(mut b: Build, vm: Vm, i: u64) -> bool needs { std.os.Libc, Posix } {
     // The file stays open: closing it would release what others here hold.
-    if b.targets < 0 { b.targets = (try std.os.Libc.open("$OUTPUTS/targets", O_RDWR | O_CREAT | O_CLOEXEC, 384)).ok() ?? -1 }
+    if b.targets < 0 { b.targets = open_own("$OUTPUTS/targets", 384, 0) }
     // Without the file there is no lock in a fork either.
     if b.targets < 0 { return true }
     let taken: Vec<u64> = []

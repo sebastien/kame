@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/055-unified-kame-kash-language.md — functions as process stages
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T055-02 Kash callable stages"
 cd "$CLI_ROOT"
 cli_build

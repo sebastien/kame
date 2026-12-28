@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/055-unified-kame-kash-language.md — composed inputs
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T004-19 rule header composition"
 test-step "build artifacts"
 cli_require_tools

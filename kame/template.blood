@@ -458,7 +458,10 @@ fn Parser.template_block(mut p: Parser, mut h: Heap, mut errs: Errs, toks: Vec<T
             if names.len() > 1 || rest {
                 // Destructure each row by spreading it into a lambda.
                 name = h.name("$$row")
+                let fixed = names.len() - (if rest { 1 } else { 0 })
                 let f = p.proto(h.name("function"), move names, rest, false, body, open)
+                // Every name but the rest needs an item.
+                for _ in 0..fixed { p.code.protos[p.code.protos.len() - 1].defaults.push(NONE) }
                 let row = p.add(Op.Name, 0, name, 0, 0, open)
                 let call = p.add(Op.Call, 0, f, p.list([p.add(Op.Spread, 0, row, 0, 0, open)]), 0, open)
                 body = p.add(Op.Emit, 0, call, 0, 0, open)
@@ -568,12 +571,6 @@ fn Parser.for_operand(mut p: Parser, mut h: Heap, mut errs: Errs, t: Tok) -> u32
 /// `render PAYLOAD? STYLE? SOURCE`.
 fn Vm.render_source(mut vm: Vm, mark: u64, argc: u64, pos: u32) -> Val needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } fails { Err } {
     if argc < 1 || argc > 3 { vm.want(Lib.Render, mark, 1, pos)? }
-    if argc == 2 && vm.stack[mark + 1] is .Rec(_) && !(vm.stack[mark] is .Rec(_)) {
-        // `render SOURCE PAYLOAD` reads naturally too.
-        let source = vm.stack[mark]
-        vm.stack[mark] = vm.stack[mark + 1]
-        vm.stack[mark + 1] = source
-    }
     let source = vm.stack[mark + argc - 1]
     let scope = vm.lent_scope()
     let payload: Val = if argc > 1 && vm.stack[mark] is .Rec(_) { vm.stack[mark] } else { Val.Nil }
@@ -605,11 +602,12 @@ fn Vm.render_source(mut vm: Vm, mark: u64, argc: u64, pos: u32) -> Val needs { s
                 let known = style_of_path(path)
                 if known != STYLE_UNKNOWN { style = known } else if !styled { fail vm.err("TPL_STYLE", "unknown template extension", pos) }
             }
-            vm.need_read(path, "render", pos)?
-            vm.note_read(path)?
-            let full = normalize(absolute(vm.dir, path))
+            let file = vm.host_file(path)
+            vm.need_read(file, "render", pos)?
+            vm.note_read(file)?
+            let full = normalize(absolute(vm.dir, file))
             if vm.loading.contains(full) { fail vm.err("TPL_CYCLE", "template includes itself: $path", pos) }
-            let .Some(text) = slurp(path) else { fail vm.err("FS_ERR", "cannot read file", pos) }
+            let .Some(text) = slurp(file) else { fail vm.err("FS_ERR", "cannot read file", pos) }
             vm.loading.push(full)
             let depth = vm.loading.len()
             let r = try vm.render_in(path, text.into_vec(), style, payload, scope.0, scope.1, pos)

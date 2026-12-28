@@ -151,8 +151,13 @@ fn Parser.all_ws(mut p: Parser) {
 /// the next line is more indented and starts with an operator.
 fn Parser.operator_ws(mut p: Parser) {
     p.ws()
-    if p.free || !p.newline_at(0) { return }
+    if p.free { return }
     let from = p.i
+    if p.at(0) == '#' { p.comment() }
+    if !p.newline_at(0) {
+        p.i = from
+        return
+    }
     p.all_ws()
     let start = p.i
     while start > 0 && p.src[start - 1] != '\n' { start -= 1 }
@@ -428,6 +433,9 @@ fn Parser.after_params(mut p: Parser) -> str {
 
 struct Signature { names: Vec<u32>, defaults: Vec<u32>, rest: bool }
 
+/// Whether a name is a placeholder: `_`, `__`, `___` or `_N`.
+fn hole(s: str) -> bool { s == "_" || s == "__" || s == "___" || (s.len() > 1 && s.byte(0) == '_' && all_digits(s[1..])) }
+
 fn Parser.parameters(mut p: Parser, mut h: Heap, mut errs: Errs) -> Signature fails { Err } {
     let sig = Signature { names: [], defaults: [], rest: false }
     p.i += 1
@@ -436,6 +444,7 @@ fn Parser.parameters(mut p: Parser, mut h: Heap, mut errs: Errs) -> Signature fa
         if sig.rest { fail p.fail(mut errs, p.i, "a rest parameter must be last") }
         let at = p.i
         let name = h.name(p.need_name(mut errs)?)
+        if hole(h.names[name.to_u64()]) { fail p.fail(mut errs, at, "expected a parameter name") }
         if sig.names.contains(name) { fail p.fail(mut errs, at, "duplicate parameter") }
         sig.names.push(name)
         let value = NONE

@@ -151,8 +151,12 @@ Compared with the Go implementation (0.7.6), on the same machine:
 
 ### Different on purpose
 
+- While services run, a watching build tries a changed program in a process of
+  its own before it gives up the running one. So sources are evaluated once more,
+  and commands in definitions that are evaluated at load run twice.
 - While a build runs on a terminal, the row of each worker has the last line that
-  it printed below it, which the next one replaces. Lines still go to the log
+  it printed below it, which the next one replaces, and its age once the worker
+  is quiet for five seconds. The row names the whole command. Lines still go to the log
   above when they end. A progress bar that redraws its line only moves there, and
   colours do not end the live rows, as they do with Go.
 - `PAT_LIMIT` counts the steps of another matcher. In nine patterns tried it

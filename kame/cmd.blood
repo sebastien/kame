@@ -239,6 +239,12 @@ fn Vm.run(mut vm: Vm, id: u32) -> Exit needs { std.sys.Env, std.os.Libc, std.sys
             let e = vm.run(n.a)?
             // Only processes that ran and failed select the alternative.
             if e.status == 0 || vm.unstarted || vm.expired() { return e }
+            if vm.fault is .Some(f) && f.id < STOPPING {
+                match vm.errs.all[f.id.to_u64()].code {
+                    "RECIPE_TIMEOUT" | "CAPTURE_LIMIT" | "BINDING_UNINITIALIZED" => { return e }
+                    _ => {}
+                }
+            }
             vm.fault = .None
             vm.run(n.b)?
         }
@@ -800,6 +806,8 @@ fn Vm.spawn(mut vm: Vm, argv: Vec<str>, io: Io, setup: Setup, pos: u32) -> i32 n
     let name = argv[0].clone()
     let .Some(path) = vm.executable(name) else { fail vm.missing_tool(name, pos) }
     vm.refresh_env()
+    let vars = setup.vars.clone()
+    if !setup.dir.is_empty() { let _ = try vars.insert(0, ("PWD", .Some(normalize(absolute(vm.dir, setup.dir))))) }
     vm.flush()
     if !vm.watch.screen.rows.is_empty() || !vm.watch.screen.queue.is_empty() { vm.watch.screen.make_room() }
     let actions = std.sys.SpawnActions { words: [0; 12] }
@@ -819,22 +827,22 @@ fn Vm.spawn(mut vm: Vm, argv: Vec<str>, io: Io, setup: Setup, pos: u32) -> i32 n
     }
     let pid = std.sys.SpawnPid { value: 0 }
     let env: Vec<str> = []
-    if !setup.vars.is_empty() {
+    if !vars.is_empty() {
         for e in vm.envp {
             let keep = true
-            for v in setup.vars { if e.starts_with(v.0) && e.len() > v.0.len() && e.byte(v.0.len()) == '=' { keep = false } }
+            for v in vars { if e.starts_with(v.0) && e.len() > v.0.len() && e.byte(v.0.len()) == '=' { keep = false } }
             if keep { env.push(e.clone()) }
         }
-        for k in 0..setup.vars.len() {
+        for k in 0..vars.len() {
             let last = true
-            for j in k + 1..setup.vars.len() { if setup.vars[j].0 == setup.vars[k].0 { last = false } }
+            for j in k + 1..vars.len() { if vars[j].0 == vars[k].0 { last = false } }
             if !last { continue }
-            if setup.vars[k].1 is .Some(text) { env.push("${setup.vars[k].0}=$text") }
+            if vars[k].1 is .Some(text) { env.push("${vars[k].0}=$text") }
         }
     }
     if std.os.target() is .Wasm {
         // The host keeps what is held back to this process.
-        let r = try start_program(path, setup.dir, [io.input, io.output, io.error], argv, if setup.vars.is_empty() { vm.envp.clone() } else { env })
+        let r = try start_program(path, setup.dir, [io.input, io.output, io.error], argv, if vars.is_empty() { vm.envp.clone() } else { env })
         match r {
             .Ok(made) => {
                 vm.service_begun()
@@ -850,7 +858,7 @@ fn Vm.spawn(mut vm: Vm, argv: Vec<str>, io: Io, setup: Setup, pos: u32) -> i32 n
     if setup.lent {
         let front = std.mem.replace(mut vm.loan.apart, false)
         vm.desk.graph = -1
-        let code = vm.spawn_apart(mut pid, path, plain, mut actions, argv, if setup.vars.is_empty() { vm.envp.clone() } else { env })
+        let code = vm.spawn_apart(mut pid, path, plain, mut actions, argv, if vars.is_empty() { vm.envp.clone() } else { env })
         vm.desk.graph = 0
         if !plain { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
         if code == 0 {
@@ -862,7 +870,7 @@ fn Vm.spawn(mut vm: Vm, argv: Vec<str>, io: Io, setup: Setup, pos: u32) -> i32 n
         fail vm.err("TOOL_FAIL", "cannot start $name: ${std.os.Errno { code }.message()}", pos)
     }
     if vm.desk.on {
-        let code = vm.spawn_apart(mut pid, path, plain, mut actions, argv, if setup.vars.is_empty() { vm.envp.clone() } else { env })
+        let code = vm.spawn_apart(mut pid, path, plain, mut actions, argv, if vars.is_empty() { vm.envp.clone() } else { env })
         if !plain { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
         if code == 0 {
             vm.join_group(pid.value)
@@ -880,13 +888,13 @@ fn Vm.spawn(mut vm: Vm, argv: Vec<str>, io: Io, setup: Setup, pos: u32) -> i32 n
         let none = std.sys.SigSet { words: [0; 16] }
         let _ = std.sys.ProcSys.attrs_sigmask(mut attrs, mut none)
         let _ = std.sys.ProcSys.attrs_flags(mut attrs, 8)
-        let started = try std.sys.ProcSys.spawn_attrs(mut pid, path, if plain { .None } else { .Some(actions) }, .Some(attrs), argv, if setup.vars.is_empty() { vm.envp.clone() } else { env })
+        let started = try std.sys.ProcSys.spawn_attrs(mut pid, path, if plain { .None } else { .Some(actions) }, .Some(attrs), argv, if vars.is_empty() { vm.envp.clone() } else { env })
         let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
         started
     } else if plain {
-        if setup.vars.is_empty() { try std.sys.ProcSys.spawn_attrs(mut pid, path, .None, .None, argv, vm.envp) } else { try std.sys.ProcSys.spawn_attrs(mut pid, path, .None, .None, argv, env) }
+        if vars.is_empty() { try std.sys.ProcSys.spawn_attrs(mut pid, path, .None, .None, argv, vm.envp) } else { try std.sys.ProcSys.spawn_attrs(mut pid, path, .None, .None, argv, env) }
     } else {
-        if setup.vars.is_empty() { try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .None, argv, vm.envp) } else { try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .None, argv, env) }
+        if vars.is_empty() { try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .None, argv, vm.envp) } else { try std.sys.ProcSys.spawn_attrs(mut pid, path, .Some(actions), .None, argv, env) }
     }
     if !plain { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
     let code: i32 = match r {
@@ -1258,6 +1266,8 @@ fn Vm.simple(mut vm: Vm, id: u32, n: Node) -> Exit needs { std.sys.Env, std.os.L
     if special {
         if callee is .Nil && !vm.caps.run.all && !p.argv.is_empty() && !(n.flag == HEAD_AUTO && is_special(p.argv[0])) { vm.need_run(p.argv[0], n.pos)? }
         vm.lone = vm.graph_out < 0
+        // Before a file is opened, and so emptied.
+        if callee is .Nil && n.flag == HEAD_AUTO && !p.argv.is_empty() && p.argv[0] == "source" && vm.rerouted(n) { fail vm.err("FEATURE_UNSUP", "source requires a direct foreground command", n.pos) }
         let opened = try vm.redirects(n, mut p, !bare)
         vm.lone = false
         if opened is .Err(e) {
@@ -1512,20 +1522,13 @@ fn Vm.special(mut vm: Vm, p: Prepared, n: Node) -> Option<Exit> needs { std.sys.
         "cd" => {
             let to = if p.argv.len() > 1 { p.argv[1].clone() } else { vm.env_get("HOME") ?? "" }
             if to.is_empty() && p.argv.len() > 1 { fail vm.err("EXPR_INVALID", "cd requires a nonempty directory path", vm.word_pos(n.pos, 1)) }
-            let from = if vm.outer_cd && !vm.base_dir.is_empty() { vm.base_dir.clone() } else { vm.dir.clone() }
+            let from = vm.dir.clone()
             let wrong = if to.is_empty() { "HOME is unset" } else if to == "-" && vm.old_dir.is_empty() { "no previous directory" } else if to != "-" && !is_dir(absolute(from, to)) { "not a directory: ${normalize(absolute(from, to))}" } else { "" }
             if !wrong.is_empty() {
                 let e = vm.err("RECIPE_FAIL", "cd: $wrong", n.pos)
                 vm.errs.all[e.id.to_u64()].status = 1
                 vm.fault = .Some(e)
                 return .Some(Exit { status: 1, signal: 0, raw: 0 })
-            }
-            if vm.outer_cd && !vm.base_dir.is_empty() {
-                // Under `with cwd:` this changes the directory after the block.
-                let old = vm.base_dir.clone()
-                vm.base_dir = normalize(absolute(old, if to == "-" { vm.old_dir.clone() } else { to.clone() }))
-                vm.old_dir = old
-                return .Some(done)
             }
             vm.change_dir(to, n.pos)?
             vm.search_dir = ""
@@ -1563,6 +1566,7 @@ fn Vm.special(mut vm: Vm, p: Prepared, n: Node) -> Option<Exit> needs { std.sys.
             if any { .Some(done) } else { .None }
         }
         "source" => {
+            if p.setup.used || vm.in_stage { fail vm.err("FEATURE_UNSUP", "source requires a direct foreground command", n.pos) }
             if p.argv.len() < 2 { fail vm.err("PARSE_ERR", "source expects a path", n.pos) }
             if p.argv.len() > 4 && p.argv[2] != "--" || p.argv.len() > 2 && p.argv[1] == "bash" && p.argv[2] != "--" {
                 if vm.indirect(p) { fail vm.foreign_refusal(n.pos) }
@@ -1572,6 +1576,17 @@ fn Vm.special(mut vm: Vm, p: Prepared, n: Node) -> Option<Exit> needs { std.sys.
         }
         _ => .None,
     }
+}
+
+/// Whether a command sends or takes its streams elsewhere.
+fn Vm.rerouted(vm: Vm, n: Node) -> bool {
+    let k: u64 = 0
+    while k < vm.code.count(n.a) {
+        let kind = vm.code.item(n.a, k)
+        if kind >= ITEM_IN && kind <= ITEM_TO_ERR { return true }
+        k += 3
+    }
+    false
 }
 
 fn signal_number(s: str) -> i32 {
@@ -2113,7 +2128,7 @@ fn Vm.outcome(mut vm: Vm, id: u32, pos: u32) -> Val needs { std.sys.Env, std.os.
             fail f
         }
         match vm.errs.all[f.id.to_u64()].code {
-            "PHASE_INVALID" | "CAP_DENIED" | "EXEC_CANCELLED" | "FINALIZE_TIMEOUT" => {
+            "PHASE_INVALID" | "CAP_DENIED" | "EXEC_CANCELLED" | "FINALIZE_TIMEOUT" | "BINDING_UNINITIALIZED" => {
                 vm.busy -= 1
                 fail f
             }
@@ -2670,16 +2685,8 @@ fn Vm.full_place(vm: Vm, pos: u32) -> str {
 pub fn Vm.place(vm: Vm, pos: u32) -> str {
     let s = vm.source_of(pos)
     let src = vm.code.sources[s].text.view_of()
-    let line: u64 = 1
-    let column: u64 = 1
-    for k in 0..std.num.min((pos - vm.code.sources[s].base).to_u64(), src.len) {
-        column += if src[k] == '\t' { 8 } else if src[k] & 192 == 128 { 0 } else { 1 }
-        if src[k] == '\n' {
-            line += 1
-            column = 1
-        }
-    }
-    "${vm.shown_source(s)}:$line:$column"
+    let at = position(src, std.num.min((pos - vm.code.sources[s].base).to_u64(), src.len))
+    "${vm.shown_source(s)}:${at.0}:${at.1}"
 }
 
 /// The JSON lines of a failure and of those found with it.

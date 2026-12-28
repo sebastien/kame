@@ -63,7 +63,7 @@ Each operation launches a CLI process; compiled sources live in temporary files.
   Python returns captured stdout with trailing newlines removed, so `out!` output
   is mixed with the displayed result; stderr is not part of that value.
 - `build` returns `{'results': …, 'events': …}` in target/event order; `targets`
-  accepts one string or multiple names. For `answer = 42`, `results` is
+  accepts one string or multiple names; `out` also finds the file `./out`. For `answer = 42`, `results` is
   `[{'target': 'answer', 'value': {'kind': 'int', 'data': 42}}]`, with `None`
   when no matching value event exists. Events are JSON records.
 
@@ -84,7 +84,7 @@ Each operation launches a CLI process; compiled sources live in temporary files.
 - Cancel Python request tasks with `task.cancel()` and await them; cancellation
   terminates/reaps owned processes (process groups on POSIX). `await program.close()`
   also removes temporary source files; `async with Kame(...)` closes all owned work.
-  Failures raise `KameError` with `returncode`/`stderr`.
+  Failures, also to start Kame, raise `KameError` with `returncode`/`stderr`.
 
 ### Watches
 

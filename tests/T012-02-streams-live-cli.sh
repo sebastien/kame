@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/012-streams.md — CLI chunks are visible before completion
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T012-02 live CLI streams"
 test-step "build artifacts"
 cli_require_tools

@@ -3,7 +3,7 @@
 # Spec: docs/spec/006-runtime.md — Scheduling
 # Spec: docs/spec/013-tests.md — T006-08-runtime-sequenced-inputs
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T006-08 sequenced prerequisites"
 test-step "toolchain and shared WASM module"
 cli_require_tools

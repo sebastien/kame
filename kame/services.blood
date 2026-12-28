@@ -16,6 +16,7 @@ pub struct ServiceConfig {
     pub attempts: i64 = 0
     pub backoff: i64 = 250
     pub grace: i64 = 5000
+    pub log_bytes: i64 = 65536
 }
 
 @derive(Copy, Eq)
@@ -96,7 +97,7 @@ pub fn Vm.service_config(mut vm: Vm, v: Val) -> ServiceConfig fails { Err } {
         vm.service_group(x, "stop", ["grace-ms"])?
         c.grace = vm.service_integer(x, "grace-ms", 5000, 0, 60000)?
     }
-    let _ = vm.service_integer(v, "log-bytes", 65536, 0, 1048576)?
+    c.log_bytes = vm.service_integer(v, "log-bytes", 65536, 0, 1048576)?
     c
 }
 
@@ -111,21 +112,27 @@ fn descendants(pid: i32, mut out: Vec<i32>) needs { std.os.Libc, Posix } {
 
 /// Forks the recipe and stays behind as its supervisor. Returns in the recipe.
 fn Vm.supervise_service(mut vm: Vm, link: i32, reply: i32, grace: i64, pos: u32) needs { std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
-    let .Ok(pid) = (try vm.fork(pos)) else { return }
-    if pid == 0 { return }
+    // Before the fork, so that no orphan of the recipe is missed.
     adopt_orphans()
+    let .Ok(pid) = (try vm.fork(pos)) else { return }
+    let _ = Posix.setpgid(pid, pid)
+    if pid == 0 { return }
     let _ = Posix.close(link)
     while true {
-        if reap(pid, false) is .Some(e) { quit(if e.signal != 0 { 128 + e.signal.to_i32() } else { e.status.to_i32() }) }
+        if reap(pid, false) is .Some(e) {
+            // What it left behind ends with it.
+            end_group(pid, 9)
+            quit(if e.signal != 0 { 128 + e.signal.to_i32() } else { e.status.to_i32() })
+        }
         let batch = std.os.poll_batch(-1, 1)
         // Only the end of the build is of interest: replies are the recipe's.
         batch.items[0] = std.os.PollFd { fd: reply, events: 0, revents: 0 }
         let _ = try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 5)
         if batch.items[0].revents != 0 { break }
     }
-    let all: Vec<i32> = []
-    descendants(pid, mut all)
+    let all = service_processes(pid)
     for p in all { let _ = send_signal(p, 15) }
+    let _ = send_signal(-pid, 15)
     let limit = now_ms() + grace.to_u64()
     let gone = false
     while now_ms() < limit {
@@ -138,9 +145,25 @@ fn Vm.supervise_service(mut vm: Vm, link: i32, reply: i32, grace: i64, pos: u32)
         if gone && !left { quit(0) }
         pause(2 * 1000000)
     }
-    for p in all { if p != pid || !gone { kill_tree(p, 9) } }
+    end_group(pid, 9)
     if !gone { let _ = reap(pid, true) }
     quit(0)
+}
+
+/// The recipe `pid` of a supervisor and all that it started, also what lost its
+/// parent meanwhile and was handed to the supervisor.
+fn service_processes(pid: i32) -> Vec<i32> needs { std.os.Libc, Posix } {
+    let all: Vec<i32> = []
+    descendants(pid, mut all)
+    for k in children_of(own_pid().to_i32()) { if k != pid { descendants(k, mut all) } }
+    all
+}
+
+/// Ends what is left of a service by force, and collects it.
+fn end_group(pid: i32, sig: i32) needs { std.os.Libc, std.sys.ProcSys, Posix } {
+    for p in service_processes(pid) { if p != pid || is_running(p) { kill_tree(p, sig) } }
+    let _ = send_signal(-pid, sig)
+    for k in children_of(own_pid().to_i32()) { if k != pid { let _ = reap(k, true) } }
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +188,15 @@ fn Build.service_state(mut b: Build, mut vm: Vm, i: u64, state: str) needs { std
 /// Whether instance `i` was requested itself.
 fn Build.is_root(b: Build, i: u64) -> bool { b.roots.contains(b.insts[i].node) }
 
+/// Whether a recipe that relies on service `i` is running.
+fn Build.has_users(b: Build, i: u64) -> bool {
+    for c in b.running {
+        let seen: Vec<u64> = []
+        if c.phase == Phase.None && b.relies_on(c.inst.to_u64(), i, mut seen) { return true }
+    }
+    false
+}
+
 /// Whether `i` uses `service`, directly or through its prerequisites.
 fn Build.relies_on(b: Build, i: u64, service: u64, mut seen: Vec<u64>) -> bool {
     if i == service { return true }
@@ -181,6 +213,7 @@ fn Build.relies_on(b: Build, i: u64, service: u64, mut seen: Vec<u64>) -> bool {
 fn Build.service_started(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, k: u64) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     if b.running[k].phase != Phase.Starting { return }
     let i = b.running[k].inst.to_u64()
+    b.insts[i].origin = b.origin_of(vm, i)
     if b.insts[i].service.ready.is_empty() {
         b.service_ready(mut vm, mut e, k)
         return
@@ -262,7 +295,8 @@ fn Build.service_wait(b: Build) -> i32 needs { Posix, std.sys.Clock } {
 }
 
 /// Runs due probes and restarts.
-fn Build.tend(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+/// While a build is `serving`, prerequisites that changed are made again first.
+fn Build.tend(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, serving: bool) needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
     let k = b.running.len()
     while k > 0 {
         k -= 1
@@ -281,11 +315,85 @@ fn Build.tend(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>) needs 
         }
         let i = x.1.inst.to_u64()
         b.service_state(mut vm, i, "provisioning")
+        if serving && b.provision_again(mut vm, mut e, x.1.inst) { continue }
         if (try b.start(mut vm, x.1)) is .Err(y) {
             b.record(mut vm, i, y)
             b.service_down(mut vm, mut e, x.1)
         }
     }
+}
+
+/// Has the prerequisites of a service made again when what they were made from
+/// changed. The service and what relies on it then wait for them.
+fn Build.provision_again(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32>, inst: u32) -> bool needs { std.sys.Env, std.os.Libc, std.sys.ProcSys, Posix, std.sys.Clock } {
+    let i = inst.to_u64()
+    let below: Vec<u64> = []
+    b.gather(i, mut below)
+    if below.is_empty() { return false }
+    let names: Vec<str> = []
+    let nodes = b.changed_nodes(mut vm, below, mut names)
+    if nodes.is_empty() { return false }
+    let users: Vec<u32> = []
+    for k in 0..b.insts.len() {
+        let seen: Vec<u64> = []
+        if b.insts[k].rule != NONE && b.relies_on(k, i, mut seen) { users.push(k.to_u32()) }
+    }
+    let k = b.running.len()
+    while k > 0 {
+        k -= 1
+        if !users.contains(b.running[k].inst) { continue }
+        let c = b.drop_child(k)
+        b.insts[c.inst.to_u64()].up = false
+        b.stop_recipe(mut vm, c)
+    }
+    b.queue = [t for t in b.queue if !users.contains(t.inst)]
+    b.starts = [t for t in b.starts if !users.contains(t.inst)]
+    b.parked = [p.clone() for p in b.parked if !users.contains(p.task.inst)]
+    b.insts[i].up = false
+    b.insts[i].again = true
+    for u in users {
+        let k = u.to_u64()
+        if b.insts[k].step != Step.New && !b.insts[k].failed && !b.finished.contains(b.insts[k].node) { nodes.push(b.insts[k].node) }
+    }
+    for n in nodes { e.refresh(n) }
+    true
+}
+
+/// Adds what instance `i` needs, directly or not.
+fn Build.gather(b: Build, i: u64, mut out: Vec<u64>) {
+    for w in b.insts[i].wants {
+        if w.node == NONE { continue }
+        for j in 0..b.insts.len() {
+            if b.insts[j].node != w.node || out.contains(j) { continue }
+            out.push(j)
+            b.gather(j, mut out)
+        }
+    }
+}
+
+/// What tells whether a running service still fits: its arguments, and what its
+/// prerequisites are made from.
+fn Build.origin_of(b: Build, vm: Vm, i: u64) -> str {
+    let out = ""
+    let r = b.insts[i].rule.to_u64()
+    for k in 0..vm.rules[r].args.len() { if vm.rules[r].defaults[k] is .Str(s) { out.push("${vm.h.names[vm.rules[r].args[k].to_u64()]}?=${vm.h.strs[s.to_u64()]}\n") } }
+    let below: Vec<u64> = []
+    b.gather(i, mut below)
+    let parts: Vec<str> = []
+    for j in below {
+        if b.insts[j].rule == NONE {
+            parts.push("${b.insts[j].name}\t${b.insts[j].mark}")
+            continue
+        }
+        parts.push("${b.insts[j].name}\t${text_digest(b.insts[j].print)}")
+        for x in b.insts[j].items {
+            if x.kind != 'r' && x.kind != 'g' && x.kind != 'G' && x.kind != 'e' || b.generated.contains_str(x.name) || b.insts[j].wrote.contains(x.name) { continue }
+            parts.push("${b.insts[j].name}\t${x.kind}\t${x.name}\t${x.id}")
+        }
+    }
+    parts.sort()
+    out.push(joined(parts, "\n"))
+    text_digest(out)
 }
 
 fn Build.drop_child(mut b: Build, k: u64) -> Child {
@@ -350,8 +458,10 @@ fn Build.service_ended(mut b: Build, mut vm: Vm, mut e: reactive.Engine<Val, u32
         kill_tree(c.probe.pid, 9)
         let _ = reap(c.probe.pid, true)
     }
-    let started = c.phase != Phase.Starting
-    if c.error || x.status != 0 || (!started && b.is_root(i)) || c.phase == Phase.Probing {
+    // Only a service that was asked for itself may end well by itself; what
+    // relies on one, or a restart policy, expects it to go on.
+    let over = c.phase == Phase.Ready && b.is_root(i) && b.insts[i].service.attempts == 0 && !b.has_users(i)
+    if c.error || x.status != 0 || !over {
         if c.phase == Phase.Probing { b.service_failed(mut vm, mut e, c, "SERVICE_START_FAILED", "service exited before becoming ready") } else { b.service_failed(mut vm, mut e, c, "SERVICE_EXITED", "service exited unexpectedly") }
         return
     }

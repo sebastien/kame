@@ -119,6 +119,8 @@ pub struct Px {
     /// An entry of a session, which has these variables already.
     pub session: bool = false
     pub lets: Vec<str> = []
+    /// One level of indentation in canonical text.
+    pub unit: str
 }
 
 /// Parser state replaced while a nested construct is read on its own.
@@ -133,7 +135,7 @@ pub struct Got { pub node: u32, pub end: u64, pub diags: Vec<Dg> }
 pub fn Px.new(move s: Vec<u8>) -> Px {
     let n = s.len()
     Px {
-        s, n, pos: 0, diags: [], x: [], rules: [], trivia: [], kash: false, group: false, layout: LINE, stop_frame: false, stop_sep: false,
+        s, n, unit: "\t", pos: 0, diags: [], x: [], rules: [], trivia: [], kash: false, group: false, layout: LINE, stop_frame: false, stop_sep: false,
         implicit: false, value_start: 0, indent: "", structural: "", rule_values: false, probe: false, probe_failed: Set.new(),
         probe_closings: [], probe_depth: 0, probe_shortfalls: 0,
     }
@@ -691,7 +693,7 @@ fn Px.bracket_call(mut p: Px, base: u32) -> u32 {
         p.x[arg.to_u64()].argument = name
         p.child(e, arg)
         p.skip()
-        if p.at(p.pos) != ']' && !white(p.s[p.pos - 1]) { p.error(p.pos, p.pos, "expected argument separator or ']'") }
+        if !p.eof() && p.at(p.pos) != ']' && !white(p.s[p.pos - 1]) { p.error(p.pos, p.pos, "expected argument separator or ']'") }
     }
     if p.at(p.pos) == ']' { p.pos += 1 } else { p.error(p.pos, p.pos, "expected ']'") }
     p.layout = layout
@@ -752,12 +754,32 @@ fn Px.atom(mut p: Px) -> u32 {
             return NO
         }
         if hole_index(name) >= 0 { return p.named(name, start) }
+        if name == "import" { p.module_operand() }
         return p.reference_after(name, start, true)
     }
     if c == '/' || p.has(start, "./") || p.has(start, "../") || p.has(start, "~/") { return p.path() }
     if c == '-' || digit(c) { return p.number() }
     p.error(start, start + 1, "expected expression")
     NO
+}
+
+/// `import[` takes a path that is known before anything runs.
+fn Px.module_operand(mut p: Px) {
+    let before = p.pos
+    p.pos += 1
+    p.skip()
+    let at = p.pos
+    let c = p.at(at)
+    let plain = false
+    if c == '.' || c == '/' || c == '~' {
+        let size = p.x.len()
+        let e = p.path_atom()
+        plain = e != NO && p.kind(e) == K.Path && !p.x[e.to_u64()].glob
+        if plain { for x in p.x[e.to_u64()].parts { if x.node != NO { plain = false } } }
+        p.x.truncate(size)
+    }
+    if !plain && p.diags.is_empty() { p.error(at, std.num.max(at, p.pos), "expected a literal rooted module path without globs or interpolation") }
+    p.pos = before
 }
 
 fn Px.named(mut p: Px, name: str, start: u64) -> u32 {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/016-templates.md — portable document rendering CLI
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T016-01 render command"
 test-step "build artifacts"
 cli_require_tools

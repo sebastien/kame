@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/030-template-extensions.md — labels, matches, inference and host comments
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 
 test-start "T016-02 template extensions"
 test-step "build native and WASM runners"

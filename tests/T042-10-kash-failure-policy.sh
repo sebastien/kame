@@ -2,7 +2,7 @@
 # Spec: docs/spec/042-kash-streaming.md — explicit graph-wide exit collection
 # shellcheck disable=SC1010,SC1091,SC2016
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T042-10 Kash graph failure policy parity"
 cd "$CLI_ROOT"
 if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make dist-wasm >/dev/null; fi

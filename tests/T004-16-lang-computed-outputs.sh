@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/004-language.md — pure computed output registration
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T004-16 computed outputs"
 test-step "build native and WASM runners"
 cli_require_tools
@@ -11,7 +11,7 @@ if [ -z "${KAME_TEST_WASM_WRAPPER:-}" ]; then make dist-wasm >/dev/null; fi
 status=0
 for backend in native wasm; do
 	test-step "$backend computed output acceptance"
-	if python3 tests/computed-outputs.py "$CLI_ROOT" "$backend" "$CLI_BIN" values; then
+	if python3 tests/py/computed-outputs.py "$CLI_ROOT" "$backend" "$CLI_BIN" values; then
 		test-ok "$backend computed outputs"
 	else
 		status=1

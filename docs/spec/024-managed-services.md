@@ -59,14 +59,17 @@ unhealthy. Probe intervals and counts must be positive and bounded.
 number of restarts after a failed start, readiness timeout, unhealthy result, or
 unexpected process exit. `backoff-ms` defaults to 250 ms and is bounded. A
 restart repeats prerequisite freshness checks before launching the body again.
+A service that ends with status zero has also exited unexpectedly, unless it was
+requested itself, sets no `restart` attempts and nothing running relies on it.
 Consumers wait while the service is restarting and resume only after readiness.
 Exhausting retries fails the service with a stable service diagnostic; process
 output is never copied into that diagnostic.
 
 `stop.grace-ms` defaults to 5000 ms. Shutdown sends SIGTERM to the service
 process group, waits for the grace period, then sends SIGKILL and reaps every
-child. `log-bytes` defaults to 65536 bytes per stream. Retention is bounded per
-service and reports truncation in service events.
+child. `log-bytes` defaults to 65536 bytes. It bounds the
+data of each stdout or stderr event of the service; an event that lost data
+carries `"truncated":true`. Output shown to a person is not cut.
 
 All metadata is evaluated under planning policy before any prerequisite recipe
 runs. Service `env` and `shell` metadata retain their existing meanings; the

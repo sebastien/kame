@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/014-patterns.md — leading captures and scalar expansions
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T014-02 pattern ergonomics"
 test-step "build artifacts"
 cli_require_tools

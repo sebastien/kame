@@ -171,8 +171,8 @@ from a definition or function. Process-executing rules additionally consume:
 
 The definition `ENV_INPUTS` changes the monitored set: a list of names where `*`
 stands for any text and a leading `-` removes; the last entry that matches
-decides. `KAME_ENV_INPUTS`, separated by spaces, does the same and goes before a
-Kamefile. A value of another kind is `EXPR_INVALID`. Kame cannot infer
+decides. `KAME_ENV_INPUTS`, separated by spaces, does the same; its entries
+are read before those of the definition, so a Kamefile has the last word. A value of another kind is `EXPR_INVALID`. Kame cannot infer
 environment reads inside invoked binaries: a variable that only a program reads
 must be monitored to cause a rebuild. Changes of other variables, such as `_` or
 `SHLVL`, do not. Environment snapshots are persisted as digests, never plaintext.

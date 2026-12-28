@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Spec: docs/spec/007-library.md — binary and recursive equality
 set -euo pipefail
-source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib-bootstrap.sh"
+source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/sh/lib-bootstrap.sh"
 test-start "T007-13 structural equality"
 test-step "build native and WASM artifacts"
 cli_require_tools

@@ -94,7 +94,6 @@ pub struct Vm {
     /// Files being sourced.
     sourcing: Vec<str> = []
     /// `with cwd:` is in force, so `cd` changes what surrounds it.
-    outer_cd: bool = false
     flushed_at: u64
     pub env: Map<str, str>
     envp: Vec<str>
@@ -112,6 +111,8 @@ pub struct Vm {
     search_dir: str = ""
     pub jobs: Vec<Job>
     defers: Vec<Deferred>
+    /// Those of loop bodies, while the generator that feeds the loop runs.
+    held_defers: Vec<Deferred> = []
     consumers: Vec<Consumer>
     pub exit_code: i64
     stop_flow: Flow
@@ -355,6 +356,8 @@ pub fn Trace.reset(mut t: Trace, move own: Vec<str>) {
 }
 
 /// Rule kind of the built-in `clean` target.
+/// Bytes that a capture keeps unless told otherwise.
+pub const CAPTURE_LIMIT: u64 = 1048576
 pub const CLEANING: u32 = 4
 
 pub struct RuleDef {
@@ -377,7 +380,7 @@ pub struct RuleDef {
 
 pub struct Saved { stack: u64, base: u64, func: u32, busy: u32, depth: u32, consumers: u64, loading: u64 }
 
-pub fn Vm.new() -> Vm needs { std.sys.Env, Posix } {
+pub fn Vm.new() -> Vm needs { std.os.Libc, std.sys.Env, Posix } {
     let env: Map<str, str> = Map.new()
     for entry in environment() {
         let b = entry.view_of()
@@ -386,13 +389,16 @@ pub fn Vm.new() -> Vm needs { std.sys.Env, Posix } {
         env.insert(std.text.from_utf8_lossy(b[..k]), std.text.from_utf8_lossy(b[k + 1..]))
     }
     let dir = cwd()
+    // Programs may trust PWD; an inherited one can be from before `-C`.
+    let told = env.lookup_str("PWD") ?? ""
+    if !(told.starts_with("/") && meta(told) is .Some(a) && meta(dir) is .Some(b) && a.dev == b.dev && a.ino == b.ino) { env.insert("PWD", dir.clone()) }
     let env_path = env.lookup_str("PATH")
     Vm {
         gauge: Gauge.none(), watch: Watch.new(), cancelled: 0, memory: memory_root(), entries: false, composed: false, hushed: false, look: false, made: Map.new(), shown_dir: "", code: Code.new(), h: Heap.new(), errs: Errs { all: [] }, g: Globals.new(), stack: [], base: 0, func: 0, busy: 0, depth: 0,
         args: [], out: std.bytes.Bytes.new(), out_fd: 1, err_fd: 2, in_fd: 0, tty: Posix.isatty(1) == 1, flushed_at: 0, env, envp: [],
         env_dirty: true, env_log: [], units: 0, dir: dir.clone(), old_dir: "", paths: Map.new(), search: env_path, jobs: [], defers: [], consumers: [], exit_code: 0,
         stop_flow: Flow.Next, fault: .None, fault_at: 0, last_exit: Exit { status: 0, signal: 0, raw: 0 }, last_value: Val.Nil, stages: [],
-        stdin: std.bytes.Bytes.new(), stdin_at: 0, forked: false, io_error: false, plain: false, caps: Grants.open(), capture_limit: 1048576, keep: false, shown: Val.Nil, bare: false,
+        stdin: std.bytes.Bytes.new(), stdin_at: 0, forked: false, io_error: false, plain: false, caps: Grants.open(), capture_limit: CAPTURE_LIMIT, keep: false, shown: Val.Nil, bare: false,
         trace: Trace { on: false, link: -1, reply: -1, need: "", own: [], seen: Map.new(), items: [], built: Map.new(), globals: Map.new(), look: false, levels: [], level: 0 }, targets: Targets.new(), rules: [], declared: [], claimed: Map.new(), overrides: Map.new(), modules: Map.new(),
         inert: false, tally: (0, 0, 0), shared_in: false, stdin_fd: -1, dry: false, lent: [], staged: [], partials: (NONE, NONE), unstarted: false, stage_accept: [], report_fd: -1, graph_fds: [], graph_out: -1, rejoin: -1, bypass: -1, channels: [],
         collecting: false, frozen: 0, globs: Map.new(), lone: false, json: false, event_fd: 1, color: false, text: false, who: "", commands: 0, words: [], completed: 0, failed: 0, tools: Map.new(), deadline: 0, terminated: true, pure: 0, spaces: Map.new(), exports: [], loading: [],
@@ -437,6 +443,10 @@ pub fn Vm.collect(mut vm: Vm) {
         for j in 0..vm.rules[k].defaults.len() { vm.h.mark(vm.rules[k].defaults[j]) }
     }
     for c in vm.consumers { if c.func != NONE { vm.h.mark(Val.Func(c.func)) } }
+    for d in vm.held_defers {
+        if d.func != NONE { vm.h.mark(Val.Func(d.func)) }
+        for v in d.locals { vm.h.mark(v) }
+    }
     for d in vm.defers {
         if d.func != NONE { vm.h.mark(Val.Func(d.func)) }
         for v in d.locals { vm.h.mark(v) }
@@ -555,7 +565,6 @@ pub fn Vm.eval(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std
                 if key == NONE {
                     match v {
                         .Rec(id) => r.spread(vm.h, id),
-                        .Nil => {}
                         _ => { fail vm.err("EXPR_INVALID", "record spread requires a record", n.pos + 1) }
                     }
                 } else if n.flag == 1 && node.op == Op.Lambda && node.flag != 0 {
@@ -673,7 +682,6 @@ fn Vm.push_items(mut vm: Vm, list: u32) needs { std.sys.Env, std.os.Libc, std.sy
         let v = vm.eval(n.a)?
         match v {
             .List(xs) => { for j in 0..vm.h.lists[xs.to_u64()].len() { vm.stack.push(vm.h.lists[xs.to_u64()][j]) } }
-            .Nil => {}
             _ => { fail vm.err("EXPR_INVALID", "list spread requires a list", vm.code.nodes[n.a.to_u64()].pos) }
         }
     }
@@ -719,7 +727,8 @@ pub fn Vm.global(mut vm: Vm, k: u32, pos: u32) -> Val needs { std.sys.Env, std.o
         vm.g.vals[i] = o
         return o
     }
-    if vm.env.lookup_str("KAME_$name") is .Some(s) {
+    // `KAME_ENV_INPUTS` adds to the definition, see `Build.monitor`.
+    if name != "ENV_INPUTS" && vm.env.lookup_str("KAME_$name") is .Some(s) {
         let v = vm.h.str(move s)
         vm.g.vals[i] = v
         return v
@@ -859,7 +868,7 @@ fn Vm.dynamic(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std.
         return vm.global(k, n.pos)?
     }
     let name = vm.h.names[n.a.to_u64()].clone()
-    if is_env_name(name) {
+    if is_env_name(name) && name.byte(0) != '_' {
         // A `$` before the name is not part of it.
         let s = vm.source_of(n.pos)
         let from = (n.pos - vm.code.sources[s].base).to_u64()
@@ -878,7 +887,7 @@ fn Vm.dynamic(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc, std.
     }
     for s in vm.scope { if s.0 == name { return vm.h.str(s.1.clone()) } }
     if name == "kash" { return Val.Sym(vm.h.name(name)) }
-    fail vm.unknown(if n.flag == 0 { "REF_MISSING" } else { "EXPR_INVALID" }, name, vm.bare_pos(n.pos))
+    fail vm.unknown(if n.flag == 0 || is_env_name(name) { "REF_MISSING" } else { "EXPR_INVALID" }, name, vm.bare_pos(n.pos))
 }
 
 /// Points at the unknown name, without the fields after it.
@@ -1022,7 +1031,7 @@ fn Vm.eval_optional(mut vm: Vm, id: u32) -> Val needs { std.sys.Env, std.os.Libc
     if n.op == Op.Group { return vm.eval_optional(n.a)? }
     if n.op == Op.Name && n.flag == 0 && vm.find_name(n.b, n.a).is_none() {
         let name = vm.h.names[n.a.to_u64()].clone()
-        if !is_env_name(name) { return Val.Nil }
+        if !is_env_name(name) || name.byte(0) == '_' { return Val.Nil }
         vm.need_env(name, true, n.pos)?
         if vm.env_get(name).is_none() { return Val.Nil }
     }
@@ -1334,7 +1343,6 @@ pub fn Vm.binary(mut vm: Vm, op: u8, a: Val, b: Val, pos: u32) -> Val needs { st
                 2 => { if (try x.checked_mul(y)) is .Ok(r) { return Val.Int(r) } }
                 3 => {
                     if y == 0 { fail vm.err("EXPR_INVALID", "`$name` cannot divide by zero", pos) }
-                    if x % y == 0 && !(y == -1) { return Val.Int(x / y) }
                     return Val.Float(x.to_f64() / y.to_f64())
                 }
                 4 => {
@@ -1375,14 +1383,18 @@ pub fn Vm.binary(mut vm: Vm, op: u8, a: Val, b: Val, pos: u32) -> Val needs { st
                 _ => c >= 0,
             })
         }
-        return match op {
-            0 => Val.Float(p + q),
-            1 => Val.Float(p - q),
-            2 => Val.Float(p * q),
-            3 => {
-                if q == 0.0 { fail vm.err("EXPR_INVALID", "`$name` cannot divide by zero", pos) }
-                Val.Float(p / q)
+        if op < MOD {
+            if op == DIV && q == 0.0 { fail vm.err("EXPR_INVALID", "`$name` cannot divide by zero", pos) }
+            let r = match op {
+                0 => p + q,
+                1 => p - q,
+                2 => p * q,
+                _ => p / q,
             }
+            if !p.is_finite() || !q.is_finite() || !r.is_finite() { fail vm.err("EXPR_INVALID", "`$name` requires finite operands and a finite result", pos) }
+            return Val.Float(r)
+        }
+        return match op {
             4 => { fail vm.expects(name, 1, "int", a, pos) }
             7 => Val.Bool(p < q),
             8 => Val.Bool(p > q),
@@ -1433,6 +1445,7 @@ pub fn Vm.compare(vm: Vm, a: Val, b: Val) -> Option<i64> {
         if number(b) is .Some(y) { return .Some(if x < y { -1 } else if x > y { 1 } else { 0 }) }
         return .None
     }
+    if a is .Bool(x) && b is .Bool(y) { return .Some(if x == y { 0 } else if y { -1 } else { 1 }) }
     let same = match a {
         .Str(_) => b is .Str(_),
         .Path(_) => b is .Path(_),
@@ -1466,7 +1479,7 @@ fn Vm.eval_call(mut vm: Vm, n: Node) -> Val needs { std.sys.Env, std.os.Libc, st
     if head is .Err(e) {
         // An unknown name in head position is a missing operation.
         let i = e.id.to_u64()
-        if i < vm.errs.all.len() && vm.errs.all[i].code == "REF_MISSING" && vm.errs.all[i].pos == n.pos && !vm.errs.all[i].sealed {
+        if i < vm.errs.all.len() && vm.errs.all[i].code == "REF_MISSING" && vm.errs.all[i].message.starts_with("unknown reference:") && vm.errs.all[i].pos == n.pos && !vm.errs.all[i].sealed {
             vm.errs.all[i].code = "OP_UNKNOWN"
             if n.c > n.pos { vm.errs.all[i].past = n.c }
             vm.errs.all[i].message = vm.errs.all[i].message.replace("unknown reference:", "unknown operation:")
@@ -1722,6 +1735,16 @@ fn Vm.partial(mut vm: Vm, op: Lib, mark: u64, pos: u32) -> Val fails { Err } {
     for k in 0..held { caps.push(vm.h.cell(vm.stack[mark + k])) }
     vm.stack.truncate(mark - 1)
     vm.h.func(proto, move caps)
+}
+
+/// Whether `f` can be called without arguments.
+fn Vm.takes_nothing(vm: Vm, f: Val) -> bool {
+    let .Func(id) = f else { return f.applicable() }
+    if vm.h.funcs[id.to_u64()].target != NONE { return true }
+    let p = vm.h.funcs[id.to_u64()].proto.to_u64()
+    let fixed = vm.code.protos[p].params.len() - (if vm.code.protos[p].rest { 1 } else { 0 })
+    for k in 0..fixed { if vm.code.protos[p].defaults.is_empty() || vm.code.protos[p].defaults[k] == NONE { return false } }
+    true
 }
 
 fn Vm.arity(mut vm: Vm, p: u64, got: u64, at: u32) -> Err {
@@ -1983,7 +2006,11 @@ fn Vm.produce(mut vm: Vm, stream: u32, c: Consumer, pos: u32) -> Flow needs { st
     let saved = vm.save()
     for k in 0..vm.h.lists[i].len() { vm.stack.push(vm.h.lists[i][k]) }
     vm.h.lists[i][0] = Val.Unset
+    let held = vm.held_defers.len()
     let r = try vm.enter(id, saved.stack + 1, pos)
+    let late: Vec<Deferred> = []
+    while vm.held_defers.len() > held { if vm.held_defers.try_pop() is .Some(d) { late.push(d) } }
+    while late.try_pop() is .Some(d) { vm.defers.push(d) }
     match r {
         .Ok(_) => {
             vm.consumers.truncate(depth)
@@ -2023,7 +2050,13 @@ fn Vm.yield(mut vm: Vm, v: Val, pos: u32) needs { std.sys.Env, std.os.Libc, std.
     vm.base = c.base
     vm.func = c.func
     vm.stack[c.base + c.slot.to_u64()] = if c.boxed { vm.h.cell(v) } else { v }
-    let flow = vm.exec(c.node)?
+    let defers = vm.defers.len()
+    let done = try vm.exec(c.node)
+    // Cleanup that the loop body asks for is its invocation's, not the generator's.
+    let late: Vec<Deferred> = []
+    while vm.defers.len() > defers { if vm.defers.try_pop() is .Some(d) { late.push(d) } }
+    while late.try_pop() is .Some(d) { vm.held_defers.push(d) }
+    let flow = done?
     vm.base = base
     vm.func = func
     vm.consumers.push(c)
@@ -2290,7 +2323,7 @@ pub fn Vm.exec(mut vm: Vm, id: u32) -> Flow needs { std.sys.Env, std.os.Libc, st
         }
         .Def => {
             if n.flag & 1 != 0 {
-                if !vm.g.more[n.c.to_u64()].is_empty() { fail vm.err("DEF_INVALID", "duplicate definition: ${vm.h.names[n.a.to_u64()]}", n.pos) }
+                if !vm.g.more[n.c.to_u64()].is_empty() || (vm.including > 0 && !vm.desk.on && !(vm.g.vals[n.c.to_u64()] is .Unset)) { fail vm.err("DEF_INVALID", "duplicate definition: ${vm.h.names[n.a.to_u64()]}", n.pos) }
                 vm.g.vals[n.c.to_u64()] = vm.eval(n.b)?
             } else {
                 // The cell exists before the closure so that it can recur.
@@ -2544,30 +2577,24 @@ fn Vm.with_block(mut vm: Vm, n: Node) -> Flow needs { std.sys.Env, std.os.Libc, 
     let mark = vm.unit_begin()
     let seen = vm.hidden.len()
     let base = vm.base_dir.clone()
-    let outer = vm.outer_cd
     vm.overlay_env(vars)
     if n.a != NONE {
         if vm.search_dir.is_empty() { vm.search_dir = vm.dir.clone() }
         if vm.base_dir.is_empty() { vm.base_dir = vm.dir.clone() }
-        vm.outer_cd = true
         let old = vm.old_dir.clone()
         let moved = try vm.change_dir(d, n.pos)
         vm.old_dir = old
         if moved is .Err(e) {
             vm.hidden.truncate(seen)
             vm.base_dir = base
-            vm.outer_cd = outer
             vm.unit_end(mark)
             fail e
         }
     }
     let r = try vm.finalized(n.c)
     vm.hidden.truncate(seen)
-    let to = if n.a != NONE && !outer && !vm.base_dir.is_empty() && vm.base_dir != mark.1 { vm.base_dir.clone() } else { "" }
     vm.base_dir = base
-    vm.outer_cd = outer
     vm.unit_end(mark)
-    if !to.is_empty() && r is .Ok(_) { vm.change_dir(to, n.pos)? }
     r?
 }
 
@@ -2631,6 +2658,7 @@ pub fn Vm.change_dir(mut vm: Vm, to: str, pos: u32) needs { std.os.Libc, std.sys
     if !chdir(target) { fail vm.err("FS_ERR", "cannot change directory: $target", pos) }
     vm.old_dir = vm.dir.clone()
     vm.dir = cwd()
+    vm.env_set("PWD", .Some(vm.dir.clone()))
     vm.paths = Map.new()
 }
 
